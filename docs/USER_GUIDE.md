@@ -1,0 +1,336 @@
+# RotorFS user guide
+
+This guide covers what the [README](../README.md) leaves out: the window,
+pairing in detail, sharing, routes, settings, updates and troubleshooting.
+Start with the README for the requirements, installation and a quick start.
+
+As in the README, the **sharing Mac** has the folder and **your Mac** opens
+it. A Mac can be either one, depending on the folder.
+
+## The window
+
+RotorFS has one main window, a Settings window (⌘,) and a menu bar item. The
+window's sidebar has three pages, which the View menu also lists:
+
+- **Map** (⌘1) shows this Mac on the left and the other Macs on the right,
+  with the link between them. This Mac's card holds the setup checklist
+  during setup, the folders this Mac shares, and **Share Folder…** to add
+  one. A trusted Mac's card lists the folders it shares, and the card for a
+  Mac on the cable that you don't trust yet shows the two Macs' pairing code.
+  The link to each Mac names its route and shows the last minute of traffic.
+- **Network** (⌘2) lists the trusted Macs, grouped by the link this Mac
+  reaches them over: Thunderbolt, Ethernet, Wi-Fi or another network, with the
+  Macs that aren't connected last. Each row shows that Mac's live read and
+  write rates.
+- **Monitoring** (⌘3) shows read and write activity over a time range you
+  choose, from one minute to an hour, with totals for each Mac, and lists the
+  Macs that have this Mac's folders open right now.
+
+To see more about a trusted Mac, click the info button on its card or on its
+row in **Network**. The details show when you started trusting it, its
+route, the pairing code, how many of its folders you have open, both Macs'
+identity fingerprints and the **Remove Trust…** button.
+
+Settings has a **General** tab and a **Status** tab, which
+[Settings](#settings) describes.
+
+## Pair two Macs
+
+Two Macs pair once, over a Thunderbolt cable. Trust covers both directions
+and every share, and each share keeps its own access.
+
+When you plug the cable in with RotorFS running on both Macs, each Mac shows
+a card for the other with a six-character pairing code. Both Macs work out
+the code from their two identities, so the same two Macs always get the same
+code. Comparing the codes is how you check that you're trusting the right
+Mac: matching codes make a mix-up very unlikely. If the codes don't match,
+the Mac on the cable isn't the one you expect, so click **Cancel** on the Mac
+that asked and **Don’t Trust** on the other.
+
+1. On either Mac, click **Connect…** on the other Mac's card. Compare the
+   code on the sheet with the other Mac's screen, then click **Trust**.
+2. The other Mac shows the request with the same code. If RotorFS is running
+   on that Mac, the request appears in its window, which opens if it was
+   closed. If RotorFS isn't running there, a notification announces the
+   request, as long as notifications are on.
+3. On the other Mac, compare the code and click **Trust**. The two Macs now
+   trust each other.
+
+The person at the other Mac can answer in three ways:
+
+- **Trust** completes the pairing.
+- **Not Now** puts the question off. The sheet closes, but the request keeps
+  waiting on that Mac's card and in its menu bar until someone answers it or
+  it expires; click **Trust…** in either place to bring it back.
+- **Don’t Trust** refuses the request. The Mac that asked shows the refusal,
+  and neither Mac keeps any record of the request.
+
+A request expires after five minutes. If it's refused or expires, click
+**Try Again** on the Mac that asked. If you change your mind while waiting,
+click **Cancel** on the Mac that asked. RotorFS withdraws the request from
+the other Mac within about fifteen seconds, and you can click **Connect…**
+again whenever you're ready.
+
+When two Macs are joined by more than one cable, each still shows one card
+for the other, and the sheet names the port the pairing runs over.
+
+If you removed trust for a Mac earlier and one of its folders is still open
+in Finder, eject that folder before you pair the two Macs again, because
+RotorFS won't trust that Mac again while the volume is still mounted.
+
+## Share folders
+
+The README's [Quick start](../README.md#quick-start) and
+[Share from Finder](../README.md#share-from-finder) show how to share a
+folder. You can start from **Share Folder…** on the **This Mac** card or in
+the menu bar, or choose **File → Share Folder…** (⌘N). A share is named after
+its folder, with a number added if another share already uses that name.
+Several trusted Macs can have the same share open at once.
+
+### Access
+
+Each share is **Read Only** or **Read & Write**, and the setting applies to
+every Mac you trust; you can't set access per Mac. Other Macs can open the
+files in a read-only share but not change them, and can change and delete
+the files in a read-and-write share.
+
+To change access, point at the folder on the **This Mac** card, click the
+**…** button next to it and choose **Change Access…**, then confirm.
+Control-clicking the folder opens the same menu. RotorFS briefly stops that
+share and disconnects every Mac using it; Macs using your other shares stay
+connected.
+
+### Stop sharing
+
+The README's
+[Stop sharing or remove a share](../README.md#stop-sharing-or-remove-a-share)
+has the steps, and you can also turn a share's switch off in the menu bar.
+While the switch is off, other Macs see the folder as not being shared, and
+every Mac that had it open is disconnected. The share stays off, even after
+you log in again, until you turn the switch back on.
+
+### Remove a share
+
+Removing a share with **Remove Share…** disconnects every Mac that has it
+open and forgets the share; the folder, its files and the Macs you trust are
+unchanged. A Mac that had opened the folder can then clear its saved
+connection, as [Forget a saved connection](#forget-a-saved-connection)
+describes.
+
+## Open folders from another Mac
+
+When you click **Connect** next to a folder on the sharing Mac's card,
+RotorFS mounts the folder, opens it in Finder and saves the connection, so
+the folder stays on the card until you forget it.
+
+### Which route a folder takes
+
+When you click **Connect**, RotorFS first tries the RDMA routes over the
+Thunderbolt cable, one at a time. If none answers, it tries the TCP routes at
+the same time, preferring the cable, then wired Ethernet, then Wi-Fi, then
+any other network. So if the Macs can reach each other only over the
+network, the folder opens over the network. If RotorFS can't reach the
+sharing Mac at all, check that it's awake and on the same network as your
+Mac, or connect the two Macs with a cable.
+
+If a faster route becomes available while a folder is open, for example
+because you plugged the cable back in, RotorFS says so on the folder's row.
+To switch, eject the folder in Finder and click **Connect**; the README's
+[Limitations](../README.md#limitations) explain why a folder keeps its route.
+The same applies to extra cables you plug in after a folder opened.
+
+With two to four cables on standalone ports and **Use multiple Thunderbolt
+links** turned on, RotorFS reads and writes the folder over every cable whose
+RDMA route answers. The folder still opens if only one of them does. Reads
+get faster with each cable. Writes gain less: in tests, four files written at
+once went about 25% faster over two cables than over one, and a single file a
+little faster.
+[Thunderbolt connections with IPv6](THUNDERBOLT_IPV6.md) explains how to set
+up the ports.
+
+### When a connection is interrupted
+
+If a folder loses its route, its volume stays in Finder, and RotorFS says on
+the folder's row what happened and what to do next. For a read-and-write
+folder, RotorFS also warns that changes in progress might not have been
+saved.
+
+RotorFS offers **Reconnect** when all of these are true:
+
+- The volume is still mounted, and it's still the one RotorFS mounted.
+- The background service that mounted it is still running.
+- The two Macs still trust each other.
+
+Clicking **Reconnect** resumes that same volume over whichever route works
+now, so a folder opened over Thunderbolt comes back over the network when the
+cable is out. The volume keeps its place in Finder, its name and its files;
+only the route under it changes.
+
+When RotorFS doesn't offer Reconnect, for example because its background
+service restarted, eject the volume if it's still in Finder, then click
+**Connect**.
+
+### Forget a saved connection
+
+To remove a saved connection, first eject the folder in Finder, because
+RotorFS won't forget a connection while its volume is mounted. Then point at
+the folder on the sharing Mac's card, click the **…** button next to it,
+choose **Forget Connection…** and confirm. Only the saved connection goes:
+the Macs still trust each other, and the files on the sharing Mac are
+untouched.
+
+If the sharing Mac removes a share you had opened, eject the volume, then
+click **Forget Connection…** on the folder's row to clear it.
+
+## Settings
+
+Settings (⌘,) has two tabs. **General** has seven switches, the last four
+under **Advanced**. **Status** always shows the setup checklist, which the
+**This Mac** card shows only during setup, and the identifier of the build
+that's running.
+
+| Switch | Default | What it does | Cost | When a change applies |
+|---|---|---|---|---|
+| **Open at login** | Off | Opens RotorFS in the menu bar, without its window, when you log in. Sharing doesn't depend on it, because the background service starts at login by itself. If macOS hasn't approved the login item, click **Open Login Items Settings…** under the switch to allow it. | — | At your next login |
+| **Show in menu bar** | On | Shows the RotorFS menu bar item. With it off, RotorFS keeps its Dock icon, so you can always get back to it. | — | Right away |
+| **Show notifications** | On | Lets RotorFS notify you when another Mac asks to trust this one or a connection is interrupted. macOS also has to allow them: the first time, click **Turn On…** on the **This Mac** card or under the switch. If macOS blocks them, for example because you declined its prompt, click **Open System Settings…** under the switch and allow RotorFS notifications there. | — | Right away |
+| **Use multiple Thunderbolt links** | On | On your Mac: when the Macs are joined by two to four cables on standalone ports, RotorFS reads and writes folders over all of them at once. | — | After you eject the folder in Finder and connect again; a folder resumed with **Reconnect** keeps the setting it opened with |
+| **Use extra processor cores for shared folders** | On | On the sharing Mac: uses up to two more processor cores per Thunderbolt link to speed up other Macs' reads. | More processor time on the sharing Mac, only while another Mac reads | Right away; a read already in progress finishes with the old setting |
+| **Use an extra processor core for small reads** | On | On your Mac: speeds up apps that read many small pieces of a file, by about 10%. | One more core on your Mac for each folder an app reads this way, while those reads are coming in | Right away |
+| **Recheck missing items from other Macs** | On from macOS 27.2; off and unavailable before it | On your Mac: lets an app find a file or folder within seconds when another Mac created it after the app first looked for it, except at the top level of a shared folder. See [Troubleshooting](#a-file-created-on-another-mac-cant-be-found). | A little extra work on both Macs, and the first look into a folder after a recheck takes a little longer | Right away |
+
+## Menu bar
+
+The menu bar item has the same Macs and folders as the Map, so you can open
+folders from other Macs and turn shares on and off without opening the
+window. **Share Folder…** and **Connect…** start from the menu bar too, then
+open the window for the folder dialog or the pairing code. A Mac that's
+asking to trust this one is listed first, with its pairing code; click
+**Trust…** next to it to answer in the window.
+
+Next to each trusted Mac's name you'll see the route and, while data is
+moving, the read (↓) and write (↑) rates for that Mac. When two or more Macs
+have the same folder from this Mac open at once, RotorFS can't tell their
+traffic apart, so that traffic counts only in the totals on the
+**Monitoring** page.
+
+A badge on the menu bar icon means the background service needs attention
+or is unavailable, or a Mac is asking to trust this one. Quitting RotorFS
+from the menu bar closes the app but leaves background sharing on.
+
+## Update, reset or remove RotorFS
+
+### Finishing an update
+
+The README's [Update](../README.md#update) section has the steps. While you
+update a Mac, other Macs that have its folders open keep using them: the
+background service from the old copy keeps those folders available until the
+other Macs eject them, then restarts as the new version on its own. A RotorFS
+volume still mounted on this Mac holds the update the same way. A shared
+folder that no other Mac is using doesn't hold the update up, and other work
+in progress, such as a pairing or an access change, holds it for six minutes
+at most.
+
+Until the old background service stops, RotorFS on this Mac says it's
+finishing an update and what it's waiting for. Meanwhile, you can't open
+folders from other Macs, change what this Mac shares or pair with another
+Mac. Updating the other Macs ends the wait, because their first update step
+ejects their RotorFS volumes.
+
+If RotorFS keeps saying it's finishing an update when no volume is mounted
+on this Mac and no other Mac is using its folders, turn RotorFS off and on in
+**System Settings → General → Login Items & Extensions**, as the app
+suggests.
+
+If a copy of RotorFS was still open when the new one replaced it, that copy
+asks you to quit it and open RotorFS again.
+
+### Reset RotorFS
+
+RotorFS offers a reset only when it can't read its saved configuration on
+this Mac; the README's
+[RotorFS offers to reset itself](../README.md#rotorfs-offers-to-reset-itself)
+says why that happens and how to keep a configuration that a newer release
+saved. Until you decide, RotorFS leaves the file as it is, and puts
+**Reset RotorFS…** on the **This Mac** card, in the menu bar and in
+**Settings → Status**.
+
+A reset forgets the folders this Mac shares, its saved connections and the
+Macs it trusts. It keeps your folders and their files, your RotorFS identity
+in the Keychain and your RotorFS preferences. Before you reset, eject every
+RotorFS volume in Finder; RotorFS won't reset while one is mounted.
+Afterwards, each Mac that trusted this one has to stop trusting it before
+the two Macs can pair again: on that Mac, click **Remove Trust…** in the
+details for this Mac.
+
+### Uninstall
+
+1. Eject every RotorFS volume in Finder. A volume opened from another Mac
+   stays mounted once RotorFS is gone but stops working, and changes it
+   hasn't sent yet are lost.
+2. Quit RotorFS. Finder doesn't move an app that's open to the Trash.
+3. Drag RotorFS from **Applications** to the Trash.
+
+About 10 seconds later, RotorFS's background service stops sharing this
+Mac's folders and quits, whether or not you empty the Trash. Other Macs that
+had those folders open see them disconnect. To undo, choose **Put Back** in
+the Trash or install RotorFS again; sharing starts again within a few
+seconds, without opening the app.
+
+RotorFS can stay listed in **System Settings → General → Login Items &
+Extensions** after you delete it. The entry does nothing without the app.
+
+If you restart or log out while RotorFS is still in the Trash, macOS
+sometimes starts its background service from there. It shares nothing and
+keeps restarting quietly until you empty the Trash. If you then put RotorFS
+back or install it again, open it once to bring sharing back.
+
+Deleting the app keeps RotorFS's configuration: the folders this Mac
+shares, its saved connections and the Macs it trusts. To remove it too,
+delete these folders after the app:
+
+- `~/Library/Containers/com.dev7a.RotorFS` and the other folders in
+  `~/Library/Containers` whose names start with `com.dev7a.RotorFS`
+- `~/Library/Group Containers/BV5XC39R5P.com.dev7a.RotorFS.ipc`
+
+Your RotorFS identity stays in the Keychain. On each Mac that trusted this
+one, you can click **Remove Trust…** in the details for this Mac.
+
+## Troubleshooting
+
+### A file created on another Mac can't be found
+
+When an app looks for a name on a RotorFS volume and finds nothing, macOS
+remembers that the name is missing. So if an app on your Mac looked for a
+file or folder before another Mac created it, macOS keeps reporting
+`No such file or directory` for that name on your Mac, even though folder
+listings show it.
+
+With **Recheck missing items from other Macs** turned on in
+**Settings → General**, as it is by default on macOS 27.2 or later, the item
+turns up within seconds in any folder below the top level of the share. It
+doesn't help in three cases: at the top level of the shared folder, on macOS
+versions earlier than 27.2 (where the switch is unavailable), and when you've
+turned the switch off. In those cases, eject the volume and click
+**Connect**. Clicking **Reconnect** doesn't help, because it resumes the same
+volume, and the volume keeps what macOS remembered.
+
+### A folder shows `Stale NFS file handle`
+
+macOS also remembers which folder each name leads to. If the sharing Mac
+deletes a folder and makes a new one with the same name, apps on your Mac can
+get `Stale NFS file handle` for that name. The message mentions NFS, but it's
+macOS's standard text for this error. With **Recheck missing items from other
+Macs** turned on, RotorFS tells macOS to forget the old folder, and your Mac
+finds the new one by itself. That doesn't help at the top level of the shared
+folder, where macOS doesn't accept the request, or in the cases the previous
+section lists, where the switch is off or unavailable. Then eject the volume
+and click **Connect**; as above, **Reconnect** doesn't help.
+
+### Copying with `cp` or `rsync` is slow
+
+`cp` copies a file without the file cache, one 1 MiB piece at a time, each
+waiting for the last, so on a RotorFS volume it runs at about 0.8 GB/s. The
+`rsync` that comes with macOS also skips the cache and is slower still, about
+0.3 GB/s even between two disks on the same Mac. Finder and `ditto` copied the
+same files at 3.4 to 5.6 GB/s, so use them for large files.

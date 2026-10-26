@@ -1,0 +1,3811 @@
+import CoreServices
+import Darwin
+import Dispatch
+import FSKit
+import Foundation
+import OSLog
+import ObjectiveC
+import RotorFSCore
+import Synchronization
+
+// The share volume through FSKit's handlers, as FSKit calls it, over the
+// production reader and the production Rust share server
+// (RotorFSVolumePeer.swift): namespace identity and aliases, mutation of
+// open and stale items, rename over an alias, directory snapshots and
+// packing, write admission, coalescing and the server's write outcomes,
+// sparse writes, close synchronization, a close while the session is down,
+// space, cache revocation and its completion ahead of a stop, the purges of
+// directories whose names may have changed on the share, their retries, a
+// resume that polls the share again, the user's switch that turns them off
+// and a purge's completion ahead of a stop, reclaim, resume and the
+// credential a stopping volume drops, name boundaries, the interface
+// contract, cache grants, every handler's reply and the attributes it hands
+// back, unmount and deactivation, a namespace that cannot make its objects,
+// case spelling, normalized mutation, TCP read-ahead retirement and the
+// failed session's root.
+//
+// Two effects of the kernel's own are replaced for the whole run, through
+// the Objective-C runtime, since no test can make the kernel take them:
+// -[FSVolume setCacheStateForItem:…] (a revocation, which a test's
+// CacheProbe answers and holds, or a directory's invalidation, which a
+// test's PurgeProbe records, holds or fails, and which succeeds without one)
+// and -[FSItem tryReclaimWithBlock:] (which runs the block unless a test
+// refused the item). -[NSBundle objectForInfoDictionaryKey:] names a suite
+// of the run's own as the main bundle's App Group, where the extension reads
+// the folder-updates switch. The admission deadline's case makes a volume
+// whose deadline has passed, and watches another one's condition waits
+// (RotorFSVolumeStateHooks.swift); one case gives the extension's file class
+// an +allocWithZone: of its own to count its files.
+
+private let invalidDirectoryCookie = FSError.Code.invalidDirectoryCookie.rawValue
+
+// MARK: - The kernel's cache revocation and reclaim
+
+/// What a revocation the volume asks the kernel for meets: it counts the
+/// call, reenters the volume as FSKit can, signals `entered` and holds until
+/// the test opens `releaseGate`, then answers `failure`.
+final class CacheProbe: @unchecked Sendable {
+    let entered = DispatchSemaphore(value: 0)
+    let releaseGate = DispatchSemaphore(value: 0)
+    @Guarded var calls = 0
+    @Guarded var failure: (any Error)? = nil
+}
+
+/// What a directory invalidation the volume asks the kernel for meets: it
+/// runs `observer`, holds until the test opens `releaseGate` while `holding`
+/// (signalling `entered`), records the item, signals `purged` and answers
+/// `failure`.
+final class PurgeProbe: @unchecked Sendable {
+    let entered = DispatchSemaphore(value: 0)
+    let releaseGate = DispatchSemaphore(value: 0)
+    let purged = DispatchSemaphore(value: 0)
+    @Guarded var holding = false
+    @Guarded var observer: (@Sendable (FSItem) -> Void)? = nil
+    @Guarded var items: [FSItem] = []
+    @Guarded var failure: (any Error)? = nil
+}
+
+nonisolated(unsafe) private var cacheProbeKey: UInt8 = 0
+nonisolated(unsafe) private var purgeProbeKey: UInt8 = 0
+nonisolated(unsafe) private var refuseReclaimKey: UInt8 = 0
+
+/// A probe for the revocations `volume` asks for.
+private func probe(_ volume: FSVolume) -> CacheProbe {
+    let probe = CacheProbe()
+    objc_setAssociatedObject(volume, &cacheProbeKey, probe, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    return probe
+}
+
+/// A probe for the directory invalidations `volume` asks for.
+private func purgeProbe(_ volume: FSVolume) -> PurgeProbe {
+    let probe = PurgeProbe()
+    objc_setAssociatedObject(volume, &purgeProbeKey, probe, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    return probe
+}
+
+private func refuseReclaim(_ item: FSItem, _ refuse: Bool) {
+    objc_setAssociatedObject(item, &refuseReclaimKey, refuse, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+}
+
+nonisolated(unsafe) private let setCacheState: @convention(block) (
+    FSVolume, FSItem, FSVolume.DataCacheMode, FSVolume.KernelCacheCoherencyType,
+    FSVolume.KernelCacheCoherencyAction
+) -> NSError? = { volume, item, mode, coherency, action in
+    check(mode == .none && coherency == .noCache, "kernel cache request without caching")
+    if action == .invalidate { return invalidate(volume, item) }
+    guard let probe = objc_getAssociatedObject(volume, &cacheProbeKey) as? CacheProbe else {
+        fail("only expected revocations")
+    }
+    check(action == .revoke, "kernel revoke request")
+    check((item as? RotorFSFileItem)?.file.revocation == .pending, "admission closed before revoke")
+    probe.calls += 1
+    // Synchronous FSKit reentry must find an available executor.
+    execute(volume) {}
+    probe.entered.signal()
+    awaitSignal(probe.releaseGate, "the test releases the revocation")
+    return probe.failure as NSError?
+}
+
+/// A directory invalidation: never of the root, which FSKit refuses
+/// (FB25077250), nor of anything but a directory.
+private func invalidate(_ volume: FSVolume, _ item: FSItem) -> NSError? {
+    guard let directory = item as? RotorFSFileItem,
+        directory.file.facts.type == UInt32(TLShareItemTypeDirectory)
+    else { fail("only directories are invalidated") }
+    check(
+        directory.file.identifier != FSItem.Identifier.rootDirectory.rawValue,
+        "the root is never invalidated")
+    guard let probe = objc_getAssociatedObject(volume, &purgeProbeKey) as? PurgeProbe else {
+        return nil
+    }
+    probe.observer?(item)
+    if probe.holding {
+        probe.entered.signal()
+        awaitSignal(probe.releaseGate, "the test releases the purge")
+    }
+    probe.items.append(item)
+    let failure = probe.failure
+    probe.purged.signal()
+    return failure as NSError?
+}
+
+nonisolated(unsafe) private let reclaim: @convention(block) (FSItem, @convention(block) () -> Void) -> Bool = {
+    item, block in
+    if (objc_getAssociatedObject(item, &refuseReclaimKey) as? Bool) == true { return false }
+    block()
+    return true
+}
+
+// MARK: - Counting a class's allocations for one step
+
+private typealias AllocateFunction =
+    @convention(c) (AnyObject, Selector, OpaquePointer?) -> UnsafeMutableRawPointer?
+
+/// Runs `body` with every allocation of `type`'s instances counted in
+/// countedConstructions. Swift allocates an Objective-C class's instance
+/// with objc_allocWithZone, which sends +allocWithZone: once the class
+/// answers it itself; the replacement counts, then allocates as the original
+/// does. It is restored under the volume's condition, where the namespace
+/// constructs its files.
+private func countingAllocations(
+    of type: AnyClass, while body: () -> Void, restoreUnder condition: VolumeCondition
+) {
+    let selector = NSSelectorFromString("allocWithZone:")
+    guard let metaclass = object_getClass(type),
+        let method = class_getClassMethod(type, selector)
+    else { fail("\(type) answers +allocWithZone:") }
+    let original = method_getImplementation(method)
+    let encoding = method_getTypeEncoding(method)
+    let allocate = unsafeBitCast(original, to: AllocateFunction.self)
+    let block: @convention(block) (AnyObject, OpaquePointer?) -> UnsafeMutableRawPointer? = {
+        type, zone in
+        countedConstructions.add(1, ordering: .sequentiallyConsistent)
+        return allocate(type, selector, zone)
+    }
+    let imp = imp_implementationWithBlock(block)
+    class_replaceMethod(metaclass, selector, imp, encoding)
+    body()
+    condition.withLock { _ = class_replaceMethod(metaclass, selector, original, encoding) }
+    imp_removeBlock(imp)
+}
+
+private let countedConstructions = Atomic<Int>(0)
+
+// MARK: - Helpers of these cases
+
+/// Opens `item` for reading and returns a signal for the reply, which must
+/// carry `expected`.
+private func openAsync(_ volume: FSVolume, _ item: FSItem, _ expected: Int32) -> DispatchSemaphore {
+    let done = DispatchSemaphore(value: 0)
+    handler(volume).open(item, modes: .read, cacheMode: .none, context: testContext()) { _, error in
+        check(code(error) == Int(expected), "asynchronous open status \(code(error))")
+        done.signal()
+    }
+    return done
+}
+
+/// Writes `data`, an object the caller may change once the volume replies,
+/// through the selector FSKit sends.
+private func writeObject(_ volume: FSVolume, _ item: FSItem, _ offset: Int64, _ data: NSData)
+    -> NSError?
+{
+    typealias Reply = @convention(block) (FSWriteFileResult?, NSError?) -> Void
+    typealias Write = @convention(c) (AnyObject, Selector, NSData, FSItem, Int64, @escaping Reply)
+        -> Void
+    let selector = NSSelectorFromString("writeContents:toFile:atOffset:replyHandler:")
+    let write = unsafeBitCast(volume.method(for: selector), to: Write.self)
+    let failure = Box<NSError?>(nil)
+    let done = DispatchSemaphore(value: 0)
+    let count = data.length
+    write(volume, selector, data, item, offset) { result, error in
+        failure.value = error
+        check(result != nil || error != nil, "write result")
+        check(
+            error != nil || result?.actuallyWritten == count,
+            "an admitted write reports its \(count) bytes")
+        done.signal()
+    }
+    awaitSignal(done, "local write admission completes")
+    return failure.value
+}
+
+/// Starts a read and returns at once; `reply` runs in its reply handler.
+private func startRead(
+    _ volume: FSVolume, _ item: FSItem, _ offset: Int64, _ length: Int,
+    into buffer: FSMutableFileDataBuffer,
+    _ reply: @escaping @Sendable (FSReadFileResult?, NSError?) -> Void
+) {
+    handler(volume).read(from: item, at: offset, length: length, into: buffer) { result, error in
+        reply(result, error as NSError?)
+    }
+}
+
+/// Whether two names are the same text unit for unit, as NSString's
+/// -isEqualToString: compares them; Swift's == compares canonical
+/// equivalence, which would take a decomposed spelling for a precomposed one.
+private func literal(_ name: String?, _ other: String?) -> Bool {
+    name != nil && name.map { Array($0.utf8) } == other.map { Array($0.utf8) }
+}
+
+private func fileBytes(_ reader: LocalReader, _ name: String, count: Int) -> [UInt8]? {
+    let descriptor = openat(reader.rootFD, name, O_RDONLY)
+    guard descriptor >= 0 else { return nil }
+    defer { _ = Darwin.close(descriptor) }
+    var bytes = [UInt8](repeating: 0, count: count)
+    let read = bytes.withUnsafeMutableBytes { pread(descriptor, $0.baseAddress, count, 0) }
+    return read == count ? bytes : nil
+}
+
+private func fileSize(_ reader: LocalReader, _ name: String) -> Int64? {
+    var status = stat()
+    return fstatat(reader.rootFD, name, &status, 0) == 0 ? status.st_size : nil
+}
+
+// MARK: - Cases
+
+private func namespaceTests() {
+    let reader = LocalReader()
+    reader.hostFile("a", "original")
+    check(linkat(reader.rootFD, "a", reader.rootFD, "b", 0) == 0, "host alias")
+    let v = reader.volume()
+    let top = root(v)
+    let a = lookup(v, top, "a")!, b = lookup(v, top, "b")!
+    check(a === b, "aliases share object")
+    let done = DispatchSemaphore(value: 0)
+    handler(v).removeItem(a, named: fileName("a"), from: top, context: testContext()) {
+        result, error in
+        check(result != nil && error == nil, "remove first alias after second lookup")
+        done.signal()
+    }
+    awaitSignal(done)
+    reader.hostFile("c", "original")
+    check(linkat(reader.rootFD, "c", reader.rootFD, "d", 0) == 0, "second host alias")
+    let c = lookup(v, top, "c")!
+    check(lookup(v, top, "d") === c, "second alias identity")
+    check(unlinkat(reader.rootFD, "c", 0) == 0, "host removes first alias")
+    expireObservations(v, c)
+    check(attributes(v, c) == nil, "unopened metadata tries remaining aliases")
+    check(open(v, c) == nil, "open tries remaining aliases")
+    check(open(v, b) == nil, "remaining alias opens")
+    check(renameat(reader.rootFD, "b", reader.rootFD, "old") == 0, "host rename")
+    reader.hostFile("b", "original")
+    expireObservations(v, b)
+    check(attributes(v, b) == nil, "open metadata survives path replacement")
+    check(reader.handleStats == 1, "open metadata uses handle stat")
+    check(mkdirat(reader.rootFD, "dir", 0o700) == 0, "directory")
+    let dir = lookup(v, top, "dir")!
+    check(renameat(reader.rootFD, "dir", reader.rootFD, "old-dir") == 0, "move original parent")
+    check(mkdirat(reader.rootFD, "dir", 0o700) == 0, "replacement directory")
+    reader.hostFile("dir/child", "original")
+    lookup(v, dir, "child", ESTALE)
+    stop(v)
+}
+
+private func symlinkAliasTests() {
+    for scenario in 0..<3 {
+        let reader = LocalReader()
+        check(symlinkat("original-target", reader.rootFD, "a") == 0, "create original symlink")
+        check(linkat(reader.rootFD, "a", reader.rootFD, "b", 0) == 0, "hard link the symlink")
+        let v = reader.volume()
+        let a = lookup(v, root(v), "a")!
+        check(lookup(v, root(v), "b") === a, "symlink aliases share object")
+        let identity = a.file.facts.identity
+        check(unlinkat(reader.rootFD, "a", 0) == 0, "host removes first symlink alias")
+        if scenario == 0 {
+            check(symlinkat("replacement", reader.rootFD, "a") == 0, "replace with symlink")
+        }
+        if scenario == 1 { reader.hostFile("a") }
+        let done = DispatchSemaphore(value: 0)
+        handler(v).readSymbolicLink(a, context: testContext()) { result, error in
+            check(result != nil && error == nil, "symlink read tries surviving alias")
+            check(
+                result?.contents.string == "original-target",
+                "the surviving alias's contents are the link's")
+            done.signal()
+        }
+        awaitSignal(done)
+        check(
+            a.file.facts.identity == identity && lookup(v, root(v), "b") === a,
+            "stale alias does not retire live symlink")
+        stop(v)
+    }
+}
+
+private func mutationTests() {
+    let reader = LocalReader()
+    reader.hostFile("name", "original data")
+    let v = reader.volume()
+    let file = lookup(v, root(v), "name")!
+    check(open(v, file, write: true) == nil, "open before replacement")
+    check(renameat(reader.rootFD, "name", reader.rootFD, "old") == 0, "rename opened file")
+    reader.hostFile("name", "original data")
+    let request = FSItem.SetAttributesRequest()
+    request.size = 2
+    let done = DispatchSemaphore(value: 0)
+    handler(v).setAttributes(request, on: file, context: testContext()) { result, error in
+        check(result != nil && error == nil, "truncate open object")
+        done.signal()
+    }
+    awaitSignal(done)
+    check(fileSize(reader, "old") == 2, "truncate addresses retained handle")
+    check(fileSize(reader, "name") == 13, "replacement name remains untouched")
+    let replacement = lookup(v, root(v), "name")!
+    check(replacement !== file, "replacement acquired its own retained item")
+    handler(v).removeItem(file, named: fileName("name"), from: root(v), context: testContext()) {
+        result, error in
+        check(result == nil && code(error) == Int(ESTALE), "open handle cannot authorize old name removal")
+        done.signal()
+    }
+    awaitSignal(done)
+    check(fileSize(reader, "name") != nil, "replacement remains after stale remove")
+    check(open(v, replacement) == nil, "stale remove preserves replacement binding")
+    handler(v).renameItem(
+        file, inDirectory: root(v), named: fileName("name"), to: fileName("moved"),
+        inDirectory: root(v), overItem: nil, context: testContext()
+    ) { result, error in
+        check(result == nil && code(error) == Int(ESTALE), "stale rename rejected")
+        done.signal()
+    }
+    awaitSignal(done)
+    check(
+        lookup(v, root(v), "name") === replacement,
+        "stale rename preserves replacement binding and item identity")
+    stop(v)
+}
+
+private func renameOverAliasTests() {
+    let reader = LocalReader()
+    reader.hostFile("source")
+    reader.hostFile("target")
+    check(linkat(reader.rootFD, "target", reader.rootFD, "alias", 0) == 0, "target alias")
+    let v = reader.volume()
+    let top = root(v)
+    let source = lookup(v, top, "source")!, target = lookup(v, top, "target")!
+    check(lookup(v, top, "alias") === target && target.file.facts.links == 2, "two target names")
+    let done = DispatchSemaphore(value: 0)
+    handler(v).renameItem(
+        target, inDirectory: top, named: fileName("target"), to: fileName("alias"),
+        inDirectory: top, overItem: target, context: testContext()
+    ) { result, error in
+        check(result != nil && error == nil, "rename over the same object succeeds")
+        done.signal()
+    }
+    awaitSignal(done)
+    check(
+        target.file.facts.links == 2 && lookup(v, top, "target") === target
+            && lookup(v, top, "alias") === target,
+        "same-object rename preserves both links")
+    handler(v).renameItem(
+        source, inDirectory: top, named: fileName("source"), to: fileName("target"),
+        inDirectory: top, overItem: target, context: testContext()
+    ) { result, error in
+        check(result != nil && error == nil, "overwrite one target alias")
+        done.signal()
+    }
+    awaitSignal(done)
+    check(target.file.facts.links == 1, "rename records the overwritten link removal")
+    check(unlinkat(reader.rootFD, "alias", 0) == 0, "host removes final target alias")
+    check(list(v, top) == nil, "refresh namespace after final unlink")
+    var checked: UnsafeMutableRawPointer?
+    let checkedError = RotorFSVolumeChecked(
+        volumeCore(v), Unmanaged.passUnretained(target).toOpaque(), &checked
+    ).error
+    let retained = checked.map { Unmanaged<RotorFSFile>.fromOpaque($0).takeRetainedValue() }
+    check(checkedError == nil && retained === target.file, "retained old item remains its own object")
+    check(open(v, target)?.code == Int(ESTALE), "final alias loss retires the old locating paths")
+    stop(v)
+}
+
+private func snapshotTests() {
+    let reader = LocalReader()
+    reader.hostFile("a")
+    let v = reader.volume()
+    let top = root(v)
+    let initial = Packer()
+    check(list(v, top, into: initial) == nil, "initial list")
+    let token = initial.verifier
+    check(token != 0, "FSKit receives a continuation verifier")
+    check(
+        list(v, top, verifier: token, cookie: 2)?.code == invalidDirectoryCookie,
+        "out-of-range cookie is rejected after a successful view lookup")
+    reader.hostFile("b")
+    let continuation = Packer()
+    check(list(v, top, verifier: token, into: continuation) == nil, "retained continuation")
+    check(!continuation.names.contains("b"), "snapshot remains immutable")
+    for index in 0..<16 {
+        check(mkdirat(reader.rootFD, "d\(index)", 0o700) == 0, "eviction directory")
+        let directory = lookup(v, top, "d\(index)")!
+        check(list(v, directory) == nil, "fill view cache")
+    }
+    let lists = reader.lists
+    check(
+        list(v, top, verifier: token, cookie: 1)?.code == invalidDirectoryCookie,
+        "eviction rejects continuation")
+    check(reader.lists == lists, "evicted token never refetches")
+    let fresh = Packer()
+    check(list(v, top, into: fresh) == nil && fresh.names.contains("b"), "fresh listing sees host edit")
+    let empty = lookup(v, top, "d0")!
+    check(renameat(reader.rootFD, "d0", reader.rootFD, "old-empty") == 0, "replace empty directory")
+    check(mkdirat(reader.rootFD, "d0", 0o700) == 0, "new empty directory")
+    check(
+        list(v, empty)?.code == invalidDirectoryCookie,
+        "listing identity rejects empty replacement")
+    reader.sessionFailed = true
+    for cookie in 0..<UInt64(3) {
+        check(
+            list(v, top, verifier: fresh.verifier, cookie: cookie)?.code == Int(EIO),
+            "interruption remains I/O failure at every continuation position")
+    }
+    stop(v)
+}
+
+private func namespacePublicationTests() {
+    for fault in 1...3 {
+        let reader = LocalReader()
+        reader.hostFile("a")
+        reader.hostFile("b")
+        let v = reader.volume()
+        let top = root(v), old = lookup(v, top, "a")!
+        check(unlinkat(reader.rootFD, "a", 0) == 0, "remove backing name before malformed listing")
+        reader.listFault = fault
+        let packer = Packer()
+        let expected = fault <= 2 ? Int(EPROTO) : invalidDirectoryCookie
+        check(
+            list(v, top, into: packer)?.code == expected && packer.names.isEmpty
+                && packer.verifier == 0,
+            "complete malformed listing rejected before packing")
+        if fault == 2 {
+            check(reader.sessionFailed, "malformed wire name terminates the production reader")
+            reader.sessionFailed = false
+        }
+        reader.openError = EACCES
+        check(
+            open(v, old)?.code == Int(EACCES),
+            "malformed listing preserves the locating path for a subsequent open")
+        reader.openError = 0
+        reader.listFault = 0
+        check(list(v, top) == nil, "valid listing recovers after malformed response")
+        check(open(v, old)?.code == Int(ESTALE), "valid listing removes the old locating path")
+        stop(v)
+    }
+    let reader = LocalReader()
+    let v = reader.volume()
+    let top = root(v)
+    let longName = String(repeating: "é", count: 200)
+    for name in ["../x", "..", "", longName] {
+        let done = DispatchSemaphore(value: 0)
+        handler(v).createItem(
+            named: fileName(name), type: .file, in: top,
+            attributes: FSItem.SetAttributesRequest(), context: testContext()
+        ) { result, error in
+            check(result == nil && code(error) == Int(EINVAL), "production create rejects invalid component bytes")
+            done.signal()
+        }
+        awaitSignal(done)
+    }
+    // FSFileName truncates embedded NUL at construction. Exercise the actual
+    // Rust entry point with its unmodified UTF-8 input instead of asserting
+    // that the platform forwards bytes it has already removed.
+    execute(v) {
+        var value = RotorFSVolumeNameResult()
+        let error = withName(Array("a\u{0}b".utf8)) { name in
+            RotorFSVolumeCreateItem(
+                volumeCore(v), Unmanaged.passUnretained(top).toOpaque(), name,
+                UInt32(TLShareItemTypeFile), false, 0, RotorFSVolumeText(), &value
+            ).error
+        }
+        check(
+            error?.code == Int(EINVAL) && value.item == nil && value.name.bytes == nil
+                && value.file.identifier == 0 && value.parent.identifier == 0,
+            "Rust create rejects embedded NUL before publication")
+    }
+    countedConstructions.store(0, ordering: .sequentiallyConsistent)
+    reader.canonicalOverride = "../invalid"
+    countingAllocations(of: RotorFSFile.self, while: {
+        let done = DispatchSemaphore(value: 0)
+        handler(v).createItem(
+            named: fileName("created"), type: .file, in: top,
+            attributes: FSItem.SetAttributesRequest(), context: testContext()
+        ) { result, error in
+            check(result == nil && code(error) == Int(EPROTO), "malformed canonical reply cannot publish a binding")
+            done.signal()
+        }
+        awaitSignal(done)
+        check(
+            faccessat(reader.rootFD, "created", F_OK, 0) == 0,
+            "remote creation may commit before invalid reply is rejected")
+    }, restoreUnder: VolumeCondition.of(v))
+    check(
+        countedConstructions.load(ordering: .sequentiallyConsistent) == 0,
+        "malformed canonical reply constructs no namespace record")
+    reader.canonicalOverride = nil
+    check(reader.sessionFailed, "invalid canonical wire name ends the session")
+    reader.sessionFailed = false
+    countedConstructions.store(0, ordering: .sequentiallyConsistent)
+    countingAllocations(of: RotorFSFile.self, while: {
+        check(
+            lookup(v, top, "created") != nil, "fresh authoritative lookup recovers committed creation")
+    }, restoreUnder: VolumeCondition.of(v))
+    check(
+        countedConstructions.load(ordering: .sequentiallyConsistent) == 1,
+        "the recovering lookup constructs the created file's one record")
+    stop(v)
+}
+
+private func directoryPackingTests() {
+    let reader = LocalReader()
+    reader.hostFile("a")
+    let v = reader.volume()
+    let top = root(v)
+    let first = Packer()
+    first.limit = 1
+    first.onPack = {
+        // The volume packs without its lock, so a packer may read metadata.
+        _ = v.attributes(forFile: top.file, parent: nil)
+    }
+    check(list(v, top, into: first, attributes: nil) == nil, "limited packer still receives a valid continuation")
+    first.onPack = nil
+    check(
+        first.names == ["."] && first.nextCookie == 1 && first.verifier != 0,
+        "prefix cookie follows only accepted entry")
+    let lists = reader.lists
+    reader.hostFile("later")
+    let rest = Packer()
+    check(
+        list(v, top, verifier: first.verifier, cookie: first.nextCookie, into: rest, attributes: nil)
+            == nil,
+        "prefix continuation succeeds")
+    check(
+        rest.names == ["..", "a"] && rest.nextCookie == 3 && reader.lists == lists,
+        "snapshot resumes dot prefix and retains exact original directory contents")
+    stop(v)
+}
+
+private func refusedWriteAdmissionTests() {
+    let reader = LocalReader()
+    reader.hostFile("a")
+    let v = reader.volume()
+    let a = lookup(v, root(v), "a")!
+    let replied = Box(false)
+    handler(v).write(contents: Data("x".utf8), to: a, at: Int64.max) { result, error in
+        let error = error as NSError?
+        check(
+            result == nil && error?.domain == NSPOSIXErrorDomain && error?.code == Int(EINVAL),
+            "refused write is not acknowledged")
+        replied.value = true
+    }
+    check(replied.value && reader.writes == 0, "refused write leaves no queued request")
+    check(
+        write(v, a, 0, "y") == nil && synchronize(v) == nil,
+        "ordinary admission remains usable after refusal")
+    stop(v)
+}
+
+private func emptyWriteAdmissionTests() {
+    let reader = LocalReader()
+    reader.hostFile("a")
+    let v = reader.volume()
+    let a = lookup(v, root(v), "a")!
+    let nonemptyDone = DispatchSemaphore(value: 0)
+    execute(v) {
+        // Keep the executor occupied so its scheduled flush cannot drain the fixture.
+        check(write(v, a, 0, "x") == nil, "schedule buffered-write flush")
+        for index in 1..<4096 {
+            check(write(v, a, Int64(index), "x") == nil, "fill request queue through production admission")
+        }
+        check(
+            v.attributes(forFile: a.file, parent: nil).size == 4096,
+            "all admitted bytes are visible while the executor is occupied")
+        let emptyDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            check(write(v, a, 0, Data()) == nil, "empty write succeeds without queue capacity")
+            emptyDone.signal()
+        }
+        check(signalled(emptyDone, within: 1000), "empty write does not wait for request capacity")
+        check(
+            v.attributes(forFile: a.file, parent: nil).size == 4096,
+            "empty write does not change pending file size")
+        let started = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            started.signal()
+            check(write(v, a, 4096, "x") == nil, "nonempty write admits after capacity is released")
+            nonemptyDone.signal()
+        }
+        awaitSignal(started)
+        check(!signalled(nonemptyDone, within: 100), "nonempty write still waits at request capacity")
+    }
+    awaitSignal(nonemptyDone)
+    check(synchronize(v) == nil, "full queue drains after executor release")
+    guard let contents = fileBytes(reader, "a", count: 4097) else {
+        fail("all capacity-limited writes reach the temporary file")
+    }
+    check(contents.allSatisfy { $0 == UInt8(ascii: "x") }, "full queue preserves every admitted byte")
+    stop(v)
+}
+
+/// Fills `v`'s admission with 128 global operations on `item`, the first of
+/// which holds the executor until the case signals the returned gate; each
+/// operation's completion signals `completed`.
+private func fillAdmission(_ v: FSVolume, _ item: FSItem) -> (
+    gate: DispatchSemaphore, completed: DispatchSemaphore
+) {
+    let entered = DispatchSemaphore(value: 0)
+    let gate = DispatchSemaphore(value: 0)
+    let completed = DispatchSemaphore(value: 0)
+    for index in 0..<128 {
+        v.submit(
+            {
+                if index == 0 {
+                    entered.signal()
+                    awaitSignal(gate, "the test opens the gate")
+                }
+                return { completed.signal() }
+            }, items: [item, item], global: true,
+            rejected: { _ in fail("first 128 operations admitted") })
+    }
+    awaitSignal(entered)
+    return (gate, completed)
+}
+
+// A full volume whose admission deadline has passed refuses at once; one
+// whose deadline has not is watched (RotorFSVolumeStateHooks.swift) until
+// its waiters wait on its condition, which a stop then wakes.
+private func coordinatorAdmissionTests() {
+    do {
+        let reader = LocalReader()
+        reader.hostFile("a")
+        let v = reader.volume(admission: .zero)
+        let a = lookup(v, root(v), "a")!
+        let (gate, completed) = fillAdmission(v, a)
+        var rejections = 0
+        v.submit(
+            {
+                fail("full queue rejects operation")
+            }, items: [], global: false,
+            rejected: { error in
+                check(code(error) == Int(EAGAIN), "admission deadline reports EAGAIN")
+                rejections += 1
+                v.submit(
+                    { fail("reentrant full queue rejects") }, items: [], global: false,
+                    rejected: { nested in
+                        check(code(nested) == Int(EAGAIN), "rejection callback can reenter admission")
+                        rejections += 1
+                    })
+            })
+        check(rejections == 2, "both timeout callbacks complete synchronously")
+        gate.signal()
+        for _ in 0..<128 { awaitSignal(completed) }
+        stop(v)
+    }
+
+    let reader = LocalReader()
+    reader.hostFile("a")
+    let v = reader.volume()
+    let a = lookup(v, root(v), "a")!
+    let condition = VolumeCondition.of(v)
+    let (gate, completed) = fillAdmission(v, a)
+    condition.drainEntered()
+    condition.watch()
+    let rejected = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInitiated).async {
+        v.submit(
+            { fail("stop rejects waiting operation") }, items: [], global: false,
+            rejected: { error in check(code(error) == Int(ENXIO), "stop wakes operation admission") })
+        rejected.signal()
+    }
+    DispatchQueue.global(qos: .userInitiated).async {
+        check(write(v, a, 0, Data())?.code == Int(ENXIO), "stop wakes fenced empty writer")
+        rejected.signal()
+    }
+    awaitSignal(condition.entered, "the operation waits for admission")
+    awaitSignal(condition.entered, "the empty write waits behind the fences")
+    let stopped = DispatchSemaphore(value: 0)
+    handler(v).deactivateVolume(options: []) { error in
+        check(error == nil, "saturated volume stops after draining accepted work")
+        stopped.signal()
+    }
+    awaitSignal(rejected)
+    awaitSignal(rejected)
+    check(!signalled(stopped, within: 0), "stop waits for already admitted operations")
+    condition.unwatch()
+    gate.signal()
+    for _ in 0..<128 { awaitSignal(completed) }
+    awaitSignal(stopped)
+
+    let next = LocalReader().volume()
+    let top = root(next)
+    let reentered = DispatchSemaphore(value: 0)
+    next.submit(
+        {
+            {
+                // Directory and type checks happen before admission waits, so
+                // use a nested operation as well as a real file write on
+                // another fixture below.
+                next.submit(
+                    { { reentered.signal() } }, items: [top, top], global: true,
+                    rejected: { _ in fail("completion reentry accepted") })
+            }
+        }, items: [top, top], global: true, rejected: { _ in fail("accepted") })
+    awaitSignal(reentered)
+    stop(next)
+}
+
+private func coordinatorCompletionTests() {
+    let reader = LocalReader()
+    reader.hostFile("a")
+    let v = reader.volume()
+    let a = lookup(v, root(v), "a")!
+    let done = DispatchSemaphore(value: 0)
+    v.submit(
+        {
+            {
+                check(write(v, a, 0, "x") == nil, "duplicate item and global fences retire before completion")
+                done.signal()
+            }
+        }, items: [a, a], global: true, rejected: { _ in fail("accepted") })
+    awaitSignal(done)
+    check(synchronize(v) == nil, "reentrant write synchronizes")
+    stop(v)
+}
+
+private func coordinatorLifetimeTests() {
+    weak var weakVolume: FSVolume?
+    var queue: DispatchQueue?
+    let entered = DispatchSemaphore(value: 0)
+    let gate = DispatchSemaphore(value: 0)
+    let completed = DispatchSemaphore(value: 0)
+    autoreleasepool {
+        let v = LocalReader().volume()
+        weakVolume = v
+        queue = executor(v)
+        check(
+            queue?.qos.qosClass == .userInitiated,
+            "executor admits reads at the read lanes' class, not the caller's")
+        v.submit(
+            {
+                entered.signal()
+                awaitSignal(gate, "the test opens the gate")
+                return { completed.signal() }
+            }, items: [], global: false, rejected: { _ in fail("accepted") })
+        awaitSignal(entered)
+    }
+    check(weakVolume != nil, "executor retains owner after final public release")
+    gate.signal()
+    awaitSignal(completed)
+    queue?.sync {}
+    check(weakVolume == nil, "executor releases owner after Rust job returns")
+}
+
+private func readAdmissionTests() {
+    let reader = LocalReader()
+    reader.hostFile("a", "old")
+    reader.hostFile("b")
+    let v = reader.volume()
+    let a = lookup(v, root(v), "a")!
+    let b = lookup(v, root(v), "b")!
+    let entered = DispatchSemaphore(value: 0)
+    let releaseGate = DispatchSemaphore(value: 0)
+    reader.readEntered = entered
+    reader.readRelease = releaseGate
+    let buffer = readBuffer(3)
+    let readDone = DispatchSemaphore(value: 0)
+    let writeStarted = DispatchSemaphore(value: 0)
+    let writeDone = DispatchSemaphore(value: 0)
+    startRead(v, a, 0, 3, into: buffer) { result, error in
+        check(
+            result?.actuallyRead == 3 && error == nil && contents(buffer) == Array("old".utf8),
+            "read captures ordered bytes")
+        // Completion must release its fence before a synchronous callback write.
+        check(write(v, a, 3, "!") == nil, "read callback reentry admits write")
+        readDone.signal()
+    }
+    awaitSignal(entered)
+    check(write(v, b, 0, "b") == nil, "read does not fence unrelated object")
+    DispatchQueue.global(qos: .userInitiated).async {
+        writeStarted.signal()
+        check(write(v, a, 0, "new") == nil, "same-object write eventually admits")
+        writeDone.signal()
+    }
+    awaitSignal(writeStarted)
+    check(!signalled(writeDone, within: 100), "read holds same-object write admission through remote I/O")
+    releaseGate.signal()
+    awaitSignal(readDone)
+    awaitSignal(writeDone)
+    check(synchronize(v) == nil, "writes after read synchronize")
+    check(fileBytes(reader, "a", count: 4) == Array("new!".utf8), "post-read writes preserve their bytes")
+    stop(v)
+}
+
+/// A read in flight holds back only the writes to its file that overlap it
+/// or make the file longer: one beside it is admitted at once and stays
+/// buffered. The held read answers the bytes from before every write, and a
+/// later read over the buffered write sees its bytes.
+private func readRangeAdmissionTests() {
+    let reader = LocalReader()
+    reader.hostFile("a", Data(repeating: 46, count: 16384))
+    let v = reader.volume()
+    let a = lookup(v, root(v), "a")!
+    let entered = DispatchSemaphore(value: 0)
+    let releaseGate = DispatchSemaphore(value: 0)
+    reader.readEntered = entered
+    reader.readRelease = releaseGate
+    let buffer = readBuffer(4096)
+    let readDone = DispatchSemaphore(value: 0)
+    startRead(v, a, 0, 4096, into: buffer) { result, error in
+        check(
+            result?.actuallyRead == 4096 && error == nil && contents(buffer).allSatisfy { $0 == 46 },
+            "the held read answers the bytes from before every write")
+        readDone.signal()
+    }
+    awaitSignal(entered)
+    check(write(v, a, 8192, "ww") == nil, "a write beside the read is admitted while it is held")
+    let overlapDone = DispatchSemaphore(value: 0)
+    let growDone = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInitiated).async {
+        check(write(v, a, 4095, "oo") == nil, "the overlapping write is admitted after the read")
+        overlapDone.signal()
+    }
+    DispatchQueue.global(qos: .userInitiated).async {
+        check(write(v, a, 16384, "gg") == nil, "the growing write is admitted after the read")
+        growDone.signal()
+    }
+    check(!signalled(overlapDone, within: 100), "the read holds back a write over it")
+    check(!signalled(growDone, within: 100), "the read holds back a write that grows its file")
+    releaseGate.signal()
+    awaitSignal(readDone)
+    awaitSignal(overlapDone)
+    awaitSignal(growDone)
+    let later = readBuffer(4)
+    read(v, a, 8190, 4, into: later, reporting: 4) { _, error in
+        check(error == nil && contents(later) == [46, 46] + Array("ww".utf8), "a later read sees the buffered write")
+    }
+    check(synchronize(v) == nil, "the writes synchronize")
+    guard let bytes = fileBytes(reader, "a", count: 16386) else { fail("the written file") }
+    check(Array(bytes[4095..<4097]) == Array("oo".utf8), "the overlapping write landed")
+    check(Array(bytes[16384...]) == Array("gg".utf8), "the growing write landed")
+    stop(v)
+}
+
+/// Waits until the work queued on a watched queue so far satisfies `done`.
+private func awaitQueued(_ queued: QueuedWork, _ what: String, _ done: ([UInt]) -> Bool) {
+    while !done(queued.functions) { awaitSignal(queued.queued, what) }
+}
+
+/// Reads that reach a busy executor wait in its intake for drains: a read
+/// queues one only when it begins a batch, so eight reads queue no job of
+/// their own (one drain when they all arrive within the batch's
+/// millisecond, more on a machine slow enough to split it). A stop requested
+/// next queues behind those drains, which start every read admitted before
+/// the stop, so each answers with its bytes from the live session.
+private func readIntakeTests() {
+    let reader = LocalReader()
+    reader.hostFile("a", "abcdefgh")
+    let v = reader.volume()
+    let a = lookup(v, root(v), "a")!
+    // A job of the test's own holds the executor, so each job queued from
+    // here waits behind it in the order it was queued.
+    let queued = watchQueuedWork(executor(v))
+    let holding = DispatchSemaphore(value: 0), held = DispatchSemaphore(value: 0)
+    v.submit(
+        {
+            holding.signal()
+            awaitSignal(held, "the test releases the executor")
+            return nil
+        }, items: [], global: false, rejected: { _ in fail("held job accepted") })
+    awaitSignal(queued.queued, "the held job is queued")
+    awaitSignal(holding, "the executor runs the held job")
+    let bytes = Array("abcdefgh".utf8)
+    let answered = DispatchSemaphore(value: 0)
+    let results = bytes.indices.map { _ in Guarded<(code: Int, bytes: [UInt8])?>(wrappedValue: nil) }
+    for index in bytes.indices {
+        let buffer = readBuffer(1)
+        startRead(v, a, Int64(index), 1, into: buffer) { result, error in
+            results[index].wrappedValue = (
+                error?.code ?? 0, result?.actuallyRead == 1 ? contents(buffer) : []
+            )
+            answered.signal()
+        }
+    }
+    let job = queued.functions[0]
+    awaitQueued(queued, "the first read queues a drain") { $0.count >= 2 }
+    let drains = Array(queued.functions.dropFirst())
+    check(
+        drains.allSatisfy { $0 == drains[0] && $0 != job } && drains.count < bytes.count,
+        "eight reads behind a busy executor queue drains, no job of their own: \(drains.count)")
+    let stopped = DispatchSemaphore(value: 0)
+    let stopFailure = Box<NSError?>(nil)
+    handler(v).deactivateVolume(options: []) { error in
+        stopFailure.value = error as NSError?
+        stopped.signal()
+    }
+    awaitQueued(queued, "the stop is queued") { $0.count > drains.count + 1 }
+    check(
+        queued.functions == [job] + drains + [job],
+        "the stop queues behind the drains")
+    unwatchQueuedWork()
+    held.signal()
+    for _ in bytes.indices { awaitSignal(answered, "every read admitted before the stop answers") }
+    awaitSignal(stopped, "the stop answers")
+    check(stopFailure.value == nil, "stop status")
+    for (index, byte) in bytes.enumerated() {
+        let result = results[index].wrappedValue
+        check(
+            result?.code == 0 && result?.bytes == [byte],
+            "read \(index), admitted before the stop, answers with its byte, not \(String(describing: result))")
+    }
+}
+
+/// A volume job queued between reads closes their batch: the reads queued
+/// before it start, and answer, before it runs, and the reads queued after it
+/// start behind it, from drains of their own (one each side unless a slow
+/// machine splits a batch at its millisecond).
+private func readIntakeOrderTests() {
+    let reader = LocalReader()
+    reader.hostFile("a", "abcdefgh")
+    let v = reader.volume()
+    let a = lookup(v, root(v), "a")!
+    let queued = watchQueuedWork(executor(v))
+    let holding = DispatchSemaphore(value: 0), held = DispatchSemaphore(value: 0)
+    v.submit(
+        {
+            holding.signal()
+            awaitSignal(held, "the test releases the executor")
+            return nil
+        }, items: [], global: false, rejected: { _ in fail("held job accepted") })
+    awaitSignal(queued.queued, "the held job is queued")
+    awaitSignal(holding, "the executor runs the held job")
+    let job = queued.functions[0]
+    let bytes = Array("abcdefgh".utf8)
+    let early = DispatchSemaphore(value: 0), late = DispatchSemaphore(value: 0)
+    func read(_ index: Int, _ answered: DispatchSemaphore) {
+        let buffer = readBuffer(1)
+        startRead(v, a, Int64(index), 1, into: buffer) { result, error in
+            check(
+                error == nil && result?.actuallyRead == 1 && contents(buffer) == [bytes[index]],
+                "read \(index) answers with its byte")
+            answered.signal()
+        }
+    }
+    for index in 0..<4 { read(index, early) }
+    awaitQueued(queued, "the first read queues a drain") { $0.count >= 2 }
+    let before = queued.functions.count
+    let ran = DispatchSemaphore(value: 0)
+    v.submit(
+        {
+            for _ in 0..<4 { awaitSignal(early, "the reads queued before the job answer before it runs") }
+            check(!signalled(late, within: 100), "no read queued after the job starts before it")
+            ran.signal()
+            return nil
+        }, items: [], global: false, rejected: { _ in fail("the job is accepted") })
+    awaitQueued(queued, "the job is queued") { $0.count > before }
+    for index in 4..<8 { read(index, late) }
+    awaitQueued(queued, "the first read after the job queues a drain of its own") {
+        $0.count > before + 1
+    }
+    let functions = queued.functions
+    let drain = functions[1]
+    check(
+        drain != job && functions[before] == job
+            && functions[1..<before].allSatisfy { $0 == drain }
+            && functions[(before + 1)...].allSatisfy { $0 == drain },
+        "the held job, drains, the job, then drains behind it: \(functions.count - 2) drains")
+    unwatchQueuedWork()
+    held.signal()
+    awaitSignal(ran, "the job runs")
+    for _ in 4..<8 { awaitSignal(late, "the reads queued after the job answer") }
+}
+
+/// The volume reads the small-reads switch from the run's App Group suite,
+/// under the key Core/RotorFSCore.h names: on unless the suite holds false.
+/// Off, a drain never spins for the next read (volume_reads.rs tests that).
+private func smallReadsSwitchTests() {
+    let suite = UserDefaults(suiteName: folderUpdatesSuite)!
+    suite.removeObject(forKey: RotorFSVolumeSmallReadsKey)
+    check(RotorFSRemoteVolume.smallReadsEnabled(), "small reads use the extra core unless the user turned it off")
+    for enabled in [false, true] {
+        suite.set(enabled, forKey: RotorFSVolumeSmallReadsKey)
+        check(RotorFSRemoteVolume.smallReadsEnabled() == enabled, "the volume reads the switch the App wrote")
+    }
+    suite.removeObject(forKey: RotorFSVolumeSmallReadsKey)
+}
+
+private func sparseWriteTests() {
+    let reader = LocalReader()
+    reader.hostFile("sparse")
+    let descriptor = openat(reader.rootFD, "sparse", O_RDWR)
+    check(descriptor >= 0 && ftruncate(descriptor, 64 << 20) == 0, "create sparse extent")
+    defer { _ = Darwin.close(descriptor) }
+    reader.freeBytes = 0  // Advisory stale sample, not a physically full test disk.
+    let v = reader.volume()
+    let file = lookup(v, root(v), "sparse")!
+    let allocation = file.file.facts.allocated
+    check(allocation < file.file.facts.size, "fixture has holes")
+    execute(v) {
+        check(write(v, file, 8 << 20, Data(repeating: 31, count: 4096)) == nil, "sparse write admits with zero free estimate")
+        check(write(v, file, 8 << 20, Data(repeating: 47, count: 4096)) == nil, "overlap does not reserve same hole twice")
+        check(file.file.facts.allocated == allocation, "admission does not invent allocation")
+    }
+    check(synchronize(v) == nil, "server decides sparse allocation")
+    var byte: UInt8 = 0
+    check(pread(descriptor, &byte, 1, 8 << 20) == 1 && byte == 47, "overlapping writes preserve order")
+    check(file.file.facts.allocated < file.file.facts.size, "confirmed allocation remains sparse")
+    stop(v)
+}
+
+private func writeTests() {
+    let reader = LocalReader()
+    reader.hostFile("a")
+    reader.hostFile("b")
+    reader.freeBytes = 0
+    let v = reader.volume()
+    let top = root(v)
+    let a = lookup(v, top, "a")!, b = lookup(v, top, "b")!
+    execute(v) {
+        guard let bytes = NSMutableData(length: 1024 * 1024) else { fail("write buffer") }
+        bytes.mutableBytes.storeBytes(of: 23, as: UInt8.self)
+        check(writeObject(v, a, 0, bytes) == nil, "allocation estimate does not reject valid write")
+        check(writeObject(v, b, 0, bytes) == nil, "interleaved file")
+        check(writeObject(v, a, Int64(bytes.length), bytes) == nil, "contiguous second write")
+        bytes.mutableBytes.storeBytes(of: 42, as: UInt8.self)
+    }
+    check(synchronize(v) == nil, "writes synchronize")
+    // Rust Buffer tests assert payload retention through settlement and final batch drop.
+    let lengths = reader.writeLengths
+    check(lengths.count == 2 && lengths[0] == 2 * 1024 * 1024, "coalescing crosses unrelated writes")
+    check(fileBytes(reader, "a", count: 1)?.first == 23, "admission copied data")
+    reader.writeError = ENOSPC
+    reader.partialBytes = 3
+    check(write(v, a, 2 * 1024 * 1024, "123456") == nil, "buffer acknowledges before server outcome")
+    close(v, a)
+    check(a.file.failureCode == Int(ENOSPC), "close retains server allocation failure")
+    check(synchronize(v)?.code == Int(ENOSPC), "synchronize reports retained failure")
+    check(a.file.facts.size == 2 * 1024 * 1024 + 3, "confirmed partial prefix")
+    stop(v)
+}
+
+/// One flush sends a file's scattered writes together: a TCP session sends
+/// each range of the batch as its own write, in admission order, a write that
+/// starts where the one before it ends joining its range, and a write over
+/// one already in the batch waits for the next batch.
+private func scatteredWriteTests() {
+    let reader = LocalReader()
+    reader.hostFile("a", Data(repeating: 46, count: 8192))
+    let v = reader.volume()
+    let a = lookup(v, root(v), "a")!
+    execute(v) {
+        // The executor is busy: every write waits for the same flush.
+        check(write(v, a, 65536, "cc") == nil, "a write past the end")
+        check(write(v, a, 0, "aa") == nil, "a write at the start")
+        check(write(v, a, 2, "bb") == nil, "a write that joins it")
+        check(write(v, a, 4096, "dd") == nil, "a write between them")
+        check(write(v, a, 1, "xy") == nil, "a write over one in the batch")
+    }
+    check(synchronize(v) == nil, "the batches reach the server")
+    check(reader.writeLengths == [2, 4, 2, 2], "one write per range, then the overlap")
+    guard let contents = fileBytes(reader, "a", count: 65538) else { fail("the written file") }
+    check(Array(contents[0..<4]) == Array("axyb".utf8), "the later write wins")
+    check(Array(contents[4096..<4098]) == Array("dd".utf8), "the middle range")
+    check(contents[4098] == 46 && contents[8192] == 0, "bytes between ranges stay")
+    check(Array(contents[65536..<65538]) == Array("cc".utf8), "the range past the end")
+    check(a.file.facts.size == 65538, "the file reaches the furthest range")
+    stop(v)
+}
+
+private func backendOutcomeTests() {
+    for scenario in 0..<4 {
+        let reader = LocalReader()
+        reader.hostFile("a")
+        let v = reader.volume()
+        let a = lookup(v, root(v), "a")!
+        if scenario < 2 { reader.reportedWriteBytes = scenario == 1 ? 7 : 5 }
+        if scenario == 2 { reader.staleWriteAttributes = true }
+        if scenario == 3 {
+            reader.writeError = ENOSPC
+            reader.partialBytes = 3
+            reader.omitWriteAttributes = true
+        }
+        check(write(v, a, 10, "123456") == nil, "backend-fault write is admitted")
+        let expected = scenario < 2 ? EPROTO : scenario == 2 ? ESTALE : ENOSPC
+        check(
+            synchronize(v)?.code == Int(expected),
+            "backend result validates count, identity and partial failure")
+        check(a.file.failureCode == 0, "synchronize consumes error and settles failed batch")
+        if scenario == 3 {
+            check(
+                a.file.facts.size == 13 && a.file.observedAt == 0,
+                "metadata-free partial write publishes only confirmed prefix and expires observation")
+        }
+        if scenario < 2 {
+            check(
+                reader.sessionFailed && synchronize(v)?.code == Int(EIO),
+                "invalid commit count closes the real session")
+            reader.sessionFailed = false
+        }
+        check(synchronize(v) == nil && reader.writes == 1, "failed write is not replayed or reported twice")
+        stop(v)
+    }
+    let reader = LocalReader()
+    reader.hostFile("a", "abcdef")
+    let v = reader.volume()
+    let a = lookup(v, root(v), "a")!
+    for scenario in 0..<3 {
+        reader.silentReadFailure = scenario == 0
+        let buffer = readBuffer(3)
+        // The read is clamped to the buffer's three bytes, and one at the
+        // end of the file reads none.
+        read(v, a, scenario == 2 ? 6 : 0, 100, into: buffer, reporting: scenario == 2 ? 0 : 3) {
+            result, error in
+            if scenario == 0 {
+                check(result == nil && error?.code == Int(EIO), "peer read refusal propagates EIO without ending session")
+            } else {
+                check(result != nil && error == nil, "bounded read and EOF succeed")
+                if scenario == 1 {
+                    check(contents(buffer) == Array("abc".utf8), "read honors actual buffer capacity")
+                }
+            }
+        }
+    }
+    check(reader.handleStats == 1, "only EOF requires a forced metadata probe")
+    check(open(v, a, write: true) == nil && reader.closes == 1, "upgrade closes the read handle")
+    check(write(v, a, 6, "g") == nil, "a write through the upgraded handle")
+    reader.syncError = ENOSPC
+    reader.closeError = EIO
+    close(v, a)
+    check(
+        a.file.handle == 0 && reader.closes == 2 && a.file.failureCode == Int(ENOSPC),
+        "close clears handle and preserves first sync failure over later close failure")
+    reader.syncError = 0
+    reader.closeError = 0
+    check(synchronize(v)?.code == Int(ENOSPC) && synchronize(v) == nil, "close failure consumed exactly once")
+    stop(v)
+}
+
+private func closeSynchronizationTests() {
+    for readOnly in [false, true] {
+        let reader = LocalReader()
+        reader.hostFile("r", "read")
+        reader.hostFile("w")
+        let v = reader.volume(readOnly: readOnly)
+        let top = root(v), r = lookup(v, top, "r")!, w = lookup(v, top, "w")!
+        let buffer = readBuffer(4)
+        read(v, r, 0, 4, into: buffer, reporting: 4) { result, error in
+            check(result != nil && error == nil && contents(buffer) == Array("read".utf8), "read-only handle reads")
+        }
+        check(r.file.handle != 0 && !r.file.writableHandle, "read opens a read-only handle")
+        close(v, r)
+        check(
+            r.file.handle == 0 && reader.closes == 1 && reader.handleSyncs == (readOnly ? 0 : 1)
+                && r.file.failureCode == 0,
+            "only a read-only mount closes without Synchronize")
+        if readOnly {
+            check(
+                open(v, w, write: true)?.code == Int(EROFS) && reader.handleSyncs == 0,
+                "read-only mount never holds a writable handle")
+            // Nor does it keep a failure of a Close the server refuses: the
+            // next read of the file takes no failure from it.
+            read(v, r, 0, 4, into: buffer, reporting: 4) { result, error in
+                check(result != nil && error == nil, "the file reads again")
+            }
+            reader.closeError = EIO
+            close(v, r)
+            reader.closeError = 0
+            check(
+                r.file.handle == 0 && reader.closes == 2 && r.file.failureCode == 0,
+                "a read-only mount keeps no failure of a refused Close")
+            let again = readBuffer(4)
+            read(v, r, 0, 4, into: again, reporting: 4) { result, error in
+                check(
+                    result != nil && error == nil && contents(again) == Array("read".utf8),
+                    "the read after a refused Close succeeds")
+            }
+            stop(v)
+            continue
+        }
+        check(write(v, w, 0, "w") == nil, "buffered write")
+        close(v, w)
+        check(
+            w.file.handle == 0 && reader.closes == 2 && reader.handleSyncs == 2 && w.file.failureCode == 0,
+            "written file still synchronizes on close")
+        check(
+            open(v, r) == nil && open(v, r, write: true) == nil && r.file.writableHandle
+                && reader.closes == 3 && reader.handleSyncs == 2,
+            "upgrade retires the read handle with Close alone")
+        // The upgraded handle wrote nothing, so a refused Synchronize or
+        // Close of it can hold back no data of the file.
+        reader.syncError = EIO
+        reader.closeError = EIO
+        close(v, r)
+        reader.syncError = 0
+        reader.closeError = 0
+        check(
+            reader.closes == 4 && reader.handleSyncs == 3 && r.file.failureCode == 0,
+            "upgraded handle still synchronizes on close, and keeps no failure with nothing written")
+        // A written file whose Synchronize succeeded has its data on the
+        // server's disk, so a Close the server refuses leaves no failure.
+        check(write(v, w, 1, "x") == nil, "another buffered write")
+        reader.closeError = EIO
+        close(v, w)
+        reader.closeError = 0
+        check(
+            w.file.handle == 0 && reader.closes == 5 && reader.handleSyncs == 4 && w.file.failureCode == 0,
+            "a synchronized file keeps no failure of a refused Close")
+        stop(v)
+    }
+}
+
+/// How a file was used before an app closed it while its session was down.
+private enum OutageUse {
+    /// Only read, on a read-only volume.
+    case readOnly
+    /// Only read, on a writable volume.
+    case read
+    /// Written: its bytes went to the server through its handle, and no
+    /// Synchronize of the file has succeeded since.
+    case written
+    /// Truncated through its handle, and not synchronized since.
+    case truncated
+    /// Written, then closed, which synchronized it, then opened again and
+    /// only read.
+    case synchronized
+}
+
+/// A file closed while its session is down, as an app closes a file whose
+/// read failed at a cable pull, then opened and read again after the resume.
+/// Only a file written or truncated since its last successful Synchronize
+/// keeps the close's EIO, since only then may its data not be on the server's
+/// disk. Every other file, on a read-only or a writable volume, keeps no
+/// failure, and its first read after the resume succeeds. The first read
+/// after the resume of a file that keeps the EIO reports it, once and before
+/// any I/O: the volume logs the file's identifier and the errno at the error
+/// level, and the read timeline records the read's rejection after its
+/// submission.
+private func closeDuringOutage(_ use: OutageUse) {
+    let store: OSLogStore
+    do {
+        store = try OSLogStore(scope: .currentProcessIdentifier)
+    } catch {
+        fail("this process's log store opens: \(error)")
+    }
+    let start = store.position(date: Date())
+    _ = drainTimeline()
+    let reader = LocalReader()
+    reader.hostFile("a", "abc")
+    let v = reader.volume(readOnly: use == .readOnly)
+    let a = lookup(v, root(v), "a")!
+    let wrote = use == .written || use == .synchronized
+    let keeps = use == .written || use == .truncated
+    let expected = Array((wrote ? "xyz" : "abc").utf8)
+    if wrote {
+        check(write(v, a, 0, "xyz") == nil, "the write is admitted")
+    }
+    if use == .truncated {
+        let request = FSItem.SetAttributesRequest()
+        request.size = 4
+        let done = DispatchSemaphore(value: 0)
+        handler(v).setAttributes(request, on: a, context: testContext()) { result, error in
+            check(result != nil && error == nil, "the truncation through the file's handle succeeds")
+            done.signal()
+        }
+        awaitSignal(done)
+        check(fileSize(reader, "a") == 4, "the truncation reached the server")
+    }
+    if use == .synchronized {
+        close(v, a)
+        check(
+            a.file.handle == 0 && reader.handleSyncs == 1 && a.file.failureCode == 0,
+            "the written file's close synchronizes it")
+    }
+    let buffer = readBuffer(3)
+    // A read first sends a write still buffered for the file through its
+    // handle, and reads it back.
+    read(v, a, 0, 3, into: buffer, reporting: 3) { result, error in
+        check(result != nil && error == nil && contents(buffer) == expected, "the first session reads")
+    }
+    check(
+        reader.writes == (wrote ? 1 : 0),
+        "a written file's bytes reached the server, not \(reader.writes) writes")
+    check(a.file.handle != 0, "the file holds a handle")
+    reader.sessionFailed = true
+    close(v, a)
+    let kept = a.file.failureCode
+    check(a.file.handle == 0, "the close drops the failed session's handle")
+    if keeps {
+        check(kept == Int(EIO), "a \(use) file's close while the session is down keeps EIO, not \(kept)")
+    } else {
+        check(kept == 0, "a \(use) file's close while the session is down keeps no failure, not \(kept)")
+    }
+    reader.sessionFailed = false
+    check(open(v, a) == nil && a.file.handle != 0, "the file opens after the resume")
+    let logged = {
+        loggedDetails(
+            store, from: start, "read_stored_failure", marker: "close-outage-\(UUID().uuidString)",
+            level: .error)
+    }
+    let earlier = logged()
+    let first = readBuffer(3)
+    read(v, a, 0, 3, into: first, reporting: 3) { result, error in
+        if keeps {
+            check(
+                result == nil && code(error) == Int(EIO),
+                "a \(use) file's first read after the resume reports the close's EIO, not \(code(error))")
+        } else {
+            check(
+                result != nil && error == nil && contents(first) == expected,
+                "a \(use) file's first read after the resume succeeds, not \(code(error))")
+        }
+    }
+    if keeps {
+        // The read is answered before any I/O: its submission and its
+        // rejection with EIO are all the timeline holds of it.
+        let events = drainTimeline()
+        let rejections = events.filter { $0.kind == readTraceReject }
+        check(
+            rejections.count == 1 && rejections[0].value == UInt64(EIO),
+            "the timeline records one rejection, with EIO: \(rejections)")
+        let id = rejections[0].id
+        let kinds = events.filter { $0.id == id }.map(\.kind)
+        check(
+            kinds == [readTraceSubmit, readTraceReject]
+                && events.first(where: { $0.id == id })?.value == 3,
+            "the rejection follows the read's submission of 3 bytes: \(kinds)")
+        let second = readBuffer(3)
+        read(v, a, 0, 3, into: second, reporting: 3) { result, error in
+            check(
+                result != nil && error == nil && contents(second) == expected,
+                "the next read succeeds: the failure is reported once")
+        }
+        check(synchronize(v) == nil, "the volume's synchronize finds no failure left")
+    }
+    let taken = Array(logged().dropFirst(earlier.count))
+    check(
+        taken == (keeps ? ["file=\(a.file.identifier) errno=\(EIO)"] : []),
+        "only the read that takes a failure logs it, at the error level: \(taken)")
+    stop(v)
+}
+
+private func closeDuringOutageTests() {
+    closeDuringOutage(.readOnly)
+    closeDuringOutage(.read)
+}
+
+private func writtenCloseDuringOutageTests() {
+    closeDuringOutage(.written)
+    closeDuringOutage(.truncated)
+}
+
+private func synchronizedCloseDuringOutageTests() {
+    closeDuringOutage(.synchronized)
+}
+
+/// A write admitted just before the session fails never reaches the server,
+/// and its file keeps EIO for it. The volume's delayed flush, due 4 ms after
+/// the write, normally meets the failed session before the resume runs and
+/// records the EIO itself; the resume records it when it runs first. This
+/// case holds either way, so it does not show which one did. The file was
+/// only read through its handle, which the resume dropped, and its close
+/// after the resume keeps the write's EIO, which the file's next read
+/// reports once.
+private func unsentWriteCloseDuringOutageTests() {
+    let reader = LocalReader()
+    reader.hostFile("a", "abc")
+    let v = reader.volume()
+    let a = lookup(v, root(v), "a")!
+    let buffer = readBuffer(3)
+    read(v, a, 0, 3, into: buffer, reporting: 3) { result, error in
+        check(result != nil && error == nil && contents(buffer) == Array("abc".utf8), "the first session reads")
+    }
+    // The volume's executor runs nothing between the write's admission and
+    // the session's failure, so no flush sends the write first.
+    execute(v) {
+        check(write(v, a, 0, "xyz") == nil, "the write is admitted")
+        reader.sessionFailed = true
+    }
+    reader.sessionFailed = false
+    check(reader.writes == 0 && a.file.handle == 0, "the resume dropped the handle, and the write never went out")
+    close(v, a)
+    check(a.file.failureCode == Int(EIO), "the file keeps the lost write's EIO, not \(a.file.failureCode)")
+    let first = readBuffer(3)
+    read(v, a, 0, 3, into: first, reporting: 3) { result, error in
+        check(
+            result == nil && code(error) == Int(EIO),
+            "the first read after the resume reports the lost write's EIO, not \(code(error))")
+    }
+    let second = readBuffer(3)
+    read(v, a, 0, 3, into: second, reporting: 3) { result, error in
+        check(
+            result != nil && error == nil && contents(second) == Array("abc".utf8),
+            "the next read succeeds and finds the server's bytes: the failure is reported once")
+    }
+    stop(v)
+}
+
+/// How a file is closed after a resume dropped the handle it wrote through.
+private enum ResumedClose {
+    /// Opened again after the resume; the close's Synchronize is refused.
+    case reopened
+    /// Closed with no handle; the Synchronize is refused.
+    case refused
+    /// Closed with no handle; the Synchronize succeeds.
+    case synchronized
+    /// Closed with no handle while the session is down again.
+    case down
+}
+
+/// A file whose bytes reached the server through its handle, which a resume
+/// then dropped without a Synchronize, may not have those bytes on the
+/// server's disk, so its next close synchronizes it and keeps a failure it
+/// meets. The close goes through a handle the file opened after the resume,
+/// or opens one itself; when it cannot open one, as while the session is
+/// down again, the file keeps that EIO. The file's next read after the
+/// resume reports a kept failure once.
+private func resumedWrittenCloseTests() {
+    for use in [ResumedClose.reopened, .refused, .synchronized, .down] {
+        let reader = LocalReader()
+        reader.hostFile("a", "abc")
+        let v = reader.volume()
+        let a = lookup(v, root(v), "a")!
+        check(write(v, a, 0, "xyz") == nil, "the write is admitted")
+        // A read first sends the write buffered for the file through its
+        // handle, and reads it back.
+        let buffer = readBuffer(3)
+        read(v, a, 0, 3, into: buffer, reporting: 3) { result, error in
+            check(
+                result != nil && error == nil && contents(buffer) == Array("xyz".utf8),
+                "the first session reads the write back")
+        }
+        check(reader.writes == 1 && reader.handleSyncs == 0, "the write reached the server, unsynchronized")
+        reader.sessionFailed = true
+        reader.sessionFailed = false
+        check(
+            a.file.handle == 0 && a.file.failureCode == 0,
+            "the resume dropped the handle and kept no failure, not \(a.file.failureCode)")
+        if use == .reopened {
+            check(open(v, a) == nil && a.file.handle != 0, "the file opens again after the resume")
+        }
+        if use == .down {
+            reader.sessionFailed = true
+        }
+        let syncs = reader.handleSyncs
+        let closes = reader.closes
+        reader.syncError = use == .synchronized ? 0 : EIO
+        close(v, a)
+        reader.syncError = 0
+        let sent = use == .down ? 0 : 1
+        check(
+            a.file.handle == 0 && reader.handleSyncs == syncs + sent && reader.closes == closes + sent,
+            "a \(use) close sends \(sent) Synchronize and Close: \(reader.handleSyncs - syncs), \(reader.closes - closes)")
+        let keeps = use != .synchronized
+        check(
+            a.file.failureCode == (keeps ? Int(EIO) : 0),
+            "a \(use) close keeps \(keeps ? "EIO" : "no failure"), not \(a.file.failureCode)")
+        if use == .down {
+            reader.sessionFailed = false
+        }
+        check(open(v, a) == nil && a.file.handle != 0, "the file opens after its close")
+        let first = readBuffer(3)
+        read(v, a, 0, 3, into: first, reporting: 3) { result, error in
+            if keeps {
+                check(
+                    result == nil && code(error) == Int(EIO),
+                    "a \(use) close's EIO reaches the file's next read, not \(code(error))")
+            } else {
+                check(
+                    result != nil && error == nil && contents(first) == Array("xyz".utf8),
+                    "a \(use) close leaves the file's next read to succeed, not \(code(error))")
+            }
+        }
+        let second = readBuffer(3)
+        read(v, a, 0, 3, into: second, reporting: 3) { result, error in
+            check(
+                result != nil && error == nil && contents(second) == Array("xyz".utf8),
+                "the read after it succeeds: a kept failure is reported once")
+        }
+        stop(v)
+    }
+}
+
+/// The read timeline's callback kinds the volume suite looks for
+/// (CoreRust/src/read_trace.rs): a callback's submission, and its rejection
+/// before any lane took it.
+private let readTraceSubmit: UInt64 = 1
+private let readTraceReject: UInt64 = 13
+
+/// The read timeline's events since the last drain, oldest first.
+private func drainTimeline() -> [(kind: UInt64, value: UInt64, id: UInt64)] {
+    var events: [(kind: UInt64, value: UInt64, id: UInt64)] = []
+    var words = [UInt64](repeating: 0, count: 3 * 256)
+    var dropped: UInt64 = 0
+    while true {
+        let count = words.withUnsafeMutableBufferPointer {
+            RotorFSReadTraceDrain($0.baseAddress, $0.count, &dropped)
+        }
+        if count == 0 { return events }
+        for at in 0..<count {
+            let word = words[3 * at + 1]
+            events.append((word >> 56, word & 0xffff_ffff_ffff, words[3 * at + 2]))
+        }
+    }
+}
+
+private func backendSpaceTests() {
+    let reader = LocalReader()
+    reader.freeBytes = 100
+    reader.blockBytes = UInt64.max
+    let v = reader.volume()
+    execute(v) {
+        let initial = statistics(v)
+        check(
+            initial.freeBytes == 100 && initial.blockSize == 4096,
+            "invalid block size uses native-compatible fallback")
+        // Counter overflow/reset arithmetic is exercised in Rust against Space::adjusted.
+        reader.freeBytes = 0
+        reader.sessionFailed = true
+        v.remote.sampleSpace()
+        check(statistics(v).freeBytes == 100, "failed sample preserves last known capacity")
+    }
+    // The resume runs on the volume's queue, which the block above held.
+    reader.blockBytes = 512
+    reader.freeBytes = UInt64.max
+    reader.sessionFailed = false
+    execute(v) {
+        v.remote.sampleSpace()
+        let fresh = statistics(v)
+        check(
+            fresh.blockSize == 512 && fresh.freeBytes == fresh.totalBytes,
+            "successful sample keeps supported unit and clamps oversized free count")
+    }
+    stop(v)
+}
+
+private func revocationTests() {
+    for scenario in 0..<3 {
+        let reader = LocalReader()
+        reader.hostFile("a")
+        let v = reader.volume()
+        let a = lookup(v, root(v), "a")!
+        check(unlinkat(reader.rootFD, "a", 0) == 0, "host deletes closed file")
+        var cache = probe(v)
+        if scenario == 1 { cache.failure = NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)) }
+        var first = openAsync(v, a, ENOENT)
+        awaitSignal(cache.entered)
+        check(write(v, a, 0, "x")?.code == Int(ESTALE), "revocation rejects writes")
+        let second = openAsync(v, a, ENOENT)
+        execute(v) {}
+        check(cache.calls == 1, "concurrent opens share revocation")
+        check(
+            !signalled(first, within: 0) && !signalled(second, within: 0), "opens await kernel result")
+        let stopped = DispatchSemaphore(value: 0)
+        if scenario == 2 {
+            handler(v).deactivateVolume(options: []) { error in
+                check(error == nil, "stop status")
+                stopped.signal()
+            }
+            check(!signalled(stopped, within: 0), "stop retains accepted revoke completions")
+        }
+        cache.releaseGate.signal()
+        awaitSignal(first)
+        awaitSignal(second)
+        if scenario == 2 {
+            awaitSignal(stopped)
+            continue
+        }
+        if scenario == 1 {
+            check(a.file.revocation == .pending, "failed revoke remains retryable")
+            reader.hostFile("a")
+            let replacement = lookup(v, root(v), "a")!
+            check(replacement !== a, "new name has independent item")
+            cache = probe(v)
+            first = openAsync(v, a, ENOENT)
+            awaitSignal(cache.entered)
+            cache.releaseGate.signal()
+            awaitSignal(first)
+            check(open(v, replacement) == nil, "retry does not retire replacement")
+        }
+        check(a.file.revocation == .complete, "successful revoke completes")
+        check(open(v, a)?.code == Int(ENOENT), "late open remains deleted")
+        stop(v)
+    }
+}
+
+/// A revocation's completion queued on the executor ahead of an operation
+/// and a stop, both admitted after it: the stop is closed to admission by
+/// the time the completion runs, yet the operation still runs on the live
+/// session, and the stop answers after it.
+private func revocationAheadOfStopTests() {
+    let reader = LocalReader()
+    reader.hostFile("a")
+    let v = reader.volume()
+    let top = root(v)
+    let a = lookup(v, top, "a")!
+    check(unlinkat(reader.rootFD, "a", 0) == 0, "host deletes closed file")
+    let cache = probe(v)
+    let opened = openAsync(v, a, ENOENT)
+    awaitSignal(cache.entered, "the kernel's revoke holds the revocation")
+    // A job of the test's own holds the executor, so each job queued from
+    // here waits behind it in the order it was queued.
+    let queued = watchQueuedWork(executor(v))
+    let holding = DispatchSemaphore(value: 0), held = DispatchSemaphore(value: 0)
+    v.submit(
+        {
+            holding.signal()
+            awaitSignal(held, "the test releases the executor")
+            return nil
+        }, items: [], global: false, rejected: { _ in fail("held job accepted") })
+    awaitSignal(queued.queued, "the held job is queued")
+    awaitSignal(holding, "the executor runs the held job")
+    let job = queued.functions[0]
+    cache.releaseGate.signal()
+    awaitSignal(queued.queued, "the revocation's completion is queued")
+    check(queued.functions.count == 2 && queued.functions[1] != job, "the completion is not a scheduled job")
+    // Both replies run on the executor, one job after the other.
+    let order = Guarded(wrappedValue: [String]())
+    let created = DispatchSemaphore(value: 0), stopped = DispatchSemaphore(value: 0)
+    let createFailure = Box<NSError?>(nil), stopFailure = Box<NSError?>(nil)
+    handler(v).createItem(
+        named: fileName("created"), type: .file, in: top,
+        attributes: FSItem.SetAttributesRequest(), context: testContext()
+    ) { result, error in
+        createFailure.value = error as NSError?
+        check(result != nil || error != nil, "create result")
+        order.wrappedValue.append("create")
+        created.signal()
+    }
+    handler(v).deactivateVolume(options: []) { error in
+        stopFailure.value = error as NSError?
+        order.wrappedValue.append("stop")
+        stopped.signal()
+    }
+    check(
+        queued.functions == [job, queued.functions[1], job, job],
+        "the create and the stop queue behind the revocation's completion")
+    unwatchQueuedWork()
+    held.signal()
+    awaitSignal(opened, "the open answers once the revocation completes")
+    awaitSignal(created, "the create answers")
+    awaitSignal(stopped, "the stop answers")
+    check(
+        createFailure.value == nil,
+        "a create admitted before the stop runs on the live session, not \(code(createFailure.value))")
+    check(faccessat(reader.rootFD, "created", F_OK, 0) == 0, "the admitted create reaches the share")
+    check(stopFailure.value == nil, "stop status")
+    check(order.wrappedValue == ["create", "stop"], "the stop answers after the create")
+    check(a.file.revocation == .complete, "the revocation completes")
+}
+
+/// A write's reply runs on its copy worker after the copy filled the
+/// write, so a flush can already send it; the stop admitted behind the write
+/// answers only once that reply returned.
+private func writeReplyAheadOfStopTests() {
+    let reader = LocalReader()
+    reader.hostFile("a")
+    let v = reader.volume()
+    let a = lookup(v, root(v), "a")!
+    let order = Guarded(wrappedValue: [String]())
+    let replying = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+    let written = DispatchSemaphore(value: 0), stopped = DispatchSemaphore(value: 0)
+    handler(v).write(contents: Data("x".utf8), to: a, at: 0) { result, error in
+        check(result?.actuallyWritten == 1 && error == nil, "the write is admitted")
+        replying.signal()
+        awaitSignal(release, "the test releases the write's reply")
+        order.wrappedValue.append("write")
+        written.signal()
+    }
+    awaitSignal(replying, "the write's reply runs after its copy")
+    let stopFailure = Box<NSError?>(nil)
+    handler(v).deactivateVolume(options: []) { error in
+        stopFailure.value = error as NSError?
+        order.wrappedValue.append("stop")
+        stopped.signal()
+    }
+    check(!signalled(stopped, within: 200), "the stop waits for the write's reply")
+    release.signal()
+    awaitSignal(written, "the write answers")
+    awaitSignal(stopped, "the stop answers")
+    check(stopFailure.value == nil, "stop status \(code(stopFailure.value))")
+    check(order.wrappedValue == ["write", "stop"], "the stop answers after the write")
+    check(fileBytes(reader, "a", count: 1)?.first == UInt8(ascii: "x"), "the stop sent the write")
+}
+
+// MARK: - Folder changes
+
+/// FSEvents.h's event flags for a file that appeared.
+private let createdFile = UInt32(kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemIsFile)
+/// FSEvents.h's event flags for a file renamed into place.
+private let renamedFile = UInt32(kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemIsFile)
+/// FSEvents.h's event flags for a directory that went away.
+private let removedDirectory = UInt32(kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemIsDir)
+
+/// Waits up to twenty seconds for `signal`, which a tick of the volume's
+/// gives: ticks come fifteen seconds apart once every miss is ten seconds
+/// old.
+private func awaitTick(
+    _ signal: DispatchSemaphore, _ what: String, file: StaticString = #fileID, line: UInt = #line
+) {
+    check(signal.wait(timeout: .now() + 20) == .success, what, file: file, line: line)
+}
+
+/// Waits until the share has answered `count` Changes polls.
+private func awaitPolls(
+    _ reader: LocalReader, _ count: Int, file: StaticString = #fileID, line: UInt = #line
+) {
+    while reader.changesPolls < count {
+        awaitTick(reader.peer.changesPolled, "the volume polls the share's changes", file: file, line: line)
+    }
+}
+
+/// The details of this process's `event` lines logged after `start`, at
+/// `level` when one is named, in order, once the line `marker` logs is in
+/// the store.
+private func loggedDetails(
+    _ store: OSLogStore, from start: OSLogPosition, _ event: String, marker: String,
+    level: OSLogEntryLog.Level? = nil
+) -> [String] {
+    RotorFSTelemetry.shared.recordEvent("folder_change_case", detail: marker)
+    let last = "event=folder_change_case detail=\(marker)"
+    let prefix = "event=\(event) detail="
+    let deadline = DispatchTime.now() + .seconds(5)
+    while true {
+        let entries: [OSLogEntryLog]
+        do {
+            entries = try store.getEntries(
+                at: start,
+                matching: NSPredicate(
+                    format: "subsystem == %@ AND category == %@", RotorFSLog.subsystem, "fskit")
+            ).compactMap { $0 as? OSLogEntryLog }
+        } catch {
+            fail("this process's log entries read: \(error)")
+        }
+        if entries.contains(where: { $0.composedMessage == last }) {
+            return entries.filter { $0.composedMessage.hasPrefix(prefix) && (level == nil || $0.level == level) }
+                .map { String($0.composedMessage.dropFirst(prefix.count)) }
+        }
+        check(DispatchTime.now() < deadline, "the case's marker reaches the log store")
+        usleep(10_000)
+    }
+}
+
+/// A lookup that misses in a directory arms it, and the volume polls the
+/// share's change journal. The first poll has no journal and answers a
+/// reset, which purges every armed directory. The journal naming them while
+/// the names that missed are still not on the share purges neither. Once a
+/// name appears in one, the journal names it, and that directory alone is
+/// purged, once, which disarms it: the journal's next reset purges only the
+/// other. The root is
+/// never armed or purged, and each purge is logged with its cause.
+private func folderChangeTests() {
+    let store: OSLogStore
+    do {
+        store = try OSLogStore(scope: .currentProcessIdentifier)
+    } catch {
+        fail("this process's log store opens: \(error)")
+    }
+    let start = store.position(date: Date(timeIntervalSinceNow: -1))
+    let reader = LocalReader()
+    reader.peer.noteChanges()
+    for directory in ["a", "a/sub", "a/other"] {
+        check(mkdirat(reader.rootFD, directory, 0o700) == 0, "host creates \(directory)")
+    }
+    let v = reader.volume()
+    let purges = purgeProbe(v)
+    let top = root(v)
+    let a = lookup(v, top, "a")!
+    let sub = lookup(v, a, "sub")!
+    let other = lookup(v, a, "other")!
+    lookup(v, top, "missing", ENOENT)
+    lookup(v, sub, "later", ENOENT)
+    lookup(v, other, "never", ENOENT)
+    awaitPolls(reader, 1)
+    awaitTick(purges.purged, "the reset purges an armed directory")
+    awaitTick(purges.purged, "the reset purges the other armed directory")
+    check(
+        Set(purges.items.map(ObjectIdentifier.init)) == [ObjectIdentifier(sub), ObjectIdentifier(other)],
+        "a reset purges every armed directory, and neither the root nor an unarmed one")
+    // Both miss again, and later a name appears in sub. The poll after the
+    // misses finds nothing, and the polls that name the directories come
+    // after it, well after the misses, so one purge is enough.
+    lookup(v, sub, "later", ENOENT)
+    lookup(v, other, "never", ENOENT)
+    awaitPolls(reader, reader.changesPolls + 1)
+    // The journal names both for names that never missed there, as the
+    // share's stream does for this Mac's own writes. The names that missed
+    // are still not on the share, so neither is purged. The tick whose poll
+    // answered the changes looks them up, in its pump and the turn it
+    // submits, before the next tick polls, which the second poll awaited is.
+    reader.hostFile("a/sub/unrelated")
+    reader.hostFile("a/other/unrelated")
+    reader.peer.noteChanges([("a/sub/unrelated", createdFile), ("a/other/unrelated", createdFile)])
+    awaitPolls(reader, reader.changesPolls + 2)
+    check(
+        purges.items.count == 2,
+        "no purge while the names that missed are not there: \(purges.items.count) purges")
+    reader.hostFile("a/sub/later")
+    reader.peer.noteChanges([("a/sub/later", createdFile)])
+    awaitTick(purges.purged, "the journal names sub")
+    check(lookup(v, sub, "later") != nil, "the name that appeared resolves")
+    awaitPolls(reader, reader.changesPolls + 1)
+    check(
+        purges.items.count == 3 && purges.items[2] === sub,
+        "only the directory the journal names is purged: \(purges.items.count) purges")
+    // That purge disarmed sub. The stream restarts, so the journal resets,
+    // and the reset purges every directory still armed, one at a time by
+    // item identifier: a sub still armed would come before other.
+    check(sub.file.identifier < other.file.identifier, "sub's purge would come first")
+    reader.peer.noteChanges()
+    awaitTick(purges.purged, "the journal's reset purges the other directory")
+    check(
+        purges.items.count == 4 && purges.items[3] === other,
+        "a purge disarms its directory: \(purges.items.count) purges")
+    stop(v)
+    check(
+        loggedDetails(store, from: start, "directory_invalidate", marker: UUID().uuidString)
+            == ["cause=reset code=0", "cause=reset code=0", "cause=changed code=0", "cause=reset code=0"],
+        "each purge is logged with its cause")
+}
+
+/// A directory that goes away on the share journals its parent and its name
+/// as a subtree, and its parent plainly. The volume purges the armed
+/// directories at or below what it held at that name, that directory
+/// itself included, and the parent, which held the name, each logged as a
+/// subtree's. The armed directories beside it and elsewhere stay armed. A
+/// directory the volume never held comes and goes in an armed parent, which
+/// is purged alone as a subtree's, since its entry for the name may be
+/// stale all the same; the armed directory below it stays armed. The
+/// journal's next reset purges what stayed armed. A name in another case
+/// matches what the volume holds on a share that reports names insensitive
+/// to case, and does not on one that reports them sensitive.
+private func folderChangeSubtreeTests() {
+    let store: OSLogStore
+    do {
+        store = try OSLogStore(scope: .currentProcessIdentifier)
+    } catch {
+        fail("this process's log store opens: \(error)")
+    }
+    let start = store.position(date: Date(timeIntervalSinceNow: -1))
+    // The purges logged since `start` by the case before this one.
+    let earlier = loggedDetails(store, from: start, "directory_invalidate", marker: UUID().uuidString).count
+    let reader = LocalReader()
+    reader.peer.noteChanges()
+    for directory in ["a", "a/sub", "a/sub/gone", "a/sub/gone/deep", "a/other", "b"] {
+        check(mkdirat(reader.rootFD, directory, 0o700) == 0, "host creates \(directory)")
+    }
+    let v = reader.volume()
+    let purges = purgeProbe(v)
+    let top = root(v)
+    let a = lookup(v, top, "a")!
+    let sub = lookup(v, a, "sub")!
+    let gone = lookup(v, sub, "gone")!
+    let deep = lookup(v, gone, "deep")!
+    let other = lookup(v, a, "other")!
+    let b = lookup(v, top, "b")!
+    let armed = [a, sub, gone, deep, other, b]
+    func miss() {
+        for directory in armed { lookup(v, directory, "missing", ENOENT) }
+    }
+    func identities(_ items: some Sequence<FSItem>) -> Set<ObjectIdentifier> {
+        Set(items.map(ObjectIdentifier.init))
+    }
+    miss()
+    awaitPolls(reader, 1)
+    for _ in armed { awaitTick(purges.purged, "the first poll's reset purges an armed directory") }
+    // Each misses again, and gone goes away on the share, well after the
+    // misses, as in folderChangeTests.
+    miss()
+    awaitPolls(reader, reader.changesPolls + 1)
+    for directory in ["a/sub/gone/deep", "a/sub/gone"] {
+        check(unlinkat(reader.rootFD, directory, AT_REMOVEDIR) == 0, "host removes \(directory)")
+    }
+    reader.peer.noteChanges([("a/sub/gone", removedDirectory)])
+    for _ in 0..<3 { awaitTick(purges.purged, "the subtree purges sub, gone or deep") }
+    check(
+        identities(purges.items.dropFirst(6)) == identities([sub, gone, deep]),
+        "a subtree purges the directory held at its name, the one below it and its parent")
+    awaitPolls(reader, reader.changesPolls + 1)
+    check(purges.items.count == 9, "nothing else is purged: \(purges.items.count) purges")
+    // A directory the volume never held comes and goes in a: a is purged,
+    // and other, below it, stays armed.
+    check(
+        mkdirat(reader.rootFD, "a/never", 0o700) == 0 && unlinkat(reader.rootFD, "a/never", AT_REMOVEDIR) == 0,
+        "a directory comes and goes in a")
+    reader.peer.noteChanges([("a/never", removedDirectory)])
+    awaitTick(purges.purged, "a subtree in a purges a")
+    awaitPolls(reader, reader.changesPolls + 1)
+    check(
+        purges.items.count == 10 && purges.items.last === a,
+        "a directory never held purges its parent alone: \(purges.items.count) purges")
+    reader.peer.noteChanges()
+    for _ in 0..<2 { awaitTick(purges.purged, "the journal's reset purges a directory that stayed armed") }
+    check(
+        identities(purges.items.dropFirst(10)) == identities([other, b]),
+        "the directories outside the subtrees stayed armed")
+    stop(v)
+    let causes: [String] = Array(repeating: "reset", count: 6) + Array(repeating: "subtree", count: 4)
+        + Array(repeating: "reset", count: 2)
+    check(
+        Array(loggedDetails(store, from: start, "directory_invalidate", marker: UUID().uuidString).dropFirst(earlier))
+            == causes.map { "cause=\($0) code=0" },
+        "each purge is logged with its cause")
+    // The name matches by the case rule the share reports.
+    for format in [TLShareCaseInsensitivePreserving, TLShareCaseSensitive] {
+        let insensitive = format == TLShareCaseInsensitivePreserving
+        let reader = LocalReader()
+        reader.peer.reportedCaseFormat = UInt32(format)
+        reader.peer.noteChanges()
+        for directory in ["a", "a/gone"] {
+            check(mkdirat(reader.rootFD, directory, 0o700) == 0, "host creates \(directory)")
+        }
+        let v = reader.volume()
+        let purges = purgeProbe(v)
+        let gone = lookup(v, lookup(v, root(v), "a")!, "gone")!
+        lookup(v, gone, "missing", ENOENT)
+        awaitPolls(reader, 1)
+        awaitTick(purges.purged, "the first poll's reset purges gone")
+        lookup(v, gone, "missing", ENOENT)
+        awaitPolls(reader, reader.changesPolls + 1)
+        reader.peer.noteChanges([("a/GONE", removedDirectory)])
+        if insensitive {
+            awaitTick(purges.purged, "a subtree in another case purges gone")
+        } else {
+            awaitPolls(reader, reader.changesPolls + 2)
+        }
+        check(
+            purges.items.count == (insensitive ? 2 : 1) && purges.items.last === gone,
+            "a subtree in another case \(insensitive ? "matches" : "does not match") gone: "
+                + "\(purges.items.count) purges")
+        stop(v)
+    }
+}
+
+/// A name the volume itself makes where a lookup missed needs no purge.
+/// Lookups in sub miss two names, which the volume then makes there, one by
+/// a create and the other by a rename onto it, so sub is disarmed and the
+/// journal naming it, as the share's stream does for the volume's own
+/// writes, purges nothing there. A create the share refuses with EEXIST
+/// leaves its name armed, and the same poll purges that directory.
+private func folderChangeOwnCreateTests() {
+    let reader = LocalReader()
+    reader.peer.noteChanges()
+    for directory in ["a", "a/sub", "a/taken"] {
+        check(mkdirat(reader.rootFD, directory, 0o700) == 0, "host creates \(directory)")
+    }
+    reader.hostFile("a/source")
+    let v = reader.volume()
+    let purges = purgeProbe(v)
+    let a = lookup(v, root(v), "a")!
+    let sub = lookup(v, a, "sub")!
+    let taken = lookup(v, a, "taken")!
+    let source = lookup(v, a, "source")!
+    // A tick's purges run by item identifier: a sub still armed would come
+    // first.
+    check(sub.file.identifier < taken.file.identifier, "sub's purge would come first")
+    lookup(v, taken, "claimed", ENOENT)
+    awaitPolls(reader, 1)
+    awaitTick(purges.purged, "the first poll's reset purges taken")
+    // taken misses again and stays armed, since the share gains the name
+    // before the volume's create of it, which fails. sub misses two names,
+    // and the volume makes both.
+    lookup(v, taken, "claimed", ENOENT)
+    lookup(v, sub, "made", ENOENT)
+    lookup(v, sub, "moved", ENOENT)
+    reader.hostFile("a/taken/claimed")
+    let done = DispatchSemaphore(value: 0)
+    for (directory, name, expected) in [(taken, "claimed", EEXIST), (sub, "made", 0)] {
+        handler(v).createItem(
+            named: fileName(name), type: .file, in: directory,
+            attributes: FSItem.SetAttributesRequest(), context: testContext()
+        ) { result, error in
+            check(
+                code(error) == Int(expected) && (result != nil) == (expected == 0),
+                "the create of \(name) answers \(code(error))")
+            done.signal()
+        }
+        awaitSignal(done)
+    }
+    handler(v).renameItem(
+        source, inDirectory: a, named: fileName("source"), to: fileName("moved"), inDirectory: sub,
+        overItem: nil, context: testContext()
+    ) { result, error in
+        check(result != nil && error == nil, "the rename onto a name that missed")
+        done.signal()
+    }
+    awaitSignal(done)
+    // The poll after the misses finds nothing, and the poll that names both
+    // directories comes a tick after it, well after the misses, as in
+    // folderChangeTests.
+    awaitPolls(reader, reader.changesPolls + 1)
+    reader.peer.noteChanges([
+        ("a/sub/made", createdFile), ("a/sub/moved", renamedFile), ("a/taken/claimed", createdFile),
+    ])
+    awaitTick(purges.purged, "the journal names taken")
+    check(
+        purges.items.count == 2 && purges.items[1] === taken,
+        "the journal purges taken and not sub, whose missed names the volume made: "
+            + "\(purges.items.count) purges")
+    check(
+        lookup(v, sub, "made") != nil && lookup(v, sub, "moved") != nil,
+        "the names the volume made resolve")
+    stop(v)
+    check(purges.items.count == 2, "nothing else is purged: \(purges.items.count) purges")
+}
+
+/// A share whose stream failed to start answers the first poll with
+/// ENOTSUP. The volume polls no more while anything stays armed, and purges
+/// each armed directory ten seconds after its latest miss, a purge it logs
+/// as due, not as a reset's.
+private func folderChangeUnsupportedTests() {
+    let store: OSLogStore
+    do {
+        store = try OSLogStore(scope: .currentProcessIdentifier)
+    } catch {
+        fail("this process's log store opens: \(error)")
+    }
+    let start = store.position(date: Date(timeIntervalSinceNow: -1))
+    // The purges logged since `start` by the case before this one.
+    let earlier = loggedDetails(store, from: start, "directory_invalidate", marker: UUID().uuidString).count
+    let reader = LocalReader()
+    reader.peer.noteStreamFailed()
+    for directory in ["a", "a/sub"] {
+        check(mkdirat(reader.rootFD, directory, 0o700) == 0, "host creates \(directory)")
+    }
+    let v = reader.volume()
+    let purges = purgeProbe(v)
+    let a = lookup(v, root(v), "a")!
+    let sub = lookup(v, a, "sub")!
+    lookup(v, sub, "missing", ENOENT)
+    awaitPolls(reader, 1)
+    check(purges.purged.wait(timeout: .now() + 30) == .success, "the purge comes ten seconds after the miss")
+    check(
+        reader.changesPolls == 1 && purges.items.count == 1 && purges.items[0] === sub,
+        "one poll, then the armed directory's purge: \(reader.changesPolls) polls")
+    stop(v)
+    check(
+        loggedDetails(store, from: start, "directory_invalidate", marker: UUID().uuidString).dropFirst(earlier)
+            == ["cause=due code=0"],
+        "the purge is due after the refusal, not a reset's")
+}
+
+/// A directory directly under the root is purged only while its name
+/// resolves on the share: a purge drops that name, which the kernel then
+/// looks up at the root, and a miss there would stay (FB25077250). While the
+/// name is gone the purge waits, and each tick looks the name up again.
+private func folderChangeTopLevelTests() {
+    let reader = LocalReader()
+    reader.peer.noteChanges()
+    check(mkdirat(reader.rootFD, "top", 0o700) == 0, "host creates top")
+    let v = reader.volume()
+    let purges = purgeProbe(v)
+    let descriptor = reader.rootFD
+    purges.observer = { _ in
+        check(
+            faccessat(descriptor, "top", F_OK, 0) == 0,
+            "a top-level directory is purged only while its name resolves")
+    }
+    let top = lookup(v, root(v), "top")!
+    lookup(v, top, "missing", ENOENT)
+    check(renameat(descriptor, "top", descriptor, "moved") == 0, "host moves top away")
+    // The first poll's reset, then two more ticks that find the name gone.
+    awaitPolls(reader, 3)
+    check(purges.items.isEmpty, "no purge while the name is gone")
+    check(renameat(descriptor, "moved", descriptor, "top") == 0, "host moves top back")
+    awaitTick(purges.purged, "the purge comes once the name resolves")
+    check(purges.items.count == 1 && purges.items[0] === top, "the top-level directory is purged")
+    stop(v)
+}
+
+/// kIOReturnBadArgument, with which FSKit refuses an item it never
+/// invalidates, as it refuses the root (FB25077250).
+private let badArgument = Int(Int32(bitPattern: 0xe000_02c2))
+
+/// A purge FSKit refuses is made again at the next tick, a refusal whose
+/// error carries no code included, and a refusal with kIOReturnBadArgument
+/// disarms its directory at once: the journal's next reset purges only the
+/// directory still armed.
+private func folderChangeFailureTests() {
+    let reader = LocalReader()
+    reader.peer.noteChanges()
+    for directory in ["a", "a/sub", "a/other"] {
+        check(mkdirat(reader.rootFD, directory, 0o700) == 0, "host creates \(directory)")
+    }
+    let v = reader.volume()
+    let purges = purgeProbe(v)
+    purges.holding = true
+    let a = lookup(v, root(v), "a")!
+    let sub = lookup(v, a, "sub")!
+    let other = lookup(v, a, "other")!
+    lookup(v, sub, "missing", ENOENT)
+    // Each refusal is set while the kernel holds its purge.
+    for failure in [
+        NSError(domain: NSCocoaErrorDomain, code: 0), NSError(domain: NSMachErrorDomain, code: badArgument),
+    ] {
+        awaitTick(purges.entered, "the kernel holds sub's purge")
+        purges.failure = failure
+        purges.releaseGate.signal()
+        awaitSignal(purges.purged)
+    }
+    purges.holding = false
+    purges.failure = nil
+    // The reset purges by item identifier: a sub still armed would come first.
+    check(sub.file.identifier < other.file.identifier, "sub's purge would come first")
+    lookup(v, other, "missing", ENOENT)
+    reader.peer.noteChanges()
+    awaitTick(purges.purged, "the journal's reset purges the other directory")
+    check(
+        purges.items.count == 3 && purges.items[0] === sub && purges.items[1] === sub
+            && purges.items[2] === other,
+        "a refused purge is made again, and one refused outright disarms: \(purges.items.count) purges")
+    stop(v)
+}
+
+/// A resume ends an episode in which the share kept no journal. The share,
+/// whose stream failed to start, answered the first poll with ENOTSUP and
+/// started its stream while the session was down, and the resumed volume
+/// polls it at its next tick. That poll answers a reset, which purges the
+/// armed directory before its purge by time, ten seconds after the miss,
+/// would come.
+private func folderChangeResumeTests() {
+    let reader = LocalReader()
+    reader.peer.noteStreamFailed()
+    for directory in ["a", "a/sub"] {
+        check(mkdirat(reader.rootFD, directory, 0o700) == 0, "host creates \(directory)")
+    }
+    let v = reader.volume()
+    let purges = purgeProbe(v)
+    let peer = reader.peer
+    let polls = Guarded(wrappedValue: [Int]())
+    purges.observer = { _ in polls.wrappedValue.append(peer.changesPolls) }
+    let a = lookup(v, root(v), "a")!
+    let sub = lookup(v, a, "sub")!
+    lookup(v, sub, "missing", ENOENT)
+    awaitPolls(reader, 1)
+    // The tick that polled has taken the answer once the executor is free.
+    executor(v).sync {}
+    reader.sessionFailed = true
+    reader.peer.noteChanges()
+    reader.sessionFailed = false
+    awaitTick(purges.purged, "the resumed volume's poll purges sub")
+    check(
+        purges.items.count == 1 && purges.items[0] === sub && polls.wrappedValue == [2],
+        "the purge follows the resumed volume's poll, not the miss: \(polls.wrappedValue) polls")
+    stop(v)
+}
+
+/// The suite of the App Group the volumes of this run read the user's
+/// folder-updates switch from (Extension/RotorFSRemoteVolume.swift), the
+/// run's own: the main bundle names it as its RotorFSIPCApplicationGroup,
+/// which this executable has no Info.plist to name, and the run removes it
+/// at its end. Unless a case turns it off, the switch reads on.
+private let folderUpdatesSuite = "com.dev7a.RotorFS.tests.folder-updates." + UUID().uuidString
+
+private typealias InfoValueFunction = @convention(c) (Bundle, Selector, NSString) -> AnyObject?
+nonisolated(unsafe) private var systemInfoValue: IMP?
+
+/// -[NSBundle objectForInfoDictionaryKey:], which names the run's suite as
+/// the main bundle's App Group and answers every other key as the system
+/// does.
+nonisolated(unsafe) private let infoValue: @convention(block) (Bundle, NSString) -> AnyObject? = {
+    bundle, key in
+    if bundle == Bundle.main, key as String == "RotorFSIPCApplicationGroup" {
+        return folderUpdatesSuite as NSString
+    }
+    return unsafeBitCast(systemInfoValue!, to: InfoValueFunction.self)(
+        bundle, NSSelectorFromString("objectForInfoDictionaryKey:"), key)
+}
+
+/// Sets the run's folder-updates switch as the App writes it.
+private func setFolderUpdates(_ enabled: Bool) {
+    UserDefaults(suiteName: folderUpdatesSuite)!.set(enabled, forKey: RotorFSVolumeFolderUpdatesKey)
+}
+
+/// The user's folder-updates switch, which the volume reads at most once a
+/// second, at a miss and at each tick. Turned off while a directory is armed
+/// and the volume polls, the first tick that reads it drops the directory
+/// with no purge and schedules no other, so the volume polls no more; a miss
+/// while it is off arms nothing and brings no tick.
+/// Whether this Mac's directory invalidation drops a missed name, which is
+/// when the volume follows the share's changes at all: macOS 27.2 or later.
+/// Below it (macOS 27.0 or 27.1) the folder-change cases cannot run, and
+/// the case below checks instead that the feature stays off.
+private let hostFollowsFolderChanges = ProcessInfo.processInfo.isOperatingSystemAtLeast(
+    OperatingSystemVersion(
+        majorVersion: Int(RotorFSVolumeFolderUpdatesMinimumMajor),
+        minorVersion: Int(RotorFSVolumeFolderUpdatesMinimumMinor), patchVersion: 0))
+
+/// Below macOS 27.2 the volume follows no changes whatever the switch says:
+/// a miss arms nothing, so it schedules no tick, sends no poll and purges
+/// nothing.
+private func folderChangesOffBeforeMacOS272Tests() {
+    let reader = LocalReader()
+    reader.peer.noteChanges()
+    check(mkdirat(reader.rootFD, "a", 0o700) == 0, "host creates a")
+    setFolderUpdates(true)
+    let v = reader.volume()
+    let purges = purgeProbe(v)
+    let a = lookup(v, root(v), "a")!
+    let ticks = watchDelayedWork(executor(v))
+    lookup(v, a, "missing", ENOENT)
+    lookup(v, a, "absent", ENOENT)
+    check(
+        ticks.count == 0 && ticks.pending == 0 && reader.changesPolls == 0,
+        "below macOS 27.2 a miss arms nothing and brings no tick or poll")
+    unwatchDelayedWork()
+    stop(v)
+    check(purges.items.isEmpty, "below macOS 27.2 nothing is purged")
+}
+
+private func folderUpdatesSwitchTests() {
+    let reader = LocalReader()
+    reader.peer.noteChanges()
+    for directory in ["a", "a/sub"] {
+        check(mkdirat(reader.rootFD, directory, 0o700) == 0, "host creates \(directory)")
+    }
+    let v = reader.volume()
+    let purges = purgeProbe(v)
+    let a = lookup(v, root(v), "a")!
+    let sub = lookup(v, a, "sub")!
+    let ticks = watchDelayedWork(executor(v))
+    lookup(v, sub, "missing", ENOENT)
+    awaitPolls(reader, 1)
+    awaitTick(purges.purged, "the first poll's reset purges sub")
+    // sub misses again, and the polls after that find nothing, so it stays
+    // armed and the volume keeps polling.
+    lookup(v, sub, "missing", ENOENT)
+    awaitPolls(reader, reader.changesPolls + 1)
+    // A tick comes a second or more after the one before it, so each reads
+    // the switch again, and one that reads it on schedules the next before it
+    // finishes. Every tick that starts once the switch is off reads it off:
+    // at most the one running as it turns off schedules another.
+    let scheduled = ticks.count
+    setFolderUpdates(false)
+    repeat {
+        awaitTick(ticks.finished, "the volume's next tick runs")
+    } while ticks.pending > 0 && ticks.count <= scheduled + 1
+    check(ticks.pending == 0, "the first tick that reads the switch off schedules no other")
+    let polls = reader.changesPolls
+    let stopped = ticks.count
+    lookup(v, sub, "missing", ENOENT)
+    check(
+        ticks.count == stopped && ticks.pending == 0 && reader.changesPolls == polls,
+        "a miss with the switch off arms nothing and brings no tick")
+    unwatchDelayedWork()
+    setFolderUpdates(true)
+    // The stop answers once no purge is being made.
+    stop(v)
+    check(purges.items.count == 1, "the switch drops sub with no purge: \(purges.items.count) purges")
+}
+
+/// A revocation's completion counts itself as it is queued, as every
+/// immediate volume job does (CoreRust's every_immediate_executor_job test
+/// holds the purge and pump paths to the same rule): a read that arrives
+/// after it begins a batch of its own, whose drain queues behind it, even
+/// while an earlier batch's drain still waits on the executor.
+private func readsBehindRevocationTests() {
+    let reader = LocalReader()
+    reader.hostFile("a")
+    reader.hostFile("b", "abcdefgh")
+    let v = reader.volume()
+    let top = root(v)
+    let a = lookup(v, top, "a")!
+    let b = lookup(v, top, "b")!
+    check(unlinkat(reader.rootFD, "a", 0) == 0, "host deletes closed file")
+    let cache = probe(v)
+    let opened = openAsync(v, a, ENOENT)
+    awaitSignal(cache.entered, "the kernel's revoke holds the revocation")
+    let queued = watchQueuedWork(executor(v))
+    let holding = DispatchSemaphore(value: 0), held = DispatchSemaphore(value: 0)
+    v.submit(
+        {
+            holding.signal()
+            awaitSignal(held, "the test releases the executor")
+            return nil
+        }, items: [], global: false, rejected: { _ in fail("held job accepted") })
+    awaitQueued(queued, "the held job is queued") { $0.count == 1 }
+    awaitSignal(holding, "the executor runs the held job")
+    let job = queued.functions[0]
+    let bytes = Array("abcdefgh".utf8)
+    let answered = DispatchSemaphore(value: 0)
+    func read(_ index: Int) {
+        let buffer = readBuffer(1)
+        startRead(v, b, Int64(index), 1, into: buffer) { result, error in
+            check(
+                error == nil && result?.actuallyRead == 1 && contents(buffer) == [bytes[index]],
+                "read \(index) answers with its byte")
+            answered.signal()
+        }
+    }
+    read(0)
+    awaitQueued(queued, "the first read queues a drain") { $0.count == 2 }
+    cache.releaseGate.signal()
+    awaitQueued(queued, "the revocation's completion is queued") { $0.count == 3 }
+    read(1)
+    awaitQueued(queued, "the read after the completion queues a drain behind it") { $0.count == 4 }
+    let functions = queued.functions
+    check(
+        functions[1] != job && functions[2] != job && functions[2] != functions[1]
+            && functions[3] == functions[1],
+        "the held job, a drain, the revocation's completion, then a drain behind it")
+    unwatchQueuedWork()
+    held.signal()
+    awaitSignal(opened, "the open answers once the revocation completes")
+    for _ in 0..<2 { awaitSignal(answered, "both reads answer") }
+    check(a.file.revocation == .complete, "the revocation completes")
+}
+
+/// A purge the kernel holds keeps a stop from answering, and its directory
+/// may be reclaimed meanwhile. A purge's completion queued on the executor
+/// ahead of an operation and a stop, both admitted after it, leaves the
+/// session live for the operation, and the stop answers after it.
+private func purgeAheadOfStopTests() {
+    for holdsTheExecutor in [false, true] {
+        let reader = LocalReader()
+        reader.peer.noteChanges()
+        for directory in ["a", "a/sub"] {
+            check(mkdirat(reader.rootFD, directory, 0o700) == 0, "host creates \(directory)")
+        }
+        let v = reader.volume()
+        let top = root(v)
+        let purges = purgeProbe(v)
+        purges.holding = true
+        let a = lookup(v, top, "a")!
+        let sub = lookup(v, a, "sub")!
+        lookup(v, sub, "missing", ENOENT)
+        awaitTick(purges.entered, "the kernel holds the reset's purge")
+        let stopped = DispatchSemaphore(value: 0)
+        guard holdsTheExecutor else {
+            let reclaimed = DispatchSemaphore(value: 0)
+            handler(v).reclaimItem(sub) { error in
+                check(error == nil, "a reclaim while the purge is held")
+                reclaimed.signal()
+            }
+            awaitSignal(reclaimed)
+            handler(v).deactivateVolume(options: []) { error in
+                check(error == nil, "stop status")
+                stopped.signal()
+            }
+            // Once the executor ran the Stop job, only the purge holds the
+            // reply back.
+            executor(v).sync {}
+            check(!signalled(stopped, within: 0), "the stop waits for the purge the kernel holds")
+            purges.releaseGate.signal()
+            awaitSignal(stopped, "the stop answers once the purge returned")
+            continue
+        }
+        // A job of the test's own holds the executor, so each job queued from
+        // here waits behind it in the order it was queued.
+        let queued = watchQueuedWork(executor(v))
+        let holding = DispatchSemaphore(value: 0), held = DispatchSemaphore(value: 0)
+        v.submit(
+            {
+                holding.signal()
+                awaitSignal(held, "the test releases the executor")
+                return nil
+            }, items: [], global: false, rejected: { _ in fail("held job accepted") })
+        awaitSignal(queued.queued, "the held job is queued")
+        awaitSignal(holding, "the executor runs the held job")
+        let job = queued.functions[0]
+        purges.releaseGate.signal()
+        awaitSignal(queued.queued, "the purge's completion is queued")
+        check(queued.functions.count == 2 && queued.functions[1] != job, "the completion is not a scheduled job")
+        let order = Guarded(wrappedValue: [String]())
+        let created = DispatchSemaphore(value: 0)
+        let createFailure = Box<NSError?>(nil), stopFailure = Box<NSError?>(nil)
+        handler(v).createItem(
+            named: fileName("created"), type: .file, in: top,
+            attributes: FSItem.SetAttributesRequest(), context: testContext()
+        ) { result, error in
+            createFailure.value = error as NSError?
+            check(result != nil || error != nil, "create result")
+            order.wrappedValue.append("create")
+            created.signal()
+        }
+        handler(v).deactivateVolume(options: []) { error in
+            stopFailure.value = error as NSError?
+            order.wrappedValue.append("stop")
+            stopped.signal()
+        }
+        check(
+            queued.functions == [job, queued.functions[1], job, job],
+            "the create and the stop queue behind the purge's completion")
+        unwatchQueuedWork()
+        held.signal()
+        awaitSignal(created, "the create answers")
+        awaitSignal(stopped, "the stop answers")
+        check(
+            createFailure.value == nil,
+            "a create admitted before the stop runs on the live session, not \(code(createFailure.value))")
+        check(faccessat(reader.rootFD, "created", F_OK, 0) == 0, "the admitted create reaches the share")
+        check(stopFailure.value == nil, "stop status")
+        check(order.wrappedValue == ["create", "stop"], "the stop answers after the create")
+        check(purges.items.count == 1 && purges.items[0] === sub, "the held purge completed")
+    }
+}
+
+private func failureAndReclaimTests() {
+    var reader = LocalReader()
+    reader.hostFile("a", "original")
+    var v = reader.volume()
+    var a = lookup(v, root(v), "a")!
+    for error in [EACCES, EIO, EAGAIN] {
+        reader.openError = error
+        let failure = open(v, a)
+        check(failure?.code == Int(error), "non-deletion open failure")
+        // The server's own errno reaches FSKit worded as the reader words it.
+        check(
+            failure?.localizedDescription == "share operation failed: \(String(cString: strerror(error)))",
+            "a refused open keeps the reader's words")
+        check(a.file.revocation == .none, "non-deletion never revokes")
+    }
+    reader.openError = 0
+    check(open(v, a, write: true) == nil, "writable open")
+    let handle = a.file.handle
+    refuseReclaim(a, true)
+    let done = DispatchSemaphore(value: 0)
+    handler(v).reclaimItem(a) { error in
+        check(error == nil, "refused reclaim succeeds without cleanup")
+        done.signal()
+    }
+    awaitSignal(done)
+    check(a.file.handle == handle && reader.closes == 0, "refused reclaim preserves handle")
+    check(unlinkat(reader.rootFD, "a", 0) == 0, "host unlinks open object")
+    check(
+        write(v, a, 0, "edited") == nil && synchronize(v) == nil,
+        "open-unlinked write remains on original handle")
+    refuseReclaim(a, false)
+    handler(v).reclaimItem(a) { error in
+        check(error == nil, "reclaim")
+        done.signal()
+    }
+    awaitSignal(done)
+    check(reader.closes == 1 && a.file.handle == 0, "accepted reclaim closes once")
+    stop(v)
+
+    reader = LocalReader()
+    reader.hostFile("a")
+    v = reader.volume()
+    a = lookup(v, root(v), "a")!
+    reader.writeError = ENOSPC
+    check(write(v, a, 0, "x") == nil, "admitted write")
+    close(v, a)
+    check(a.file.failureCode == Int(ENOSPC), "failure survives close")
+    check(unlinkat(reader.rootFD, "a", 0) == 0, "delete after close failure")
+    check(
+        open(v, a)?.code == Int(ENOENT) && a.file.revocation == .none,
+        "unreported failure prevents revoke")
+    check(write(v, a, 0, "x")?.code == Int(ENOSPC), "writer receives original failure")
+    let cache = probe(v)
+    let opened = openAsync(v, a, ENOENT)
+    awaitSignal(cache.entered)
+    cache.releaseGate.signal()
+    awaitSignal(opened)
+    stop(v)
+}
+
+private func resumeTests() {
+    var reader = LocalReader()
+    reader.hostFile("a")
+    var v = reader.volume()
+    let top = root(v)
+    var a = lookup(v, top, "a")!
+    check(open(v, a, write: true) == nil, "old session handle")
+    let initial = Packer()
+    check(list(v, top, into: initial) == nil, "old snapshot")
+    let token = initial.verifier
+    check(token != 0, "FSKit receives the old session verifier")
+    let closes = reader.closes
+    execute(v) {
+        check(write(v, a, 0, "pending") == nil, "old admitted write")
+        reader.sessionFailed = true
+    }
+    // The server restarts while the session is down; the failed session's
+    // poll then takes a credential, and the volume runs the resume. By the
+    // time the new session's hello reaches its server, the volume has
+    // dropped the old session's handles and its pending bytes.
+    reader.peer.resetBackend()
+    let greeted = Box(false), retired = Box(false)
+    let observed = (volume: v, item: a, reader: reader)
+    let condition = VolumeCondition.of(v)
+    reader.helloObserver = {
+        condition.withLock {
+            retired.value = observed.item.file.handle == 0 && observed.reader.writes == 0
+                && observed.reader.closes == closes
+            greeted.value = true
+        }
+    }
+    reader.resumeThroughBroker()
+    reader.helloObserver = nil
+    check(greeted.value && retired.value, "old handles and pending bytes retire before the new session's hello")
+    check(a.file.handle == 0, "old handles retired by the resume")
+    check(
+        v.attributes(forFile: a.file, parent: nil).size == 0 && reader.writes == 0,
+        "pending bytes retire without replay to the old session")
+    check(reader.closes == closes, "never send close for dead session handle")
+    check(synchronize(v)?.code == Int(EIO), "resume preserves pending-write error")
+    check(
+        list(v, top, verifier: token)?.code == invalidDirectoryCookie,
+        "resume invalidates snapshot token")
+    check(open(v, a, write: true) == nil, "retained object reopens after identity check")
+    stop(v)
+
+    reader = LocalReader()
+    reader.hostFile("a")
+    v = reader.volume()
+    a = lookup(v, root(v), "a")!
+    reader.uncertain = true
+    check(write(v, a, 0, Data(count: 2 * 1024 * 1024)) == nil, "ambiguous batch initially admitted")
+    check(synchronize(v)?.code == Int(EPROTO) && reader.sessionFailed, "missing final commit reply ends session")
+    check(
+        a.file.facts.size == 0 && v.attributes(forFile: a.file, parent: nil).size == 0,
+        "uncertain disjoint write is not a confirmed prefix")
+    check(write(v, a, 0, "x")?.code == Int(EIO), "failed group rejects further writes")
+    check(reader.writes == 1, "uncertain transfer is never replayed")
+    stop(v)
+}
+
+// A credential the resume poll is granted is the volume's to run or to drop.
+// A volume that stops drops it unanswered, whether it was already stopping
+// when the credential arrived or stopped while the attempt waited on its
+// queue, and an attempt on a reader invalidated meanwhile answers one
+// transport failure. Either way the reader lets the credential's channel go.
+private func resumeCredentialCustodyTests() {
+    for scenario in 0..<3 {
+        let reader = LocalReader()
+        let v = reader.volume()
+        reader.sessionFailed = true
+        let held = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0), stopped = DispatchSemaphore(value: 0)
+        // An operation holds the volume's queue, so the attempt waits behind it.
+        v.submit(
+            {
+                held.signal()
+                awaitSignal(release, "the test releases the queue")
+                return { finished.signal() }
+            }, items: [], global: false, rejected: { _ in fail("the holding operation is admitted") })
+        awaitSignal(held)
+        let stopVolume = {
+            handler(v).deactivateVolume(options: []) { _ in stopped.signal() }
+        }
+        if scenario == 0 { stopVolume() }
+        reader.grantResume()
+        if scenario == 1 { stopVolume() }
+        if scenario == 2 { reader.client.invalidate() }
+        release.signal()
+        awaitSignal(finished)
+        if scenario == 2 {
+            // The attempt runs before an operation queued after it.
+            execute(v) {}
+            stopVolume()
+        }
+        awaitSignal(stopped)
+        check(reader.peerStops(within: 5), "the reader lets the granted credential's channel go")
+        let failures = scenario == 2 ? 1 : 0
+        check(
+            totalResumeReports() == failures
+                && resumeReports(Int(TLConnectionBrokerResumeOutcomeTransportFailure)) == failures,
+            "a dropped credential is unanswered, and an invalidated attempt answers one failure")
+        check(reader.sessionFailed, "nothing resumed the session")
+        installBrokerSpy(nil)
+    }
+}
+
+private func nameBoundaryTests() {
+    let reader = LocalReader()
+    let volume = reader.volume()
+    let top = root(volume)
+    check(mkdirat(reader.rootFD, "before", 0o700) == 0, "create parent")
+    let parent = lookup(volume, top, "before")!
+    lookup(volume, parent, "dynamic", ENOENT)
+    let done = DispatchSemaphore(value: 0)
+    handler(volume).renameItem(
+        parent, inDirectory: top, named: fileName("before"), to: fileName("after"),
+        inDirectory: top, overItem: nil, context: testContext()
+    ) { result, error in
+        check(result != nil && error == nil, "rename retained parent")
+        done.signal()
+    }
+    awaitSignal(done)
+    check(mkdirat(reader.rootFD, "before", 0o700) == 0, "recreate old parent name")
+    lookup(volume, top, "before")
+    check(
+        unlinkat(reader.rootFD, "after", AT_REMOVEDIR) == 0 && mkdirat(reader.rootFD, "after", 0o700) == 0,
+        "replace parent directory on the server")
+    check(list(volume, top) == nil, "enumeration observes parent replacement")
+    let replacement = lookup(volume, top, "after")!
+    check(
+        replacement !== parent && replacement.file.identifier != parent.file.identifier,
+        "replacement parent has an independent identity")
+    handler(volume).reclaimItem(parent) { error in
+        check(error == nil, "reclaim old parent")
+        done.signal()
+    }
+    awaitSignal(done)
+    for value in ["café", "cafe\u{301}", "\u{212B}", "Å", "A\u{30A}", "a", "A", "🦀"] {
+        lookup(volume, top, value, ENOENT)
+    }
+    // The production operation takes the bytes FSKit hands over, including
+    // an encoded surrogate, which is not UTF-8, and no text at all.
+    let invalid: [[UInt8]?] = [
+        Array("a/b".utf8), Array("/\u{301}".utf8), Array(repeating: UInt8(ascii: "a"), count: 256),
+        Array("a\u{0}b".utf8), [0xed, 0xa0, 0x80], nil,
+    ]
+    execute(volume) {
+        let core = volumeCore(volume)
+        for value in invalid {
+            var result = RotorFSVolumeNameResult()
+            let error = withName(value) { name in
+                RotorFSVolumeLookup(core, Unmanaged.passUnretained(top).toOpaque(), name, &result)
+                    .error
+            }
+            check(
+                error?.code == Int(EINVAL) && result.item == nil && result.name.bytes == nil
+                    && result.file.identifier == 0,
+                "invalid native names are rejected without returning objects")
+        }
+    }
+    stop(volume)
+}
+
+private func mountCallbackTests() {
+    let volume = LocalReader().volume()
+    let done = DispatchSemaphore(value: 0)
+    handler(volume).mount(options: testTaskOptions()) { error in
+        check(error == nil, "mount callback completes")
+        done.signal()
+    }
+    awaitSignal(done)
+    handler(volume).mount(options: testTaskOptions()) { error in
+        check(error == nil, "repeated mount callback completes")
+        done.signal()
+    }
+    awaitSignal(done)
+    stop(volume)
+    handler(volume).mount(options: testTaskOptions()) { error in
+        check(error == nil, "late mount callback completes")
+        done.signal()
+    }
+    awaitSignal(done)
+}
+
+private func interfaceContractTests() {
+    var reader = LocalReader()
+    reader.hostFile("growing")
+    check(symlinkat("growing", reader.rootFD, "link") == 0, "contract symlink")
+    var v = reader.volume()
+    let top = root(v)
+    var file = lookup(v, top, "growing")!
+    let link = lookup(v, top, "link")!
+    check(open(v, file) == nil, "open empty object without caching")
+    let descriptor = openat(reader.rootFD, "growing", O_WRONLY)
+    check(descriptor >= 0, "host writer")
+    // A callback beyond the known EOF probes for growth. Ordinary reads do
+    // not stat the handle or reset the reader's prefetched stream.
+    check(pwrite(descriptor, "abc", 3, 0) == 3, "host grows open file")
+    let before = reader.handleStats
+    let buffer = readBuffer(3)
+    for _ in 0..<1024 {
+        read(v, file, 0, 3, into: buffer, reporting: 3) { result, error in
+            check(
+                result != nil && error == nil && contents(buffer) == Array("abc".utf8),
+                "read observes growth and reuses known bounds")
+        }
+    }
+    check(reader.handleStats == before + 1, "1024 reads require only the initial EOF metadata probe")
+    print("FSKit read-path check: 1024 callbacks, \(reader.handleStats - before) handle stat (growth probe)")
+    // Probe a request straddling the previous EOF, not only one starting at it.
+    check(pwrite(descriptor, "def", 3, 3) == 3, "host appends beyond known size")
+    read(v, file, 2, 3, into: buffer, reporting: 3) { result, error in
+        check(
+            result != nil && error == nil && contents(buffer) == Array("cde".utf8),
+            "read across old EOF includes appended bytes")
+    }
+    check(reader.handleStats == before + 2, "crossing EOF probes once")
+    // A fresh remote open samples current metadata. This direct callback test
+    // does not establish that macOS invalidates previously cached file data.
+    close(v, file)
+    check(
+        ftruncate(descriptor, 1) == 0 && pwrite(descriptor, "q", 1, 0) == 1, "host shrinks closed file")
+    check(open(v, file) == nil && file.file.facts.size == 1, "reopen samples current size")
+    _ = Darwin.close(descriptor)
+    for nonFile in [top, link] {
+        let request = Box(FSItem.SetAttributesRequest())
+        request.value.size = UInt64.max
+        let done = DispatchSemaphore(value: 0)
+        handler(v).setAttributes(request.value, on: nonFile, context: testContext()) { result, error in
+            check(
+                result != nil && error == nil && !request.value.consumedAttributes.contains(.size),
+                "directory and symlink size requests are ignored, even out of range")
+            done.signal()
+        }
+        awaitSignal(done)
+    }
+    execute(v) {
+        let a = v.attributes(forFile: file.file, parent: top.file)
+        check(
+            a.isValid(.modifyTime) && a.isValid(.birthTime) && a.isValid(.accessTime)
+                && !a.isValid(.changeTime) && !a.isValid(.addedTime),
+            "Finder catalog queries require creation and access timestamps")
+        for item in [top, file, link] {
+            let attributes = v.attributes(forFile: item.file, parent: top.file)
+            check(
+                attributes.isValid(.birthTime) && attributes.isValid(.accessTime)
+                    && attributes.birthTime.tv_sec == attributes.modifyTime.tv_sec
+                    && attributes.birthTime.tv_nsec == attributes.modifyTime.tv_nsec
+                    && attributes.accessTime.tv_sec == attributes.modifyTime.tv_sec
+                    && attributes.accessTime.tv_nsec == attributes.modifyTime.tv_nsec,
+                "files, directories and symlinks use mtime for unavailable Finder timestamps")
+        }
+    }
+    stop(v)
+
+    reader = LocalReader()
+    reader.hostFile("growing")
+    v = reader.volume(name: "read-only", readOnly: true)
+    check(
+        (handler(v).requestedMountOptions ?? []).contains(.readOnly),
+        "explicit mount intent is retained on a writable share")
+    file = lookup(v, root(v), "growing")!
+    check(
+        open(v, file, write: true)?.code == Int(EROFS) && write(v, file, 0, "!")?.code == Int(EROFS),
+        "read-only mount refuses writable open and write admission")
+    stop(v)
+}
+
+private func cacheGrantTests() {
+    let reader = LocalReader()
+    reader.hostFile("cache")
+    let v = reader.volume()
+    let file = lookup(v, root(v), "cache")!
+    for upgrade in [false, true] {
+        for mode in [FSVolume.DataCacheMode.none, .readWithCache, .readWriteWithCache] {
+            let expected: FSVolume.KernelCacheCoherencyType =
+                mode == .readWithCache ? .readCache : mode == .readWriteWithCache ? .writeBack : .noCache
+            let granted = Box<FSVolume.KernelCacheCoherencyType?>(nil)
+            let done = DispatchSemaphore(value: 0)
+            if upgrade {
+                handler(v).upgrade(file, cacheMode: mode, context: testContext()) { result, error in
+                    check(result != nil && error == nil, "cache upgrade succeeds")
+                    granted.value = result?.grantedCoherency
+                    done.signal()
+                }
+            } else {
+                handler(v).open(file, modes: .read, cacheMode: mode, context: testContext()) {
+                    result, error in
+                    check(result != nil && error == nil, "open cache negotiation succeeds")
+                    granted.value = result?.grantedCoherency
+                    done.signal()
+                }
+            }
+            awaitSignal(done)
+            check(granted.value == expected, "cache negotiation preserves requested read and write caching")
+        }
+    }
+    stop(v)
+}
+
+// The production reader straight on the Rust share server, as the extension
+// mounts one.
+private func productionReaderMountTests() {
+    let directory = makeTemporaryDirectory("rotorfs-native-volume")
+    let rootFD = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    check(rootFD >= 0, "open root")
+    let server = ShareServer(root: rootFD)
+    let setup = RotorFSShareReader.Setup(
+        trust: server.trust, share: server.share, connection: UUID(), brokerSocket: "",
+        brokerPID: 0, brokerRoot: nil, telemetryPath: "", device: nil, clientGID: nil,
+        serverGID: nil, write: true, tcp: true, lanes: 1)
+    do {
+        let reader = try RotorFSShareReader.connect(setup, control: server.acceptChannel())
+        let volume = makeVolume(reader, root: try reader.rootFacts(), readOnly: true)
+        check(reader.fileSystemCaseFormat != 0, "volume initialization samples real reader case behavior")
+        stop(volume)
+        reader.invalidate()
+    } catch {
+        fail("production reader resolves root and mounts: \(error)")
+    }
+    server.destroy()
+    _ = Darwin.close(rootFD)
+    removeTemporaryPath(directory)
+}
+
+// FSKit reads and writes through the volume of a TCP session count on the
+// production reader's performance page: each whole completed read and
+// committed write once, as the Agent reads them. The RDMA lanes' reads are
+// the concurrent read suite's.
+private func performancePageTests() {
+    let page = "/private/tmp/rotorfs-volume-page-\(UUID().uuidString)"
+    removeAtExit(page)
+    let reader = LocalReader(telemetryPath: page)
+    reader.hostFile("counted", Data(count: 5000))
+    let v = reader.volume()
+    let file = lookup(v, root(v), "counted")!
+    check(open(v, file) == nil, "open the counted file")
+    for offset in stride(from: 0, to: 5000, by: 4096) {
+        let length = min(4096, 5000 - offset)
+        read(v, file, Int64(offset), length, into: readBuffer(length), reporting: length) {
+            result, error in
+            check(result != nil && error == nil, "counted volume read")
+        }
+    }
+    var counters = RotorFSTelemetryReader(descriptor: -1, page: nil)
+    var session = [UInt8](repeating: 0, count: 16)
+    var readBytes: UInt64 = 0, writtenBytes: UInt64 = 0
+    check(
+        RotorFSTelemetryReaderOpen(page, &counters) == 0
+            && RotorFSTelemetryReaderRead(&counters, &session, &readBytes, &writtenBytes) == 0,
+        "the Agent reads the reader's page")
+    check(readBytes == 5000 && writtenBytes == 0, "volume reads count once each")
+    execute(v) {
+        check(write(v, file, 0, Data(count: 100)) == nil, "counted volume write")
+    }
+    check(synchronize(v) == nil, "the counted write commits")
+    check(
+        RotorFSTelemetryReaderRead(&counters, &session, &readBytes, &writtenBytes) == 0
+            && readBytes == 5000 && writtenBytes == 100,
+        "the committed write counts once")
+    RotorFSTelemetryReaderClose(&counters)
+    stop(v)
+    check(unlink(page) == 0, "the page outlives its volume")
+    removeTemporaryPath(page)
+}
+
+// MARK: - The extension's telemetry
+
+/// The keys of a read report, in order, that a script parsing the log
+/// relies on.
+private let reportKeys = [
+    "label", "callbacks", "callbacks_per_s", "bytes", "GB_per_s", "request_min", "request_max",
+    "request_latest", "max_concurrency", "extension_cpu_percent", "total_callbacks",
+    "total_bytes",
+]
+
+/// The keys of the read profile, in order.
+private let profileKeys = [
+    "label", "cumulative", "queued", "queue_wait_ns", "reads", "execution_ns", "read_bytes",
+    "failed", "cache_hits", "cache_misses", "cache_wait_ns", "handle_switches",
+    "handle_drain_ns", "demand_ranges", "demand_bytes", "prefetch_ranges", "prefetch_bytes",
+    "control_requests", "control_setup_ns", "dma_wait_ns", "batch_cohorts", "batch_entries",
+    "batch_failures", "batch_requests", "batch_miss_entries", "batch_join_ns", "batch_engine_ns",
+    "batch_post_ns", "batch_verify_ns", "batch_ack_ns", "batch_hit_copy_ns", "batch_miss_copy_ns",
+    "batch_control_ns", "batch_receive_ns", "batch_early_polls", "batch_early_retired_groups",
+    "batch_early_ns", "gap_lt10us", "gap_lt50us", "gap_lt100us", "gap_lt250us", "gap_lt1ms",
+    "gap_ge1ms", "lane_groups_1", "lane_groups_2", "lane_groups_3_4", "lane_groups_5_8",
+    "lane_groups_9_11", "lane_groups_12", "lane_group_jobs", "verified_replies",
+    "verified_reply_lead_ns",
+]
+
+/// One telemetry line as this process's log store keeps it: its kind, its
+/// fields in order, and where and how it was logged.
+private struct LoggedLine {
+    let kind: String
+    let fields: [(key: String, value: String)]
+    let entry: OSLogEntryLog
+
+    init?(_ entry: OSLogEntryLog) {
+        let words = entry.composedMessage.split(separator: " ").map(String.init)
+        guard let kind = words.first else { return nil }
+        self.kind = kind
+        fields = words.dropFirst().map { word in
+            let pair = word.split(separator: "=", maxSplits: 1).map(String.init)
+            return (pair[0], pair.count == 2 ? pair[1] : "")
+        }
+        self.entry = entry
+    }
+
+    var keys: [String] { fields.map(\.key) }
+    subscript(key: String) -> String? { fields.first { $0.key == key }?.value }
+    func number(_ key: String) -> UInt64? { self[key].flatMap { UInt64($0) } }
+}
+
+/// Whether `text` is a decimal with `digits` digits after its point.
+private func isFixed(_ text: String?, digits: Int) -> Bool {
+    guard let text else { return false }
+    let parts = text.split(separator: ".", omittingEmptySubsequences: false)
+    return parts.count == 2 && !parts[0].isEmpty && parts[1].count == digits
+        && parts.allSatisfy { $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }
+}
+
+/// The extension's telemetry as the unified log keeps it, read back from
+/// this process's own log store: a forced report counts the reads the
+/// volume answered since the last report, then the process's read profile
+/// and the read timeline follow, and an event is logged as it is named.
+/// Every line is at the info level under the fskit category, every field
+/// public, with the fixed keys and formats a script parsing the log relies
+/// on (Extension/RotorFSTelemetry.swift).
+private func telemetryTests() {
+    let store: OSLogStore
+    do {
+        store = try OSLogStore(scope: .currentProcessIdentifier)
+    } catch {
+        fail("this process's log store opens: \(error)")
+    }
+    let start = store.position(date: Date(timeIntervalSinceNow: -1))
+    let reader = LocalReader()
+    reader.hostFile("logged", Data(count: 9000))
+    let v = reader.volume()
+    let file = lookup(v, root(v), "logged")!
+    check(open(v, file) == nil, "open the logged file")
+    let before = "before-\(UUID().uuidString)"
+    let after = "after-\(UUID().uuidString)"
+    RotorFSTelemetry.shared.flush(label: before)
+    let reads: [(offset: Int, length: Int)] = [(0, 100), (100, 8192), (8292, 512)]
+    for (offset, length) in reads {
+        read(v, file, Int64(offset), length, into: readBuffer(length), reporting: length) {
+            result, error in
+            check(result != nil && error == nil, "the logged file reads")
+        }
+    }
+    RotorFSTelemetry.shared.flush(label: after)
+    // A profile whose every counter has twenty digits, which a long mount's
+    // nanosecond totals approach, distinct so that each sits under its own
+    // key.
+    let digits = "digits-\(UUID().uuidString)"
+    var counters = RotorFSReadProfileSnapshot()
+    let counts = MemoryLayout<RotorFSReadProfileSnapshot>.size / MemoryLayout<UInt64>.size
+    check(counts == profileKeys.count - 2, "a profile counter for each key after the label")
+    withUnsafeMutableBytes(of: &counters) { bytes in
+        for index in 0..<counts {
+            bytes.storeBytes(
+                of: UInt64.max - UInt64(index), toByteOffset: index * MemoryLayout<UInt64>.size,
+                as: UInt64.self)
+        }
+    }
+    RotorFSTelemetry.shared.profile(label: digits, counters)
+    RotorFSTelemetry.shared.recordEvent("telemetry_case", detail: after)
+    close(v, file)
+    stop(v)
+
+    // The lines this case logged, in the order the store keeps them.
+    var lines: [LoggedLine] = []
+    let deadline = DispatchTime.now() + .seconds(5)
+    while true {
+        do {
+            lines = try store.getEntries(
+                at: start,
+                matching: NSPredicate(
+                    format: "subsystem == %@ AND category == %@", RotorFSLog.subsystem, "fskit")
+            ).compactMap { ($0 as? OSLogEntryLog).flatMap(LoggedLine.init) }
+        } catch {
+            fail("this process's log entries read: \(error)")
+        }
+        if lines.contains(where: { $0.kind == "event=telemetry_case" }) { break }
+        check(DispatchTime.now() < deadline, "the case's event reaches the log store")
+        usleep(10_000)
+    }
+    let reports = lines.filter { $0.kind == "read_report" }
+    guard let first = reports.firstIndex(where: { $0["label"] == before }),
+        let last = reports.firstIndex(where: { $0["label"] == after }), first < last
+    else { fail("the case's two reports are logged in order") }
+    let window = reports[(first + 1)...last]
+    let logged = lines.filter {
+        $0["label"] == after || $0["label"] == digits || $0.kind == "event=telemetry_case"
+    }
+    for line in [reports[first]] + window + logged {
+        check(
+            line.entry.level == .info && !line.entry.composedMessage.contains("<private>"),
+            "\(line.kind) is logged at the info level with every field public")
+    }
+    let report = reports[last]
+    check(report.keys == reportKeys, "a report's keys: \(report.keys)")
+    let rates = ["callbacks_per_s", "GB_per_s", "extension_cpu_percent"]
+    for key in reportKeys.dropFirst() where !rates.contains(key) {
+        check(report.number(key) != nil, "a report's \(key) is a count: \(report[key] ?? "")")
+    }
+    check(
+        isFixed(report["callbacks_per_s"], digits: 1) && isFixed(report["GB_per_s"], digits: 3)
+            && isFixed(report["extension_cpu_percent"], digits: 1),
+        "a report's rates have one, three and one decimal")
+    // A report another read made due may fall between the two, so the
+    // window's reads are counted across every report after the first.
+    let bytes = UInt64(reads.map(\.length).reduce(0, +))
+    check(
+        window.map { $0.number("callbacks") ?? 0 }.reduce(0, +) == UInt64(reads.count)
+            && window.map { $0.number("bytes") ?? 0 }.reduce(0, +) == bytes,
+        "the reports count each read and its bytes once")
+    let earlier = reports[first]
+    check(
+        earlier.number("total_callbacks").map { $0 + UInt64(reads.count) }
+            == report.number("total_callbacks")
+            && earlier.number("total_bytes").map { $0 + bytes } == report.number("total_bytes")
+            && report.number("request_latest") == 512,
+        "the totals grow by the window's reads, and the latest request is the last read's")
+    if window.count == 1 {
+        check(
+            report.number("request_min") == 100 && report.number("request_max") == 8192
+                && report.number("max_concurrency") == 1,
+            "the window's smallest, largest and concurrent requests")
+    }
+    // The profile and the timeline follow their report.
+    guard
+        let at = lines.firstIndex(where: { $0.kind == "read_report" && $0["label"] == after }),
+        let profile = lines[at...].first(where: { $0.kind == "read_profile" }),
+        profile["label"] == after
+    else { fail("the read profile follows its report") }
+    check(profile.keys == profileKeys, "the profile's keys: \(profile.keys)")
+    check(
+        profile["cumulative"] == "1"
+            && profile.fields.dropFirst().allSatisfy { UInt64($0.value) != nil },
+        "the profile's fields are counts")
+    // The whole line is logged, up to the last counter's last digit.
+    let whole =
+        (["read_profile label=\(digits) cumulative=1"]
+        + profileKeys.dropFirst(2).enumerated().map { "\($1)=\(UInt64.max - UInt64($0))" })
+        .joined(separator: " ")
+    guard let long = lines.first(where: { $0.kind == "read_profile" && $0["label"] == digits }) else {
+        fail("the twenty-digit profile is logged")
+    }
+    check(
+        long.entry.composedMessage == whole,
+        "a profile of twenty-digit counters is logged whole: \(long.entry.composedMessage.count) of \(whole.count) characters"
+    )
+    for trace in lines where trace.kind == "read_trace" && trace["label"] == after {
+        if let events = trace.number("events") {
+            check(
+                trace.keys == ["label", "events", "data"] && (1...16).contains(events)
+                    && trace["data"]?.count == Int(events) * 48
+                    && trace["data"]?.allSatisfy({ $0.isHexDigit && !$0.isUppercase }) == true,
+                "a timeline line holds its events' words in hexadecimal")
+        } else {
+            check(
+                trace.keys == ["label", "unlogged", "dropped"]
+                    && trace.number("unlogged") != nil && trace.number("dropped") != nil,
+                "a timeline summary counts what went unlogged")
+        }
+    }
+    guard let event = lines.first(where: { $0.kind == "event=telemetry_case" }) else {
+        fail("the event is logged")
+    }
+    check(event.keys == ["detail"] && event["detail"] == after, "an event names its detail")
+}
+
+private func caseSpellingTests() {
+    let reader = LocalReader()
+    reader.hostFile("Mixed")
+    check(linkat(reader.rootFD, "Mixed", reader.rootFD, "Alias", 0) == 0, "case fixture hard link")
+    reader.hostFile("Résumé")
+    let v = reader.volume()
+    let sensitive = reader.fileSystemCaseFormat == UInt32(TLShareCaseSensitive)
+    check(
+        handler(v).supportedVolumeCapabilities.caseFormat
+            == (sensitive ? .sensitive : .insensitiveCasePreserving),
+        "advertised case behavior matches the backing volume")
+    let top = root(v)
+    let file = lookup(v, top, "Mixed")!
+    check(lookup(v, top, "Alias") === file, "canonical lookup preserves distinct hard links")
+    let unicode = lookup(v, top, "Résumé")!
+    if !sensitive {
+        let spelling = reader.peer.storedItem("RÉSUMÉ")
+        check(
+            spelling?.facts.identity == unicode.file.facts.identity
+                && literal(spelling?.name.precomposedStringWithCanonicalMapping, "Résumé"),
+            "server preserves Unicode name spelling")
+        let done = DispatchSemaphore(value: 0)
+        handler(v).lookupItem(named: fileName("ALIAS"), in: top, context: testContext()) { result, error in
+            check(result != nil && error == nil, "alternate case lookup succeeds")
+            check(
+                result?.foundItem === file && literal(result?.itemName.string, "Alias"),
+                "alternate case publishes the existing item with its canonical spelling")
+            done.signal()
+        }
+        awaitSignal(done)
+        handler(v).renameItem(
+            file, inDirectory: top, named: fileName("mixed"), to: fileName("MIXED"), inDirectory: top,
+            overItem: file, context: testContext()
+        ) { result, error in
+            check(result != nil && error == nil, "case-only rename succeeds")
+            check(literal(result?.updatedName.string, "MIXED"), "case-only rename publishes its exact stored name")
+            done.signal()
+        }
+        awaitSignal(done)
+        handler(v).removeItem(file, named: fileName("alias"), from: top, context: testContext()) {
+            result, error in
+            check(result != nil && error == nil, "alternate case removal validates canonical binding")
+            done.signal()
+        }
+        awaitSignal(done)
+        check(lookup(v, top, "MIXED") === file, "removing alias keeps other hard link")
+    }
+    stop(v)
+}
+
+private func normalizedMutationTests() {
+    let reader = LocalReader()
+    reader.normalizesNames = true  // Model a backend that stores decomposed names.
+    let volume = reader.volume()
+    let top = root(volume)
+    let done = DispatchSemaphore(value: 0)
+    for kind in [FSItem.ItemType.file, .directory, .symlink] {
+        let name = "Résumé-\(kind.rawValue)"
+        let created = Box<(item: FSItem?, name: FSFileName?)>((nil, nil))
+        if kind == .symlink {
+            handler(volume).createSymbolicLink(
+                named: fileName(name), in: top, attributes: FSItem.SetAttributesRequest(),
+                linkContents: fileName("target"), context: testContext()
+            ) { result, error in
+                check(result != nil && error == nil, "create normalized symlink")
+                created.value = (result?.createdItem, result?.createdItemName)
+                done.signal()
+            }
+        } else {
+            handler(volume).createItem(
+                named: fileName(name), type: kind, in: top, attributes: FSItem.SetAttributesRequest(),
+                context: testContext()
+            ) { result, error in
+                check(result != nil && error == nil, "create normalized file or directory")
+                created.value = (result?.createdItem, result?.createdItemName)
+                done.signal()
+            }
+        }
+        awaitSignal(done)
+        var stored = reader.peer.storedItem(name)
+        check(literal(stored?.name, name.decomposedStringWithCanonicalMapping), "fixture stores decomposed spelling")
+        // Inspect immediately, before another lookup could repair the binding.
+        guard let item = created.value.item else { fail("create publishes the item") }
+        check(
+            stored != nil && literal(created.value.name?.string, stored?.name),
+            "create publishes the item and canonical spelling before another lookup")
+        if kind == .symlink, let stored {
+            // The share made the link with the target the caller named, and
+            // the link reads it back.
+            var target = [UInt8](repeating: 0, count: Int(PATH_MAX))
+            let length = target.withUnsafeMutableBytes {
+                readlinkat(reader.rootFD, stored.name, $0.baseAddress, $0.count)
+            }
+            check(
+                length >= 0 && Array(target.prefix(length)) == Array("target".utf8),
+                "the share's link holds the target the caller named")
+            handler(volume).readSymbolicLink(item, context: testContext()) { result, error in
+                check(
+                    error == nil && result?.contents.string == "target",
+                    "the created link reads back its target")
+                done.signal()
+            }
+            awaitSignal(done)
+        }
+        let renamed = name + "-é"
+        let renamedName = Box<FSFileName?>(nil)
+        handler(volume).renameItem(
+            item, inDirectory: top, named: fileName(name), to: fileName(renamed), inDirectory: top,
+            overItem: nil, context: testContext()
+        ) { result, error in
+            check(result != nil && error == nil, "rename normalized entry")
+            renamedName.value = result?.updatedName
+            done.signal()
+        }
+        awaitSignal(done)
+        stored = reader.peer.storedItem(renamed)
+        check(
+            stored != nil && literal(renamedName.value?.string, stored?.name),
+            "rename installs canonical spelling immediately")
+        handler(volume).removeItem(item, named: fileName(renamed), from: top, context: testContext()) {
+            result, error in
+            check(result != nil && error == nil, "remove normalized mutation without intervening lookup")
+            done.signal()
+        }
+        awaitSignal(done)
+    }
+    stop(volume)
+}
+
+private func tcpReadAheadRetirementTests() {
+    let payload = UInt64(TLSharePayloadBytes)
+    for action in 0..<3 {
+        autoreleasepool {
+            let reader = LocalReader()
+            reader.fixedWireHandle = 123  // Reuse across sessions despite random backend handles.
+            reader.hostFile("cached")
+            let descriptor = openat(reader.rootFD, "cached", O_RDWR | O_CLOEXEC)
+            let tail = 64 * payload
+            check(
+                descriptor >= 0 && ftruncate(descriptor, off_t(96 * payload)) == 0
+                    && pwrite(descriptor, "a", 1, off_t(tail)) == 1,
+                "create sparse TCP cache fixture")
+            let volume = reader.volume()
+            let file = lookup(volume, root(volume), "cached")!
+            check(open(volume, file) == nil, "open TCP cache fixture")
+            let handle = file.file.handle
+            func readRange(_ offset: UInt64, _ length: Int, _ first: UInt8) {
+                autoreleasepool {
+                    let expected = [first] + [UInt8](repeating: 0, count: length - 1)
+                    let buffer = readBuffer(length, fill: 0x5a)
+                    read(volume, file, Int64(offset), length, into: buffer, reporting: length) {
+                        result, error in
+                        check(
+                            result != nil && error == nil && contents(buffer) == expected,
+                            "TCP volume read returns the current backing bytes")
+                    }
+                }
+            }
+            for offset in stride(from: 0, to: tail, by: Int(payload)) {
+                readRange(offset, Int(payload), 0)
+            }
+            check(reader.readBytes > tail, "dense volume reads populated a speculative TCP tail")
+            let requests = reader.readRequests
+            readRange(tail, 1, UInt8(ascii: "a"))
+            check(reader.readRequests == requests, "tail is served from the populated TCP cache")
+
+            if action == 1 {
+                // A refused wire Close does not run reader_forget. Retirement
+                // before that request must still discard this cached handle.
+                // The file wrote nothing, so the refusal leaves no failure.
+                reader.closeError = EIO
+                close(volume, file)
+                check(
+                    file.file.handle == 0 && file.file.failureCode == 0,
+                    "volume close drops the handle and keeps no failure of a read handle's refused Close")
+                var byte: UInt8 = 0x5a
+                let result = RotorFSReaderReadHandle(reader.client.rustOwner(), handle, tail, &byte, 1)
+                check(
+                    !result.success && result.failure.code == EBADF && byte == 0x5a,
+                    "retired TCP range cannot answer after a refused close")
+            } else {
+                check(pwrite(descriptor, "b", 1, off_t(tail)) == 1, "change the cached backing byte")
+                if action == 0 {
+                    check(
+                        ftruncate(descriptor, off_t(96 * payload + 1)) == 0,
+                        "metadata refresh has an unambiguous size change")
+                    expireObservations(volume, file)
+                    check(attributes(volume, file) == nil, "volume refresh retires changed TCP content")
+                } else {
+                    reader.sessionFailed = true
+                    reader.peer.resetBackend()
+                    let retired = Box(false)
+                    let condition = VolumeCondition.of(volume)
+                    reader.helloObserver = {
+                        condition.withLock { retired.value = file.file.handle == 0 }
+                    }
+                    reader.resumeThroughBroker()
+                    reader.helloObserver = nil
+                    check(retired.value, "the resume retires old volume handles before the new session's hello")
+                    check(file.file.handle == 0, "resume retires old volume handles")
+                    check(
+                        open(volume, file) == nil && file.file.handle == handle,
+                        "new session reuses the old handle number for the cache oracle")
+                }
+                readRange(tail, 1, UInt8(ascii: "b"))
+            }
+            check(
+                reader.readRequests == requests + 1,
+                "refresh, close and resume each retire a populated TCP cache range")
+            _ = Darwin.close(descriptor)
+            stop(volume)
+        }
+    }
+}
+
+// A volume whose session failed leaves only by the user's eject in Finder,
+// and Finder lists, and so ejects, only a volume whose root answers. The
+// root keeps the attributes it last had; everything else answers EIO.
+private func failedSessionRootTests() {
+    let reader = LocalReader()
+    reader.hostFile("a", "a")
+    let v = reader.volume()
+    let top = root(v)
+    let a = lookup(v, top, "a")!
+    reader.sessionFailed = true
+    expireObservations(v, top, a)
+    check(attributes(v, top) == nil, "a failed session's root keeps answering its attributes")
+    check(attributes(v, top) == nil, "the root answers again, from the same attributes")
+    check(attributes(v, a)?.code == Int(EIO), "a failed session's file answers EIO")
+    check(list(v, top)?.code == Int(EIO), "a failed session's root lists nothing")
+    check(open(v, a)?.code == Int(EIO), "a failed session's file does not open")
+    stop(v)
+
+    // The root request that finds the session failing answers the same way.
+    let dropped = LocalReader()
+    let w = dropped.volume()
+    let rootItem = root(w)
+    expireObservations(w, rootItem)
+    check(!dropped.sessionFailed, "the session is healthy before the root asks")
+    let failed = dropped.failsSession {
+        dropped.dropNextRequest = true
+        check(
+            attributes(w, rootItem) == nil,
+            "the root request that finds the session failing keeps the root's attributes")
+    }
+    check(failed && !dropped.dropNextRequest, "the dropped request failed the session")
+    stop(w)
+}
+
+/// The replies the other cases do not look into, through FSKit's handlers:
+/// activation's root, the path configuration and the data cache FSKit reads,
+/// a hard link's refusal, the attributes a creation, a link's creation and
+/// read, a removal and a rename hand back for the item and its directories,
+/// the mode a creation consumes, the space, and a reclaim of an item the
+/// volume does not hold.
+private func handlerReplyTests() {
+    let reader = LocalReader()
+    check(
+        mkdirat(reader.rootFD, "source", 0o755) == 0
+            && mkdirat(reader.rootFD, "destination", 0o755) == 0,
+        "the case's two directories")
+    reader.hostFile("source/moved")
+    reader.hostFile("source/gone")
+    reader.hostFile("destination/over")
+    let free: UInt64 = 3 << 20
+    reader.freeBytes = free
+    let v = reader.volume()
+    let h = handler(v)
+    let top = root(v)
+    let done = DispatchSemaphore(value: 0)
+
+    h.activateVolume(options: testTaskOptions()) { result, error in
+        check(error == nil && result?.rootItem === top, "activation hands FSKit the core's root")
+        done.signal()
+    }
+    awaitSignal(done)
+    check(
+        h.maximumLinkCount == Int(Int32.max) && h.maximumNameLength == Int(NAME_MAX)
+            && h.maximumFileSize == UInt64(Int64.max) && h.restrictsOwnershipChanges
+            && !h.truncatesLongNames && h.isDataCacheInhibited == false,
+        "the path configuration and the data cache FSKit reads")
+    let space = h.volumeStatistics
+    check(
+        space.totalBytes == 2 << 30 && space.freeBytes == free && space.availableBytes == free
+            && space.usedBytes == (2 << 30) - free && space.ioSize == 16 * Int(TLSharePayloadBytes),
+        "the space FSKit reads: total, free, available, used and the I/O size")
+
+    let source = lookup(v, top, "source")!, destination = lookup(v, top, "destination")!
+    let moved = lookup(v, source, "moved")!
+    h.createLink(to: moved, named: fileName("hard"), in: destination, context: testContext()) {
+        result, error in
+        let error = error as NSError?
+        check(
+            result == nil && error?.domain == NSPOSIXErrorDomain && error?.code == Int(ENOTSUP),
+            "a hard link is refused as unsupported")
+        done.signal()
+    }
+    awaitSignal(done)
+
+    // A creation consumes the mode it was asked for, and hands back the new
+    // item's attributes and its directory's.
+    let request = Box(FSItem.SetAttributesRequest())
+    request.value.mode = 0o640
+    h.createItem(
+        named: fileName("made"), type: .file, in: source, attributes: request.value,
+        context: testContext()
+    ) { result, error in
+        check(error == nil, "the creation succeeds")
+        check(
+            request.value.consumedAttributes.contains(.mode),
+            "a creation consumes the mode it was asked for")
+        let item = result?.createdItem as? RotorFSFileItem
+        let made = result?.createdItemAttributes
+        check(
+            made?.fileID.rawValue == item?.file.identifier && made?.type == .file
+                && made?.parentID.rawValue == source.file.identifier
+                && made?.inhibitKernelOffloadedIO == true,
+            "a creation hands back the new item's attributes, offloaded I/O inhibited")
+        check(
+            result?.directoryAttributes.fileID.rawValue == source.file.identifier
+                && result?.directoryAttributes.type == .directory,
+            "a creation hands back its directory's attributes")
+        done.signal()
+    }
+    awaitSignal(done)
+    let link = Box<FSItem?>(nil)
+    h.createSymbolicLink(
+        named: fileName("link"), in: source, attributes: FSItem.SetAttributesRequest(),
+        linkContents: fileName("moved"), context: testContext()
+    ) { result, error in
+        check(error == nil, "the link's creation succeeds")
+        link.value = result?.createdItem
+        let made = result?.createdItemAttributes
+        check(
+            made?.type == .symlink
+                && made?.fileID.rawValue == (result?.createdItem as? RotorFSFileItem)?.file.identifier,
+            "a link's creation hands back the link's attributes")
+        check(
+            result?.directoryAttributes.fileID.rawValue == source.file.identifier
+                && result?.directoryAttributes.type == .directory,
+            "a link's creation hands back its directory's attributes")
+        done.signal()
+    }
+    awaitSignal(done)
+    guard let link = link.value as? RotorFSFileItem else { fail("the link's item") }
+    h.readSymbolicLink(link, context: testContext()) { result, error in
+        check(
+            error == nil && result?.contents.string == "moved"
+                && result?.attributes.fileID.rawValue == link.file.identifier
+                && result?.attributes.type == .symlink,
+            "a link's read hands back its contents and the link's own attributes")
+        done.signal()
+    }
+    awaitSignal(done)
+
+    let gone = lookup(v, source, "gone")!
+    h.removeItem(gone, named: fileName("gone"), from: source, context: testContext()) {
+        result, error in
+        check(error == nil, "the removal succeeds")
+        check(
+            result?.itemAttributes.fileID.rawValue == gone.file.identifier
+                && result?.itemAttributes.type == .file && result?.itemAttributes.linkCount == 0,
+            "a removal hands back the removed item's attributes, with its link gone")
+        check(
+            result?.directoryAttributes.fileID.rawValue == source.file.identifier
+                && result?.directoryAttributes.type == .directory,
+            "a removal hands back its directory's attributes")
+        done.signal()
+    }
+    awaitSignal(done)
+
+    let over = lookup(v, destination, "over")!
+    h.renameItem(
+        moved, inDirectory: source, named: fileName("moved"), to: fileName("over"),
+        inDirectory: destination, overItem: over, context: testContext()
+    ) { result, error in
+        check(error == nil, "the rename succeeds")
+        check(
+            result?.renamedItemAttributes.fileID.rawValue == moved.file.identifier
+                && result?.renamedItemAttributes.parentID.rawValue == destination.file.identifier,
+            "a rename hands back the item's attributes under its new directory")
+        check(
+            result?.sourceDirectoryAttributes.fileID.rawValue == source.file.identifier
+                && result?.destinationDirectoryAttributes.fileID.rawValue
+                    == destination.file.identifier,
+            "a rename hands back the source and destination directories' attributes, each its own")
+        check(
+            result?.overItemAttributes?.fileID.rawValue == over.file.identifier,
+            "a rename over an item hands back the replaced item's attributes")
+        done.signal()
+    }
+    awaitSignal(done)
+
+    h.reclaimItem(FSItem()) { error in
+        check(code(error) == Int(ESTALE), "a reclaim of an item the volume does not hold is ESTALE")
+        done.signal()
+    }
+    awaitSignal(done)
+    stop(v)
+}
+
+/// An unmount replies once the volume stopped: a buffered write reached the
+/// share before, and a write failure the stop found is logged under the
+/// fskit category instead of replied, since FSKit's unmount takes no error.
+/// A deactivation stops the volume the same way and replies the failure.
+private func unmountTests() {
+    do {
+        let reader = LocalReader()
+        reader.hostFile("d")
+        let v = reader.volume()
+        let d = lookup(v, root(v), "d")!
+        reader.writeError = ENOSPC
+        check(write(v, d, 0, "drained") == nil, "the write is admitted and buffered")
+        let done = DispatchSemaphore(value: 0)
+        handler(v).deactivateVolume(options: []) { error in
+            check(
+                reader.writes == 1 && code(error) == Int(ENOSPC),
+                "a deactivation drains the buffered write and replies its failure")
+            done.signal()
+        }
+        awaitSignal(done)
+        lookup(v, root(v), "d", ENXIO)
+    }
+    let store: OSLogStore
+    do {
+        store = try OSLogStore(scope: .currentProcessIdentifier)
+    } catch {
+        fail("this process's log store opens: \(error)")
+    }
+    let start = store.position(date: Date(timeIntervalSinceNow: -1))
+    let marker = "unmount-\(UUID().uuidString)"
+    // A private value this Mac's log store reads back as `<private>`,
+    // unless a profile installed on it enables private data.
+    RotorFSLog.fskit.info(
+        "unmount_sentinel marker=\(marker, privacy: .public) value=\(marker, privacy: .private)")
+    for failing in [false, true] {
+        let reader = LocalReader()
+        reader.hostFile("u")
+        let v = reader.volume()
+        let u = lookup(v, root(v), "u")!
+        if failing { reader.writeError = ENOSPC }
+        check(write(v, u, 0, "drained") == nil, "the write is admitted and buffered")
+        let done = DispatchSemaphore(value: 0)
+        handler(v).unmount { done.signal() }
+        awaitSignal(done)
+        check(reader.writes == 1, "unmount replies once the buffered write reached the share")
+        if !failing {
+            check(
+                fileBytes(reader, "u", count: 7) == Array("drained".utf8),
+                "the share holds the drained write")
+        }
+        lookup(v, root(v), "u", ENXIO)
+        RotorFSTelemetry.shared.recordEvent(
+            "unmount_case", detail: "\(marker)-\(failing ? "failing" : "clean")")
+    }
+    // The case's lines, in the order the store keeps them.
+    var messages: [String] = []
+    let deadline = DispatchTime.now() + .seconds(5)
+    let last = "event=unmount_case detail=\(marker)-failing"
+    while true {
+        do {
+            messages = try store.getEntries(
+                at: start,
+                matching: NSPredicate(
+                    format: "subsystem == %@ AND category == %@", RotorFSLog.subsystem, "fskit")
+            ).compactMap { ($0 as? OSLogEntryLog)?.composedMessage }
+        } catch {
+            fail("this process's log entries read: \(error)")
+        }
+        if messages.contains(last) { break }
+        check(DispatchTime.now() < deadline, "the case's last marker reaches the log store")
+        usleep(10_000)
+    }
+    guard let clean = messages.firstIndex(of: "event=unmount_case detail=\(marker)-clean"),
+        let failed = messages.firstIndex(of: last), clean < failed
+    else { fail("the case's markers are logged in order") }
+    let sentinel = "unmount_sentinel marker=\(marker) value="
+    guard let value = messages.first(where: { $0.hasPrefix(sentinel) })?.dropFirst(sentinel.count),
+        value == "<private>" || value == marker
+    else { fail("the sentinel is logged, its value redacted or shown: \(messages.filter { $0.hasPrefix(sentinel) })") }
+    let failures = messages.indices.filter {
+        messages[$0].hasPrefix("event=unmount_write_failure detail=")
+    }
+    // The failure's text is private: the detail is its errno alone, and
+    // the text reads back as the sentinel's value did, redacted or the
+    // error's words.
+    let failure = "event=unmount_write_failure detail=errno=\(ENOSPC) text="
+    let text = failures.count == 1 ? messages[failures[0]].dropFirst(failure.count) : ""
+    check(
+        failures.count == 1 && failures[0] > clean && failures[0] < failed
+            && messages[failures[0]].hasPrefix(failure)
+            && (value == "<private>"
+                ? text == "<private>" : text.contains(String(cString: strerror(ENOSPC)))),
+        "only the failing unmount logs its write failure: \(failures.map { messages[$0] })")
+}
+
+// MARK: - A namespace that cannot make its objects
+
+/// Whether the namespace's constructors below refuse, as a constructor that
+/// cannot make its object would.
+nonisolated(unsafe) private var refusingConstruction = false
+
+/// The volume's namespace constructors (RotorFSFileObjects.io), of which an
+/// identity's and a file's refuse while `refusingConstruction` is set.
+private let refusingNamespace: RotorFSNamespaceIO = {
+    var io = RotorFSFileObjects.io
+    io.createIdentity = { context, remote, value in
+        refusingConstruction ? nil : RotorFSFileObjects.io.createIdentity!(context, remote, value)
+    }
+    io.createFile = { identity, facts in
+        refusingConstruction ? nil : RotorFSFileObjects.io.createFile!(identity, facts)
+    }
+    return io
+}()
+
+/// An operation the case runs on its own core's executor.
+private final class CoreWork: @unchecked Sendable {
+    let body: () -> Void
+    let done = DispatchSemaphore(value: 0)
+    init(_ body: @escaping () -> Void) { self.body = body }
+}
+
+/// FSKit's effects for a core the case makes itself, over the volume's own
+/// file objects: an item's file, a file's record and identity, the case's
+/// operations and the core's stop, and a packer that keeps the names it is
+/// handed. Nothing else is asked of it.
+private let caseVolumeIO = RotorFSVolumeIO(
+    itemFile: { item in
+        Unmanaged<NSObject>.fromOpaque(item!)._withUnsafeGuaranteedRef { object in
+            guard let item = object as? RotorFSFileItem else { return RotorFSFileRef() }
+            return RotorFSFileRef(
+                object: Unmanaged.passUnretained(item.file).toOpaque(), identifier: item.file.identifier)
+        }
+    },
+    run: { work in Unmanaged<CoreWork>.fromOpaque(work!)._withUnsafeGuaranteedRef { $0.body() } },
+    complete: { work in
+        Unmanaged<CoreWork>.fromOpaque(work!)._withUnsafeGuaranteedRef { _ = $0.done.signal() }
+    },
+    reject: { _, _ in fail("the case's operations are admitted") },
+    visitItems: { _, _, _ in },
+    reply: { stopped, _ in
+        Unmanaged<DispatchSemaphore>.fromOpaque(stopped!).takeUnretainedValue().signal()
+    },
+    record: { file in
+        Unmanaged<RotorFSFile>.fromOpaque(file!)._withUnsafeGuaranteedRef { $0.record }
+    },
+    cacheState: { _, _, _ in fail("the case revokes nothing") },
+    readResult: { _, _ in fail("the case reads nothing") },
+    readReply: { _, _, _ in fail("the case reads nothing") },
+    report: {},
+    reference: { file in
+        guard let file else { return RotorFSFileRef() }
+        return RotorFSFileRef(
+            object: file,
+            identifier: Unmanaged<RotorFSFile>.fromOpaque(file)._withUnsafeGuaranteedRef {
+                $0.identifier
+            })
+    },
+    pack: { packer, name, length, _, _, _ in
+        Unmanaged<Box<[String]>>.fromOpaque(packer!)._withUnsafeGuaranteedRef {
+            $0.value.append(String(decoding: UnsafeBufferPointer(start: name, count: length), as: UTF8.self))
+        }
+        return true
+    },
+    followChanges: { _ in fail("the case misses no name") },
+    storedFailure: { _, _ in fail("the case reads nothing") },
+    smallReads: { _ in fail("the case reads nothing") })
+
+/// Runs `body` as an operation `core` admitted, on its executor, and waits
+/// for its completion.
+private func perform(_ core: OpaquePointer, _ body: @escaping () -> Void) {
+    let work = CoreWork(body)
+    withExtendedLifetime(work) {
+        RotorFSVolumeSubmit(
+            core, Unmanaged.passUnretained(work).toOpaque(), false,
+            UInt32(RotorFSVolumeReadBarrierNone))
+    }
+    awaitSignal(work.done)
+}
+
+/// A creation whose file the namespace cannot make is EIO and publishes
+/// nothing, and a listing whose entry's identity it cannot make is
+/// EOVERFLOW, packs nothing and keeps no verifier; each name is found once
+/// the namespace can make its objects again. The volume's own constructors
+/// never refuse, so the case makes a core over a namespace table whose
+/// constructors do, over the extension's reader and file objects.
+private func refusedConstructionTests() {
+    let reader = LocalReader()
+    reader.hostFile("listed")
+    let objects = RotorFSFileObjects()
+    let native = NSObject()
+    var facts: RotorFSFileFacts
+    do { facts = try reader.rootFacts() } catch { fail("the reader stats its root: \(error)") }
+    let owner = reader.rustOwner()
+    let made = withUnsafePointer(to: caseVolumeIO) { io in
+        withUnsafePointer(to: refusingNamespace) { namespace in
+            RotorFSVolumeCreate(
+                owner, Unmanaged.passUnretained(native).toOpaque(), io, false,
+                RotorFSReaderWritable(owner), UInt64(RotorFSVolumeAdmissionSeconds) * 1_000_000_000,
+                Unmanaged.passUnretained(objects).toOpaque(), namespace, &facts,
+                FSItem.Identifier.rootDirectory.rawValue)
+        }
+    }
+    guard let core = made else { fail("the case's core") }
+    guard let top = RotorFSVolumeRoot(core) else { fail("the case's core has a root") }
+
+    refusingConstruction = true
+    perform(core) {
+        var value = RotorFSVolumeNameResult()
+        let failure = withName(Array("made".utf8)) {
+            RotorFSVolumeCreateItem(
+                core, top, $0, UInt32(TLShareItemTypeFile), false, 0, RotorFSVolumeText(), &value)
+        }
+        check(
+            failure.code == EIO && value.item == nil,
+            "a creation whose file cannot be made is EIO and hands back no item")
+        RotorFSVolumeNameResultRelease(&value)
+        let packed = Box<[String]>([])
+        var token: UInt64 = 0
+        let listed = RotorFSVolumeEnumerate(
+            core, top, 0, 0, true, Unmanaged.passUnretained(packed).toOpaque(), &token)
+        check(
+            listed.code == EOVERFLOW && packed.value.isEmpty && token == 0,
+            "a listing whose identities cannot be made is EOVERFLOW, packs nothing and keeps no verifier")
+    }
+    refusingConstruction = false
+    check(fileSize(reader, "made") == 0, "the share made the file the refused creation asked for")
+    perform(core) {
+        let packed = Box<[String]>([])
+        var token: UInt64 = 0
+        let listed = RotorFSVolumeEnumerate(
+            core, top, 0, 0, true, Unmanaged.passUnretained(packed).toOpaque(), &token)
+        check(
+            listed.code == 0 && token != 0 && Set(packed.value).isSuperset(of: ["listed", "made"]),
+            "the listing after the refusals packs every name: \(packed.value)")
+        var value = RotorFSVolumeNameResult()
+        let failure = withName(Array("made".utf8)) { RotorFSVolumeLookup(core, top, $0, &value) }
+        check(failure.code == 0 && value.item != nil, "the refused creation's name is found after it")
+        RotorFSVolumeNameResultRelease(&value)
+    }
+    let stopped = DispatchSemaphore(value: 0)
+    withExtendedLifetime(stopped) {
+        RotorFSVolumeStop(core, Unmanaged.passUnretained(stopped).toOpaque())
+        awaitSignal(stopped)
+    }
+    withExtendedLifetime(native) { RotorFSVolumeDestroy(core) }
+}
+
+@main
+private enum RotorFSVolumeTests {
+    static func main() {
+        checkReplyGetters()
+        startBroker()
+        guard
+            let revokeMethod = class_getInstanceMethod(
+                FSVolume.self,
+                NSSelectorFromString("setCacheStateForItem:cacheMode:coherencyType:coherencyAction:")),
+            let reclaimMethod = class_getInstanceMethod(
+                FSItem.self, NSSelectorFromString("tryReclaimWithBlock:"))
+        else { fail("FSKit's revoke and reclaim are there to replace") }
+        let revokeIMP = imp_implementationWithBlock(setCacheState)
+        let reclaimIMP = imp_implementationWithBlock(reclaim)
+        let systemRevoke = method_setImplementation(revokeMethod, revokeIMP)
+        let systemReclaim = method_setImplementation(reclaimMethod, reclaimIMP)
+        guard
+            let infoValueMethod = class_getInstanceMethod(
+                Bundle.self, NSSelectorFromString("objectForInfoDictionaryKey:"))
+        else { fail("NSBundle's Info.plist values are there to replace") }
+        systemInfoValue = method_getImplementation(infoValueMethod)
+        method_setImplementation(infoValueMethod, imp_implementationWithBlock(infoValue))
+        // The cases run in this order; naming some on the command line runs
+        // those alone, as a mutation run of one behavior does.
+        let cases: [(String, () -> Void)] = [
+            ("productionReaderMountTests", productionReaderMountTests),
+            ("performancePageTests", performancePageTests),
+            ("telemetryTests", telemetryTests),
+            ("interfaceContractTests", interfaceContractTests),
+            ("cacheGrantTests", cacheGrantTests),
+            ("handlerReplyTests", handlerReplyTests),
+            ("unmountTests", unmountTests),
+            ("refusedConstructionTests", refusedConstructionTests),
+            ("caseSpellingTests", caseSpellingTests),
+            ("normalizedMutationTests", normalizedMutationTests),
+            ("nameBoundaryTests", nameBoundaryTests),
+            ("mountCallbackTests", mountCallbackTests),
+            ("symlinkAliasTests", symlinkAliasTests),
+            ("namespaceTests", namespaceTests),
+            ("mutationTests", mutationTests),
+            ("renameOverAliasTests", renameOverAliasTests),
+            ("snapshotTests", snapshotTests),
+            ("namespacePublicationTests", namespacePublicationTests),
+            ("directoryPackingTests", directoryPackingTests),
+            ("writeTests", writeTests),
+            ("scatteredWriteTests", scatteredWriteTests),
+            ("backendOutcomeTests", backendOutcomeTests),
+            ("closeSynchronizationTests", closeSynchronizationTests),
+            ("closeDuringOutageTests", closeDuringOutageTests),
+            ("writtenCloseDuringOutageTests", writtenCloseDuringOutageTests),
+            ("synchronizedCloseDuringOutageTests", synchronizedCloseDuringOutageTests),
+            ("unsentWriteCloseDuringOutageTests", unsentWriteCloseDuringOutageTests),
+            ("resumedWrittenCloseTests", resumedWrittenCloseTests),
+            ("backendSpaceTests", backendSpaceTests),
+            ("sparseWriteTests", sparseWriteTests),
+            ("readAdmissionTests", readAdmissionTests),
+            ("readRangeAdmissionTests", readRangeAdmissionTests),
+            ("readIntakeTests", readIntakeTests),
+            ("readIntakeOrderTests", readIntakeOrderTests),
+            ("smallReadsSwitchTests", smallReadsSwitchTests),
+            ("refusedWriteAdmissionTests", refusedWriteAdmissionTests),
+            ("emptyWriteAdmissionTests", emptyWriteAdmissionTests),
+            ("coordinatorAdmissionTests", coordinatorAdmissionTests),
+            ("coordinatorCompletionTests", coordinatorCompletionTests),
+            ("coordinatorLifetimeTests", coordinatorLifetimeTests),
+            ("revocationTests", revocationTests),
+            ("revocationAheadOfStopTests", revocationAheadOfStopTests),
+            ("writeReplyAheadOfStopTests", writeReplyAheadOfStopTests),
+            ("readsBehindRevocationTests", readsBehindRevocationTests),
+            ("failureAndReclaimTests", failureAndReclaimTests),
+            ("failedSessionRootTests", failedSessionRootTests),
+            ("resumeTests", resumeTests),
+            ("resumeCredentialCustodyTests", resumeCredentialCustodyTests),
+            ("tcpReadAheadRetirementTests", tcpReadAheadRetirementTests),
+        ] + (hostFollowsFolderChanges ? [
+            ("folderChangeTests", folderChangeTests),
+            ("folderChangeSubtreeTests", folderChangeSubtreeTests),
+            ("folderChangeOwnCreateTests", folderChangeOwnCreateTests),
+            ("folderChangeUnsupportedTests", folderChangeUnsupportedTests),
+            ("folderChangeTopLevelTests", folderChangeTopLevelTests),
+            ("folderChangeFailureTests", folderChangeFailureTests),
+            ("folderChangeResumeTests", folderChangeResumeTests),
+            ("folderUpdatesSwitchTests", folderUpdatesSwitchTests),
+            ("purgeAheadOfStopTests", purgeAheadOfStopTests),
+        ] : [
+            ("folderChangesOffBeforeMacOS272Tests", folderChangesOffBeforeMacOS272Tests),
+        ])
+        let selected = Set(CommandLine.arguments.dropFirst())
+        let unknown = selected.subtracting(cases.map(\.0))
+        check(unknown.isEmpty, "no case is named \(unknown.sorted())")
+        for (name, run) in cases where selected.isEmpty || selected.contains(name) {
+            autoreleasepool { run() }
+        }
+        method_setImplementation(revokeMethod, systemRevoke)
+        method_setImplementation(reclaimMethod, systemReclaim)
+        method_setImplementation(infoValueMethod, systemInfoValue!)
+        UserDefaults(suiteName: folderUpdatesSuite)!.removePersistentDomain(forName: folderUpdatesSuite)
+        removeTemporaryPaths()
+        if selected.isEmpty {
+            print(
+                "RotorFSVolumeTests passed: production backend, aliases, stale parents, open "
+                    + "metadata, snapshot eviction, write batching and failures")
+        } else {
+            print("RotorFSVolumeTests passed: \(selected.sorted().joined(separator: ", "))")
+        }
+    }
+}

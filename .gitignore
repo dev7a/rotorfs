@@ -1,0 +1,10 @@
+.DS_Store
+/build/
+/dist/
+xcuserdata/
+*.xcuserstate
+
+/CoreRust/target/
+
+# The built website (site/build.py)
+/site/dist/

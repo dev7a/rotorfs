@@ -1,0 +1,7 @@
+module RotorFSCore {
+    header "RotorFSCore.h"
+    link "rdma"
+    link "z"
+    link framework "CoreFoundation"
+    export *
+}

@@ -1,0 +1,92 @@
+# RotorFS website
+
+The source of <https://dev7a.github.io/rotorfs/>: a small static site in plain
+HTML and CSS, with one short script. There are no dependencies. The build and
+the check use only the Python standard library, and the published pages load
+nothing from another origin: the fonts, icons and screenshots are served from
+the site itself. Links to GitHub and Apple are ordinary links.
+
+## Build, check and preview
+
+From the repository root:
+
+```sh
+python3 site/build.py && python3 site/check.py && python3 -m http.server -d site/dist 8000
+```
+
+Then open <http://localhost:8000/>.
+
+- `build.py` deletes `site/dist` and copies `site/src` into it. On the way it
+  gives every page the shared head, header and footer from `src/_partials`,
+  adds a table of contents to the docs pages, puts the home-lab drawing from
+  `docs/images/lab-dark.svg` into the home page, copies the Map and Monitoring
+  screenshots from `docs/images`, and writes `sitemap.xml`. Its docstring has
+  the details. The same input always gives byte-identical output.
+- `check.py` fails with one line per problem unless every page has its title,
+  description and headings in order, every URL resolves to a file in `dist`,
+  nothing loads from another origin, every page carries the expected
+  Content-Security-Policy, and nothing is left over from the build. Its
+  docstring has the full list.
+- The site's address is written once, as `SITE_URL` in `build.py`. Every
+  link between pages is relative, so the site also works on its own domain:
+  to move it, change `SITE_URL` and set the domain in the repository's Pages
+  settings.
+
+`.github/workflows/pages.yml` runs the same build and check on every pull
+request that touches the site, and on `main` in dev7a/rotorfs it publishes
+`site/dist` to GitHub Pages.
+
+## What is where
+
+```
+site/
+  build.py              src → dist, standard library only
+  check.py              the checks above
+  tools/og.html, og.sh  the link preview image, rendered with Google Chrome
+  src/
+    _partials/          the head, header and footer every page shares
+    index.html          the home page
+    get-started/        setup, pairing and a first folder
+    guide/              everyday use, settings, updates and uninstalling
+    troubleshooting/    fixes for common problems
+    support/            how to get help and report security problems
+    privacy/            the privacy policy
+    404.html            the page GitHub Pages serves for a missing path
+    styles.css          every style; dark by default, light under prefers-color-scheme
+    site.js             the Pause button under the home page's drawing
+    assets/
+      fonts/            Geist, Geist Mono and Instrument Serif (latin), with their licences
+      icon-*.png        the app icon, from App/AppIcon.icon
+      og.png            the 1200 × 630 link preview image
+  dist/                 the built site (not committed)
+```
+
+The drawing and the screenshots come from `docs/images`, where the README uses
+them too, so the two stay the same. `styles.css` repaints the drawing for
+light mode, from the same colors as `docs/images/lab-light.svg`.
+
+The icons come from the app icon. To make them again after it changes:
+
+```sh
+out=$(mktemp -d)
+xcrun actool App/AppIcon.icon --compile "$out" --platform macosx \
+  --minimum-deployment-target 27.0 --app-icon AppIcon \
+  --output-partial-info-plist "$out/partial.plist"
+iconutil -c iconset "$out/AppIcon.icns" -o "$out/AppIcon.iconset"
+cp "$out/AppIcon.iconset/icon_16x16@2x.png" site/src/assets/icon-32.png
+sips -z 64 64 "$out/AppIcon.iconset/icon_128x128@2x.png" --out site/src/assets/icon-64.png
+sips -z 180 180 "$out/AppIcon.iconset/icon_128x128@2x.png" --out site/src/assets/icon-180.png
+python3 script/strip_png_metadata.py site/src/assets/icon-*.png
+```
+
+The last step removes the EXIF and XMP metadata that macOS's image tools
+write into the files, which changes nothing on screen. Then run
+`site/tools/og.sh`, which renders the link preview image with the new icon.
+
+## Writing for the site
+
+The pages are friendlier, shorter versions of the README and the user guide,
+and link to them for detail. Keep them in step: when a change to RotorFS
+changes what the README or the user guide says, change the matching page too.
+The privacy policy must say exactly what RotorFS stores and sends; update it,
+with a new effective date, before the release that changes either.

@@ -1,0 +1,13 @@
+# The one Rust toolchain RotorFS builds, lints and tests with, on a developer
+# Mac and in the release workflow alike. Builds never install it: see
+# docs/DEVELOPMENT.md. The release workflow installs it with
+# script/release/install-rust-toolchain.sh, which checks it against the
+# SHA-256 of its channel manifest in script/rust-toolchain.sha256.
+# Moving it is a pull request of its own, which changes the channel here, that
+# SHA-256, and rust-version in CoreRust/Cargo.toml. Any Mac or runner that
+# runs the gate without that script needs the new toolchain, with rustfmt and
+# Clippy, first: the gate never installs one.
+[toolchain]
+channel = "1.99.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

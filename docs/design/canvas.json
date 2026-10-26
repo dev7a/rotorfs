@@ -1,0 +1,318 @@
+{
+  "artboards": [
+    {
+      "file": "Main.dc.html",
+      "x": 0,
+      "y": 0,
+      "w": 920,
+      "h": 692,
+      "title": "Home \u00b7 connected"
+    },
+    {
+      "file": "FirstRun.dc.html",
+      "x": 1040,
+      "y": 0,
+      "w": 920,
+      "h": 692,
+      "title": "First run"
+    },
+    {
+      "file": "Discovered.dc.html",
+      "x": 2080,
+      "y": 0,
+      "w": 920,
+      "h": 692,
+      "title": "A Mac appears on the cable"
+    },
+    {
+      "file": "Pairing.dc.html",
+      "x": 0,
+      "y": 800,
+      "w": 920,
+      "h": 692,
+      "title": "Pairing \u00b7 sheet on the window"
+    },
+    {
+      "file": "ShareFolder.dc.html",
+      "x": 1040,
+      "y": 800,
+      "w": 920,
+      "h": 692,
+      "title": "Share a Folder \u00b7 sheet on the window"
+    },
+    {
+      "file": "MacDetails.dc.html",
+      "x": 2080,
+      "y": 800,
+      "w": 920,
+      "h": 692,
+      "title": "Mac details \u00b7 popover from the card\u2019s \u24d8"
+    },
+    {
+      "file": "Popover.dc.html",
+      "x": 1040,
+      "y": 1600,
+      "w": 440,
+      "h": 560,
+      "title": "Menu bar extra"
+    },
+    {
+      "file": "Settings.dc.html",
+      "x": 1600,
+      "y": 1600,
+      "w": 480,
+      "h": 300,
+      "title": "Settings"
+    },
+    {
+      "file": "Icon.dc.html",
+      "x": 1600,
+      "y": 1920,
+      "w": 320,
+      "h": 320,
+      "title": "App icon concept"
+    },
+    {
+      "file": "States.dc.html",
+      "x": 0,
+      "y": 2400,
+      "w": 1180,
+      "h": 540,
+      "title": "Edge states"
+    },
+    {
+      "file": "MultiMac.dc.html",
+      "x": 1300,
+      "y": 2400,
+      "w": 920,
+      "h": 692,
+      "title": "Home \u00b7 two Mac cards, one segment each"
+    },
+    {
+      "file": "MultiMacLive.dc.html",
+      "x": 2340,
+      "y": 2400,
+      "w": 920,
+      "h": 692,
+      "title": "Home \u00b7 two Macs connected"
+    },
+    {
+      "file": "MainLight.dc.html",
+      "x": 3120,
+      "y": 0,
+      "w": 920,
+      "h": 692,
+      "title": "Home \u00b7 light appearance"
+    },
+    {
+      "file": "PairingWaiting.dc.html",
+      "x": 3120,
+      "y": 800,
+      "w": 920,
+      "h": 692,
+      "title": "Pairing \u00b7 waiting for the other Mac"
+    },
+    {
+      "file": "TrustRequest.dc.html",
+      "x": 4160,
+      "y": 800,
+      "w": 920,
+      "h": 692,
+      "title": "Trust requested \u00b7 sheet on the other Mac"
+    },
+    {
+      "file": "Sidebar.dc.html",
+      "x": 0,
+      "y": 3200,
+      "w": 1120,
+      "h": 692,
+      "title": "Map \u00b7 with the sidebar"
+    },
+    {
+      "file": "Network.dc.html",
+      "x": 1240,
+      "y": 3200,
+      "w": 1120,
+      "h": 692,
+      "title": "Network"
+    },
+    {
+      "file": "Monitoring.dc.html",
+      "x": 2480,
+      "y": 3200,
+      "w": 1120,
+      "h": 692,
+      "title": "Monitoring"
+    },
+    {
+      "file": "MonitoringHour.dc.html",
+      "x": 2480,
+      "y": 4100,
+      "w": 1120,
+      "h": 692,
+      "title": "Monitoring \u00b7 60 minutes"
+    },
+    {
+      "file": "MonitoringLight.dc.html",
+      "x": 3720,
+      "y": 4100,
+      "w": 1120,
+      "h": 692,
+      "title": "Monitoring \u00b7 light"
+    },
+    {
+      "file": "MonitoringHover.dc.html",
+      "x": 4960,
+      "y": 4100,
+      "w": 1120,
+      "h": 692,
+      "title": "Monitoring \u00b7 pointer over the chart"
+    },
+    {
+      "file": "SidebarLight.dc.html",
+      "x": 3720,
+      "y": 3200,
+      "w": 1120,
+      "h": 692,
+      "title": "Map \u00b7 with the sidebar, light"
+    }
+  ],
+  "annotations": [
+    {
+      "id": "note-home",
+      "x": 0,
+      "y": -170,
+      "w": 480,
+      "text": "Home. The Map, drawn here without the sidebar beside it. This Mac on the left, every other Mac on the right \u2014 trusted, or just found on the cable \u2014 with the Thunderbolt link between them carrying the live rate. A Mac's card lists every folder it shares; Connect opens one in Finder, Show in Finder finds it again, ejecting in Finder disconnects it. There is no separate Connections page: a Mac's folders are the connections."
+    },
+    {
+      "id": "note-first",
+      "x": 1040,
+      "y": -170,
+      "w": 480,
+      "text": "First run. No wizard. The setup checklist lives in This Mac's card and ticks itself off as macOS approvals land; identity is created without asking. The right side waits for a cable."
+    },
+    {
+      "id": "note-disc",
+      "x": 2080,
+      "y": -170,
+      "w": 480,
+      "text": "Discovery. A Mac on the cable appears as a dashed card with its pairing code large under a PAIRING CODE caption and Connect\u2026 centred below; only a pending or offline card fades. The code is the loudest thing on the card because both Macs show it the moment the cable is in, whichever of them opens the sheet. The link is drawn dashed until trust exists. One sentence says what Connect means; the sheet says the rest."
+    },
+    {
+      "id": "note-pair",
+      "x": 0,
+      "y": 700,
+      "w": 560,
+      "text": "Pairing is a sheet on the window, opened by Connect\u2026 on a discovered Mac, and on a pending card whose prepared trust nobody is waiting on. The two Macs and the cable, then a six-character code derived from both fingerprints; mac-laptop shows the same code. Fingerprints stay one click away and in Mac details afterwards."
+    },
+    {
+      "id": "note-waiting",
+      "x": 3120,
+      "y": 700,
+      "w": 560,
+      "text": "Trust is pressed and the sheet waits. The Agent's call runs past the physical proof and stops for the person at mac-laptop, so the line under the code says who is being waited for and keeps the comparison in front of both people. Trust stays on the sheet, disabled, and Cancel stays live and cancels the call. A Don't Trust over there ends this sheet with \u201cmac-laptop did not trust this Mac.\u201d and a Retry; five minutes with no answer ends it with \u201cmac-laptop did not confirm in time.\u201d"
+    },
+    {
+      "id": "note-request",
+      "x": 4160,
+      "y": 700,
+      "w": 560,
+      "text": "The decision sheet, on the Mac being asked. Trust is a confirmation: nothing is trusted on either Mac until this one answers, so the card behind the sheet is pending and reads Wants to trust this Mac. The same code, derived from the two fingerprints alone, is on both screens at once, which is what the two people compare; Trust completes the pair, Don't Trust aborts it on both Macs and leaves nothing behind, and Not Now (Escape) puts it off without answering. None of the three is the default: the sheet can come up while the reader types in another app, and a stray Return must not trust a Mac. It appears on the Map, which a request with no window open asks for once per epoch per launch; a request nobody has answered waits on the badge and the menu bar's request line until it is answered or its five minutes run out."
+    },
+    {
+      "id": "note-share",
+      "x": 1040,
+      "y": 700,
+      "w": 560,
+      "text": "Share a Folder is a sheet on the window. Two fields only: the folder and its access. The share takes the folder's own name (a second folder with the same name gets a numeral). Choose\u2026 summons the Agent's folder dialog."
+    },
+    {
+      "id": "note-details",
+      "x": 2080,
+      "y": 700,
+      "w": 560,
+      "text": "Mac details is a popover anchored to the \u24d8 on the Mac's card: pairing code with copy, folders open, both fingerprints with copy, Copy Trust ID, Remove Trust\u2026."
+    },
+    {
+      "id": "note-popover",
+      "x": 1040,
+      "y": 1500,
+      "w": 440,
+      "text": "Menu bar extra. The other Mac and its live rate lead; folders and shares follow; Open RotorFS\u2026 brings up the map. Footer commands in full contrast."
+    },
+    {
+      "id": "note-settings",
+      "x": 1600,
+      "y": 1500,
+      "w": 480,
+      "text": "Settings (\u2318,): Open at login, Show in menu bar, Show notifications, and Advanced: Use multiple Thunderbolt links, Use extra processor cores for shared folders, Use an extra processor core for small reads and Recheck missing items from other Macs (not drawn here). Everything else the app needs it asks for in place."
+    },
+    {
+      "id": "note-icon",
+      "x": 1600,
+      "y": 1830,
+      "w": 320,
+      "text": "App icon: a three-blade rotor with the Thunderbolt bolt. Same silhouette becomes the menu bar template symbol."
+    },
+    {
+      "id": "note-states",
+      "x": 0,
+      "y": 2300,
+      "w": 560,
+      "text": "Edge states on the same card: an offline Mac fades and keeps its folders listed, and keeps their Connect \u2014 the press tries the cable first, then the network, which is what the footer says; a folder whose connection dropped with its volume still in Finder carries one orange line and a Reconnect, which resumes that same volume rather than opening a second one; a Connect refused because Finder integration is not enabled carries the checklist's own Open System Settings\u2026 under its line; a pending approval is a banner inside This Mac's card, never a table value."
+    },
+    {
+      "id": "note-multimac",
+      "x": 1300,
+      "y": 2300,
+      "w": 560,
+      "text": "Once the right column holds more than one card the link is one segment per card, aligned to the card it belongs to, each with its own node, dashed or solid by that card's state, its own second line, and its own rate where the card has one. The additional Macs hang off the first cable: a drop leaves it 24 pt from This Mac and turns into each further segment with a 12 pt elbow, so no cable starts in the background. Here mac-laptop is moving bytes and the Lab Mac mini is found on the cable, not yet trusted. A Mac that is not on the cable reads Not connected, the words its own card uses. One card keeps the single link, and Monitoring keeps the aggregate whatever the link draws."
+    },
+    {
+      "id": "note-light",
+      "x": 3120,
+      "y": -170,
+      "w": 480,
+      "text": "The light appearance, the same Home. The Map follows Appearance: a folder tile wears Finder's folder colour (Appearance \u203a Folder color; Automatic gives the accent), and the drive tiles, the cable and its node take the theme colour \u2014 the system blue under Multicolor, grey under Graphite. Read and write keep their blue and purple, which name data rather than taste. The cards are white on the grey the Map paints under them, so a card reads lighter than the ground here as it does in dark. macOS offers no one pair that does that: in aqua the window background and the control background are both white, so the Map names its grey outright rather than borrowing one."
+    },
+    {
+      "id": "note-multimac-live",
+      "x": 2340,
+      "y": 2300,
+      "w": 560,
+      "text": "Both Macs trusted and moving bytes: each segment carries its own node, its own rates and its own sparkline under its own cable, attributed to that Mac and scaled to that Mac's own peak, so the Map says whose traffic moves. The Mac column is a scroller, and a segment aligned to its card scrolls with it rather than standing still beside it. mac-laptop is on two Thunderbolt links, so its label reads Thunderbolt \u00b7 2 links; the cable is drawn once."
+    },
+    {
+      "id": "note-sidebar",
+      "x": 0,
+      "y": 3100,
+      "w": 560,
+      "text": "A 200 pt sidebar selects one of three views and the Map keeps its 920 pt beside it, unchanged \u2014 This Mac, a segment per card, the other Macs, the footer sentence, and no toolbar item. The pane is MultiMacLive's own content, drawn by the same call, so collapsing the sidebar leaves the window that board already draws. The selected row names the window, so the app's name moves to the menu bar. The sidebar toggle sits at the sidebar's trailing edge."
+    },
+    {
+      "id": "note-network",
+      "x": 1240,
+      "y": 3100,
+      "w": 560,
+      "text": "Network lists the trusted Macs by the link this Mac reaches them over, best link first, each group under the link's own name and a Mac nothing reaches last. A route is chosen when a folder opens and does not move afterwards, which is why the Sound Booth sits under ETHERNET with the cable in: its row carries the line a folder row carries in the Map \u2014 Thunderbolt is available \u2014 and, since two of its folders run over the network, tells the reader to eject each folder in Finder and connect it again, where a row with one such folder keeps the folder row's own words. A row carries the Mac, how many of its folders are open, when it was trusted, its current rates, and an info button that opens the Mac details popover. Nothing here connects or disconnects: the footer says where that is done. This board and Monitoring draw four trusted Macs where the Map board draws the two its own fixture has; the Map drawn from this one would carry a card for each, Edit Bay faded."
+    },
+    {
+      "id": "note-monitoring",
+      "x": 2480,
+      "y": 3100,
+      "w": 560,
+      "text": "Monitoring is the link's activity, reached from the sidebar and with \u23183; no view has a toolbar item. The first card is the link aggregate: two dials, Read and Write, beside a chart drawn to the same scale, so a dial and the newest sample of its line are one reading; the chart writes that scale on its trailing axis in round ticks, and the pointer over it reads out both rates at the nearest sample, on the side of the rule with more room. The native Time Range picker, at the header's edge with the link's state under the title, offers 1 minute (default), 5, 10 and 30 minutes, and 1 hour; history, axes, totals and peak follow it, while speeds and sessions stay live. The Agent retains at most an hour in memory even while the app is closed. Long charts show sampled peaks in bounded bins, with gaps preserved and totals computed before reduction. The Map stays at one minute. BY MAC shows the selected range per Mac, each sparkline against that Mac's own peak. The aggregate is the link's and the rows are what each Mac owns; what no Mac owns \u2014 a folder serving two or more Macs, and the bytes a checkpoint closes \u2014 is in the link's numbers alone, so the page promises no sum and draws the current part of that remainder as one row under SHARED BY TWO OR MORE MACS while a share is serving two or more Macs. The dials keep rate's two decimals and the rows the three significant digits the link prints, which is how the app writes each. Write is drawn dashed, so the two lines differ without their colours. SESSIONS is what this Mac's folders are serving: the folder, the Mac, the access and the transport, which is everything a session carries \u2014 no start time, no per-session bytes. It is a system table, so rows select, columns sort and resize, and Command-C copies. The chart takes the height rather than stopping short to keep the sessions card in view: the two cards want more than the window's 640 pt, so the page scrolls to SESSIONS."
+    },
+    {
+      "id": "note-sidebar-light",
+      "x": 3720,
+      "y": 3100,
+      "w": 560,
+      "text": "The same window in the light appearance. The sidebar is the darker grey and the content the lighter, as Finder and Screen Sharing draw a sidebar; the hairline between them is the separator step both appearances share."
+    }
+  ],
+  "launch": {
+    "view": "canvas"
+  }
+}

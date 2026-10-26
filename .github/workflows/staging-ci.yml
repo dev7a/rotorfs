@@ -1,0 +1,136 @@
+name: Staging CI
+
+# The product's test gate for the staging repository, where each change is
+# reviewed before dev7a/rotorfs publishes it: script/test.sh, the gate a
+# developer runs before pushing (the Rust core, every compiled test binary,
+# the install-script tests and the release-script tests); then an unsigned
+# Release build of the Xcode project, which the gate never builds, and
+# shellcheck over the scripts the release workflow runs.
+#
+# Event flow: a pull request, each push to it, a push to main and a manual run
+# start this workflow in every repository that holds this file. Its one job
+# runs only in dev7a/rotorfs-staging, on the organization's self-hosted macOS
+# runner, and is skipped everywhere else, dev7a/rotorfs included, so nothing
+# else ever reaches that runner. A pull request from a fork runs in the
+# context of the repository it targets, so the condition also requires a
+# pull request's branch to be in dev7a/rotorfs-staging itself; and the
+# organization allows no forks of its private repositories. The condition is
+# not the only guard: the runner admits only the organization's private
+# repositories, so a public repository cannot reach it, whatever its copy of
+# this file says. The job reads the repository, keeps no credential in
+# .git/config and receives no secret.
+#
+# Every change runs the job, one that touches only Markdown or the website
+# included: a check that a path filter keeps from starting never reports, so
+# a pull request that requires it could never merge.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions: {}
+
+# The runner takes one job at a time, and other repositories share it. A newer
+# push to a pull request cancels the older push's run, so a burst of pushes
+# holds the runner for one run. Every commit on main gets a group of its own,
+# so no merge's run is ever cancelled, not even one still waiting behind
+# another: each merge keeps a result. Releases (release.yml) run in groups of
+# their own and are never cancelled.
+concurrency:
+  group: staging-ci-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  gate:
+    # A name of its own: a skipped job reports success under its name, so it
+    # must never share one with a check another workflow runs.
+    name: Staging gate
+    # Exactly the staging repository, and for a pull request, a branch of
+    # that repository, never a fork's. Any other repository, including a
+    # private one the runner would accept, skips this job.
+    if: github.repository == 'dev7a/rotorfs-staging' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    # A macOS 27 runner with Xcode 27 and no signing identity. The deployment
+    # target is 27.0, so nothing here builds on an older image. A release runs
+    # its own test gate, and builds and signs, on GitHub's macOS runner
+    # (release.yml).
+    runs-on: self-hosted
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Show the toolchain
+        # The Rust core builds with --locked from the checked-in lockfile. The
+        # gate's first build fetches the crates the lockfile pins that macOS
+        # builds compile from crates.io: libc, rustix, bitflags and errno, and
+        # for the tests proptest and the crates it pulls in. Cargo checks each
+        # against the lockfile's SHA-256.
+        # The rustup cargo on PATH (~/.cargo/bin first; the runner image's own
+        # rustup otherwise) runs the toolchain rust-toolchain.toml pins, which
+        # the runner image provides. This step names the versions the gate ran
+        # with, and fails here, by name, if the image lacks that toolchain.
+        run: |
+          set -euo pipefail
+          # Apple silicon only: RotorFS is built and shipped arm64 only.
+          test "$(uname -m)" = arm64
+          sw_vers
+          # The machine the gate's timing-sensitive tests run on.
+          sysctl hw.model machdep.cpu.brand_string hw.ncpu hw.memsize
+          # The socket tests need far more than macOS's default 256 open files.
+          echo "open files: $(ulimit -Sn)"
+          xcodebuild -version
+          swift --version
+          export PATH="$HOME/.cargo/bin:$PATH" RUSTUP_AUTO_INSTALL=0
+          cargo --version
+          rustc --version
+      - name: Run the test gate
+        # Apart from the crate downloads its first cargo build makes, each
+        # checked against Cargo.lock, it builds and runs everything inside the
+        # checkout, with no signing identity, no network service and no
+        # Thunderbolt hardware.
+        run: |
+          set -euo pipefail
+          script/test.sh
+      - name: Build the Xcode project, unsigned
+        # The gate compiles the sources with swiftc and never builds the
+        # project, so this is where a broken project file, target setting or
+        # build phase shows up, before a release. It archives what
+        # script/package_dmg.sh archives, with the same configuration and
+        # architecture, but signs nothing: with signing off, the embedded
+        # LaunchAgent's build phase keeps its placeholder service name instead
+        # of reading it from a signature. Ad hoc signing would not do, because
+        # that phase then requires a team's App Group.
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project RotorFS.xcodeproj \
+            -scheme RotorFS \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -archivePath "$RUNNER_TEMP/RotorFS.xcarchive" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            archive
+      - name: Check the shell the release runs on
+        # The runner image has shellcheck; Homebrew installs it only on an
+        # image without one. Besides the gate's fetch of the locked crates,
+        # which cargo checks against the lockfile, that would be the one
+        # network fetch in this job: a linter, in a read-only job that holds no
+        # credential, so a bad bottle could fail this job and touch nothing
+        # else. The gate already ran bash -n over every script.
+        run: |
+          set -euo pipefail
+          command -v shellcheck >/dev/null || brew install --quiet shellcheck
+          shellcheck --version
+          shellcheck -x -P SCRIPTDIR \
+            script/package_dmg.sh \
+            script/distribution_signing_policy.sh \
+            script/build_identifier.sh \
+            script/build_rust_core.sh \
+            script/release/*.sh

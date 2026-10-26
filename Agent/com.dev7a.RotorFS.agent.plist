@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.dev7a.RotorFS.agent</string>
+	<key>BundleProgram</key>
+	<string>Contents/Helpers/RotorFSAgent.app/Contents/MacOS/RotorFSAgent</string>
+	<key>AbandonProcessGroup</key>
+	<false/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>MachServices</key>
+	<dict>
+		<!-- The build phase replaces this with the team-prefixed App
+		     Group name a sandboxed client is allowed to reach. -->
+		<key>com.dev7a.RotorFS.ipc.agent</key>
+		<true/>
+	</dict>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>
