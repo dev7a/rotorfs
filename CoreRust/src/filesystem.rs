@@ -649,9 +649,13 @@ impl Session {
             if bytes == b"." || bytes == b".." {
                 continue;
             }
-            let value = match self.stat_at(directory.fd, &name) {
-                Ok(value) => value,
-                Err(libc::EXDEV) => continue,
+            // An entry the share does not serve is left out and its siblings
+            // stay listed: a mounted child, a FIFO, socket or device the
+            // protocol has no type for, or one removed since readdir named
+            // it. A request that names it still fails.
+            let value = match stat_fd(directory.fd, Some(&name)) {
+                Ok(value) if value.device == self.device && value.validate().is_ok() => value,
+                Ok(_) | Err(libc::ENOENT) => continue,
                 Err(error) => return Err(error),
             };
             let item = value.item(parent.inode);

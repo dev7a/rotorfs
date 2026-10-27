@@ -95,6 +95,9 @@ Known limitations:
 - A folder doesn't move to another route or reconnect on its own, and a write
   in progress when its route goes away fails.
 - A RotorFS volume doesn't support hard links or changes to file permissions.
+  It doesn't show the sockets, named pipes or device files in a shared
+  folder, or volumes mounted inside it, and another Mac can't delete or
+  replace a folder that still holds one.
 - If a Thunderbolt link goes down just as a transfer starts on it, macOS can
   end the RotorFS process that started the transfer. The fault is in macOS
   and has been reported to Apple.

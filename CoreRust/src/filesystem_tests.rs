@@ -318,7 +318,6 @@ fn ownership_unicode_and_descriptor_reuse() {
     ownership(&directory);
     spelling(&directory);
     pinned_root_and_concurrent_handle_retirement(&directory);
-    fs::remove_file(directory.path.join("fifo")).unwrap();
     mutation_listing_symlinks_and_open_unlinked_lifetime(&directory);
     mounted_child_is_outside_share();
 }
@@ -497,6 +496,10 @@ fn permissions_come_from_the_volume() {
         s.create(b"closed/new", false, 0o600),
         Err(libc::EACCES)
     ));
+    // Readable but not searchable: the folder opens and reads, and the stat
+    // of "inner" fails, which fails the listing rather than dropping it.
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(matches!(s.list(b"closed", 0), Err(libc::EACCES)));
 }
 
 fn listing_contains(bytes: &[u8], name: &[u8], kind: u64) -> bool {
@@ -645,6 +648,50 @@ fn mutation_listing_symlinks_and_open_unlinked_lifetime(d: &Directory) {
     assert!(matches!(
         readonly.truncate_item(0, b"target", u64::MAX),
         Err(libc::EROFS)
+    ));
+}
+/// A listing leaves out a FIFO and a socket, which the protocol has no type
+/// for, and keeps their siblings; a request that names one is refused.
+#[test]
+fn listing_leaves_out_fifos_and_sockets() {
+    let d = Directory::at("special");
+    let _socket = std::os::unix::net::UnixListener::bind(d.path.join("socket")).unwrap();
+    // A sibling readdir returns after both, so the listing must go on past them.
+    fs::write(d.path.join("four"), []).unwrap();
+    let order: Vec<_> = fs::read_dir(&d.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    let at = |name: &str| order.iter().position(|entry| entry == name).unwrap();
+    assert!(at("four") > at("fifo").max(at("socket")), "{order:?}");
+    let s = d.session(false, 1);
+    let (listing, _, _) = s.list(b"", 0).unwrap();
+    for name in [&b"fifo"[..], b"socket"] {
+        for kind in [
+            TLShareItemTypeFile,
+            TLShareItemTypeDirectory,
+            TLShareItemTypeSymlink,
+        ] {
+            assert!(!listing_contains(listing.as_slice(), name, kind as u64));
+        }
+        assert!(matches!(s.stat(name), Err(libc::ENOTSUP)));
+        assert!(matches!(lookup(&s, name), Err(libc::ENOTSUP)));
+        assert!(matches!(s.open_handle(name, READ), Err(libc::ENOTSUP)));
+    }
+    assert!(listing_contains(
+        listing.as_slice(),
+        b"target",
+        TLShareItemTypeFile as u64
+    ));
+    assert!(listing_contains(
+        listing.as_slice(),
+        b"sub",
+        TLShareItemTypeDirectory as u64
+    ));
+    assert!(listing_contains(
+        listing.as_slice(),
+        b"four",
+        TLShareItemTypeFile as u64
     ));
 }
 fn mounted_child_is_outside_share() {

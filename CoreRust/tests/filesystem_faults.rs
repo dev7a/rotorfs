@@ -39,6 +39,9 @@ enum Fault {
     Lookup,
     /// The second fstatat of "target", a scan's, reports another device.
     LookupDevice,
+    /// fstatat of "target" fails with ENOENT, as for an entry removed after
+    /// readdir named it.
+    Vanished,
     /// getattrlistat reports another inode for "target".
     Spelled,
     /// getattrlistat reports another device for "target".
@@ -137,7 +140,7 @@ unsafe extern "C" fn fstat(fd: c_int, out: *mut libc::stat) -> c_int {
     }
     status
 }
-/// Darwin's fstatat, with the Lookup and LookupDevice faults.
+/// Darwin's fstatat, with the Lookup, LookupDevice and Vanished faults.
 ///
 /// # Safety
 /// fstatat's contract: `name` is terminated and `out` is writable for one
@@ -149,13 +152,18 @@ unsafe extern "C" fn fstatat(
     out: *mut libc::stat,
     flags: c_int,
 ) -> c_int {
+    // SAFETY: the caller's terminated name, read through return.
+    let target = unsafe { CStr::from_ptr(name) } == c"target";
+    if target && fault() == Fault::Vanished {
+        set_errno(Errno(libc::ENOENT));
+        return -1;
+    }
     // SAFETY: libSystem's fstatat has this signature.
     let real: unsafe extern "C" fn(c_int, *const c_char, *mut libc::stat, c_int) -> c_int =
         unsafe { std::mem::transmute(system(c"fstatat")) };
     // SAFETY: the caller's descriptor, name and record, forwarded unchanged.
     let status = unsafe { real(fd, name, out, flags) };
-    // SAFETY: the caller's terminated name, read through return.
-    if status == 0 && unsafe { CStr::from_ptr(name) } == c"target" {
+    if status == 0 && target {
         // SAFETY: a successful fstatat initialized the caller's record.
         let value = unsafe { &mut *out };
         INJECTION.with(|i| {
@@ -387,7 +395,9 @@ fn races(d: &Directory) {
 }
 /// A directory that fails to read fails the listing and a lookup that scans
 /// it, and its stream is closed; an entry with an empty name is
-/// ENAMETOOLONG. A lookup the volume reports reads no directory.
+/// ENAMETOOLONG. A lookup the volume reports reads no directory. An entry
+/// removed after readdir named it is left out of the listing, and a lookup
+/// of it is ENOENT.
 fn directories(d: &Directory) {
     let s = d.session();
     for (fault, error) in [
@@ -402,6 +412,11 @@ fn directories(d: &Directory) {
         assert!(matches!(lookup(&s, b"target"), Err(e) if e == error));
         closed(captured());
     }
+    reset(Fault::Vanished);
+    let (listing, _, _) = s.list(b"", 0).unwrap();
+    let named = |name: &[u8]| listing.as_slice().windows(name.len()).any(|w| w == name);
+    assert!(named(b"sub") && !named(b"target"));
+    assert!(matches!(lookup(&s, b"target"), Err(libc::ENOENT)));
     reset(Fault::None);
     let (listing, _, _) = s.list(b"sub", 0).unwrap();
     assert!(listing.as_slice().ends_with(b"leaf"));
