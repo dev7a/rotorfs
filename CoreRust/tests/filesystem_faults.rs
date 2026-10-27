@@ -448,14 +448,29 @@ fn closing(d: &Directory) {
     assert!(matches!(s.close_handle(handle), Err(libc::EBADF)));
 }
 
+/// A file whose creation finds it on another device is refused (EXDEV), and
+/// the descriptor the creation opened is closed. The file stays, as after
+/// any failure once it exists, and the generation has advanced, so a
+/// listing that caches the folder reads it again.
+fn creating(d: &Directory) {
+    let s = d.session();
+    reset(Fault::Device);
+    assert!(matches!(s.create_file(b"made", 0o444), Err(libc::EXDEV)));
+    closed(captured());
+    reset(Fault::None);
+    assert_eq!(s.generation(), 2);
+    fs::remove_file(d.path.join("made")).unwrap();
+}
+
 type Case = fn(&Directory);
 fn main() {
-    let cases: [(&str, Case); 5] = [
+    let cases: [(&str, Case); 6] = [
         ("session_root", session_root),
         ("races", races),
         ("directories", directories),
         ("space", space),
         ("closing", closing),
+        ("creating", creating),
     ];
     let directory = Directory::new();
     for (name, case) in cases {

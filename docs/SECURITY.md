@@ -883,7 +883,7 @@ chooses **Remove Trust…** for this Mac there.
 
 - Configuration schema 7
 - Service XPC 29
-- Share setup/data 25
+- Share setup/data 26
 - FSKit broker 14
 - Local share control 2
 - Peer control 4

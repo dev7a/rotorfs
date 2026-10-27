@@ -14,7 +14,7 @@ use crate::{
     verbs::Damage,
 };
 use rotorfs_core::protocol;
-use rotorfs_core::protocol::Downlink;
+use rotorfs_core::protocol::{Downlink, Request};
 use std::{
     io::{Read, Write},
     net::Shutdown,
@@ -146,7 +146,7 @@ pub(crate) fn invalid_symlink_payloads_fail_terminally() {
     }
 }
 
-/// An open answered with handle 0 fails the session.
+/// An open, or a file's creation, answered with handle 0 fails the session.
 pub(crate) fn invalid_handle_fails_terminally() {
     terminal_failure(
         |peer| {
@@ -156,6 +156,25 @@ pub(crate) fn invalid_handle_fails_terminally() {
         |reader| {
             let opened = reader.open(b"/file", true);
             assert_eq!(code(opened.failure), Some(libc::EPROTO));
+        },
+    );
+    terminal_failure(
+        |peer| {
+            let request = expect_request(peer, protocol::TLShareOperationCreateFile as u64);
+            let mut answer = response(&request);
+            put_u32(&mut answer, 12, protocol::TLShareItemTypeFile as u32);
+            peer.write_all(&answer).unwrap();
+        },
+        |reader| {
+            let created = reader.metadata(
+                Request {
+                    operation: protocol::TLShareOperationCreateFile,
+                    ..Request::default()
+                },
+                b"file",
+                b"",
+            );
+            assert_eq!(code(created.failure), Some(libc::EPROTO));
         },
     );
 }

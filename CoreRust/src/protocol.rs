@@ -17,8 +17,9 @@ header_constants! {
     // lane QP; a batch's successor is sent before its predecessor's ACK;
     // operation 16 is Changes, the serving Mac's folder change journal; an
     // RDMA write names its file ranges in a table and sends each message at
-    // its own length.
-    TLShareProtocolVersion: c_int = 25;
+    // its own length; a file's creation opens the file and answers its
+    // read-write handle.
+    TLShareProtocolVersion: c_int = 26;
     TLShareReadBatchMaximum: c_int = 12;
     TLShareMaximumReadLanes: c_int = 4;
     TLShareReadStripeBytes: c_int = 4 * 1024 * 1024;
@@ -79,6 +80,7 @@ header_constants! {
     // TLShareOperation.
     TLShareOperationStat: u32 = 1;
     TLShareOperationList: u32 = 2;
+    /// Replies with the new file's read-write handle, as Open does.
     TLShareOperationCreateFile: u32 = 3;
     TLShareOperationCreateDirectory: u32 = 4;
     TLShareOperationRemove: u32 = 5;

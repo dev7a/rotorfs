@@ -427,17 +427,21 @@ unsafe fn execute_inner(
             && operation != protocol::TLShareOperationSynchronize as u64
         {
             value = Some(Value::Attributes(attribute(&response, None)));
-            let handle = if operation == protocol::TLShareOperationOpen as u64 {
+            // A file's creation opens the new file, as Open does, and
+            // answers its handle.
+            let opens = operation == protocol::TLShareOperationOpen as u64
+                || operation == protocol::TLShareOperationCreateFile as u64;
+            let handle = if opens {
                 response.handle()
             } else {
                 input.request.handle
             };
-            if operation == protocol::TLShareOperationOpen as u64 && handle == 0 {
+            if opens && handle == 0 {
                 error = terminal(c"server returned an invalid handle", libc::EPROTO);
                 return false;
             }
             if operation == protocol::TLShareOperationStat as u64
-                || operation == protocol::TLShareOperationOpen as u64
+                || opens
                 || (operation == protocol::TLShareOperationTruncate as u64 && input.truncate_handle)
             {
                 // SAFETY: no native attribute borrow survives callback; ledger is serialized.

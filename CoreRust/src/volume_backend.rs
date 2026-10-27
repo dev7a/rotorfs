@@ -472,16 +472,26 @@ impl Core {
                     let _ = self.handle_call(handle, false);
                     return Err(error);
                 }
-                let held = self.lock();
-                self.set_handle(file, handle, write);
-                drop(held);
-                return if record.handle == 0 {
-                    Ok(())
-                } else {
-                    self.handle_call(record.handle, false)
-                };
+                return self.adopt(file, handle, write);
             }
             Err(self.fallback(failure, libc::ESTALE as u64))
+        }
+    }
+    /// Puts `handle` on `file`, writable or not, and closes the handle it
+    /// replaces.
+    unsafe fn adopt(&self, file: *mut c_void, handle: u64, writable: bool) -> Result<(), Failure> {
+        // SAFETY: executor serializes handle ownership; caller lends file. The
+        // condition spans the swap alone, and is released before the Close.
+        unsafe {
+            let held = self.lock();
+            let previous = self.record_locked(file).handle;
+            self.set_handle(file, handle, writable);
+            drop(held);
+            if previous == 0 || previous == handle {
+                Ok(())
+            } else {
+                self.handle_call(previous, false)
+            }
         }
     }
     pub(super) unsafe fn flush(&self, only: *mut c_void) {

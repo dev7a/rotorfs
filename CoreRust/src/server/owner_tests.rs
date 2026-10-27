@@ -2738,4 +2738,121 @@ mod production {
         assert_eq!(u32_at(&reply, 8), libc::EACCES as u32);
         assert_eq!(hosted.destroy(), 0);
     }
+
+    /// A CreateFile request for `path` with `mode` (share opcode 3), and its
+    /// response header.
+    fn create(client: &mut UnixStream, path: &[u8], mode: u32) -> [u8; 128] {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut wire = [0; 72];
+        wire[0..4].copy_from_slice(&(protocol::TLShareRequestMagic as u32).to_be_bytes());
+        wire[4..8].copy_from_slice(&(protocol::TLShareProtocolVersion as u32).to_be_bytes());
+        wire[8..12].copy_from_slice(&protocol::TLShareOperationCreateFile.to_be_bytes());
+        wire[16..24].copy_from_slice(&id.to_be_bytes());
+        wire[56..60].copy_from_slice(&mode.to_be_bytes());
+        wire[60..64].copy_from_slice(&(path.len() as u32).to_be_bytes());
+        client.write_all(&wire).unwrap();
+        client.write_all(path).unwrap();
+        let mut response = [0; size_of::<protocol::TLShareResponseWire>()];
+        client.read_exact(&mut response).unwrap();
+        assert_eq!(u64_at(&response, 16), id);
+        response
+    }
+
+    /// A TCP session's file creation answers a writable handle whatever mode
+    /// the file is created with, 0 included: a write through it commits, and
+    /// it synchronizes and closes, while the file keeps the mode asked for,
+    /// less the umask, which refuses a later open for writing.
+    #[test]
+    fn creation_answers_a_writable_handle_whatever_the_mode() {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        // SAFETY: scalar query.
+        if unsafe { libc::geteuid() } == 0 {
+            // The superuser passes every permission check.
+            return;
+        }
+        let directory = Directory::new("create");
+        // The permission bits the umask leaves, read from a probe rather than
+        // umask(2), which would change it under the tests running beside this.
+        let probe = directory.0.join(".umask-probe");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o777)
+            .open(&probe)
+            .unwrap();
+        let allowed = std::fs::metadata(&probe).unwrap().mode() & 0o777;
+        std::fs::remove_file(&probe).unwrap();
+        let peers = [peer(0)];
+        let hosted = Share::new(directory.root(), &peers).start();
+        let (mut client, first) = connect(
+            hosted.server(),
+            &peers[0].fingerprint,
+            &hello(
+                trust(0),
+                protocol::TLShareFlagBulkTCP as u64 | protocol::TLShareFlagReadWrite as u64,
+            ),
+        );
+        assert_eq!(u32_at(&first, 8), 0);
+        for (name, mode) in [(&b"none"[..], 0), (&b"readonly"[..], 0o444)] {
+            let created = create(&mut client, name, mode);
+            assert_eq!(
+                (u32_at(&created, 8), u32_at(&created, 80)),
+                (0, mode & allowed)
+            );
+            let handle = u64_at(&created, 24);
+            assert_ne!(handle, 0);
+            let payload = b"through its creation's handle";
+            let ready = request(
+                &mut client,
+                protocol::TLShareOperationWrite as u64,
+                0,
+                handle,
+                0,
+                payload.len() as u64,
+                b"",
+            );
+            assert_eq!(u32_at(&ready, 8), 0);
+            data(
+                &mut client,
+                &ready,
+                0,
+                0,
+                payload,
+                crate::crc::checksum(payload),
+            );
+            let mut committed = [0; size_of::<protocol::TLShareResponseWire>()];
+            client.read_exact(&mut committed).unwrap();
+            assert_eq!(
+                (u32_at(&committed, 8), u64_at(&committed, 40)),
+                (0, payload.len() as u64)
+            );
+            for operation in [
+                protocol::TLShareOperationSynchronize,
+                protocol::TLShareOperationClose,
+            ] {
+                let reply = request(&mut client, operation as u64, 0, handle, 0, 0, b"");
+                assert_eq!(u32_at(&reply, 8), 0, "opcode {operation}");
+            }
+            let reopened = request(
+                &mut client,
+                protocol::TLShareOperationOpen as u64,
+                protocol::TLShareRequestFlagOpenWrite as u64,
+                0,
+                0,
+                0,
+                name,
+            );
+            assert_eq!(u32_at(&reopened, 8), libc::EACCES as u32);
+            let path = directory.0.join(std::str::from_utf8(name).unwrap());
+            assert_eq!(
+                std::fs::symlink_metadata(&path).unwrap().mode() & 0o7777,
+                mode & allowed
+            );
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), payload);
+        }
+        drop(client);
+        assert_eq!(hosted.destroy(), 0);
+    }
 }

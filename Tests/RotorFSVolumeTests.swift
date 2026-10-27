@@ -1233,6 +1233,108 @@ private func closeSynchronizationTests() {
     }
 }
 
+/// An app's open(2) with O_CREAT is a creation, then an open of the new
+/// file. The creation hands the new file's record the writable handle the
+/// share opened the file with, so the open asks the share for nothing and no
+/// mode the file is created with refuses its creator: the app writes and
+/// closes the file, which keeps the mode asked for, less the umask, and a
+/// later open for writing is refused, as on a local disk. A creation opened only for
+/// reading, one reclaimed with no open and one closed with no open each let
+/// the handle go with one Close.
+private func creatingOpenTests() {
+    let reader = LocalReader()
+    // The permission bits the umask leaves, read from a probe rather than
+    // umask(2), which would change it under any work running beside this.
+    let probe = openat(reader.rootFD, ".umask-probe", O_CREAT | O_EXCL | O_WRONLY, 0o777)
+    var probed = stat()
+    check(probe >= 0 && fstat(probe, &probed) == 0, "the umask probe is created")
+    _ = Darwin.close(probe)
+    check(unlinkat(reader.rootFD, ".umask-probe", 0) == 0, "the umask probe is removed")
+    let allowed = UInt32(probed.st_mode) & 0o777
+    let v = reader.volume()
+    let top = root(v)
+    /// The file `name`, created with `mode` through FSKit's handler.
+    func create(_ name: String, _ mode: UInt32) -> RotorFSFileItem {
+        let request = Box(FSItem.SetAttributesRequest())
+        request.value.mode = mode
+        check(request.value.isValid(.mode), "the creation of \(name) names its mode")
+        let made = Box<RotorFSFileItem?>(nil)
+        let done = DispatchSemaphore(value: 0)
+        handler(v).createItem(
+            named: fileName(name), type: .file, in: top, attributes: request.value,
+            context: testContext()
+        ) { result, error in
+            check(error == nil, "the creation of \(name) succeeds, not \(code(error))")
+            made.value = result?.createdItem as? RotorFSFileItem
+            done.signal()
+        }
+        awaitSignal(done)
+        guard let item = made.value else { fail("the created item \(name)") }
+        check(
+            item.file.handle != 0 && item.file.writableHandle,
+            "the creation of \(name) leaves its record a writable handle")
+        return item
+    }
+    for (name, mode) in [("readonly", UInt32(0o444)), ("owner-read", 0o400), ("write-only", 0o200), ("none", 0)] {
+        let item = create(name, mode)
+        let opens = reader.opens, closes = reader.closes, syncs = reader.handleSyncs
+        check(
+            open(v, item, write: true) == nil && reader.opens == opens,
+            "the creating open of \(name) succeeds and opens nothing by name")
+        check(write(v, item, 0, "payload") == nil, "the write to \(name) is admitted")
+        close(v, item)
+        check(
+            reader.handleSyncs == syncs + 1 && reader.closes == closes + 1 && item.file.handle == 0
+                && item.file.failureCode == 0,
+            "the close of \(name) synchronizes and closes its creation's handle")
+        var status = stat()
+        check(
+            fstatat(reader.rootFD, name, &status, AT_SYMLINK_NOFOLLOW) == 0
+                && UInt32(status.st_mode) & 0o7777 == mode & allowed && status.st_size == 7,
+            "the share keeps the mode \(name) was created with, and its bytes")
+        check(
+            open(v, item, write: true)?.code == Int(EACCES) && reader.opens == opens + 1,
+            "a later open of \(name) for writing is refused")
+        check(
+            fchmodat(reader.rootFD, name, 0o600, 0) == 0
+                && fileBytes(reader, name, count: 7) == Array("payload".utf8),
+            "\(name) holds the bytes written through its creation's handle")
+    }
+
+    let reading = create("reading", 0o444)
+    var opens = reader.opens, closes = reader.closes, syncs = reader.handleSyncs
+    check(
+        open(v, reading) == nil && reader.opens == opens && reading.file.writableHandle,
+        "a creation opened for reading keeps its writable handle and opens nothing by name")
+    close(v, reading)
+    check(
+        reader.handleSyncs == syncs + 1 && reader.closes == closes + 1 && reading.file.handle == 0,
+        "the close of a creation opened for reading closes its handle")
+
+    let reclaimed = create("reclaimed", 0o444)
+    closes = reader.closes
+    let done = DispatchSemaphore(value: 0)
+    handler(v).reclaimItem(reclaimed) { error in
+        check(error == nil, "the reclaim of a creation never opened succeeds")
+        done.signal()
+    }
+    awaitSignal(done)
+    check(
+        reader.closes == closes + 1 && reclaimed.file.handle == 0,
+        "the reclaim of a creation never opened closes its handle once")
+
+    let unopened = create("unopened", 0o444)
+    opens = reader.opens
+    closes = reader.closes
+    syncs = reader.handleSyncs
+    close(v, unopened)
+    check(
+        reader.handleSyncs == syncs + 1 && reader.closes == closes + 1 && reader.opens == opens
+            && unopened.file.handle == 0,
+        "the close of a creation never opened synchronizes and closes its handle")
+    stop(v)
+}
+
 /// How a file was used before an app closed it while its session was down.
 private enum OutageUse {
     /// Only read, on a read-only volume.
@@ -3661,6 +3763,7 @@ private func refusedConstructionTests() {
     guard let top = RotorFSVolumeRoot(core) else { fail("the case's core has a root") }
 
     refusingConstruction = true
+    let closes = reader.closes
     perform(core) {
         var value = RotorFSVolumeNameResult()
         let failure = withName(Array("made".utf8)) {
@@ -3670,6 +3773,7 @@ private func refusedConstructionTests() {
         check(
             failure.code == EIO && value.item == nil,
             "a creation whose file cannot be made is EIO and hands back no item")
+        check(reader.closes == closes + 1, "a creation whose file cannot be made closes its handle")
         RotorFSVolumeNameResultRelease(&value)
         let packed = Box<[String]>([])
         var token: UInt64 = 0
@@ -3750,6 +3854,7 @@ private enum RotorFSVolumeTests {
             ("scatteredWriteTests", scatteredWriteTests),
             ("backendOutcomeTests", backendOutcomeTests),
             ("closeSynchronizationTests", closeSynchronizationTests),
+            ("creatingOpenTests", creatingOpenTests),
             ("closeDuringOutageTests", closeDuringOutageTests),
             ("writtenCloseDuringOutageTests", writtenCloseDuringOutageTests),
             ("synchronizedCloseDuringOutageTests", synchronizedCloseDuringOutageTests),

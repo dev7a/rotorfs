@@ -28,13 +28,15 @@
 // exchange record and the read slot, depth and payload geometry, which equal
 // the share values.
 enum {
-    // Protocol 25: a bounded ReadBatch beside compact single-read frames;
+    // Protocol 26: a bounded ReadBatch beside compact single-read frames;
     // reads striped in 4 MiB, so a 16 MiB read covers both lanes evenly;
     // per-transaction RDMA read/write control on the lane QP; a batch's
     // successor sent before its predecessor's ACK; operation 16, Changes,
-    // the serving Mac's folder change journal; and an RDMA write that names
-    // its file ranges in a table and sends each message at its own length.
-    TLShareProtocolVersion = 25,
+    // the serving Mac's folder change journal; an RDMA write that names its
+    // file ranges in a table and sends each message at its own length; and
+    // a file's creation that opens the file and answers its read-write
+    // handle.
+    TLShareProtocolVersion = 26,
     TLShareReadBatchMaximum = 12,
     TLShareMaximumReadLanes = 4,
     TLShareReadStripeBytes = 4 * 1024 * 1024,
@@ -90,6 +92,7 @@ enum {
 typedef enum : uint32_t {
     TLShareOperationStat = 1,
     TLShareOperationList = 2,
+    // Replies with the new file's read-write handle, as Open does.
     TLShareOperationCreateFile = 3,
     TLShareOperationCreateDirectory = 4,
     TLShareOperationRemove = 5,
@@ -376,7 +379,7 @@ typedef struct __attribute__((packed)) {
     uint8_t reserved[24];
 } TLShareDataHeader;
 
-/* RDMA control (share protocol 25). Every lane QP in an RDMA session carries
+/* RDMA control (share protocol 26). Every lane QP in an RDMA session carries
  * its per-transaction read and write control as fixed-size SEND frames of
  * exactly TLShareControlFrameBytes: the record, then zero padding. The server
  * keeps one standing receive (U) for the next uplink frame whenever that frame

@@ -336,6 +336,32 @@ struct State {
     next: u64,
     handles: [Option<Handle>; MAX_HANDLES],
 }
+impl State {
+    /// A slot no handle holds: EMFILE when every slot holds one.
+    fn free(&self) -> Result<usize> {
+        self.handles
+            .iter()
+            .position(Option::is_none)
+            .ok_or(libc::EMFILE)
+    }
+    /// Puts `descriptor` in the free `slot` under the next value that is not
+    /// 0 and that no other handle holds, and returns that value.
+    fn insert(&mut self, slot: usize, descriptor: OwnedFd, writable: bool) -> u64 {
+        let value = loop {
+            let value = self.next;
+            self.next = self.next.wrapping_add(1);
+            if value != 0 && !self.handles.iter().flatten().any(|h| h.value == value) {
+                break value;
+            }
+        };
+        self.handles[slot] = Some(Handle {
+            value,
+            descriptor,
+            writable,
+        });
+        value
+    }
+}
 pub struct Session {
     root: OwnedFd,
     device: u64,
@@ -700,32 +726,46 @@ impl Session {
             parent.item(0),
         ))
     }
-    pub(crate) fn create(&self, path: &[u8], directory: bool, mode: u32) -> Result<Item> {
+    /// Creates the file at `path` with the permission bits of `mode`, 0
+    /// included, and keeps it open for reading and writing as a writable
+    /// handle: the creator's, as open(2) with O_CREAT hands its caller a
+    /// descriptor whatever the new file's mode. A full handle table refuses
+    /// the creation before the file exists. A failure once it exists closes
+    /// the descriptor and leaves the file.
+    pub(crate) fn create_file(&self, path: &[u8], mode: u32) -> Result<(u64, Item)> {
+        self.require_write()?;
         let (parent, name) = self.parent(path)?;
-        if directory {
-            // SAFETY: live parent and terminated final component; Darwin mode_t.
-            status(unsafe {
-                libc::mkdirat(
-                    parent.as_raw_fd(),
-                    name.as_ptr(),
-                    if mode == 0 {
-                        0o755
-                    } else {
-                        (mode & 0o777) as libc::mode_t
-                    },
-                )
-            })?;
-        } else {
-            drop(open(
-                parent.as_raw_fd(),
-                &name,
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                if mode == 0 { 0o644 } else { mode & 0o777 },
-            )?);
-        }
-        let item = self.stat(path)?;
+        let directory = stat_fd(parent.as_raw_fd(), None)?.inode;
+        let mut state = self.state.lock().unwrap();
+        let slot = state.free()?;
+        let descriptor = open(
+            parent.as_raw_fd(),
+            &name,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            mode & 0o777,
+        )?;
         self.advance();
-        Ok(item)
+        let value = stat_fd(descriptor.as_raw_fd(), None)?;
+        if value.device != self.device {
+            return Err(libc::EXDEV);
+        }
+        value.validate()?;
+        Ok((state.insert(slot, descriptor, true), value.item(directory)))
+    }
+    /// Creates the folder at `path` with the permission bits of `mode`, 0
+    /// included.
+    pub(crate) fn create_directory(&self, path: &[u8], mode: u32) -> Result<Item> {
+        let (parent, name) = self.parent(path)?;
+        // SAFETY: live parent and terminated final component; Darwin mode_t.
+        status(unsafe {
+            libc::mkdirat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                (mode & 0o777) as libc::mode_t,
+            )
+        })?;
+        self.advance();
+        self.stat(path)
     }
     pub(crate) fn symlink(&self, path: &[u8], contents: &[u8]) -> Result<Item> {
         let contents = cstring(contents)?;
@@ -831,11 +871,7 @@ impl Session {
             return Err(libc::EINVAL);
         }
         let mut state = self.state.lock().unwrap();
-        let slot = state
-            .handles
-            .iter()
-            .position(Option::is_none)
-            .ok_or(libc::EMFILE)?;
+        let slot = state.free()?;
         let writable = modes as u64 & TLShareRequestFlagOpenWrite as u64 != 0;
         let descriptor = self.open_path(
             path,
@@ -846,19 +882,7 @@ impl Session {
             },
         )?;
         let item = stat_fd(descriptor.as_raw_fd(), None)?.item(0);
-        let value = loop {
-            let value = state.next;
-            state.next = state.next.wrapping_add(1);
-            if value != 0 && !state.handles.iter().flatten().any(|h| h.value == value) {
-                break value;
-            }
-        };
-        state.handles[slot] = Some(Handle {
-            value,
-            descriptor,
-            writable,
-        });
-        Ok((value, item))
+        Ok((state.insert(slot, descriptor, writable), item))
     }
     pub(crate) fn duplicate(&self, handle: u64, writing: bool) -> Result<OwnedFd> {
         let state = self.state.lock().unwrap();

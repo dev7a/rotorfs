@@ -191,6 +191,7 @@ fn operations_answer_with_the_generation_at_the_header_offset() {
     let root = std::path::Path::new("/private/tmp");
     std::fs::create_dir(root.join(&listed)).unwrap();
     let before = fs.generation();
+    let mut created = 0;
     for (role, operation, path) in [
         (
             Role::Primary(r),
@@ -227,8 +228,22 @@ fn operations_answer_with_the_generation_at_the_header_offset() {
             fs.generation(),
             "opcode {operation}"
         );
+        if operation == protocol::TLShareOperationCreateFile as u64 {
+            created = u64_at(response, offset_of!(protocol::TLShareResponseWire, handle));
+        }
     }
     assert_ne!(fs.generation(), before);
+    // The creation answers a writable handle in the session's one table,
+    // which the sibling, like every lane, closes.
+    assert_ne!(created, 0);
+    assert!(fs.duplicate(created, true).is_ok());
+    let mut script = Script {
+        bytes: request(protocol::TLShareOperationClose as u64, 0, created, 0, &[]),
+        ..Default::default()
+    };
+    assert_eq!(run(&server, Role::Metadata(r), &fs, &mut script), 0);
+    assert_eq!(&script.responses[0][8..12], &[0; 4]);
+    assert!(fs.duplicate(created, false).is_err());
     std::fs::remove_file(root.join(name)).unwrap();
     std::fs::remove_dir(root.join(listed)).unwrap();
 }

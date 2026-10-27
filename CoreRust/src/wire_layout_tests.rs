@@ -38,7 +38,7 @@ fn checksum(bytes: &[u8]) -> u32 {
 
 #[test]
 fn share_version_geometry_and_limits() {
-    assert_eq!(protocol::TLShareProtocolVersion, 25);
+    assert_eq!(protocol::TLShareProtocolVersion, 26);
     assert_eq!(protocol::TLShareReadStripeBytes as u64, 4 * MIB);
     assert_eq!(protocol::TLShareFrameBytes, 4096);
     assert_eq!(protocol::TLShareSlotFrames, 257);

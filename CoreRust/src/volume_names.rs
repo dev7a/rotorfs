@@ -654,7 +654,7 @@ pub unsafe extern "C" fn RotorFSVolumeCreateItem(
                 } else {
                     protocol::TLShareOperationCreateFile as u64
                 };
-                let created = core.attribute_request(Input::new(
+                let result = core.metadata(Input::new(
                     Request {
                         operation: operation as u32,
                         mode,
@@ -662,30 +662,58 @@ pub unsafe extern "C" fn RotorFSVolumeCreateItem(
                     },
                     path.as_bytes(),
                     target_text.as_bytes(),
-                ))?;
-                let attributes = core.resolve_created(&created, &path, &parent)?;
-                let facts = attributes.facts();
-                if symlink && facts.kind as u64 != protocol::TLShareItemTypeSymlink as u64 {
-                    return Err(core.error(libc::EPROTO as u64));
-                }
-                let (canonical, value) = core.canonical(&attributes)?;
-                let file = core.observe_file(&facts, &value, &parent).map_err(|error| {
-                    // A file the namespace cannot place, because it cannot make
-                    // its objects or the item would be its own ancestor: a
-                    // regular create reports EIO, a symlink create EPROTO.
-                    if symlink {
-                        error
-                    } else {
-                        core.error(libc::EIO as u64)
+                ));
+                // A file's creation opened the file and answered its
+                // writable handle, which the new file's record takes, so
+                // FSKit's open that follows opens nothing by name and the
+                // file's mode cannot refuse its creator. Until then this
+                // creation owns the handle, and any failure closes it.
+                let handle = if result.success { result.handle } else { 0 };
+                let made = (|| {
+                    let created = match result.value {
+                        Some(Value::Attributes(attributes)) if result.success => attributes,
+                        _ => return Err(core.fallback(result.error, libc::EIO as u64)),
+                    };
+                    let attributes = core.resolve_created(&created, &path, &parent)?;
+                    let facts = attributes.facts();
+                    if facts.kind != kind {
+                        return Err(core.error(libc::EPROTO as u64));
                     }
-                });
-                let held = core.lock();
-                core.set_observed(parent.pointer(), 0);
-                drop(held);
-                core.invalidate_views();
-                (*output).consumed = !symlink && has_mode;
-                let file = file?;
-                let item = core.item_for(&file)?;
+                    let (canonical, value) = core.canonical(&attributes)?;
+                    let file = core.observe_file(&facts, &value, &parent).map_err(|error| {
+                        // A file the namespace cannot place, because it cannot
+                        // make its objects or the item would be its own
+                        // ancestor: a regular create reports EIO, a symlink
+                        // create EPROTO.
+                        if symlink {
+                            error
+                        } else {
+                            core.error(libc::EIO as u64)
+                        }
+                    });
+                    let held = core.lock();
+                    core.set_observed(parent.pointer(), 0);
+                    drop(held);
+                    core.invalidate_views();
+                    (*output).consumed = !symlink && has_mode;
+                    let file = file?;
+                    let item = core.item_for(&file)?;
+                    Ok((canonical, file, item))
+                })();
+                let (canonical, file, item) = match made {
+                    Ok(made) => made,
+                    Err(error) => {
+                        if handle != 0 {
+                            let _ = core.handle_call(handle, false);
+                        }
+                        return Err(error);
+                    }
+                };
+                if handle != 0 {
+                    // The creation succeeded whatever the Close of a handle
+                    // the record held before.
+                    let _ = core.adopt(file.pointer(), handle, true);
+                }
                 // The create replies success: its name no longer needs the
                 // directory purged (volume_changes.rs).
                 core.created(parent.reference, &path);

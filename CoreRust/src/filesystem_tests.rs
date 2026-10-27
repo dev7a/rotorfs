@@ -102,6 +102,9 @@ fn ownership(d: &Directory) {
         info(item, fs::metadata(d.path.join("target")).unwrap());
     }
     assert!(matches!(s.open_handle(b"target", READ), Err(libc::EMFILE)));
+    // A full table refuses a creation before the file exists.
+    assert!(matches!(s.create_file(b"spill", 0o600), Err(libc::EMFILE)));
+    assert!(fs::symlink_metadata(d.path.join("spill")).is_err());
     assert!(matches!(s.duplicate(handles[0], true), Err(libc::EACCES)));
     assert!(matches!(s.commit_stat(handles[0]), Err(libc::EACCES)));
     let borrowed = File::from(s.duplicate(handles[0], false).unwrap());
@@ -113,6 +116,8 @@ fn ownership(d: &Directory) {
     let last = descriptor(&s, handles[255]);
     s.close_handle(handles[255]).unwrap();
     closed(last);
+    // A refused creation takes neither the free slot nor a value.
+    assert!(matches!(s.create_file(b"target", 0o600), Err(libc::EEXIST)));
     assert_eq!(s.open_handle(b"target", READ).unwrap().0, 256);
     let final_owned = descriptor(&s, 256);
     drop(s);
@@ -125,6 +130,7 @@ fn ownership(d: &Directory) {
     let s = d.session(false, 1);
     assert_eq!(s.require_write(), Err(libc::EROFS));
     assert!(matches!(s.open_handle(b"", WRITE), Err(libc::EROFS)));
+    assert!(matches!(s.create_file(b"spill", 0o600), Err(libc::EROFS)));
     assert_eq!(s.generation(), 1);
 }
 /// A session that reads each spelling from the directory's entries, as on a
@@ -493,13 +499,82 @@ fn permissions_come_from_the_volume() {
     assert!(matches!(s.stat(b"closed/inner"), Err(libc::EACCES)));
     assert!(matches!(s.list(b"closed", 0), Err(libc::EACCES)));
     assert!(matches!(
-        s.create(b"closed/new", false, 0o600),
+        s.create_file(b"closed/new", 0o600),
         Err(libc::EACCES)
     ));
     // Readable but not searchable: the folder opens and reads, and the stat
     // of "inner" fails, which fails the listing rather than dropping it.
     fs::set_permissions(&closed, fs::Permissions::from_mode(0o400)).unwrap();
     assert!(matches!(s.list(b"closed", 0), Err(libc::EACCES)));
+}
+/// A file's creation hands back a handle that writes and reads the new
+/// file whatever mode it is created with, as open(2) with O_CREAT gives its
+/// caller a descriptor, and the file keeps that mode, 0 included, less the
+/// umask, which refuses a later open. A folder created with no permissions
+/// keeps none.
+#[test]
+fn creation_hands_back_a_writable_handle_whatever_the_mode() {
+    use std::os::unix::fs::OpenOptionsExt;
+    // SAFETY: scalar query.
+    if unsafe { libc::geteuid() } == 0 {
+        // The superuser passes every permission check.
+        return;
+    }
+    let d = Directory::at("create");
+    // The permission bits the umask leaves, read from a probe rather than
+    // umask(2), which would change it under the tests running beside this one.
+    let probe = d.path.join(".umask-probe");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o777)
+        .open(&probe)
+        .unwrap();
+    let allowed = fs::metadata(&probe).unwrap().mode() & 0o777;
+    fs::remove_file(&probe).unwrap();
+    let s = d.session(true, 1);
+    for (name, mode) in [
+        ("none", 0),
+        ("write-only", 0o200),
+        ("owner-read", 0o400),
+        ("readonly", 0o444),
+        ("typed", libc::S_IFREG as u32 | 0o444),
+    ] {
+        let (handle, item) = s.create_file(name.as_bytes(), mode).unwrap();
+        assert_ne!(handle, 0);
+        assert_eq!(
+            (item.kind, item.mode, item.size),
+            (TLShareItemTypeFile as u32, mode & 0o777 & allowed, 0)
+        );
+        File::from(s.duplicate(handle, true).unwrap())
+            .write_all_at(b"created", 0)
+            .unwrap();
+        // The handle reads as well, as a volume's reads of the file use it.
+        let mut bytes = [0u8; 7];
+        File::from(s.duplicate(handle, false).unwrap())
+            .read_exact_at(&mut bytes, 0)
+            .unwrap();
+        assert_eq!(&bytes, b"created");
+        assert_eq!(s.commit_stat(handle).unwrap().0.size, 7);
+        s.synchronize(handle, b"").unwrap();
+        s.close_handle(handle).unwrap();
+        let path = d.path.join(name);
+        assert_eq!(
+            fs::symlink_metadata(&path).unwrap().mode() & 0o7777,
+            mode & 0o777 & allowed
+        );
+        assert!(matches!(
+            s.open_handle(name.as_bytes(), READ | WRITE),
+            Err(libc::EACCES)
+        ));
+    }
+    // Guarded once its creation has run, so a failed creation fails this test
+    // instead of aborting the binary with a second panic in the guard's drop.
+    let closed = d.path.join("closed");
+    let made = s.create_directory(b"closed", 0);
+    let _reopen = Reopen(&closed);
+    assert_eq!(made.unwrap().mode, 0);
+    assert_eq!(fs::symlink_metadata(&closed).unwrap().mode() & 0o7777, 0);
 }
 
 fn listing_contains(bytes: &[u8], name: &[u8], kind: u64) -> bool {
@@ -526,7 +601,7 @@ fn mutation_listing_symlinks_and_open_unlinked_lifetime(d: &Directory) {
     let s = d.session(true, 1);
     assert_eq!(s.generation(), 1);
     assert_eq!(
-        s.create(b"open.txt", false, 0o600).unwrap().kind,
+        s.create_file(b"open.txt", 0o600).unwrap().1.kind,
         TLShareItemTypeFile as u32
     );
     assert_eq!(s.generation(), 2);
@@ -555,8 +630,8 @@ fn mutation_listing_symlinks_and_open_unlinked_lifetime(d: &Directory) {
     );
     s.close_handle(handle).unwrap();
     assert!(matches!(s.duplicate(handle, false), Err(libc::EBADF)));
-    s.create(b"source", false, 0o600).unwrap();
-    s.create(b"destination", false, 0o600).unwrap();
+    s.create_file(b"source", 0o600).unwrap();
+    s.create_file(b"destination", 0o600).unwrap();
     assert!(matches!(
         s.rename(b"source", b"destination", false),
         Err(libc::EEXIST)
@@ -615,9 +690,9 @@ fn mutation_listing_symlinks_and_open_unlinked_lifetime(d: &Directory) {
         s.stat(b"destination").unwrap().kind,
         TLShareItemTypeFile as u32
     );
-    s.create(b"later", false, 0o600).unwrap();
+    s.create_file(b"later", 0o600).unwrap();
     assert_eq!(
-        s.create(b".rotorfs-smoke.tmp", false, 0o600).unwrap().kind,
+        s.create_file(b".rotorfs-smoke.tmp", 0o600).unwrap().1.kind,
         TLShareItemTypeFile as u32
     );
     s.remove(b".rotorfs-smoke.tmp", false).unwrap();

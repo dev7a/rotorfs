@@ -415,6 +415,52 @@ pub(crate) fn handle_lifecycle_and_accounting() {
     server.join().unwrap();
 }
 
+/// A file's creation answers the handle the server opened the new file
+/// with, which the reader knows from then on as an opened file's: a stat
+/// and a close of it are asked by handle with no Open before them, and
+/// after the close it is unknown (EBADF) without a request.
+pub(crate) fn creation_answers_its_handle() {
+    let (reader, mut peer) = tcp_session(Options::tcp(true));
+    let server = thread::spawn(move || {
+        let request = expect_request(&mut peer, protocol::TLShareOperationCreateFile as u64);
+        assert_eq!(u32_at(&request, 56), 0o444);
+        let mut answer = response(&request);
+        put_u64(&mut answer, 24, 77);
+        put_u64(&mut answer, 64, 123);
+        put_u32(&mut answer, 12, protocol::TLShareItemTypeFile as u32);
+        put_u32(&mut answer, 80, 0o444);
+        peer.write_all(&answer).unwrap();
+        for operation in [
+            protocol::TLShareOperationStat,
+            protocol::TLShareOperationClose,
+        ] {
+            let request = expect_request(&mut peer, operation as u64);
+            assert_eq!((u64_at(&request, 24), u32_at(&request, 60)), (77, 0));
+            let mut answer = response(&request);
+            put_u64(&mut answer, 64, 123);
+            put_u32(&mut answer, 12, protocol::TLShareItemTypeFile as u32);
+            peer.write_all(&answer).unwrap();
+        }
+        expect_end(&mut peer);
+    });
+    let created = reader.metadata(
+        Request {
+            operation: protocol::TLShareOperationCreateFile,
+            mode: 0o444,
+            ..Request::default()
+        },
+        b"made",
+        b"",
+    );
+    assert!(created.failure.is_none() && created.handle == 77);
+    assert!(reader.stat_handle(77).failure.is_none());
+    assert!(reader.close(77).failure.is_none());
+    assert_eq!(code(reader.stat_handle(77).failure), Some(libc::EBADF));
+    assert!(!reader.failed());
+    reader.invalidate();
+    server.join().unwrap();
+}
+
 /// Each metadata request takes the next request ID, and a response's
 /// generation becomes the session's, unless the server refused the
 /// request (ENOENT), which keeps the generation and the session. A response

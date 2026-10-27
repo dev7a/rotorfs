@@ -246,6 +246,10 @@ fn main() {
             metadata::handle_lifecycle_and_accounting,
         ),
         (
+            "creation_answers_its_handle",
+            metadata::creation_answers_its_handle,
+        ),
+        (
             "metadata_request_generation_and_refusal",
             metadata::metadata_request_generation_and_refusal,
         ),

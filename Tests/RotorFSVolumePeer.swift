@@ -78,9 +78,12 @@ final class LocalPeer: @unchecked Sendable {
     @Guarded var listFault = 0
     /// A successful lookup of a nonempty path answers this spelling.
     @Guarded var canonicalOverride: String? = nil
-    /// When nonzero, the handle the reader sees for every file it opens;
-    /// the proxy maps it to the server's handle of the latest open.
+    /// When nonzero, the handle the reader sees for every file it opens or
+    /// creates; the proxy maps it to the server's handle of the latest open
+    /// or file creation.
     @Guarded var fixedWireHandle: UInt64 = 0
+    /// The Opens the reader asked for, refused ones included.
+    @Guarded var opens = 0
     @Guarded var closes = 0
     @Guarded var handleSyncs = 0
     @Guarded var handleStats = 0
@@ -270,8 +273,8 @@ func peerServe(_ descriptor: Int32, _ peer: LocalPeer) {
 /// `descriptor`, whose handshake is done, as `peerServe` does, until either
 /// end goes.
 func peerServeRequests(_ descriptor: Int32, _ peer: LocalPeer) {
-    // The server's handle of the latest open, which the reader sees as
-    // fixedWireHandle when that is set.
+    // The server's handle of the latest open or file creation, which the
+    // reader sees as fixedWireHandle when that is set.
     var fixedBackingHandle: UInt64 = 0
     while autoreleasepool(invoking: {
         serveRequest(descriptor, peer, &fixedBackingHandle)
@@ -321,6 +324,16 @@ private func serveRequest(
         guard peer.normalizesNames else { return bytes }
         return Array(String(decoding: bytes, as: UTF8.self).decomposedStringWithCanonicalMapping.utf8)
     }
+    /// Answers the handle the server opened a file with: its own, or
+    /// fixedWireHandle, which then maps to it.
+    func opened() {
+        if response.status == 0 && fixed != 0 {
+            fixedBackingHandle = host64(response.handle)
+            handle = fixed
+        } else {
+            handle = host64(response.handle)
+        }
+    }
     switch operation {
     case TLShareOperationLookup:
         let error = path.isEmpty ? peer.rootError : 0
@@ -340,18 +353,14 @@ private func serveRequest(
         peer.handleStats += 1
         adopt(backend.request(operation, handle: handle, path: path))
     case TLShareOperationOpen:
+        peer.opens += 1
         let error = peer.openError
         if error != 0 {
             refuse(error)
             break
         }
         adopt(backend.request(operation, flags: flags, path: path))
-        if response.status == 0 && fixed != 0 {
-            fixedBackingHandle = host64(response.handle)
-            handle = fixed
-        } else {
-            handle = host64(response.handle)
-        }
+        opened()
     case TLShareOperationClose:
         peer.closes += 1
         adopt(backend.request(operation, handle: handle))
@@ -367,7 +376,10 @@ private func serveRequest(
         adopt(backend.request(operation, handle: handle, path: path))
     case TLShareOperationTruncate:
         adopt(backend.request(operation, handle: handle, length: length, path: path))
-    case TLShareOperationCreateFile, TLShareOperationCreateDirectory:
+    case TLShareOperationCreateFile:
+        adopt(backend.request(operation, mode: host32(request.mode), path: normalized(path)))
+        opened()
+    case TLShareOperationCreateDirectory:
         adopt(backend.request(operation, mode: host32(request.mode), path: normalized(path)))
     case TLShareOperationRemove:
         adopt(backend.request(operation, flags: flags, path: path))
@@ -402,8 +414,9 @@ private func serveRequest(
     response.magic = wire32(TLShareResponseMagic)
     response.version = wire32(TLShareProtocolVersion)
     response.requestID = request.requestID
-    // A Changes reply's handle names the server's journal.
-    if operation == TLShareOperationOpen {
+    // An Open's or a file creation's reply carries the handle it opened, a
+    // Changes reply's the server's journal.
+    if operation == TLShareOperationOpen || operation == TLShareOperationCreateFile {
         response.handle = handle.bigEndian
     } else if operation != TLShareOperationChanges {
         response.handle = request.handle

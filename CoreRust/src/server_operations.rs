@@ -204,11 +204,12 @@ impl Engine<'_> {
                 payload = Payload::Filesystem(bytes);
                 Some(item)
             }
-            CREATE_FILE | CREATE_DIRECTORY => Some(self.session.create(
-                path,
-                q.operation as u64 == protocol::TLShareOperationCreateDirectory as u64,
-                q.mode,
-            )?),
+            CREATE_FILE => {
+                let (handle, item) = self.serialized(|| self.session.create_file(path, q.mode))?;
+                r.set64(24, handle);
+                Some(item)
+            }
+            CREATE_DIRECTORY => Some(self.session.create_directory(path, q.mode)?),
             REMOVE => {
                 self.session.remove(
                     path,
