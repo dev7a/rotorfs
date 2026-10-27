@@ -98,6 +98,8 @@ Known limitations:
   It doesn't show the sockets, named pipes or device files in a shared
   folder, or volumes mounted inside it, and another Mac can't delete or
   replace a folder that still holds one.
+- An existing file whose permissions let its owner write it but not read it
+  can't be opened for writing from another Mac.
 - If a Thunderbolt link goes down just as a transfer starts on it, macOS can
   end the RotorFS process that started the transfer. The fault is in macOS
   and has been reported to Apple.

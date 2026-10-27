@@ -321,7 +321,9 @@ costs.
 - **File operations.** A RotorFS volume doesn't support hard links or
   changing file permissions. It doesn't show the sockets, named pipes or
   device files in a shared folder, or volumes mounted inside it, and
-  another Mac can't delete or replace a folder that still holds one.
+  another Mac can't delete or replace a folder that still holds one. An
+  existing file whose permissions let its owner write it but not read it
+  can't be opened for writing from another Mac.
 - **A macOS fault when a cable is pulled.** If a Thunderbolt link goes down
   just as a transfer starts on it, for example because its cable is pulled,
   macOS can end the RotorFS process that started the transfer; the bug is

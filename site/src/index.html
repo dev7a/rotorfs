@@ -210,7 +210,7 @@ export HF_HUB_OFFLINE=1</code></pre>
       <div><dt>Eject before unplugging</dt><dd>A write returns before its data reaches the sharing Mac’s disk, and RotorFS saves a file’s data there when the file closes. Eject the volume before a cable comes out or a Mac shuts down.</dd></div>
       <div><dt>One route per connection</dt><dd>A folder stays on the route it opened with. If that route goes away, a write in progress fails, and you reconnect the volume over a route that still works.</dd></div>
       <div><dt>Connecting after login</dt><dd>Saved connections don’t open on their own at login. Click <strong>Connect</strong> to open them. Folders you share are shared again as soon as you log in.</dd></div>
-      <div><dt>File operations</dt><dd>A RotorFS volume doesn’t support hard links or changing file permissions. It doesn’t show the sockets, named pipes or device files in a shared folder, or volumes mounted inside it, and another Mac can’t delete or replace a folder that still holds one.</dd></div>
+      <div><dt>File operations</dt><dd>A RotorFS volume doesn’t support hard links or changing file permissions. It doesn’t show the sockets, named pipes or device files in a shared folder, or volumes mounted inside it, and another Mac can’t delete or replace a folder that still holds one. An existing file whose permissions let its owner write it but not read it can’t be opened for writing from another Mac.</dd></div>
       <div><dt>A pulled cable</dt><dd>If a Thunderbolt link goes down just as a transfer starts on it, macOS can end the RotorFS process that started it, and a volume it held disappears as if ejected. The bug is reported to Apple.</dd></div>
     </dl>
   </div>
