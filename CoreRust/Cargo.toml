@@ -1,0 +1,94 @@
+[package]
+name = "rotorfs-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+# The third-party crates the core ships: libc declares Darwin's system types
+# and calls, rustix wraps the socket layer's calls (control.rs, broker.rs,
+# relay.rs and watch.rs) in safe functions over the same libc declarations, so
+# the test binaries below that define those calls still see each one, and
+# errno, which rustix brings with bitflags, reads and sets the calling
+# thread's errno; the core asks errno for the features rustix already turns
+# on. Cargo.lock pins each with the SHA-256 of its crates.io archive, which
+# cargo checks when it fetches the crate, and builds pass --locked; adding or
+# moving one is a reviewed pull request of its own (docs/PROVENANCE.md).
+[dependencies]
+errno = { version = "=0.3.14", default-features = false, features = ["std"] }
+libc = { version = "=0.2.190", default-features = false }
+rustix = { version = "=1.1.5", default-features = false, features = ["std", "event", "fs", "net", "process"] }
+
+# Property tests only: proptest and the crates it pulls in never enter the
+# static library. Without its default features it neither forks nor times out
+# a case. Every property runs through CoreRust/src/property.rs, which fixes
+# its seed, case count and limits whatever PROPTEST_* says and writes no
+# failure files, so a run is the same each time.
+[dev-dependencies]
+proptest = { version = "=1.11.0", default-features = false, features = ["std"] }
+
+# Defines fstat, fstatat, getattrlistat, fstatfs, readdir and close to inject
+# platform faults, so it runs alone in its own process.
+[[test]]
+name = "filesystem_faults"
+harness = false
+
+# Defines fstat to inject platform faults and forks, so it runs alone in its
+# own single-threaded process.
+[[test]]
+name = "telemetry_faults"
+harness = false
+
+# Defines fcntl, setsockopt, connect, getpeereid, getsockopt, recv, send,
+# poll and lstat to inject platform faults, forks, and sets the descriptor
+# limit and the working directory, so it runs alone in its own single-threaded
+# process.
+[[test]]
+name = "broker_faults"
+harness = false
+
+# Defines read, write, recv, send, poll, dup, shutdown, close and
+# clock_gettime to fault the control socket's calls, hold them and see a wait
+# begin, so it runs alone in its own process.
+[[test]]
+name = "control_faults"
+harness = false
+
+# Defines dispatch_queue_create, dispatch_after_f, dispatch_sync_f, the read
+# source calls, dup, connect, send, close, clock_gettime and librdma's device
+# and resource calls to keep each reader's queues and watch sources, speed up
+# its resume poll, observe a join, fail a dup, run broker exchanges one at a
+# time, move one thread's raw clock and make up verbs, and registers an
+# Objective-C class, so it runs alone in its own process.
+[[test]]
+name = "reader_session"
+harness = false
+
+# Defines librdma's device list, open, close, port and GID calls to make up
+# devices, and leaves the process-wide resource owner empty after each case,
+# so it runs alone in its own single-threaded process.
+[[test]]
+name = "verbs_inventory"
+harness = false
+
+# Defines librdma's device and resource calls and posix_memalign to make up
+# verbs and fail them, and retires and reaps across eight threads through the
+# process-wide resource owner, so it runs alone in its own process.
+[[test]]
+name = "verbs_resources"
+harness = false
+
+[profile.release]
+panic = "abort"
+# Line tables reach the dSYM, so Rust frames symbolicate against it; Xcode
+# strips the shipped binary.
+debug = "line-tables-only"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

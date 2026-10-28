@@ -1,0 +1,11808 @@
+import AppKit
+import Foundation
+import Security
+import SwiftUI
+import Vision
+
+@main
+@MainActor
+private enum RotorFSUIViewTests {
+    private static let trustID = uuid(1)
+    private static let shareID = uuid(2)
+    private static let connectionID = uuid(3)
+
+    static func main() async throws {
+        try testPublicReportCodes()
+        testFileSystemExtensionSettingsRoutes()
+        try testServiceV5Mapping()
+        try await testInboundLinkMapping()
+        try testCatalogMapping()
+        try testFolderConnectGate()
+        try testConnectedRowOutranksStaleError()
+        try testInterruptionRetainsSessionAccess()
+        try await testFolderConnectVerb()
+        try await testCatalogAnswersAnUnservedConnect()
+        try await testFolderReconnectVerb()
+        try await testConnectionObservationCanRemainPending()
+        try await testTrustVerbsEnterTheAgentOneAtATime()
+        try await testFoldersConnectOneAtATime()
+        try testBeginPairingRefusals()
+        try testPairingOverAnUnfinishedTrust()
+        testPairingPeerDisappears()
+        try await testStatusTrustClosesThePairingSheet()
+        try await testTrustRequestArrivesFromTheOtherMac()
+        try await testTrustRequestAsksForTheWindow()
+        try await testDeferredTrustRequestIsAskedAgainWhenTheWindowIsFree()
+        try await testTrustWaitsForThePeerToConfirm()
+        try await testPairingSheetFollowsIdentity()
+        try testPairingSheetPinsTheIdentityItShows()
+        try await testPairingSheetFollowsTheCardItPairsOver()
+        try testRowErrorsDoNotOutliveTheirRows()
+        try await testTrustRequiresCurrentEligibility()
+        try await testCancelPairingWhileTrusting()
+        try testShareFolderRequiresIdentity()
+        try await testFinderFolderAdmission()
+        try await testFinderFolderSelectionValidation()
+        try await testFinderFolderCancellationAndReplacement()
+        try testFinderFolderStartupStatusRaces()
+        try testOneModalFlowAtATime()
+        try await testConfirmedAlertVerbsReportABusyRotorFS()
+        try await testRefusedRowVerbStaysOnItsRow()
+        try await testCatalogRefreshThrottle()
+        try await testInterruptedShareAvailability()
+        try await testCatalogRefreshKeepsRouteEvidence()
+        try await testCatalogRefreshIsFair()
+        try await testShareSheetRetryAsksForTheSameShare()
+        try await testIdentityRetry()
+        try testPeerEpochIsTrustAuthority()
+        try testLinkRemembersARemovedTrust()
+        try testRuntimeSessionsRequireExactActiveTrust()
+        try testFinderOpenRequiresCurrentExactMount()
+        try testPhysicalPeerPresentationRetention()
+        testFingerprintGrid()
+        testLastSeenNamesTheDay()
+        testFolderTilesFollowFinder()
+        try testMapViewsRender()
+        try testMapSurfacesFollowTheAppearance()
+        try testDiscoveredCardShowsTheCodeLarge()
+        try testMacCardHeaderKeepsTheSubtitleOnOneLine()
+        try testMapColumnsScroll()
+        try testMapDrawsALinkPerMacCard()
+        try testMapSheetsRender()
+        try testNetworkListsTheMacsByTheirLink()
+        try testMoreThunderboltLinksHint()
+        try testWindowSidebarAndPagesRender()
+        try testWindowPresentsAFlowRaisedOnAnyPage()
+        try testMenuBarRenders()
+        try testNotificationAuthorizationReachesSettings()
+        try testSettingsStatusPaneRenders()
+        try testEverySymbolTheAppNamesExists()
+        try await testNotificationAuthorizationIsAsked()
+        try await testConfigurationResetFlow()
+        try testServiceUpdateIsNotAnError()
+        try await testStrayAgentNoteReregisters()
+        try testSourceGuards()
+        print("RotorFS UI view tests passed")
+    }
+
+    private static func testPublicReportCodes() throws {
+        check(RotorFSReportCode.Route(transport: "rdma", routeClass: "thunderbolt") == .thunderbolt &&
+              RotorFSReportCode.Route(transport: "authenticated_tcp", routeClass: "wifi") == .wifi,
+              "real transports retain their verified link labels")
+
+        for apostrophe in ["'", "’"] {
+            let sentence = "Other Mac isn\(apostrophe)t reachable on the cable or the network."
+            check(RotorFSReportCode.matching(sentence)?.code == "RFS-119" &&
+                  RotorFSReportCode.display(sentence) == sentence + " RFS-119",
+                  "both existing unreachable spellings retain the sentence and same public code")
+        }
+        for (entry, sentence) in [
+            (RotorFSReportCode.rfs119, "Alex’s Mac isn't reachable on the cable or the network."),
+            (RotorFSReportCode.rfs129, "Alex’s Mac did not trust this Mac."),
+            (RotorFSReportCode.rfs130, "Alex’s Mac did not confirm in time.")
+        ] {
+            let peer = entry.mac(in: sentence)
+            let report = entry.fields(build: "build-123", mac: peer ?? "Local Mac", route: .notConnected)
+            check(peer == "Alex’s Mac" && report.mac == "Alex’s Mac" &&
+                  report.message.hasPrefix("Alex’s Mac") && !report.line.contains("Local Mac"),
+                  "public reports preserve the matched remote Mac, including its apostrophe")
+        }
+        check(RotorFSReportCode.rfs129.mac(in:
+              "Remote Mac did not trust this Mac. Lab did not trust this Mac.") ==
+              "Remote Mac did not trust this Mac. Lab",
+              "a Mac name containing the template suffix is captured in full")
+        let mount = interruptedConnection(mountPath: "/Volumes/private")
+        let confirmation = RotorFSDestructiveConfirmation.forgetConnection(mount)
+        let context = confirmation.reportContext(localMac: "Local Mac")
+        let forgetReport = RotorFSReportCode.rfs300.fields(
+            build: "build-123", mac: context.mac, route: context.route)
+        check(forgetReport.mac == mount.peerName && forgetReport.route == "Thunderbolt" &&
+              !forgetReport.line.contains("Local Mac") && !forgetReport.line.contains(mount.mountPath),
+              "the mounted-folder refusal reports the remote Mac and retained route, never the mount path")
+        let entry = RotorFSReportCode.rfs215
+        check(RotorFSReportCode.display(entry.message) == entry.message + " RFS-215",
+              "the public code follows the unchanged multi-link sentence")
+        let report = entry.report(build: "build-123", mac: "Studio", route: .thunderbolt,
+                                  time: Date(timeIntervalSince1970: 0))
+        check(report == "RFS-215 · " + entry.message + " · " + entry.recovery +
+              " · Build: build-123 · Mac: Studio · Route: Thunderbolt · Time: 1970-01-01T00:00:00Z",
+              "the copied line contains exactly the approved fields in a stable order")
+        let fields = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            entry.fields(build: "build-123", mac: "Studio", route: .thunderbolt))) as! [String: Any]
+        check(Set(fields.keys) == ["code", "message", "recovery", "build", "mac", "route", "time"],
+              "encoded report fields and UI Copy share exactly the approved field allowlist")
+        let reconnect = RotorFSMultiLinkConnectionFailure.inconsistentLinks.reconnectRecovery
+        let combined = entry.message + " " + reconnect
+        check(entry.recoveryIn(combined) == reconnect &&
+              entry.report(build: "build-123", mac: "Studio", route: .thunderbolt,
+                           recovery: entry.recoveryIn(combined)).contains(reconnect),
+              "copying an asynchronous reconnect refusal keeps its eject-first recovery")
+        let mounted = interruptedConnection(mountPath: "/Volumes/private")
+        check(RotorFSReportCode.interruptionSentence(mounted.interruption!,
+              trustRemoved: false, mac: mounted.peerName) == mounted.attentionLine,
+              "the folder row chooses the catalog's resumable interruption sentence")
+        let newlineReport = entry.fields(build: "build-123\n", mac: "Studio\u{2028}Mac",
+                                         route: .init("192.0.2.10"))
+        check(newlineReport.build == "Unavailable" && newlineReport.mac == "Studio Mac" &&
+              newlineReport.route == "Not connected" &&
+              newlineReport.line.rangeOfCharacter(from: .newlines) == nil,
+              "Unicode line separators and invalid build/route metadata cannot escape the report line")
+        let secrets = ["/Volumes/private/report", "192.0.2.10", "fe80::1234", String(repeating: "ab", count: 32)]
+        for secret in secrets {
+            let sentence = "The Thunderbolt check with the other Mac failed: " + secret
+            let matched = RotorFSReportCode.matching(sentence)
+            check(matched?.code == "RFS-314", "helper failures keep one stable template code")
+            let line = matched!.report(build: "build-123", mac: secret, route: .network)
+            check(!line.contains(secret) && !line.contains("\n"),
+                  "neither private interpolation nor hostile Mac metadata enters Copy")
+        }
+        check(RotorFSReportCode.matching("Connected") == nil,
+              "a healthy state does not acquire a refusal code")
+        for entry in RotorFSReportCode.catalog {
+            let concrete = entry.message.replacingOccurrences(of: "<Mac>", with: "Studio")
+                .replacingOccurrences(of: "<Folder>", with: "/Volumes/private")
+                .replacingOccurrences(of: "<name>", with: "Engineering")
+                .replacingOccurrences(of: "<detail>", with: "private diagnostic")
+                .replacingOccurrences(of: "<installed path>", with: "/Applications/RotorFS.app")
+            check(RotorFSReportCode.matching(concrete)?.code == entry.code,
+                  "catalog sentence \(entry.code) resolves to its own code")
+        }
+        // The catalog is what the App says, and the App ships no command
+        // line: no sentence, recovery or variant asks anyone to run one.
+        for text in RotorFSReportCode.catalog.flatMap({ [$0.message, $0.recovery] }) +
+            RotorFSReportCode.recoveryVariants {
+            check(text.range(of: #"rotorfs [a-z]"#, options: .regularExpression) == nil &&
+                      text.range(of: #"\b[a-z]+-reset\b"#,
+                                 options: .regularExpression) == nil,
+                  "the catalog names no command to run: \(text)")
+        }
+        // The service client's own sentences are the catalog's, so the
+        // code Copy Report finds is the one for the words on screen.
+        check(RotorFSServiceClientError.incompatible.errorDescription ==
+                "\(RotorFSReportCode.rfs321.message) \(RotorFSReportCode.rfs321.recovery)" &&
+                RotorFSServiceClient.unresponsiveMessage ==
+                "\(RotorFSReportCode.rfs366.message) \(RotorFSReportCode.rfs366.recovery)",
+              "the service client says RFS-321 and RFS-366 in the catalog's words")
+        // The Thunderbolt check's details follow its catalog sentence on
+        // the Trust sheet, and Copy Report leaves them out, so they are
+        // the only diagnostic a reader sees: they speak as plainly as the
+        // sentence, with nothing of how the check is built showing.
+        var proofDetails: [String] = []
+        for path in [
+            "Product/RotorFSPeerControlProofCoordinator.swift",
+            "Agent/RotorFSHostedProofSystem.swift",
+            "Product/RotorFSPeerTrustService.swift",
+            "Product/RotorFSPeerControlServer.swift",
+        ] {
+            proofDetails += proofErrorDetailLiterals(in: try source(path))
+        }
+        check(proofDetails.count >= 40,
+              "the Thunderbolt check's detail sentences are all found")
+        let internalWords = [
+            "helper", "hosted", "responder", "coordinator", "durable",
+            "receipt", "transaction", "binding", "descriptor", "json",
+            "kernel", "team id",
+        ]
+        for detail in proofDetails {
+            let lowered = detail.lowercased()
+            check(!internalWords.contains { lowered.contains($0) },
+                  "a Thunderbolt check detail speaks plainly: \(detail)")
+        }
+        guard sessionHasGraphicAccess else {
+            print("SKIP: public report OCR needs a graphic session")
+            return
+        }
+        let error = RotorFSActionErrorPresentation(code: "multi_link_unavailable",
+            step: "connection", message: entry.message, recovery: entry.recovery)
+        let row = RotorFSMacFolderRow(id: .init(trustID: trustID, shareID: shareID),
+            macID: "studio", macDisplayName: "Studio", name: "Engineering", access: .readOnly,
+            share: nil, mount: nil, presence: .listed, allowsActions: true,
+            allowsRecordActions: true, cableIsAvailable: false, ethernetIsAvailable: false,
+            isPending: false, error: error)
+        let rowImage = folderRowCapture(row, height: 210)
+        try checkVisibleReport(rowImage, code: "RFS-215", sentence: entry.message)
+        saveCapture(rowImage, as: "report-code-row", "coded refusal row renders")
+        let sheetStore = RotorFSUIStore()
+        sheetStore.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [cabledStudioMac()]))
+        var state = RotorFSPairingSheetState(peer: sheetStore.snapshot.physicalPeers[0],
+            localFingerprint: String(repeating: "a", count: 64))
+        state.phase = .failed(error)
+        let sheetImage = capture(RotorFSPairingSheet(state: state, store: RotorFSUIStore()),
+                                 width: 560, height: 500)
+        try checkVisibleReport(sheetImage, code: "RFS-215", sentence: entry.message, requiresCopy: true)
+        saveCapture(sheetImage, as: "report-code-sheet", "coded refusal sheet renders")
+    }
+
+    private static func checkVisibleReport(
+        _ bitmap: NSBitmapImageRep?, code: String, sentence: String, requiresCopy: Bool = false
+    ) throws {
+        guard sessionHasGraphicAccess else { return }
+        guard let image = bitmap?.cgImage else { fail("the coded surface must draw") }
+        guard let text = try recognizedText(image) else { return }
+        if requiresCopy { check(text.contains("Copy"), "the coded surface visibly offers Copy: \(text)") }
+        check(text.contains(code), "rendered surface visibly draws \(code): \(text)")
+        check(text.contains(sentence), "rendered surface keeps the sentence beside its code: \(text)")
+    }
+
+    /// An offer draws its words and no report code: nothing is wrong. The
+    /// recognizer reads curly quotes as straight ones, so the check reads
+    /// the offer's opening and the folder it names.
+    private static func checkVisibleOffer(
+        _ bitmap: NSBitmapImageRep?, opening: String, folder: String
+    ) throws {
+        guard sessionHasGraphicAccess else { return }
+        guard let image = bitmap?.cgImage else { fail("the offer's surface must draw") }
+        guard let text = try recognizedText(image) else { return }
+        check(text.contains(opening) && text.contains(folder),
+              "rendered surface draws the offer naming its folder: \(text)")
+        check(!text.contains("RFS-"), "rendered surface draws no report code for an offer: \(text)")
+    }
+
+    /// The text Vision reads on a rendered surface, or nil where it cannot
+    /// read. A virtual Mac, such as GitHub's macOS runner, lacks the image
+    /// hardware accurate recognition needs, and every request there fails
+    /// without an error. The visible-text checks then report a skip, as the
+    /// rendering checks do without graphic access; a real Mac always reads.
+    private static func recognizedText(_ image: CGImage) throws -> String? {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        do {
+            try VNImageRequestHandler(cgImage: image).perform([request])
+        } catch where runsInVirtualMachine {
+            if !textChecksSkipped {
+                textChecksSkipped = true
+                print("Visible-text checks skipped: text recognition fails on this virtual Mac (\(error))")
+            }
+            return nil
+        }
+        return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+            .joined(separator: " ")
+    }
+
+    private static func testFileSystemExtensionSettingsRoutes() {
+        let version26 = OperatingSystemVersion(
+            majorVersion: 26, minorVersion: 4, patchVersion: 0)
+        let version27 = OperatingSystemVersion(
+            majorVersion: 27, minorVersion: 0, patchVersion: 0)
+        check(
+            RotorFSFileSystemExtensionSettingsRoute.route(for: version26)
+                == .loginItemsAndExtensions,
+            "macOS 26 uses the Login Items & Extensions settings route")
+        check(
+            RotorFSFileSystemExtensionSettingsRoute.route(for: version27)
+                == .fileSystemExtensions,
+            "macOS 27 uses the dedicated File System Extensions settings route")
+    }
+
+    private static func testServiceV5Mapping() throws {
+        let store = RotorFSUIStore()
+        store.apply(try serviceReply(peerState: "active"))
+
+        check(store.snapshot.peerControl?.state == .running,
+              "peer-control status maps into the UI")
+        check(store.snapshot.trustedMacs.count == 1,
+              "one peer epoch maps to one trusted-Mac row")
+        check(store.snapshot.trustedMacs[0].id == trustID &&
+                store.snapshot.trustedMacs[0].activeSessionCount == 2,
+              "inbound and outbound sessions join through the exact trust ID")
+        check(store.snapshot.trustedMacs[0].sessionTransports ==
+                [.authenticatedTCP, .rdma],
+              "the trusted-Mac row summarizes current transports")
+
+        let mount = store.snapshot.mounts[0]
+        check(mount.name == "Engineering" &&
+                mount.shareName == "Engineering" &&
+                mount.peerName == "Studio Mac" &&
+                mount.remoteShareID == shareID,
+              "remote rows use cached peer and share fields without a saved name")
+        check(mount.access == .readOnly &&
+                mount.transport == .authenticatedTCP && mount.canReveal,
+              "remote rows map cached access and current transport")
+        check(store.snapshot.shares[0].runtimeSessions[0].trustID == trustID &&
+                store.snapshot.shares[0].runtimeSessions[0]
+                    .clientFingerprint == fingerprint("c"),
+              "share sessions retain their trust ID and normalized matching fingerprint")
+    }
+
+    private static func testInboundLinkMapping() async throws {
+        for link in [RotorFSLinkClass.ethernet, .wifi, .unknown] {
+            let base = try serviceReply(peerState: "active")
+            var json = try JSONSerialization.jsonObject(
+                with: RotorFSServiceCoding.encode(base)) as! [String: Any]
+            var status = json["status"] as! [String: Any]
+            status["connections"] = []
+            var shares = status["shares"] as! [[String: Any]]
+            var sessions = shares[0]["runtimeSessions"] as! [[String: Any]]
+            sessions[0]["runtimeTransport"] = "authenticated_tcp"
+            sessions[0]["linkClass"] = link.rawValue
+            shares[0]["runtimeSessions"] = sessions
+            status["shares"] = shares
+            json["status"] = status
+            let reply = try RotorFSServiceCoding.decodeReply(
+                JSONSerialization.data(withJSONObject: json))
+            let store = RotorFSUIStore()
+            store.apply(reply)
+            let mac = store.snapshot.trustedMacs[0]
+            check(store.snapshot.shares[0].runtimeSessions[0].linkClass == link &&
+                    store.snapshot.route(mac)?.link == link &&
+                    store.snapshot.route(mac)?.title == link.routeTitle &&
+                    mac.sessionTransports == [.authenticatedTCP],
+                  "service mapping preserves inbound link class independently of transport")
+
+            // Exercise the actual alert path: this Mac has no mounted
+            // connection whose route could mask the inbound session's.
+            // A local transaction holds the lock, so no service call or
+            // trust mutation can occur during the refused Remove Trust.
+            let share = store.snapshot.shares[0]
+            let holder = Task { @MainActor in
+                _ = await store.removeConfiguredItem(
+                    itemID: share.id, isShare: true,
+                    whileRefreshInFlight: { true },
+                    stopOperation: { _ in
+                        fputs("FAIL: the route fixture must not stop a share\n", stderr)
+                        exit(1)
+                    },
+                    operation: { _ in
+                        fputs("FAIL: the route fixture must not remove a share\n", stderr)
+                        exit(1)
+                    })
+            }
+            try await waitUntil(store.isPerformingServiceAction,
+                                "the route fixture holds the local mutation lock")
+            await store.removeTrust(mac)
+            let report = store.sheetActionError?.publicReport(
+                build: "integration-build", localMac: "Local Mac")
+            check(report?.code == "RFS-403" && report?.mac == mac.displayName &&
+                    report?.route == link.routeTitle &&
+                    report?.message == "RotorFS is busy with another change." &&
+                    store.snapshot.trustedMacs.count == 1,
+                  "an inbound-only \(link.routeTitle) refusal keeps its peer and verified route in the public report")
+            check(report?.line.contains(share.path) == false &&
+                    report?.line.contains(mac.fingerprint) == false &&
+                    report?.line.contains("192.168.") == false &&
+                    report?.line.contains("fe80::") == false,
+                  "the combined link and error presentation copies no private path, fingerprint, or address")
+            holder.cancel()
+            _ = await holder.value
+            check(!store.isPerformingServiceAction,
+                  "the refused route test releases its local mutation lock")
+        }
+    }
+
+    /// The active-peer fixture enriched the way status now reports it:
+    /// this Mac's identity (fingerprint "a"), the peer's hardware model,
+    /// two route hints, and a persisted catalog of Engineering (the saved
+    /// connection's share) and Renders (catalog-only).
+    ///
+    /// `catalogShares` and `catalogObservedAt` replace the persisted
+    /// catalog; `connectionIsLive` false turns the saved connection into a
+    /// stopped, unmounted one, so the Mac is offline without the cable;
+    /// `sharesHaveSessions` false reports this Mac's share with no one
+    /// reading it, so nothing keeps the link live; `catalogShareCount`
+    /// keeps only the first of the fixture's shares when no explicit list
+    /// is given.
+    ///
+    /// `failedShareDetail` and `failedConnectionDetail` are a runtime the
+    /// Agent reports as failed with its own sentence — a folder that could
+    /// not be shared, a connection that dropped — while the Agent itself
+    /// is answering perfectly well.
+    private static func catalogServiceReply(
+        catalogShares: [RotorFSRemoteShare]? = nil,
+        catalogObservedAt: Date = Date(timeIntervalSinceReferenceDate: 9),
+        connectionIsLive: Bool = true,
+        sharesHaveSessions: Bool = true,
+        inventoryError: String? = nil,
+        failedShareDetail: String? = nil,
+        failedConnectionDetail: String? = nil,
+        catalogShareCount: Int = 2
+    ) throws -> RotorFSServiceReply {
+        let current = try serviceReply(peerState: "active")
+        guard let peer = current.status.trustedPeers?.first else {
+            fail("the service fixture carries one trusted peer")
+        }
+        let engineering = engineeringShare
+        let renders = rendersShare
+        let connections = connectionIsLive
+            ? current.status.connections
+            : [RotorFSServiceConnectionStatus(
+                connection: current.status.connections[0].connection
+                    .withLiveState(
+                        mounted: false, trustState: "pinned_unverified",
+                        runtimeTransport: nil, routeClass: nil),
+                state: .stopped, processIdentifier: nil, detail: nil)]
+        let reportedConnections = failedConnectionDetail.map { detail in
+            connections.map {
+                RotorFSServiceConnectionStatus(
+                    connection: $0.connection, state: .failed,
+                    processIdentifier: nil, detail: detail)
+            }
+        } ?? connections
+        let reportedShares = sharesHaveSessions
+            ? current.status.shares
+            : current.status.shares.map {
+                RotorFSServiceShareStatus(
+                    share: $0.share, state: $0.state,
+                    processIdentifier: $0.processIdentifier,
+                    detail: $0.detail, runtimeSessions: [],
+                    runtimeSessionError: nil)
+            }
+        let failedShares = failedShareDetail.map { detail in
+            reportedShares.map {
+                RotorFSServiceShareStatus(
+                    share: $0.share, state: .failed, processIdentifier: nil,
+                    detail: detail, runtimeSessions: [],
+                    runtimeSessionError: nil)
+            }
+        }
+        let enriched = RotorFSTrustedPeer(
+            id: peer.id, displayName: peer.displayName,
+            fingerprint: peer.fingerprint, state: peer.state,
+            createdAt: peer.createdAt, activatedAt: peer.activatedAt,
+            revokedAt: peer.revokedAt,
+            remoteRevocationAcknowledgedAt:
+                peer.remoteRevocationAcknowledgedAt,
+            routeHints: [
+                RotorFSPeerRouteHint(
+                    host: "peer-a.local", controlPort: 19_819,
+                    directAddress: nil, rdmaDevice: nil,
+                    authenticatedAt: Date(timeIntervalSinceReferenceDate: 40)),
+                RotorFSPeerRouteHint(
+                    host: "fe80::1%en3", controlPort: 19_819,
+                    directAddress: "fe80::1%en3", rdmaDevice: "rdma_en3",
+                    authenticatedAt: Date(timeIntervalSinceReferenceDate: 50)),
+            ],
+            hardwareModel: "Mac Studio (2025)",
+            catalog: RotorFSPeerCatalogSnapshot(
+                observedAt: catalogObservedAt,
+                shares: catalogShares ??
+                    Array([engineering, renders].prefix(catalogShareCount))))
+        return RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: current.status.agentProcessIdentifier,
+                inventoryError: inventoryError, presentationError: nil,
+                identity: RotorFSIdentityStatus(
+                    status: "configured", fingerprint: fingerprint("a"),
+                    detail: nil, hardwareModel: "MacBook Pro (14-inch, 2024)"),
+                discoveryAvailable: current.status.discoveryAvailable,
+                trustedPeers: [enriched],
+                peerControl: current.status.peerControl,
+                shares: failedShares ?? reportedShares,
+                connections: reportedConnections))
+    }
+
+    /// The catalog fixture's two folders: the saved connection's share and
+    /// a catalog-only one.
+    private static var engineeringShare: RotorFSRemoteShare {
+        RotorFSRemoteShare(
+            id: shareID, name: "Engineering", port: 19_821,
+            access: .readOnly, desiredState: .running,
+            available: true, unavailableReason: nil)
+    }
+    private static var rendersShare: RotorFSRemoteShare {
+        RotorFSRemoteShare(
+            id: uuid(4), name: "Renders", port: 19_822,
+            access: .readWrite, desiredState: .running,
+            available: true, unavailableReason: nil)
+    }
+
+    /// Connect on a folder row is gated per row: with Finder integration
+    /// awaiting approval the row records `fskit_not_enabled` and never
+    /// becomes pending — a catalog-only folder, a saved connection and a
+    /// Reconnect alike — a row that offers no Connect is left alone, and
+    /// the error clears with Dismiss or once the extension is allowed. The
+    /// extension still being checked, or unavailable, is the per-row
+    /// Connect's own case in `testFolderConnectVerb()`.
+    private static func testFolderConnectGate() throws {
+        let store = RotorFSUIStore()
+        store.apply(try catalogServiceReply())
+        store.setFileSystemExtensionState(.requiresApproval)
+        let card = store.macCards[0]
+        guard card.folders.count == 2 else {
+            fail("the catalog fixture lists two folders")
+        }
+        let engineering = card.folders[0]
+        let renders = card.folders[1]
+        check(card.allowsFolderActions && renders.offersConnect &&
+                !engineering.offersConnect,
+              "the catalog-only folder offers Connect; the mounted one does not")
+
+        store.connect(renders, of: card)
+        let gated = store.macCards[0].folders[1]
+        check(store.folderErrors[renders.id]?.code == "fskit_not_enabled" &&
+                store.folderErrors[renders.id]?.remedy ==
+                    .openFileSystemExtensionsSettings &&
+                !store.pendingFolders.contains(renders.id) &&
+                gated.error?.code == "fskit_not_enabled" &&
+                gated.attentionLine ==
+                    "RotorFS Finder integration is not enabled." &&
+                gated.attentionRemedy == .openFileSystemExtensionsSettings &&
+                gated.needsAttention && !gated.isPending &&
+                gated.offersConnect,
+              "Connect without Finder integration records the gate and its Open System Settings… on the row, leaves it not pending, and still offers Connect for after approval")
+
+        store.connect(engineering, of: card)
+        check(store.folderErrors[engineering.id] == nil &&
+                store.pendingFolders.isEmpty,
+              "a row that offers no Connect is not connected")
+
+        // A button's row may predate the status that withdrew it: the verb
+        // acts on the current projection, not on the captured row.
+        store.dismissFolderError(renders)
+        store.snapshot.trustInventoryStale = true
+        check(!store.macCards[0].folders[1].offersConnect,
+              "a stale trust inventory withdraws Connect from the current row")
+        store.connect(renders, of: card)
+        check(store.pendingFolders.isEmpty && store.folderErrors.isEmpty,
+              "a Connect pressed with a row the current projection no longer offers is refused without a request or an error")
+        store.snapshot.trustInventoryStale = false
+
+        store.dismissFolderError(renders)
+        check(store.folderErrors.isEmpty &&
+                store.macCards[0].folders[1].error == nil &&
+                !store.macCards[0].folders[1].needsAttention,
+              "Dismiss clears the row's error")
+
+        store.connect(renders, of: card)
+        check(store.folderErrors[renders.id]?.code == "fskit_not_enabled",
+              "a second refused Connect records the gate again")
+        store.setFileSystemExtensionState(.enabled)
+        check(store.folderErrors.isEmpty &&
+                !store.macCards[0].folders[1].needsAttention &&
+                store.canStartConnections,
+              "allowing the File System Extension clears the gate from every row")
+
+        // The menu bar draws this row too and stays clickable while the
+        // Map asks, so a Connect pressed there must not start a mount
+        // ahead of the trust change the user is being asked about.
+        store.beginTrustRevocation(store.snapshot.trustedMacs[0])
+        check(store.trustRevocation != nil &&
+                store.windowModalActionReason ==
+                    RotorFSUIStore.windowModalConnectReason,
+              "the Remove Trust alert is up and names the reason the row's Connect carries")
+        store.connect(store.macCards[0].folders[1], of: store.macCards[0])
+        check(store.pendingFolders.isEmpty && store.folderErrors.isEmpty,
+              "Connect pressed while the window asks starts nothing and leaves no error behind")
+        store.cancelTrustRevocation()
+        check(store.windowModalActionReason == nil &&
+                store.macCards[0].folders[1].offersConnect,
+              "answering the alert gives the row its Connect back")
+
+        // The same gate on a Mac that is not on the cable at all. The row
+        // offers the press — the Agent's route walk tries the cable and
+        // then the network — so the press has to reach the gate rather
+        // than be dropped for want of a scan.
+        let offCable = RotorFSUIStore()
+        offCable.browseCatalog = { _, _ in throw CancellationError() }
+        offCable.apply(try catalogServiceReply(
+            connectionIsLive: false, sharesHaveSessions: false))
+        offCable.setFileSystemExtensionState(.requiresApproval)
+        let offCableCard = offCable.macCards[0]
+        let offCableRow = offCableCard.folders[1]
+        check(!offCableCard.isOnline && offCableCard.isFaded &&
+                offCableCard.allowsFolderActions &&
+                offCableCard.folderFooter ==
+                    "Connect tries the cable first, then the network." &&
+                offCableRow.isFaded && offCableRow.offersConnect,
+              "a trusted Mac off the cable keeps its folder rows' Connect under a faded card")
+        offCable.connect(offCableRow, of: offCableCard)
+        check(offCable.folderErrors[offCableRow.id]?.code ==
+                "fskit_not_enabled" &&
+                offCable.macCards[0].folders[1].attentionLine ==
+                    "RotorFS Finder integration is not enabled." &&
+                !offCable.pendingFolders.contains(offCableRow.id),
+              "an off-cable Connect meets the same gate, and its refusal shows on the faded row that offered it")
+
+        // The same Mac on the cable with its connection stopped: the saved
+        // connection's row offers Connect and meets the same gate.
+        let saved = RotorFSUIStore()
+        saved.apply(try catalogServiceReply(connectionIsLive: false))
+        saved.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        saved.setFileSystemExtensionState(.requiresApproval)
+        let savedCard = saved.macCards[0]
+        let savedRow = savedCard.folders[0]
+        check(savedRow.mount != nil && savedRow.offersConnect,
+              "a stopped saved connection on an online Mac offers Connect")
+        saved.connect(savedRow, of: savedCard)
+        check(saved.folderErrors[savedRow.id]?.code == "fskit_not_enabled" &&
+                saved.pendingFolders.isEmpty,
+              "a saved connection cannot start before Finder integration is enabled")
+
+        // Reconnect takes the same gate: without Finder integration there
+        // is no session to resume the volume with either.
+        let interrupted = RotorFSUIStore()
+        interrupted.browseCatalog = { _, _ in throw CancellationError() }
+        interrupted.apply(try interruptedReply(eventID: uuid(88)))
+        interrupted.setFileSystemExtensionState(.requiresApproval)
+        let interruptedCard = interrupted.macCards[0]
+        let interruptedRow = interruptedCard.folders[0]
+        check(interruptedRow.offersReconnect && !interruptedRow.offersConnect,
+              "the interrupted row is the one that offers Reconnect")
+        interrupted.reconnect(interruptedRow, of: interruptedCard)
+        check(interrupted.folderErrors[interruptedRow.id]?.code ==
+                "fskit_not_enabled" &&
+                !interrupted.pendingFolders.contains(interruptedRow.id) &&
+                interrupted.macCards[0].folders[0].offersReconnect,
+              "a Reconnect without Finder integration records the gate and leaves the row offering the verb for after approval")
+    }
+
+    /// A Connect that timed out or lost its reply leaves an error on the
+    /// row; once status shows that connection mounted and running the
+    /// Agent finished after all, and the error goes without a Dismiss. A
+    /// status that does not show it connected keeps the error.
+    private static func testInterruptionRetainsSessionAccess() throws {
+        let base = try catalogServiceReply()
+        let template = base.status.connections[0].connection
+        for access in [RotorFSWireAccess.readOnly, .readWrite] {
+            for outcome in [RotorFSConnectionInterruptionMountOutcome.exactAbsent,
+                            .unproved, .exactPresent] {
+                let store = RotorFSUIStore()
+                func connection(mounted: Bool, grant: RotorFSWireAccess) -> RotorFSConnectionRecord {
+                    RotorFSConnectionRecord(
+                        id: template.id, peerTrustID: template.peerTrustID,
+                        remoteShareID: template.remoteShareID,
+                        cachedPeerName: template.cachedPeerName,
+                        cachedShareName: template.cachedShareName,
+                        cachedPort: template.cachedPort, mountPath: template.mountPath,
+                        mounted: mounted, cachedAccess: grant,
+                        catalogObservedAt: Date(timeIntervalSince1970: grant == .readWrite ? 100 : 200),
+                        trustState: "verified", runtimeTransport: mounted ? "rdma" : nil,
+                        routeClass: nil, runtimeAccess: mounted ? access : nil)
+                }
+                func apply(_ connection: RotorFSConnectionRecord,
+                           _ interruption: RotorFSConnectionInterruption?) throws {
+                    let status = RotorFSServiceConnectionStatus(
+                        connection: connection,
+                        state: interruption == nil ? .running : (connection.mounted ? .failed : .stopped),
+                        processIdentifier: interruption == nil ? 790 : nil,
+                        detail: nil, interruption: interruption)
+                    // Cross the actual status serialization boundary as well as UIStore mapping.
+                    let decoded = try JSONDecoder().decode(RotorFSServiceConnectionStatus.self,
+                        from: JSONEncoder().encode(status))
+                    store.apply(RotorFSServiceReply(success: true, message: nil,
+                        status: RotorFSServiceStatus(
+                            agentProcessIdentifier: base.status.agentProcessIdentifier,
+                            inventoryError: nil, presentationError: nil,
+                            identity: base.status.identity,
+                            discoveryAvailable: base.status.discoveryAvailable,
+                            trustedPeers: base.status.trustedPeers, peerControl: base.status.peerControl,
+                            shares: base.status.shares, connections: [decoded])))
+                }
+                func checkWarnings(_ eventID: UUID) {
+                    let mount = store.snapshot.mounts[0]
+                    let folder = store.macCards.flatMap(\.folders).first { $0.mount?.id == template.id }!
+                    let expected = access == .readWrite
+                    for text in [folder.interruptionWarning, mount.rowDetail, mount.accessibilitySummary] {
+                        check(text?.contains("might not have been saved") == expected,
+                              "tooltip, copied details and accessibility use the ended session grant")
+                    }
+                    check(mount.interruption?.sessionAccess == access &&
+                          mount.interruption?.eventID == eventID,
+                          "status and UI retain interruption identity and access")
+                }
+                try apply(connection(mounted: true, grant: .readWrite), nil)
+                var interruption = RotorFSConnectionInterruption(
+                    eventID: UUID(), connectionID: template.id, occurredAt: Date(),
+                    previousTransport: "rdma", cause: .serverEnded, mountOutcome: outcome,
+                    detail: "The session ended.",
+                    resumable: false, sessionAccess: access,
+                    diagnosticReason: .extensionTerminalReport)
+                try apply(connection(mounted: outcome == .exactPresent, grant: .readWrite), interruption)
+                checkWarnings(interruption.eventID)
+                if outcome == .exactPresent {
+                    interruption = RotorFSConnectionInterruption(
+                        eventID: interruption.eventID, connectionID: template.id,
+                        occurredAt: interruption.occurredAt, previousTransport: "rdma",
+                        cause: interruption.cause, mountOutcome: .exactAbsent,
+                        detail: "Finder eject resolved the mount.",
+                        resumable: false, sessionAccess: interruption.sessionAccess,
+                        diagnosticReason: interruption.diagnosticReason)
+                    try apply(connection(mounted: false, grant: .readWrite), interruption)
+                    checkWarnings(interruption.eventID)
+                }
+                // A later read-only catalog grant must not erase a writable
+                // ended session's warning; a later writable grant must not add one.
+                for grant in [RotorFSWireAccess.readOnly, .readWrite] {
+                    try apply(connection(mounted: false, grant: grant), interruption)
+                    checkWarnings(interruption.eventID)
+                }
+            }
+        }
+    }
+
+    private static func testConnectedRowOutranksStaleError() throws {
+        let store = RotorFSUIStore()
+        let reply = try catalogServiceReply()
+        store.apply(reply)
+        store.setFileSystemExtensionState(.requiresApproval)
+        let card = store.macCards[0]
+        let renders = card.folders[1]
+        store.connect(renders, of: card)
+        check(store.folderErrors[renders.id] != nil,
+              "the refused Connect records its error on the row")
+        store.apply(reply)
+        check(store.folderErrors[renders.id] != nil &&
+                store.macCards[0].folders[1].needsAttention,
+              "a status that does not show the folder connected keeps the error")
+
+        let rendersConnection = RotorFSServiceConnectionStatus(
+            connection: RotorFSConnectionRecord(
+                id: uuid(5), peerTrustID: trustID, remoteShareID: uuid(4),
+                cachedPeerName: "Studio Mac", cachedShareName: "Renders",
+                cachedPort: 19_822, mountPath: "/Volumes/Renders",
+                mounted: true, cachedAccess: .readWrite,
+                catalogObservedAt: Date(timeIntervalSinceReferenceDate: 9),
+                trustState: "verified", runtimeTransport: "rdma",
+                routeClass: nil, runtimeAccess: .readOnly),
+            state: .running, processIdentifier: 790, detail: nil)
+        let connected = RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: reply.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: reply.status.identity,
+                discoveryAvailable: reply.status.discoveryAvailable,
+                trustedPeers: reply.status.trustedPeers,
+                peerControl: reply.status.peerControl,
+                shares: reply.status.shares,
+                connections: reply.status.connections + [rendersConnection]))
+        store.apply(connected)
+        let mounted = store.macCards[0].folders[1]
+        check(store.folderErrors.isEmpty && mounted.id == renders.id &&
+                mounted.isMounted && mounted.isConnected &&
+                mounted.error == nil && !mounted.needsAttention &&
+                mounted.statusLine == "Read only" &&
+                !store.canStartConnections,
+              "a running mount reports effective read-only access despite its writable catalog grant and clears the stale Connect error")
+        check(mounted.accessibilitySummary.contains(
+                "mounted at /Volumes/Renders, Thunderbolt") &&
+                !mounted.accessibilitySummary.contains("RDMA") &&
+                !renders.accessibilitySummary.contains("mounted at"),
+              "a mounted row's label speaks the volume's raw path and its route by the name the Map gives it, which the location line draws for the eye alone; a row with no volume speaks neither")
+    }
+
+    /// The Trust sheet opens only for a selectable Mac on the link that no
+    /// trust record claims, and closes with Cancel.
+    /// The catalog fixture with its saved connection off, so Engineering is
+    /// a row that offers Connect through the Agent's start verb.
+    private static func stoppedConnectionCatalogReply(
+        catalogShares: [RotorFSRemoteShare]? = nil
+    ) throws -> RotorFSServiceReply {
+        let base = try catalogServiceReply(catalogShares: catalogShares)
+        return RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: base.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: base.status.identity,
+                discoveryAvailable: base.status.discoveryAvailable,
+                trustedPeers: base.status.trustedPeers,
+                peerControl: base.status.peerControl,
+                shares: base.status.shares,
+                connections: [RotorFSServiceConnectionStatus(
+                    connection: base.status.connections[0].connection
+                        .withLiveState(
+                            mounted: false, trustState: "pinned_unverified",
+                            runtimeTransport: nil, routeClass: nil),
+                    state: .stopped, processIdentifier: nil, detail: nil)]))
+    }
+
+    /// The same saved connection in another state the Agent reports, with
+    /// the Agent's sentence for it.
+    private static func savedConnectionReply(
+        state: RotorFSServiceRuntimeState, detail: String? = nil
+    ) throws -> RotorFSServiceReply {
+        let stopped = try stoppedConnectionCatalogReply()
+        return RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: stopped.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: stopped.status.identity,
+                discoveryAvailable: stopped.status.discoveryAvailable,
+                trustedPeers: stopped.status.trustedPeers,
+                peerControl: stopped.status.peerControl,
+                shares: stopped.status.shares,
+                connections: [RotorFSServiceConnectionStatus(
+                    connection: stopped.status.connections[0].connection,
+                    state: state, processIdentifier: nil, detail: detail)]))
+    }
+
+    /// The per-row Connect through its Agent seams: the Finder-integration
+    /// gate keeps the extension state's own reason, each branch reaches the
+    /// verb its row implies, a refused start and a saved connection that
+    /// did not mount land on the row, cancellation ends the request through
+    /// its client and records nothing, and no exit leaves the row pending.
+    /// Forget is withheld while a Connect owns the row.
+    private static func testFolderConnectVerb() async throws {
+        let catalogReply = try catalogServiceReply()
+        let stoppedReply = try stoppedConnectionCatalogReply()
+        // The stopped-connection fixture has nothing in Finder, so its
+        // Mac is only online while a scan has it on the cable; the browse
+        // that a scan schedules is not part of this test.
+        let cabled = RotorFSPhysicalPeer(
+            discoveryID: uuid(9), displayName: "Studio Mac",
+            hostName: "peer-a.local", address: "fe80::1%en3",
+            identityFingerprint: fingerprint("c"), controlPort: 19_819,
+            protocolVersion: 2, bridgeMember: "en3", rdmaDevice: "rdma_en3",
+            mappingState: .ready, disabledReason: nil)
+        func store(
+            _ reply: RotorFSServiceReply, onCable: Bool = false
+        ) -> RotorFSUIStore {
+            let value = RotorFSUIStore()
+            value.browseCatalog = { _, _ in throw CancellationError() }
+            value.apply(reply)
+            value.setFileSystemExtensionState(.enabled)
+            if onCable {
+                value.applyPhysicalPeerDiscovery(
+                    physicalDiscovery(peers: [cabled]))
+            }
+            return value
+        }
+
+        let checking = store(catalogReply)
+        checking.setFileSystemExtensionState(.checking)
+        var card = checking.macCards[0]
+        check(card.folders[1].offersConnect && !checking.canStartConnections,
+              "the catalog folder offers Connect while Finder integration is still being checked")
+        checking.connect(card.folders[1], of: card)
+        check(checking.folderErrors.isEmpty && checking.pendingFolders.isEmpty,
+              "a Connect while the Finder extension is still being checked says nothing and starts nothing")
+        let unavailable = store(catalogReply)
+        unavailable.setFileSystemExtensionState(
+            .unavailable("macOS registered RotorFS from another location."))
+        card = unavailable.macCards[0]
+        unavailable.connect(card.folders[1], of: card)
+        check(unavailable.folderErrors[card.folders[1].id]?.code ==
+                "fskit_unavailable" &&
+                unavailable.folderErrors[card.folders[1].id]?.message ==
+                    "macOS registered RotorFS from another location.",
+              "an unavailable Finder extension puts its own reason on the row, not the approval instruction")
+
+        let catalogOnly = store(catalogReply)
+        let probe = ConnectProbe()
+        catalogOnly.connectShareCall = { trustID, shareID, _ in
+            probe.noteShare(trustID: trustID, shareID: shareID)
+            throw RotorFSCommandError(
+                code: "peer_unavailable", step: "peer_connect_share",
+                message: "The Mac did not answer.", recovery: "Retry.")
+        }
+        card = catalogOnly.macCards[0]
+        let renders = card.folders[1]
+        catalogOnly.connect(renders, of: card)
+        check(catalogOnly.pendingFolders == [renders.id] &&
+                catalogOnly.macCards[0].folders[1].isPending &&
+                !catalogOnly.macCards[0].folders[1].offersConnect,
+              "Connect marks its own row pending and withdraws its own button")
+        try await waitUntil(
+            catalogOnly.pendingFolders.isEmpty, "the Connect settles")
+        check(probe.shareTrustIDs == [trustID] &&
+                probe.shareIDs == [uuid(4)] &&
+                catalogOnly.folderErrors[renders.id]?.code ==
+                    "peer_unavailable" &&
+                catalogOnly.macCards[0].folders[1].attentionLine ==
+                    "The Mac did not answer." &&
+                catalogOnly.macCards[0].folders[1].offersConnect,
+              "a catalog-only row reaches the connect verb with its own trust and share, and its failure lands on the row with Connect back")
+
+        let saved = store(stoppedReply, onCable: true)
+        let refusal = ConnectProbe()
+        saved.startConnectionCall = { id, _ in
+            refusal.noteStart(id)
+            return RotorFSServiceReply(
+                success: false, message: "The service refused the connection.",
+                status: stoppedReply.status)
+        }
+        card = saved.macCards[0]
+        let engineering = card.folders[0]
+        check(engineering.offersConnect && engineering.mount != nil,
+              "the saved connection is off, so its row offers Connect")
+        saved.connect(engineering, of: card)
+        try await waitUntil(
+            saved.pendingFolders.isEmpty, "the refused start settles")
+        check(refusal.starts == [connectionID] &&
+                saved.folderErrors[engineering.id]?.code ==
+                    "connection_start_rejected" &&
+                saved.folderErrors[engineering.id]?.message ==
+                    "The service refused the connection." &&
+                saved.snapshot.serviceTrouble == nil &&
+                saved.setupChecklist.items[0].state == .done &&
+                saved.setupChecklist.banner == nil,
+              "a saved connection's Connect starts that connection, and a refused start lands on its row, not on background sharing")
+
+        let mountFailed = store(catalogReply)
+        let mountFailedResult = RotorFSTrustAndConnectResult(
+                peer: catalogReply.status.trustedPeers![0],
+                share: RotorFSRemoteShare(
+                    id: uuid(4), name: "Renders", port: 19_822,
+                    access: .readWrite, desiredState: .running,
+                    available: true, unavailableReason: nil),
+                connection: stoppedReply.status.connections[0].connection,
+                transaction: nil, outcome: .trustActiveMountFailed,
+                mountError: RotorFSCommandError(
+                    code: "mount_failed", step: "connection",
+                    message: "The folder did not mount.",
+                    recovery: "Connect again."))
+        mountFailed.connectShareCall = { _, _, _ in mountFailedResult }
+        card = mountFailed.macCards[0]
+        mountFailed.connect(card.folders[1], of: card)
+        try await waitUntil(
+            mountFailed.pendingFolders.isEmpty, "the failed mount settles")
+        check(mountFailed.folderErrors[renders.id]?.code == "mount_failed",
+              "a connection the Agent saved but could not mount reports the mount's own error on the row")
+
+        // The Agent's own words for a folder its Mac has stopped sharing,
+        // exactly as the reply carries them. The row shows neither the
+        // "Invalid RotorFS configuration:" taxonomy nor a sentence about
+        // publishing: it names the Mac and the folder the reader is
+        // looking at. `offersConnect` keeps this button off a row a
+        // fetched catalog has already dropped; what reaches here is the
+        // narrower race, a catalog this Mac still believes current.
+        //
+        // The fixture throws it from the catalog-only Connect for reach;
+        // in production it comes from a saved connection's own start
+        // (Agent/RotorFSConnectionSession.swift), which is why the recovery can
+        // offer to forget one. The catalog-only branch of the peer trust
+        // service throws `notFound` for a share that has left the catalog.
+        let stoppedSharing = store(catalogReply)
+        stoppedSharing.connectShareCall = { _, _, _ in
+            throw RotorFSCommandError(
+                code: "invalid_configuration", step: "peer_connect_share",
+                message: "Invalid RotorFS configuration: the authenticated peer no longer publishes this share",
+                recovery: "Review the RotorFS configuration requirement shown in the message.")
+        }
+        card = stoppedSharing.macCards[0]
+        stoppedSharing.connect(card.folders[1], of: card)
+        try await waitUntil(
+            stoppedSharing.pendingFolders.isEmpty,
+            "the refused Connect settles")
+        let stoppedError = stoppedSharing.folderErrors[renders.id]
+        check(stoppedError?.message == "Studio Mac no longer shares this folder." &&
+                stoppedError?.recovery ==
+                    "Ask Studio Mac to share the folder again, or forget this saved connection." &&
+                stoppedError?.code == "invalid_configuration" &&
+                stoppedSharing.macCards[0].folders[1].attentionLine ==
+                    "Studio Mac no longer shares this folder." &&
+                stoppedError?.diagnosticDescription.contains(
+                    "Invalid RotorFS configuration") == false,
+              "Connect refused because the Mac stopped sharing the folder says so, without the Agent's configuration prefix")
+
+        // Any other configuration failure keeps its own sentence, minus
+        // that prefix, which no reader of a row can act on.
+        let otherConfiguration = store(catalogReply)
+        otherConfiguration.connectShareCall = { _, _, _ in
+            throw RotorFSCommandError(
+                code: "invalid_configuration", step: "peer_connect_share",
+                message: "Invalid RotorFS configuration: the authenticated remote share is stopped",
+                recovery: "Review the RotorFS configuration requirement shown in the message.")
+        }
+        card = otherConfiguration.macCards[0]
+        otherConfiguration.connect(card.folders[1], of: card)
+        try await waitUntil(
+            otherConfiguration.pendingFolders.isEmpty,
+            "the second refused Connect settles")
+        check(otherConfiguration.folderErrors[renders.id]?.message ==
+                "The authenticated remote share is stopped.",
+              "another configuration refusal keeps its own words, capitalized and stopped, without the prefix")
+
+        // No route reached the other Mac. Now that Connect is offered off
+        // the cable this is the ordinary failure of the press, so the row
+        // names the Mac as the card names it rather than as the trust
+        // record cached it, keeps the App's apostrophe, and offers no
+        // button: nothing one press here can do wakes a sleeping Mac.
+        let unreachable = store(catalogReply)
+        unreachable.connectShareCall = { _, _, _ in
+            throw RotorFSCommandError(
+                code: "peer_unreachable", step: "peer_connect_share",
+                message: "peer-a.local isn't reachable on the cable or the network.",
+                recovery: "Check that peer-a.local is awake and on this network, or plug the Macs together, then connect again.")
+        }
+        card = unreachable.macCards[0]
+        unreachable.connect(card.folders[1], of: card)
+        try await waitUntil(
+            unreachable.pendingFolders.isEmpty,
+            "the unreachable Connect settles")
+        let unreachableRow = unreachable.macCards[0].folders[1]
+        check(unreachable.folderErrors[renders.id]?.code ==
+                "peer_unreachable" &&
+                unreachableRow.attentionLine ==
+                    "Studio Mac isn\u{2019}t reachable on the cable or the network." &&
+                unreachable.folderErrors[renders.id]?.recovery ==
+                    "Check that Studio Mac is awake and on this network, or plug the Macs together, then connect again." &&
+                unreachableRow.attentionRemedy == nil,
+              "a Connect that reached no route reads the card's name for the Mac and offers no button")
+
+        let cancelled = store(catalogReply)
+        let held = ConnectProbe()
+        cancelled.connectShareCall = { _, _, call in try held.hold(call) }
+        card = cancelled.macCards[0]
+        cancelled.connect(card.folders[1], of: card)
+        try await waitUntil(held.isHolding, "the held connect call starts")
+        cancelled.cancelActiveOperationsForTermination()
+        try await waitUntil(
+            cancelled.pendingFolders.isEmpty, "the cancelled Connect settles")
+        check(held.cancelledHandles == 1 && cancelled.folderErrors.isEmpty,
+              "terminating ends the connect request through its client rather than waiting out the long timeout, and records no failure")
+
+        // Forget would remove the connection from under the poller the
+        // row's own Connect is running.
+        let busy = store(stoppedReply, onCable: true)
+        let holding = ConnectProbe()
+        busy.startConnectionCall = { _, call in try holding.hold(call) }
+        card = busy.macCards[0]
+        let busyRow = card.folders[0]
+        busy.connect(busyRow, of: card)
+        try await waitUntil(holding.isHolding, "the held start call begins")
+        guard let busyMount = busyRow.mount else {
+            fail("the saved connection's row carries its mount")
+        }
+        await busy.forgetConnection(busyMount)
+        check(busy.folderErrors[busyRow.id] == nil &&
+                busy.sheetActionError == nil &&
+                busy.snapshot.mounts.count == 1 &&
+                !busy.isPerformingServiceAction,
+              "Forget is refused while the row's own Connect is in flight, without reaching the service")
+        busy.cancelActiveOperationsForTermination()
+        try await waitUntil(
+            busy.pendingFolders.isEmpty, "the held start settles")
+    }
+
+    /// A Connect the Agent refused with the catalog's own reason for not
+    /// serving the folder, as when the other Mac has turned the folder's
+    /// sharing off. Once a newer catalog lists the folder as
+    /// shared, the row drops that sentence and says the folder is available
+    /// again, with Connect's verb, until the next press. A newer catalog
+    /// that gives another reason drops it too, and the row says the current
+    /// reason. The refusal does not come back when the old reason does.
+    /// The same holds for a saved connection, whose failed session says the
+    /// sentence in the Agent's record as well as in the store's copy. Any
+    /// other refusal, such as a mount that failed, keeps its sentence
+    /// through the same catalogs. Each catalog arrives as one status reply
+    /// or one browse result handed over by the test.
+    private static func testCatalogAnswersAnUnservedConnect() async throws {
+        let notSharingReason = "The other Mac isn't sharing it."
+        let notSharing = RotorFSRemoteShare(
+            id: uuid(4), name: "Renders", port: 19_822, access: .readWrite,
+            desiredState: .stopped, available: false,
+            unavailableReason: notSharingReason)
+        // What status carries once the other Mac has turned sharing off:
+        // the catalog the Agent fetched for the refused Connect.
+        let notSharingReply = try catalogServiceReply(
+            catalogShares: [engineeringShare, notSharing],
+            catalogObservedAt: Date(timeIntervalSinceReferenceDate: 20))
+        let availableAgain =
+            "The folder is available again. Connect to use it."
+        let notSharingRefusal = RotorFSCommandError(
+            code: "invalid_configuration", step: "peer_connect_share",
+            message: "Invalid RotorFS configuration: \(notSharingReason)",
+            recovery: "Review the RotorFS configuration requirement shown in the message.")
+
+        /// A store whose Connect of Renders the Agent refused with
+        /// `refusal`, after the status poll that follows it unless
+        /// `followedByStatus` is false.
+        func refused(
+            by refusal: RotorFSCommandError, followedByStatus: Bool = true
+        ) async throws -> RotorFSUIStore {
+            let store = RotorFSUIStore()
+            store.browseCatalog = { _, _ in throw CancellationError() }
+            store.catalogClock = { Date(timeIntervalSinceReferenceDate: 100) }
+            // This Mac's catalog predates the stop, so the row offers
+            // Connect.
+            store.apply(try catalogServiceReply())
+            store.setFileSystemExtensionState(.enabled)
+            store.connectShareCall = { _, _, _ in throw refusal }
+            store.connectionStatusCall = { notSharingReply }
+            let card = store.macCards[0]
+            check(card.folders[1].offersConnect,
+                  "Renders offers Connect before the press")
+            store.connect(card.folders[1], of: card)
+            try await waitUntil(
+                store.pendingFolders.isEmpty, "the refused Connect settles")
+            if followedByStatus { store.apply(notSharingReply) }
+            return store
+        }
+        /// One background browse that finds `shares`.
+        func browse(
+            _ shares: [RotorFSRemoteShare], into store: RotorFSUIStore
+        ) async {
+            store.browseCatalog = { _, _ in shares }
+            store.refreshCatalogsIfNeeded()
+            await settleCatalogRefreshes(store)
+        }
+        func renders(_ store: RotorFSUIStore) -> RotorFSMacFolderRow {
+            store.macCards[0].folders[1]
+        }
+
+        let store = try await refused(by: notSharingRefusal)
+        var row = renders(store)
+        check(row.statusLine == "Not sharing" &&
+                row.attentionLine == notSharingReason &&
+                !row.offersConnect && row.recoveryLine == nil &&
+                row.offersDismissError &&
+                store.catalogRefusals[row.id] ==
+                    RotorFSCatalogRefusal(sentence: notSharingReason),
+              "the refused Connect shows the other Mac's reason under Not sharing, with no Connect")
+        let refusedRow = row
+
+        // Sharing is back on. The browse's catalog reaches the row before
+        // the next status pass does.
+        await browse([engineeringShare, rendersShare], into: store)
+        row = renders(store)
+        check(row.statusLine == "Read & write" && row.offersConnect &&
+                row.attentionLine == nil && row.activeError == nil &&
+                !row.needsAttention && row.recoveryLine == availableAgain &&
+                row.offersDismissError &&
+                row.accessibilitySummary.contains(availableAgain) &&
+                !row.accessibilitySummary.contains("isn't sharing"),
+              "a catalog that lists the folder as shared again drops the refusal and says the folder is available again")
+        for (appearance, name) in appearances {
+            for (shown, state) in [(refusedRow, "refused"), (row, "available")] {
+                captureForReview(
+                    RotorFSFolderRowView(row: shown, style: .card, store: store,
+                                        connect: {}, reconnect: {}).padding(18)
+                        .frame(width: 300, height: 140)
+                        .background(Color(nsColor: .windowBackgroundColor)),
+                    width: 300, height: 140, appearance: appearance,
+                    as: "connect-refusal-\(state)-\(name)",
+                    "the refused Connect's row renders as \(state) in \(name)")
+            }
+        }
+        // A status reply in the seconds after a browse still carries the
+        // catalog from before it; the browse's newer one stands.
+        store.apply(notSharingReply)
+        row = renders(store)
+        check(store.catalogRefusals[row.id]?.isAnswered == true &&
+                store.folderErrors[row.id] != nil &&
+                row.attentionLine == nil &&
+                row.recoveryLine == availableAgain && row.offersConnect,
+              "the status pass records that the refusal is answered, and the row reads the same")
+
+        // The other Mac turns sharing off again, then on.
+        store.apply(try catalogServiceReply(
+            catalogShares: [engineeringShare, notSharing],
+            catalogObservedAt: Date(timeIntervalSinceReferenceDate: 200)))
+        row = renders(store)
+        check(row.statusLine == "Not sharing" && row.attentionLine == nil &&
+                row.recoveryLine == nil && row.availabilityNote == nil &&
+                !row.offersDismissError &&
+                store.catalogRefusals[row.id]?.isAnswered == true,
+              "an answered refusal does not come back when the folder stops being shared again: the row says Not sharing and nothing more")
+        store.apply(try catalogServiceReply(
+            catalogObservedAt: Date(timeIntervalSinceReferenceDate: 300)))
+        row = renders(store)
+        check(row.recoveryLine == availableAgain && row.attentionLine == nil &&
+                row.offersDismissError,
+              "the note returns with the shared folder until the next press")
+
+        // The next press clears it, as it clears any refusal. This one
+        // never reaches the Agent's answer.
+        store.connectShareCall = { _, _, _ in throw CancellationError() }
+        store.connect(row, of: store.macCards[0])
+        try await waitUntil(
+            store.pendingFolders.isEmpty, "the second Connect settles")
+        row = renders(store)
+        check(store.folderErrors[row.id] == nil &&
+                store.catalogRefusals[row.id] == nil &&
+                row.recoveryLine == nil && row.attentionLine == nil &&
+                row.offersConnect,
+              "the next press clears the note")
+
+        // A newer catalog that gives another reason answers the refusal as
+        // well: the row says what that catalog says, once, and the note
+        // comes when the folder is shared.
+        let superseded = try await refused(by: notSharingRefusal)
+        let couldNotStart = RotorFSRemoteShare(
+            id: uuid(4), name: "Renders", port: 19_822, access: .readWrite,
+            desiredState: .running, available: false,
+            unavailableReason: "The other Mac couldn't start sharing it.")
+        superseded.apply(try catalogServiceReply(
+            catalogShares: [engineeringShare, couldNotStart],
+            catalogObservedAt: Date(timeIntervalSinceReferenceDate: 200)))
+        row = renders(superseded)
+        check(row.statusLine == "Unavailable" && row.attentionLine == nil &&
+                row.availabilityNote ==
+                    "The other Mac couldn't start sharing it." &&
+                row.recoveryLine == nil && !row.offersDismissError &&
+                superseded.catalogRefusals[row.id]?.isAnswered == true,
+              "a catalog with another reason drops the refusal, and the row says the current reason once")
+        superseded.apply(try catalogServiceReply(
+            catalogObservedAt: Date(timeIntervalSinceReferenceDate: 300)))
+        check(renders(superseded).recoveryLine == availableAgain,
+              "the folder shared after another reason says it is available again")
+
+        // The status the refused Connect reads for itself already brings
+        // the catalog that gives the reason, so the record starts with the
+        // error, and a browse that comes before any other status pass
+        // still answers it.
+        let quick = try await refused(by: notSharingRefusal, followedByStatus: false)
+        row = renders(quick)
+        check(quick.catalogRefusals[row.id] ==
+                RotorFSCatalogRefusal(sentence: notSharingReason),
+              "the refused Connect starts its record with its error, from the catalog its own status brought")
+        await browse([engineeringShare, rendersShare], into: quick)
+        row = renders(quick)
+        check(row.statusLine == "Read & write" && row.offersConnect &&
+                row.attentionLine == nil && row.activeError == nil &&
+                row.recoveryLine == availableAgain,
+              "a folder shared again before any status pass follows the refusal still answers it")
+
+        // A saved connection: the Agent's start succeeds, and the session
+        // fails on the same catalog check. The Agent's failed record and
+        // the store's copy of it say the same sentence.
+        let failedDetail = "Invalid RotorFS configuration: \(notSharingReason)"
+        let engineeringNotSharing = RotorFSRemoteShare(
+            id: shareID, name: "Engineering", port: 19_821,
+            access: .readOnly, desiredState: .stopped, available: false,
+            unavailableReason: notSharingReason)
+        let savedRefusedReply = try catalogServiceReply(
+            catalogShares: [engineeringNotSharing, rendersShare],
+            catalogObservedAt: Date(timeIntervalSinceReferenceDate: 20),
+            connectionIsLive: false, failedConnectionDetail: failedDetail)
+        let saved = RotorFSUIStore()
+        saved.browseCatalog = { _, _ in throw CancellationError() }
+        saved.catalogClock = { Date(timeIntervalSinceReferenceDate: 100) }
+        saved.apply(try catalogServiceReply(connectionIsLive: false))
+        saved.setFileSystemExtensionState(.enabled)
+        saved.startConnectionCall = { _, _ in savedRefusedReply }
+        saved.connectionStatusCall = { savedRefusedReply }
+        let card = saved.macCards[0]
+        check(card.folders[0].offersConnect && card.folders[0].mount != nil,
+              "Engineering's saved connection is off and offers Connect")
+        saved.connect(card.folders[0], of: card)
+        try await waitUntil(
+            saved.pendingFolders.isEmpty, "the refused session settles")
+        row = saved.macCards[0].folders[0]
+        check(saved.folderErrors[row.id]?.code == "connection_failed" &&
+                saved.folderErrors[row.id]?.message == notSharingReason &&
+                row.statusLine == "Not sharing" &&
+                row.attentionLine == notSharingReason &&
+                !row.offersConnect &&
+                saved.catalogRefusals[row.id] ==
+                    RotorFSCatalogRefusal(sentence: notSharingReason),
+              "a saved connection whose session the catalog check refused says the reason under Not sharing, with no Connect")
+        saved.apply(try catalogServiceReply(
+            catalogObservedAt: Date(timeIntervalSinceReferenceDate: 30),
+            connectionIsLive: false, failedConnectionDetail: failedDetail))
+        row = saved.macCards[0].folders[0]
+        check(row.statusLine == "Read only" && row.offersConnect &&
+                row.attentionLine == nil && row.recoveryLine == availableAgain &&
+                row.canClearFailure && !row.offersDismissError &&
+                saved.folderErrors[row.id] == nil &&
+                saved.catalogRefusals[row.id]?.isAnswered == true,
+              "a shared catalog answers the failed session too: the note stands in its place, and the Agent's record and its dismissal carry it")
+        // Dismiss Failure Warning: the Agent records the connection as
+        // stopped and drops its sentence.
+        saved.apply(try catalogServiceReply(
+            catalogObservedAt: Date(timeIntervalSinceReferenceDate: 40),
+            connectionIsLive: false))
+        row = saved.macCards[0].folders[0]
+        check(row.attentionLine == nil && row.recoveryLine == nil &&
+                row.offersConnect && saved.catalogRefusals[row.id] == nil,
+              "once the failed record is gone, so is the note")
+
+        // The Agent's record alone, as after a relaunch: the store has no
+        // copy of the refusal, and reads it from the record.
+        let relaunched = RotorFSUIStore()
+        relaunched.browseCatalog = { _, _ in throw CancellationError() }
+        relaunched.catalogClock = { Date(timeIntervalSinceReferenceDate: 100) }
+        relaunched.apply(savedRefusedReply)
+        row = relaunched.macCards[0].folders[0]
+        check(row.statusLine == "Not sharing" &&
+                row.attentionLine == notSharingReason &&
+                relaunched.folderErrors.isEmpty &&
+                relaunched.catalogRefusals[row.id] ==
+                    RotorFSCatalogRefusal(sentence: notSharingReason),
+              "the failed record alone shows the refusal and starts the store's record")
+        relaunched.apply(try catalogServiceReply(
+            catalogObservedAt: Date(timeIntervalSinceReferenceDate: 30),
+            connectionIsLive: false, failedConnectionDetail: failedDetail))
+        row = relaunched.macCards[0].folders[0]
+        check(row.attentionLine == nil && row.recoveryLine == availableAgain &&
+                row.offersConnect,
+              "a shared catalog answers the failed record alone the same way")
+
+        // A saved connection that failed for another reason keeps its
+        // sentence through the same catalogs.
+        let mountFailure =
+            "The hosted connection session stopped before becoming ready."
+        let realFailure = RotorFSUIStore()
+        realFailure.browseCatalog = { _, _ in throw CancellationError() }
+        realFailure.catalogClock = { Date(timeIntervalSinceReferenceDate: 100) }
+        realFailure.apply(try catalogServiceReply(
+            catalogShares: [engineeringNotSharing, rendersShare],
+            catalogObservedAt: Date(timeIntervalSinceReferenceDate: 20),
+            connectionIsLive: false, failedConnectionDetail: mountFailure))
+        realFailure.apply(try catalogServiceReply(
+            catalogObservedAt: Date(timeIntervalSinceReferenceDate: 30),
+            connectionIsLive: false, failedConnectionDetail: mountFailure))
+        row = realFailure.macCards[0].folders[0]
+        check(row.attentionLine == mountFailure && row.recoveryLine == nil &&
+                realFailure.catalogRefusals.isEmpty,
+              "a saved connection's other failure keeps its sentence once the folder is shared again")
+
+        // Any other refusal of a catalog-only Connect keeps its sentence
+        // through the same catalogs: a mount that failed, and a
+        // configuration refusal that says nothing about availability.
+        let others = [
+            (RotorFSCommandError(
+                code: "mount_failed", step: "connection",
+                message: "The folder did not mount.",
+                recovery: "Connect again."),
+             "The folder did not mount."),
+            (RotorFSCommandError(
+                code: "invalid_configuration", step: "peer_connect_share",
+                message: "Invalid RotorFS configuration: Only an active peer trust can create a saved connection.",
+                recovery: "Review the RotorFS configuration requirement shown in the message."),
+             "Only an active peer trust can create a saved connection."),
+        ]
+        for (refusal, sentence) in others {
+            let kept = try await refused(by: refusal)
+            check(renders(kept).statusLine == "Not sharing" &&
+                    renders(kept).attentionLine == sentence,
+                  "\(refusal.code) shows its own sentence under Not sharing")
+            await browse([engineeringShare, rendersShare], into: kept)
+            kept.apply(notSharingReply)
+            let after = renders(kept)
+            check(after.statusLine == "Read & write" && after.offersConnect &&
+                    after.attentionLine == sentence &&
+                    after.recoveryLine == nil && after.offersDismissError &&
+                    kept.catalogRefusals.isEmpty,
+                  "\(refusal.code) keeps its sentence once the folder is shared again: only the catalog's own reason is answered by the catalog")
+        }
+    }
+
+    /// A status whose one connection ended under the volume it mounted:
+    /// the session is gone, the volume is what the Agent proved it left
+    /// standing, and the interruption the row answers carries `eventID`.
+    private static func interruptedReply(
+        eventID: UUID,
+        outcome: RotorFSConnectionInterruptionMountOutcome = .exactPresent,
+        resumable: Bool = true
+    ) throws -> RotorFSServiceReply {
+        // No session on this Mac's own shares either: the cable is out,
+        // so nothing but the press can prove a route.
+        let current = try catalogServiceReply(sharesHaveSessions: false)
+        let live = current.status.connections[0].connection
+        let interruption = RotorFSConnectionInterruption(
+            eventID: eventID, connectionID: live.id,
+            occurredAt: Date(timeIntervalSince1970: 1_700_000_041),
+            previousTransport: "rdma", cause: .transportLost,
+            mountOutcome: outcome,
+            detail: "The Thunderbolt link was lost.",
+            resumable: resumable,
+            diagnosticReason: .relayEnded)
+        return RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier:
+                    current.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: current.status.identity,
+                discoveryAvailable: current.status.discoveryAvailable,
+                trustedPeers: current.status.trustedPeers,
+                peerControl: current.status.peerControl,
+                shares: current.status.shares,
+                connections: [RotorFSServiceConnectionStatus(
+                    connection: live.withLiveState(
+                        mounted: outcome == .exactPresent,
+                        trustState: "verified", runtimeTransport: nil,
+                        routeClass: nil),
+                    state: .failed, processIdentifier: nil,
+                    detail: "The Thunderbolt link was lost.",
+                    interruption: interruption)]))
+    }
+
+    /// The per-row Reconnect through its own Agent seam: the interrupted
+    /// row offers the one verb though its Mac is off the cable, the press
+    /// carries the interruption the row was showing, the row reads
+    /// Reconnecting… while the resume runs even though its volume never
+    /// left Finder, a refusal is that row's own error until the volume is
+    /// ejected after the press — however late the refusal lands — and
+    /// cancelling ends the request through its client.
+    private static func testFolderReconnectVerb() async throws {
+        let eventID = uuid(88)
+        let reply = try interruptedReply(eventID: eventID)
+        func store() -> RotorFSUIStore {
+            let value = RotorFSUIStore()
+            value.browseCatalog = { _, _ in throw CancellationError() }
+            value.apply(reply)
+            value.setFileSystemExtensionState(.enabled)
+            return value
+        }
+
+        let refused = store()
+        let probe = ConnectProbe()
+        // The Agent's own sentence for a press that raced the revocation,
+        // as it writes it: the eject, and the trust that has to come
+        // before any Connect.
+        let refusal = "Trust with Studio Mac has been removed, so RotorFS cannot reconnect \u{201C}Engineering\u{201D}. Eject it in Finder; trusting Studio Mac again makes its folders available."
+        refused.reconnectConnectionCall = { id, event, _ in
+            probe.noteReconnect(id: id, eventID: event)
+            return RotorFSServiceReply(
+                success: false, message: refusal, status: reply.status)
+        }
+        var card = refused.macCards[0]
+        let row = card.folders[0]
+        check(!card.isOnline && row.isFaded && row.isMounted &&
+                row.offersReconnect && !row.offersConnect &&
+                row.attentionLine ==
+                    "Disconnected unexpectedly. Reconnect to use it again." &&
+                row.canReveal,
+              "the interrupted row offers Reconnect alone, off the cable, with its volume still in Finder")
+        refused.reconnect(row, of: card)
+        try await waitUntil(
+            refused.pendingFolders.isEmpty, "the refused reconnect settles")
+        check(probe.reconnects == [connectionID] &&
+                probe.reconnectEventIDs == [eventID] &&
+                refused.folderErrors[row.id]?.code ==
+                    "connection_reconnect_rejected" &&
+                refused.folderErrors[row.id]?.message == refusal &&
+                refused.folderErrors[row.id]?.stepTitle ==
+                    "Reconnect the shared folder" &&
+                refused.macCards[0].folders[0].attentionLine == refusal &&
+                refused.macCards[0].folders[0].attentionRemedy == nil &&
+                refused.snapshot.serviceTrouble == nil &&
+                refused.setupChecklist.banner == nil,
+              "a refused Reconnect lands on the row it was pressed on, naming the resume as its step")
+
+        // The refusal answers a press about a volume in Finder. While the
+        // volume stays there the refusal stays too, however often status
+        // comes; once the reader ejects it the refusal goes by itself.
+        refused.apply(reply)
+        check(refused.folderErrors[row.id]?.code ==
+                "connection_reconnect_rejected",
+              "a Reconnect refused over a volume still in Finder stays across the next status")
+        let ejected = try interruptedReply(eventID: eventID, outcome: .exactAbsent)
+        refused.apply(ejected)
+        check(refused.folderErrors[row.id] == nil,
+              "the status that shows the volume ejected takes the refusal with it")
+        // The refusal can land after the very status that showed the
+        // eject: the reply that carries it is that status. The volume left
+        // Finder after the press, so the next status clears it all the same.
+        let raced = store()
+        raced.reconnectConnectionCall = { _, _, _ in
+            RotorFSServiceReply(
+                success: false, message: refusal, status: ejected.status)
+        }
+        card = raced.macCards[0]
+        raced.reconnect(card.folders[0], of: card)
+        try await waitUntil(
+            raced.pendingFolders.isEmpty, "the raced refusal settles")
+        check(raced.folderErrors[row.id]?.message == refusal,
+              "a refusal whose own reply shows the eject still lands on its row")
+        raced.apply(ejected)
+        check(raced.folderErrors[row.id] == nil,
+              "the next status clears a refusal that landed after the eject it answers")
+        // An eject seen before the press is not the reader answering it.
+        let remounted = store()
+        remounted.apply(ejected)
+        remounted.apply(reply)
+        remounted.reconnectConnectionCall = { _, _, _ in
+            RotorFSServiceReply(
+                success: false, message: refusal, status: reply.status)
+        }
+        card = remounted.macCards[0]
+        remounted.reconnect(card.folders[0], of: card)
+        try await waitUntil(
+            remounted.pendingFolders.isEmpty, "the remounted refusal settles")
+        remounted.apply(reply)
+        check(remounted.folderErrors[row.id]?.message == refusal,
+              "a refusal over a volume that left Finder before the press, and is back, stays")
+
+        // A resume the Agent accepts and then fails is the ordinary
+        // failure of this verb — a mount proved gone, a module that never
+        // asked — and the volume never left Finder, so the row keeps its
+        // own step and its own advice rather than being told to confirm
+        // Finder integration and connect.
+        let failing = store()
+        let failingProbe = ConnectProbe()
+        let neverAsked = "The mounted folder did not ask RotorFS to reconnect it."
+        let previous = reply.status.connections[0]
+        let failedStatus = RotorFSServiceStatus(
+            agentProcessIdentifier: reply.status.agentProcessIdentifier,
+            inventoryError: nil, presentationError: nil,
+            identity: reply.status.identity,
+            discoveryAvailable: reply.status.discoveryAvailable,
+            trustedPeers: reply.status.trustedPeers,
+            peerControl: reply.status.peerControl,
+            shares: reply.status.shares,
+            connections: [RotorFSServiceConnectionStatus(
+                connection: previous.connection, state: .failed,
+                processIdentifier: nil, detail: neverAsked,
+                interruption: previous.interruption)])
+        failing.reconnectConnectionCall = { id, event, _ in
+            failingProbe.noteReconnect(id: id, eventID: event)
+            return RotorFSServiceReply(
+                success: true, message: nil, status: failedStatus)
+        }
+        let failingRow = failing.macCards[0].folders[0]
+        failing.reconnect(failingRow, of: failing.macCards[0])
+        try await waitUntil(
+            failing.pendingFolders.isEmpty, "the failed resume settles")
+        check(failingProbe.reconnects == [connectionID] &&
+                failing.folderErrors[failingRow.id]?.code ==
+                    "connection_failed" &&
+                failing.folderErrors[failingRow.id]?.message == neverAsked &&
+                failing.folderErrors[failingRow.id]?.stepTitle ==
+                    "Reconnect the shared folder" &&
+                failing.folderErrors[failingRow.id]?.recovery ==
+                    "Review the folder's status, then reconnect." &&
+                failing.macCards[0].folders[0].offersReconnect,
+              "a resume that fails on the session side names the resume as its step and sends the person back to the row, not to Connect")
+
+        // Nor is the exact volume an Agent restart left behind. It is
+        // mounted, it is the one RotorFS proved, and the replacement
+        // Agent holds no session directory to resume it through, so the
+        // Agent publishes the interruption as not resumable and the row
+        // reads that: no verb, and a sentence that names the eject
+        // instead of a press that would be refused.
+        let stranded = RotorFSUIStore()
+        stranded.browseCatalog = { _, _ in throw CancellationError() }
+        stranded.apply(try interruptedReply(
+            eventID: eventID, resumable: false))
+        stranded.setFileSystemExtensionState(.enabled)
+        let strandedProbe = ConnectProbe()
+        stranded.reconnectConnectionCall = { id, event, _ in
+            strandedProbe.noteReconnect(id: id, eventID: event)
+            return RotorFSServiceReply(
+                success: true, message: nil, status: reply.status)
+        }
+        let strandedCard = stranded.macCards[0]
+        let strandedRow = strandedCard.folders[0]
+        check(!strandedRow.offersReconnect && !strandedRow.offersConnect &&
+                strandedRow.isMounted && strandedRow.canReveal &&
+                strandedRow.attentionLine ==
+                    "Disconnected unexpectedly. Eject it in Finder, then connect again." &&
+                strandedRow.interruptionWarning ==
+                    "RotorFS Connection Needs Attention. The connection ended and \u{201C}Engineering\u{201D} is still mounted. Eject it in Finder, then connect again.",
+              "a mount no Agent can resume offers no verb and says to eject, then connect again")
+        stranded.reconnect(strandedRow, of: strandedCard)
+        check(strandedProbe.reconnects.isEmpty &&
+                stranded.pendingFolders.isEmpty &&
+                stranded.folderErrors.isEmpty,
+              "a Reconnect pressed on the stranded row reaches no service")
+
+        // The other two outcomes are not this verb, and a press meant for
+        // it reaches nothing.
+        let absent = RotorFSUIStore()
+        absent.browseCatalog = { _, _ in throw CancellationError() }
+        absent.apply(try interruptedReply(
+            eventID: eventID, outcome: .exactAbsent))
+        absent.setFileSystemExtensionState(.enabled)
+        let absentProbe = ConnectProbe()
+        absent.reconnectConnectionCall = { id, event, _ in
+            absentProbe.noteReconnect(id: id, eventID: event)
+            return RotorFSServiceReply(
+                success: true, message: nil, status: reply.status)
+        }
+        let absentCard = absent.macCards[0]
+        check(!absentCard.folders[0].offersReconnect &&
+                absentCard.folders[0].offersConnect,
+              "a volume that is gone offers Connect, not Reconnect")
+        absent.reconnect(absentCard.folders[0], of: absentCard)
+        check(absentProbe.reconnects.isEmpty &&
+                absent.pendingFolders.isEmpty && absent.folderErrors.isEmpty,
+              "a Reconnect pressed on a row that does not offer it reaches no service and leaves no error")
+
+        // In flight, over a volume that is still mounted: the row says so
+        // and takes its own button away, and the Connect that shares the
+        // row's task key cannot start beside it.
+        let held = store()
+        let holding = ConnectProbe()
+        held.reconnectConnectionCall = { _, _, call in try holding.hold(call) }
+        card = held.macCards[0]
+        held.reconnect(card.folders[0], of: card)
+        try await waitUntil(holding.isHolding, "the held reconnect begins")
+        let inFlight = held.macCards[0].folders[0]
+        check(inFlight.isPending && inFlight.isReconnecting &&
+                inFlight.isMounted && !inFlight.offersReconnect &&
+                !inFlight.offersConnect &&
+                inFlight.statusLine == "Reconnecting…" &&
+                inFlight.accessibilitySummary.contains("Reconnecting…"),
+              "a resume in flight reads Reconnecting… on a row whose volume never left Finder")
+        held.connect(inFlight, of: held.macCards[0])
+        held.reconnect(inFlight, of: held.macCards[0])
+        check(holding.reconnects.isEmpty && holding.shareIDs.isEmpty &&
+                holding.starts.isEmpty && held.folderErrors.isEmpty,
+              "neither verb starts a second request on a row that already has one running")
+        held.cancelActiveOperationsForTermination()
+        try await waitUntil(
+            held.pendingFolders.isEmpty, "the cancelled reconnect settles")
+        check(holding.cancelledHandles == 1 && held.folderErrors.isEmpty,
+              "terminating ends the reconnect request through its client and records no failure")
+    }
+
+    /// Ending the UI observation window leaves an admitted Agent attempt
+    /// running. Later normal status drives the row without a timeout alarm,
+    /// success activity, Finder reveal, or a second start.
+    private static func testConnectionObservationCanRemainPending() async throws {
+        let interrupted = try interruptedReply(eventID: uuid(88))
+        let stopped = try stoppedConnectionCatalogReply()
+        func reply(
+            _ base: RotorFSServiceReply, state: RotorFSServiceRuntimeState,
+            detail: String? = nil, trustRemoved: Bool = false,
+            mounted: Bool? = nil, inventoryError: String? = nil,
+            omitted: Bool = false
+        ) -> RotorFSServiceReply {
+            let prior = base.status.connections[0]
+            return RotorFSServiceReply(success: true, message: nil,
+                status: RotorFSServiceStatus(
+                    agentProcessIdentifier: base.status.agentProcessIdentifier,
+                    inventoryError: inventoryError, presentationError: nil,
+                    identity: base.status.identity,
+                    discoveryAvailable: base.status.discoveryAvailable,
+                    trustedPeers: trustRemoved ? [] : base.status.trustedPeers,
+                    peerControl: base.status.peerControl, shares: base.status.shares,
+                    connections: omitted ? [] : [RotorFSServiceConnectionStatus(
+                        connection: prior.connection.withLiveState(
+                            mounted: mounted ?? (prior.connection.mounted || state == .running),
+                            trustState: state == .running ? "verified" : "pinned_unverified",
+                            runtimeTransport: state == .running ? "rdma" : nil,
+                            routeClass: nil),
+                        state: state, processIdentifier: state == .starting || state == .running ? 790 : nil,
+                        detail: detail,
+                        interruption: state == .running ? nil :
+                            (state == .starting ? prior.interruption?.withResumable(false) : prior.interruption))]))
+        }
+        func store(_ initial: RotorFSServiceReply) -> RotorFSUIStore {
+            let value = RotorFSUIStore()
+            value.browseCatalog = { _, _ in throw CancellationError() }
+            value.connectionObservationPause = { try Task.checkCancellation() }
+            value.apply(initial)
+            value.setFileSystemExtensionState(.enabled)
+            value.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [RotorFSPhysicalPeer(
+                discoveryID: uuid(9), displayName: "Studio Mac", hostName: "peer-a.local",
+                address: "fe80::1%en3", identityFingerprint: fingerprint("c"),
+                controlPort: 19_819, protocolVersion: 2, bridgeMember: "en3",
+                rdmaDevice: "rdma_en3", mappingState: .ready, disabledReason: nil)]))
+            return value
+        }
+        func connectionActivity(_ value: RotorFSUIStore) -> [RotorFSActivityEvent] {
+            value.activity.filter {
+                $0.message.hasPrefix("Connected ") || $0.message.hasPrefix("Reconnected ") ||
+                    $0.message.hasPrefix("Connect Engineering failed:") ||
+                    $0.message.hasPrefix("Reconnect Engineering failed:") ||
+                    $0.message.contains("Finder")
+            }
+        }
+        let startingResume = reply(interrupted, state: .starting)
+        let multiLinkFailure = RotorFSMultiLinkConnectionFailure.inconsistentLinks
+        for (laterState, detail) in [
+            (RotorFSServiceRuntimeState.running, Optional<String>.none),
+            (.failed, "A later lane failed."), (.failed, multiLinkFailure.message),
+        ] {
+            let value = store(interrupted)
+            let observations = ConnectionStatusProbe([startingResume])
+            let accepted = ConnectProbe()
+            value.connectionStatusCall = { observations.next() }
+            value.reconnectConnectionCall = { id, event, _ in
+                accepted.noteReconnect(id: id, eventID: event)
+                return startingResume
+            }
+            let card = value.macCards[0], row = card.folders[0]
+            value.reconnect(row, of: card)
+            try await waitUntil(value.pendingFolders.isEmpty, "the reconnect observation settles")
+            let pending = value.macCards[0].folders[0]
+            check(observations.count == 30 && accepted.reconnects == [connectionID] &&
+                    value.folderErrors.isEmpty && connectionActivity(value).isEmpty &&
+                    pending.isReconnecting && pending.statusLine == "Reconnecting…" &&
+                    !pending.offersReconnect && pending.attentionLine == nil &&
+                    pending.interruptionWarning == nil && value.snapshot.serviceTrouble == nil,
+                  "thirty pending observations leave the Agent's resume running without a false failure, success or Finder reveal")
+            if laterState == .running {
+                for (appearance, name) in appearances {
+                    captureForReview(
+                        RotorFSFolderRowView(row: pending, style: .card, store: value,
+                                            connect: {}, reconnect: {}).padding(18)
+                            .frame(width: 300, height: 180)
+                            .background(Color(nsColor: .windowBackgroundColor)),
+                        width: 300, height: 180, appearance: appearance,
+                        as: "share-recovery-reconnecting-\(name)",
+                        "an accepted resume renders without an obsolete error in \(name)")
+                }
+            }
+            // An outage carries no current runtime evidence and must not
+            // consume the context before the real result becomes available.
+            value.apply(reply(interrupted, state: .failed,
+                detail: "Stale failure from an unreadable inventory.", inventoryError: "Unavailable"))
+            check(value.folderErrors.isEmpty,
+                  "a failed inventory cannot become the pending attempt's failure")
+            value.apply(reply(interrupted, state: laterState, detail: detail))
+            let updated = value.macCards[0].folders[0]
+            check(!updated.isReconnecting && connectionActivity(value).isEmpty,
+                  "normal status settles pending without a synthetic success or Finder reveal")
+            if laterState == .running {
+                check(updated.isConnected && value.folderErrors.isEmpty,
+                      "a late ready result completes the row without an error")
+                value.apply(interrupted)
+                check(value.folderErrors.isEmpty && value.macCards[0].folders[0].attentionLine ==
+                        "Disconnected unexpectedly. Reconnect to use it again.",
+                      "readiness discards the old attempt context; a later initial interruption keeps its original wording")
+            } else {
+                let recovery = detail == multiLinkFailure.message
+                    ? multiLinkFailure.reconnectRecovery
+                    : "Review the folder's status, then reconnect."
+                check(updated.offersReconnect && updated.attentionLine == detail &&
+                        updated.activeError?.recovery == recovery &&
+                        updated.activeError?.diagnosticDescription.contains(detail!) == true &&
+                        updated.activeError?.diagnosticDescription.contains(recovery) == true &&
+                        updated.mount?.interruption?.eventID == uuid(88),
+                      "the actual late reconnect failure and recovery reach the rendered row and Copy Error Details while retaining the interruption")
+                value.dismissFolderError(updated)
+                value.apply(reply(interrupted, state: .failed, detail: detail))
+                check(value.folderErrors.isEmpty,
+                      "a settled late failure is not recreated after the user dismisses it")
+            }
+        }
+        for cleanup in 0..<4 {
+            let value = store(interrupted)
+            value.connectionStatusCall = { startingResume }
+            value.reconnectConnectionCall = { _, _, _ in startingResume }
+            let card = value.macCards[0], row = card.folders[0]
+            value.reconnect(row, of: card)
+            try await waitUntil(value.pendingFolders.isEmpty, "the cleanup fixture reaches pending")
+            switch cleanup {
+            case 0: value.cancelActiveOperationsForTermination()
+            case 1: value.apply(reply(interrupted, state: .stopped, mounted: false))
+            case 2: value.apply(reply(interrupted, state: .stopped, omitted: true))
+            default: value.apply(try interruptedReply(eventID: uuid(89)))
+            }
+            value.apply(reply(interrupted, state: .failed, detail: multiLinkFailure.message))
+            check(value.folderErrors.isEmpty && value.macCards[0].folders[0].attentionLine ==
+                    "Disconnected unexpectedly. Reconnect to use it again.",
+                  "termination, eject, forget and replacement interruption discard the pending context")
+        }
+        // A terminal result on the last observation must win over pending.
+        for (terminal, removed, code) in [
+            (RotorFSServiceRuntimeState.failed, false, "connection_failed"),
+            (.stopped, false, "connection_stopped"),
+            (.starting, true, "trust_inactive"),
+        ] {
+            let value = store(interrupted)
+            let terminalReply = reply(interrupted, state: terminal,
+                detail: "The Agent ended this attempt.", trustRemoved: removed)
+            let observations = ConnectionStatusProbe(
+                Array(repeating: startingResume, count: 29) + [terminalReply])
+            value.connectionStatusCall = { observations.next() }
+            value.reconnectConnectionCall = { _, _, _ in startingResume }
+            let card = value.macCards[0], row = card.folders[0]
+            value.reconnect(row, of: card)
+            try await waitUntil(value.pendingFolders.isEmpty, "the terminal observation settles")
+            check(observations.count == 30 && value.folderErrors[row.id]?.code == code &&
+                    !value.activity.contains { $0.message.hasPrefix("Reconnected ") },
+                  "failed, stopped and removed-trust results remain errors at the observation boundary")
+        }
+        let startingConnect = reply(stopped, state: .starting)
+        let cleanupConnect = reply(stopped, state: .stopping)
+        // New start, already admitted attempt, and a refused request whose
+        // reconciliation finds an overlapping attempt all mean pending.
+        for mode in 0..<3 {
+            let value = store(stopped)
+            let observations = ConnectionStatusProbe(
+                mode == 1 ? [startingConnect] : [stopped, startingConnect])
+            let starts = ConnectProbe()
+            value.connectionStatusCall = { observations.next() }
+            value.startConnectionCall = { id, _ in
+                starts.noteStart(id)
+                if mode == 2 {
+                    throw RotorFSCommandError(code: "start_uncertain", step: "connection",
+                        message: "The start reply was lost.", recovery: "Check status.")
+                }
+                return mode == 0 ? cleanupConnect : startingConnect
+            }
+            let card = value.macCards[0], row = card.folders[0]
+            value.connect(row, of: card)
+            try await waitUntil(value.pendingFolders.isEmpty, "the connect observation settles")
+            check(starts.starts.count == (mode == 1 ? 0 : 1) &&
+                    value.folderErrors.isEmpty && connectionActivity(value).isEmpty &&
+                    value.macCards[0].folders[0].statusLine == "Connecting…" &&
+                    !value.macCards[0].folders[0].offersConnect,
+                  "all Connect callers preserve pending through cleanup without a second start or a false success")
+        }
+    }
+
+    /// A status the test changes while the store polls it.
+    private final class StatusSwitch: @unchecked Sendable {
+        private let lock = NSLock()
+        private var reply: RotorFSServiceReply
+        init(_ reply: RotorFSServiceReply) { self.reply = reply }
+        var current: RotorFSServiceReply { lock.withLock { reply } }
+        func set(_ next: RotorFSServiceReply) { lock.withLock { reply = next } }
+    }
+
+    private final class ConnectionStatusProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private let replies: [RotorFSServiceReply]
+        private var calls = 0
+        init(_ replies: [RotorFSServiceReply]) { self.replies = replies }
+        var count: Int { lock.withLock { calls } }
+        func next() -> RotorFSServiceReply {
+            lock.withLock {
+                defer { calls += 1 }
+                return replies[min(calls, replies.count - 1)]
+            }
+        }
+    }
+
+    /// The injected Connect verbs: they record what they were asked for,
+    /// and a held call waits the way an XPC request does until the handle
+    /// it received is cancelled, then fails as unavailable the way the
+    /// client reports an invalidated connection.
+    private final class ConnectProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private var trustIDs: [UUID] = []
+        private var shares: [UUID] = []
+        private var started: [UUID] = []
+        private var resumed: [UUID] = []
+        private var resumedEvents: [UUID] = []
+        private var holding = false
+        private var cancelledHandleCount = 0
+
+        var shareTrustIDs: [UUID] { lock.withLock { trustIDs } }
+        var shareIDs: [UUID] { lock.withLock { shares } }
+        var starts: [UUID] { lock.withLock { started } }
+        var reconnects: [UUID] { lock.withLock { resumed } }
+        var reconnectEventIDs: [UUID] { lock.withLock { resumedEvents } }
+        var isHolding: Bool { lock.withLock { holding } }
+        var cancelledHandles: Int { lock.withLock { cancelledHandleCount } }
+
+        func noteShare(trustID: UUID, shareID: UUID) {
+            lock.withLock {
+                trustIDs.append(trustID)
+                shares.append(shareID)
+            }
+        }
+
+        func noteStart(_ id: UUID) { lock.withLock { started.append(id) } }
+
+        func noteReconnect(id: UUID, eventID: UUID) {
+            lock.withLock {
+                resumed.append(id)
+                resumedEvents.append(eventID)
+            }
+        }
+
+        func hold<Value>(
+            _ call: RotorFSCancellableClientCall
+        ) throws -> Value {
+            lock.withLock { holding = true }
+            let deadline = Date().addingTimeInterval(5)
+            while !call.isCancelled {
+                guard Date() < deadline else {
+                    lock.withLock { holding = false }
+                    throw RotorFSCommandError(
+                        code: "test_timeout", step: "connection",
+                        message: "The held connect call was never cancelled.",
+                        recovery: "Fix the test.")
+                }
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            lock.withLock {
+                holding = false
+                cancelledHandleCount += 1
+            }
+            throw RotorFSServiceClientError.unavailable(
+                "The connection to the RotorFS service was invalidated.")
+        }
+    }
+
+    /// The Agent runs a catalog-only folder's Connect and the Trust
+    /// sheet's transaction on one serial queue whose deadline starts when
+    /// a request is enqueued, so the store admits them one at a time. Two
+    /// Connects are now held apart first by the connect turn
+    /// (`testFoldersConnectOneAtATime`): a second press waits in the app
+    /// with its row pending and reaches the Agent only once the first
+    /// folder has finished. What the trust-verb turn still settles is a
+    /// Connect against the Trust sheet's transaction. A press cancelled
+    /// while it waits never reaches the Agent at all.
+    private static func testTrustVerbsEnterTheAgentOneAtATime() async throws {
+        let archiveID = uuid(5)
+        let catalog = try catalogServiceReply(catalogShares: [
+            engineeringShare, rendersShare,
+            RotorFSRemoteShare(
+                id: archiveID, name: "Archive", port: 19_823,
+                access: .readWrite, desiredState: .running,
+                available: true, unavailableReason: nil),
+        ])
+
+        func store() -> RotorFSUIStore {
+            let value = RotorFSUIStore()
+            value.browseCatalog = { _, _ in throw CancellationError() }
+            value.apply(catalog)
+            value.setFileSystemExtensionState(.enabled)
+            value.applyPhysicalPeerDiscovery(
+                physicalDiscovery(peers: [physicalPeer(id: uuid(9))]),
+                observedAt: ContinuousClock().now)
+            return value
+        }
+
+        func folders(
+            _ value: RotorFSUIStore
+        ) -> (card: RotorFSMacCardPresentation, renders: RotorFSMacFolderRow,
+              archive: RotorFSMacFolderRow) {
+            guard let card = value.macCards.first(where: { card in
+                card.folders.contains { $0.name == "Renders" }
+            }),
+                let renders = card.folders.first(where: {
+                    $0.name == "Renders"
+                }),
+                let archive = card.folders.first(where: {
+                    $0.name == "Archive"
+                }) else {
+                fail("the catalog fixture carries two catalog-only folders")
+            }
+            return (card, renders, archive)
+        }
+
+        let serial = store()
+        let probe = AdmissionProbe()
+        serial.connectShareCall = { _, shareID, call in
+            try probe.hold(shareID, call: call)
+        }
+        var rows = folders(serial)
+        serial.connect(rows.renders, of: rows.card)
+        try await waitUntil(
+            probe.started == [rendersShare.id],
+            "the first Connect reaches the Agent")
+        serial.connect(rows.archive, of: rows.card)
+        try await settleAdmission()
+        check(probe.started == [rendersShare.id] &&
+                serial.pendingFolders == [rows.renders.id, rows.archive.id],
+              "the second Connect waits in the app, its row pending, while the first folder connects")
+        probe.release(rendersShare.id)
+        try await waitUntil(
+            probe.started == [rendersShare.id, archiveID],
+            "the second Connect reaches the Agent once the first folder has finished")
+        probe.release(archiveID)
+        try await waitUntil(
+            serial.pendingFolders.isEmpty, "both Connects settle")
+        check(probe.events == [
+                "start:\(rendersShare.id)", "finish:\(rendersShare.id)",
+                "start:\(archiveID)", "finish:\(archiveID)",
+              ] &&
+                serial.folderErrors[rows.renders.id]?.code ==
+                    "peer_unavailable" &&
+                serial.folderErrors[rows.archive.id]?.code ==
+                    "peer_unavailable",
+              "the two verbs reach the Agent in the order they were pressed, one at a time, and each failure lands on its own row")
+
+        // The Trust sheet opens over a row whose Connect is still
+        // running, and its transaction shares that queue.
+        let withTrust = store()
+        let connectProbe = AdmissionProbe()
+        let trustProbe = AdmissionProbe()
+        withTrust.connectShareCall = { _, shareID, call in
+            try connectProbe.hold(shareID, call: call)
+        }
+        withTrust.trustPeerCall = { discoveryID, _, call in
+            try trustProbe.hold(discoveryID, call: call)
+        }
+        rows = folders(withTrust)
+        withTrust.connect(rows.renders, of: rows.card)
+        try await waitUntil(
+            connectProbe.started == [rendersShare.id],
+            "the Connect the sheet opens over reaches the Agent")
+        guard let peer = withTrust.snapshot.physicalPeers.first else {
+            fail("the discovery fixture maps one peer")
+        }
+        withTrust.beginPairing(with: peer)
+        withTrust.trust()
+        try await settleAdmission()
+        check(trustProbe.started.isEmpty &&
+                withTrust.pairing?.phase == .trusting,
+              "Trust pressed while a Connect is with the Agent waits its turn with the sheet trusting")
+        connectProbe.release(rendersShare.id)
+        try await waitUntil(
+            trustProbe.started == [uuid(9)],
+            "the trust transaction reaches the Agent once the Connect has come back")
+        trustProbe.release(uuid(9))
+        try await waitUntil(
+            withTrust.pairingTask == nil, "the trust attempt settles")
+
+        // Quitting cancels every verb at once — the one with the Agent
+        // and each of the ones waiting behind it — and those
+        // cancellations can land in any order. A waiter cancelled in the
+        // moment the turn reached it hands that turn on rather than
+        // taking it away, so nothing is left parked behind a verb that
+        // has gone: both rows and the sheet unwind.
+        let quitting = store()
+        let quitConnectProbe = AdmissionProbe()
+        let quitTrustProbe = AdmissionProbe()
+        quitting.connectShareCall = { _, shareID, call in
+            try quitConnectProbe.hold(shareID, call: call)
+        }
+        quitting.trustPeerCall = { discoveryID, _, call in
+            try quitTrustProbe.hold(discoveryID, call: call)
+        }
+        rows = folders(quitting)
+        quitting.connect(rows.renders, of: rows.card)
+        try await waitUntil(
+            quitConnectProbe.started == [rendersShare.id],
+            "the verb the others queue behind reaches the Agent")
+        quitting.connect(rows.archive, of: rows.card)
+        guard let quitPeer = quitting.snapshot.physicalPeers.first else {
+            fail("the discovery fixture maps one peer")
+        }
+        quitting.beginPairing(with: quitPeer)
+        quitting.trust()
+        try await settleAdmission()
+        check(quitConnectProbe.started == [rendersShare.id] &&
+                quitTrustProbe.started.isEmpty &&
+                quitting.pendingFolders ==
+                    [rows.renders.id, rows.archive.id] &&
+                quitting.pairing?.phase == .trusting,
+              "a row and the sheet both wait behind the verb that is with the Agent")
+        quitting.cancelActiveOperationsForTermination()
+        try await waitUntil(
+            quitting.pendingFolders.isEmpty && quitting.pairingTask == nil,
+            "every verb that was waiting unwinds when the app quits")
+        check(quitConnectProbe.started == [rendersShare.id] &&
+                quitTrustProbe.started.isEmpty &&
+                quitting.folderErrors.isEmpty,
+              "nothing that was waiting reached the Agent, and no row records a failure for it")
+
+        // A press cancelled while it waits its turn never reaches the
+        // Agent: quitting ends it where it stands.
+        let cancelled = store()
+        let cancelledProbe = AdmissionProbe()
+        cancelled.connectShareCall = { _, shareID, call in
+            try cancelledProbe.hold(shareID, call: call)
+        }
+        rows = folders(cancelled)
+        cancelled.connect(rows.renders, of: rows.card)
+        try await waitUntil(
+            cancelledProbe.started == [rendersShare.id],
+            "the held Connect reaches the Agent")
+        cancelled.connect(rows.archive, of: rows.card)
+        try await settleAdmission()
+        cancelled.cancelActiveOperationsForTermination()
+        try await waitUntil(
+            cancelled.pendingFolders.isEmpty,
+            "both Connects unwind on termination")
+        check(cancelledProbe.started == [rendersShare.id] &&
+                cancelled.folderErrors.isEmpty,
+              "a Connect cancelled while it waits its turn never reaches the Agent, and records no failure")
+    }
+
+    /// The folders this Mac opens connect one at a time, whichever verb
+    /// each press needs: a Connect pressed while another folder's start is
+    /// with the Agent waits in the app with its row pending, reaches the
+    /// Agent only once that folder has finished, and never reaches it when
+    /// it is cancelled while it waits. Before the connect turn, a saved
+    /// connection's start and a catalog-only Connect ran side by side.
+    private static func testFoldersConnectOneAtATime() async throws {
+        let reply = try stoppedConnectionCatalogReply()
+        func store(_ probe: AdmissionProbe) -> RotorFSUIStore {
+            let value = RotorFSUIStore()
+            value.browseCatalog = { _, _ in throw CancellationError() }
+            value.apply(reply)
+            value.setFileSystemExtensionState(.enabled)
+            value.applyPhysicalPeerDiscovery(
+                physicalDiscovery(peers: [physicalPeer(id: uuid(9))]),
+                observedAt: ContinuousClock().now)
+            value.startConnectionCall = { id, call in
+                try probe.hold(id, call: call)
+            }
+            value.connectShareCall = { _, shareID, call in
+                try probe.hold(shareID, call: call)
+            }
+            return value
+        }
+
+        let probe = AdmissionProbe()
+        let serial = store(probe)
+        var card = serial.macCards[0]
+        let saved = card.folders[0]
+        let catalogOnly = card.folders[1]
+        guard let savedID = saved.mount?.id, catalogOnly.mount == nil,
+              saved.offersConnect, catalogOnly.offersConnect else {
+            fail("the fixture's Mac offers a saved connection and a catalog-only folder")
+        }
+        serial.connect(saved, of: card)
+        try await waitUntil(
+            probe.started == [savedID],
+            "the saved connection's start reaches the Agent")
+        card = serial.macCards[0]
+        serial.connect(card.folders[1], of: card)
+        try await settleAdmission()
+        check(probe.started == [savedID] &&
+                serial.pendingFolders == [saved.id, catalogOnly.id] &&
+                serial.macCards[0].folders[1].isPending,
+              "a Connect pressed while another folder connects waits in the app, its row pending")
+        probe.release(savedID)
+        try await waitUntil(
+            probe.started == [savedID, catalogOnly.shareID],
+            "the waiting Connect reaches the Agent once the first folder has finished")
+        probe.release(catalogOnly.shareID)
+        try await waitUntil(
+            serial.pendingFolders.isEmpty, "both Connects settle")
+        check(probe.events == [
+                "start:\(savedID)", "finish:\(savedID)",
+                "start:\(catalogOnly.shareID)",
+                "finish:\(catalogOnly.shareID)",
+              ],
+              "the two folders connect in the order they were pressed, never together")
+
+        let heldProbe = AdmissionProbe()
+        let cancelled = store(heldProbe)
+        card = cancelled.macCards[0]
+        cancelled.connect(card.folders[0], of: card)
+        try await waitUntil(
+            heldProbe.started == [savedID],
+            "the first folder's start reaches the Agent")
+        card = cancelled.macCards[0]
+        cancelled.connect(card.folders[1], of: card)
+        try await settleAdmission()
+        cancelled.cancelActiveOperationsForTermination()
+        try await waitUntil(
+            cancelled.pendingFolders.isEmpty, "both cancelled Connects settle")
+        check(heldProbe.started == [savedID] &&
+                cancelled.folderErrors.isEmpty,
+              "a Connect cancelled while it waits for another folder never reaches the Agent and records nothing")
+
+        // The turn is held through the wait for the first folder's mount,
+        // where its links are set up, and not only through its verb.
+        let starting = try savedConnectionReply(state: .starting)
+        let status = StatusSwitch(starting)
+        let watchProbe = AdmissionProbe()
+        let watching = store(watchProbe)
+        watching.connectionObservationPause = {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        watching.startConnectionCall = { _, _ in starting }
+        watching.connectionStatusCall = { status.current }
+        card = watching.macCards[0]
+        watching.connect(card.folders[0], of: card)
+        try await waitUntil(
+            watching.snapshot.mounts.first?.state == .starting,
+            "the first folder's start has come back with the folder starting")
+        card = watching.macCards[0]
+        watching.connect(card.folders[1], of: card)
+        try await settleAdmission()
+        check(watchProbe.started.isEmpty &&
+                watching.pendingFolders == [saved.id, catalogOnly.id],
+              "a Connect waits while the folder ahead is still starting, after that folder's verb came back")
+        status.set(try savedConnectionReply(
+            state: .failed, detail: "The saved connection could not mount."))
+        try await waitUntil(
+            watchProbe.started == [catalogOnly.shareID],
+            "the waiting Connect reaches the Agent once the folder ahead has failed")
+        watchProbe.release(catalogOnly.shareID)
+        try await waitUntil(
+            watching.pendingFolders.isEmpty, "both watched Connects settle")
+
+        // A press whose row stops offering its verb while it waits leaves
+        // without reaching the Agent, and records nothing.
+        let dropProbe = AdmissionProbe()
+        let dropping = store(dropProbe)
+        card = dropping.macCards[0]
+        dropping.connect(card.folders[0], of: card)
+        try await waitUntil(
+            dropProbe.started == [savedID], "the first folder's start reaches the Agent")
+        card = dropping.macCards[0]
+        dropping.connect(card.folders[1], of: card)
+        try await settleAdmission()
+        dropping.apply(try stoppedConnectionCatalogReply(catalogShares: [
+            engineeringShare,
+            RotorFSRemoteShare(
+                id: rendersShare.id, name: rendersShare.name,
+                port: rendersShare.port, access: rendersShare.access,
+                desiredState: .stopped, available: false,
+                unavailableReason: "The folder is not shared."),
+        ]))
+        dropProbe.release(savedID)
+        try await waitUntil(
+            dropping.pendingFolders.isEmpty, "both Connects settle")
+        check(dropProbe.started == [savedID] &&
+                dropping.folderErrors[catalogOnly.id] == nil,
+              "a waiting Connect whose folder stopped being shared leaves without reaching the Agent and records nothing")
+
+        // A queued Connect on a folder whose last attempt failed reads
+        // Connecting… alone: the old sentence and its Dismiss wait for the
+        // press's own outcome.
+        let failedProbe = AdmissionProbe()
+        let failedFirst = store(failedProbe)
+        failedFirst.apply(try savedConnectionReply(
+            state: .failed, detail: "The saved connection could not mount."))
+        card = failedFirst.macCards[0]
+        guard card.folders[0].attentionLine != nil,
+              card.folders[0].canClearFailure else {
+            fail("the failed saved connection shows its sentence and offers Dismiss")
+        }
+        failedFirst.connect(card.folders[1], of: card)
+        try await waitUntil(
+            failedProbe.started == [catalogOnly.shareID],
+            "the catalog-only Connect reaches the Agent")
+        card = failedFirst.macCards[0]
+        failedFirst.connect(card.folders[0], of: card)
+        try await settleAdmission()
+        let queuedRow = failedFirst.macCards[0].folders[0]
+        check(queuedRow.isPending && queuedRow.attentionLine == nil &&
+                !queuedRow.canClearFailure,
+              "a queued Connect hides the last attempt's sentence and Dismiss until it has its own outcome")
+        failedFirst.cancelActiveOperationsForTermination()
+        try await waitUntil(
+            failedFirst.pendingFolders.isEmpty, "the queued Connects settle")
+
+        // A Reconnect waits its turn the same way, its row reading
+        // Reconnecting…, and resumes the interruption its row showed at
+        // the press even when a newer one arrived while it waited.
+        let pressedEvent = uuid(88)
+        let resumeProbe = AdmissionProbe()
+        let resumes = ConnectProbe()
+        let queuedResume = RotorFSUIStore()
+        queuedResume.browseCatalog = { _, _ in throw CancellationError() }
+        queuedResume.apply(try interruptedReply(eventID: pressedEvent))
+        queuedResume.setFileSystemExtensionState(.enabled)
+        queuedResume.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [physicalPeer(id: uuid(9))]),
+            observedAt: ContinuousClock().now)
+        queuedResume.connectShareCall = { _, shareID, call in
+            try resumeProbe.hold(shareID, call: call)
+        }
+        queuedResume.reconnectConnectionCall = { id, event, _ in
+            resumes.noteReconnect(id: id, eventID: event)
+            throw CancellationError()
+        }
+        card = queuedResume.macCards[0]
+        guard card.folders[0].offersReconnect, card.folders[1].offersConnect else {
+            fail("the interrupted fixture offers Reconnect beside a catalog-only Connect")
+        }
+        queuedResume.connect(card.folders[1], of: card)
+        try await waitUntil(
+            resumeProbe.started == [card.folders[1].shareID],
+            "the catalog-only Connect reaches the Agent")
+        card = queuedResume.macCards[0]
+        queuedResume.reconnect(card.folders[0], of: card)
+        try await settleAdmission()
+        check(resumes.reconnects.isEmpty &&
+                queuedResume.macCards[0].folders[0].isReconnecting,
+              "a Reconnect pressed while another folder connects waits, its row reading Reconnecting\u{2026}")
+        queuedResume.apply(try interruptedReply(eventID: uuid(89)))
+        resumeProbe.release(card.folders[1].shareID)
+        try await waitUntil(
+            resumes.reconnects.count == 1,
+            "the waiting Reconnect reaches the Agent once the folder ahead has finished")
+        check(resumes.reconnectEventIDs == [pressedEvent],
+              "the Reconnect names the interruption its row showed at the press, for the Agent to refuse if it is no longer current")
+        try await waitUntil(
+            queuedResume.pendingFolders.isEmpty, "the Connect and the Reconnect settle")
+    }
+
+    /// Gives a verb the gate should be holding back every chance to
+    /// reach the Agent before the test says it did not: the main actor
+    /// runs what is ready, and the wait that follows is long enough for
+    /// the detached call a broken gate would have started to record
+    /// itself.
+    private static func settleAdmission() async throws {
+        for _ in 0..<20 { await Task.yield() }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+
+    /// The injected verb for the admission tests: it records when each
+    /// call starts and finishes, waits until the test releases it or its
+    /// handle is cancelled, and then fails the way an unreachable Mac
+    /// does.
+    private final class AdmissionProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private var log: [String] = []
+        private var startedValues: [UUID] = []
+        private var releasedValues: Set<UUID> = []
+
+        var started: [UUID] { lock.withLock { startedValues } }
+        var events: [String] { lock.withLock { log } }
+
+        func release(_ id: UUID) {
+            lock.withLock { _ = releasedValues.insert(id) }
+        }
+
+        func hold<Value>(
+            _ id: UUID, call: RotorFSCancellableClientCall
+        ) throws -> Value {
+            lock.withLock {
+                startedValues.append(id)
+                log.append("start:\(id)")
+            }
+            let deadline = Date().addingTimeInterval(5)
+            while !lock.withLock({ releasedValues.contains(id) }) {
+                if call.isCancelled {
+                    lock.withLock { log.append("cancelled:\(id)") }
+                    throw RotorFSServiceClientError.unavailable(
+                        "The connection to the RotorFS service was invalidated.")
+                }
+                guard Date() < deadline else {
+                    throw RotorFSCommandError(
+                        code: "test_timeout", step: "connection",
+                        message: "The held verb was never released.",
+                        recovery: "Fix the test.")
+                }
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            lock.withLock { log.append("finish:\(id)") }
+            throw RotorFSCommandError(
+                code: "peer_unavailable", step: "peer_connect_share",
+                message: "The Mac did not answer.", recovery: "Retry.")
+        }
+    }
+
+    private static func testBeginPairingRefusals() throws {
+        let store = RotorFSUIStore()
+        store.apply(try catalogServiceReply())
+        func peer(
+            _ id: Int, fingerprint value: Character,
+            mappingState: RotorFSThunderboltPeerMappingState = .ready,
+            trustedPeerID: UUID? = nil
+        ) -> RotorFSPhysicalPeerPresentation {
+            RotorFSPhysicalPeerPresentation(
+                id: uuid(id), displayName: "MacBook", address: "fe80::2%en5",
+                fingerprint: fingerprint(value), controlPort: 19_819,
+                bridgeMember: "en5", rdmaDevice: "rdma_en5",
+                mappingState: mappingState, disabledReason: nil,
+                trustedPeerID: trustedPeerID)
+        }
+
+        // The sheet is opened from a discovered card, so the Mac is in
+        // the current scan; the sheet applies the card's own rule on the
+        // way in and would otherwise open over a Mac that is not there.
+        store.snapshot.physicalPeerInventoryAvailable = true
+        func open(_ value: RotorFSPhysicalPeerPresentation) {
+            store.snapshot.physicalPeers = [value]
+            store.beginPairing(with: value)
+        }
+
+        open(peer(9, fingerprint: "e", trustedPeerID: trustID))
+        check(store.pairing == nil,
+              "a Mac that a trust record already claims gets no Trust sheet")
+        open(peer(9, fingerprint: "e", mappingState: .incompatibleVersion))
+        check(store.pairing == nil,
+              "a Mac that is not selectable gets no Trust sheet")
+        open(peer(9, fingerprint: "c"))
+        check(store.pairing == nil,
+              "a Mac whose fingerprint a non-revoked trust carries gets no Trust sheet")
+        // A Mac the card's rule has withdrawn Trust from opens a sheet
+        // that already says why, rather than one whose Trust is refused on
+        // the press.
+        store.snapshot.serviceAvailable = false
+        open(peer(9, fingerprint: "e"))
+        check(store.pairing?.error?.message ==
+                RotorFSUISnapshot.serviceUnavailableTrustDisabledReason &&
+                store.pairing?.canTrust == false,
+              "a sheet opened after the card withdrew Trust carries the card's own reason")
+        store.cancelPairing()
+        store.snapshot.serviceAvailable = true
+
+        open(peer(9, fingerprint: "e"))
+        guard let pairing = store.pairing else {
+            fail("a selectable untrusted Mac opens the Trust sheet")
+        }
+        check(pairing.phase == .ready && pairing.canTrust &&
+                pairing.peer.id == uuid(9) &&
+                pairing.localFingerprint == fingerprint("a") &&
+                pairing.code ==
+                    RotorFSPairingCode.derive(fingerprint("a"), fingerprint("e")) &&
+                pairing.title == "Trust MacBook?" &&
+                pairing.message(localDisplayName: "Studio")
+                    == "Studio and MacBook will trust each other.",
+              "the Trust sheet carries the peer, both fingerprints, and the code both Macs show")
+        store.beginPairing(with: peer(10, fingerprint: "d"))
+        check(store.pairing?.peer.id == uuid(9),
+              "one Trust sheet at a time")
+        store.cancelPairing()
+        check(store.pairing == nil, "Cancel closes the Trust sheet")
+    }
+
+    /// A `.prepared` epoch nobody is waiting on is the durable first step
+    /// of a transaction the Agent resumes. Its card offers Trust rather
+    /// than becoming a card with no verb at all, so the sheet opens over
+    /// it; the two halves of a confirmation are not that — one Mac owes an
+    /// answer and the other is waiting for it — and every other unfinished
+    /// epoch is the Agent's own work.
+    private static func testPairingOverAnUnfinishedTrust() throws {
+        for state in ["prepared", "active_pending_confirmation", "revoking"] {
+            let store = RotorFSUIStore()
+            store.apply(try serviceReply(peerState: state))
+            store.snapshot.physicalPeerInventoryAvailable = true
+            let discovered = RotorFSPhysicalPeerPresentation(
+                id: uuid(9), displayName: "Studio Mac",
+                address: "fe80::2%en5", fingerprint: fingerprint("c"),
+                controlPort: 19_819, bridgeMember: "en5",
+                rdmaDevice: "rdma_en5", mappingState: .ready,
+                disabledReason: nil, trustedPeerID: nil)
+            store.snapshot.physicalPeers = [discovered]
+            store.beginPairing(with: discovered)
+            check((store.pairing != nil) == (state == "prepared"),
+                  "only an unfinished trust the Agent resumes opens a Trust sheet again (\(state))")
+            store.cancelPairing()
+        }
+
+        // The same prepared epoch with a confirmation waiting on it is not
+        // a transaction to resume from here: one Mac's card asks the
+        // question and the other's says who it is waiting for, and neither
+        // offers Connect… or opens a Trust sheet over it.
+        for approval in [
+            RotorFSTrustPendingApproval.awaitingLocalApproval,
+            .awaitingRemoteApproval,
+        ] {
+            let store = RotorFSUIStore()
+            store.apply(trustPending(
+                try catalogServiceReply(), approval: approval,
+                fingerprint: fingerprint("c")))
+            store.snapshot.physicalPeerInventoryAvailable = true
+            let discovered = RotorFSPhysicalPeerPresentation(
+                id: uuid(9), displayName: "Studio Mac",
+                address: "fe80::2%en5", fingerprint: fingerprint("c"),
+                controlPort: 19_819, bridgeMember: "en5",
+                rdmaDevice: "rdma_en5", mappingState: .ready,
+                disabledReason: nil, trustedPeerID: nil)
+            store.snapshot.physicalPeers = [discovered]
+            store.beginPairing(with: discovered)
+            guard let card = store.macCards.first else {
+                fail("the pending fixture makes one card")
+            }
+            check(store.pairing == nil && !card.canTrust &&
+                    !card.offersTrustResume &&
+                    card.offersTrustRequest ==
+                        (approval == .awaitingLocalApproval),
+                  "a prepared epoch waiting on a confirmation opens no Trust sheet and offers no resume (\(approval.rawValue))")
+            check(card.pendingStateLine == (
+                approval == .awaitingLocalApproval
+                    ? "Wants to trust this Mac"
+                    : "Waiting for Studio Mac"),
+                  "and its card says which half of the confirmation it is (\(approval.rawValue))")
+        }
+
+        // An epoch the Agent is settling landing under an open sheet
+        // closes it: the card carries the progress, and a Trust from here
+        // could not succeed.
+        let store = RotorFSUIStore()
+        store.apply(try catalogServiceReply())
+        store.snapshot.physicalPeerInventoryAvailable = true
+        let peer = RotorFSPhysicalPeerPresentation(
+            id: uuid(9), displayName: "MacBook", address: "fe80::2%en5",
+            fingerprint: fingerprint("e"), controlPort: 19_819,
+            bridgeMember: "en5", rdmaDevice: "rdma_en5",
+            mappingState: .ready, disabledReason: nil, trustedPeerID: nil)
+        store.snapshot.physicalPeers = [peer]
+        store.beginPairing(with: peer)
+        check(store.pairing?.canTrust == true,
+              "the sheet opens over a Mac no record claims")
+        store.snapshot.trustedMacs.append(RotorFSTrustedMacPresentation(
+            id: uuid(11), displayName: "MacBook",
+            fingerprint: fingerprint("e"), state: .revoking,
+            createdAt: Date(timeIntervalSinceReferenceDate: 0),
+            activatedAt: nil, revokedAt: nil,
+            remoteRevocationAcknowledgedAt: nil, activeSessionCount: 0,
+            sessionTransports: [], sessionInventoryStale: false,
+            hardwareModel: nil, catalog: nil, lastAuthenticatedAt: nil))
+        store.apply(try catalogServiceReplyKeepingTrustedMacs(store))
+        check(store.pairing == nil,
+              "a trust epoch the Agent is settling closes a sheet that has nothing left to offer")
+    }
+
+    /// The catalog fixture with its epoch active, activated at a moment
+    /// the test chooses and optionally carrying the discovery fixture's
+    /// fingerprint.
+    private static func trustActivated(
+        _ reply: RotorFSServiceReply, at activatedAt: Date,
+        fingerprint value: String? = nil,
+        state: RotorFSTrustedPeerState = .active,
+        id: UUID? = nil
+    ) -> RotorFSServiceReply {
+        guard let peer = reply.status.trustedPeers?.first else {
+            fail("the fixture carries one trusted peer")
+        }
+        let activated = RotorFSTrustedPeer(
+            id: id ?? peer.id, displayName: peer.displayName,
+            fingerprint: value ?? peer.fingerprint, state: state,
+            createdAt: peer.createdAt, activatedAt: activatedAt,
+            revokedAt: nil, remoteRevocationAcknowledgedAt: nil,
+            routeHints: peer.routeHints, hardwareModel: peer.hardwareModel,
+            catalog: peer.catalog)
+        return RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: reply.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: reply.status.identity,
+                discoveryAvailable: reply.status.discoveryAvailable,
+                trustedPeers: [activated],
+                peerControl: reply.status.peerControl,
+                shares: reply.status.shares,
+                connections: reply.status.connections))
+    }
+
+    /// The catalog fixture with its epoch prepared and a confirmation
+    /// waiting on it: the mark says which half — the question this Mac
+    /// owes, or the answer it is waiting for — and `nil` is the prepared
+    /// epoch nobody is waiting on, the transaction the Agent resumes. It
+    /// is the one field that tells the two Macs apart, so this is
+    /// everything the App has to work from. Nothing runs over an epoch
+    /// that is not active, so the fixture carries no session and no
+    /// connection.
+    private static func trustPending(
+        _ reply: RotorFSServiceReply,
+        approval: RotorFSTrustPendingApproval?,
+        createdAt: Date = Date(timeIntervalSinceReferenceDate: 0),
+        displayName: String? = nil,
+        fingerprint value: String? = nil,
+        id: UUID? = nil
+    ) -> RotorFSServiceReply {
+        guard let peer = reply.status.trustedPeers?.first else {
+            fail("the fixture carries one trusted peer")
+        }
+        let bare = withoutRuntimeSessions(reply)
+        let pending = RotorFSTrustedPeer(
+            id: id ?? peer.id,
+            displayName: displayName ?? peer.displayName,
+            fingerprint: value ?? peer.fingerprint, state: .prepared,
+            createdAt: createdAt, activatedAt: nil, revokedAt: nil,
+            remoteRevocationAcknowledgedAt: nil,
+            routeHints: peer.routeHints, hardwareModel: peer.hardwareModel,
+            catalog: nil, pendingApproval: approval)
+        return RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: bare.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: bare.status.identity,
+                discoveryAvailable: bare.status.discoveryAvailable,
+                trustedPeers: [pending],
+                peerControl: bare.status.peerControl,
+                shares: bare.status.shares, connections: []))
+    }
+
+    /// The same reply with nothing trusted, and no session or connection
+    /// that would name a trust: the status a Mac that has never trusted
+    /// anything answers with.
+    private static func withoutTrustedPeers(
+        _ reply: RotorFSServiceReply
+    ) -> RotorFSServiceReply {
+        let bare = withoutRuntimeSessions(reply)
+        return RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: bare.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: bare.status.identity,
+                discoveryAvailable: bare.status.discoveryAvailable,
+                trustedPeers: [], peerControl: bare.status.peerControl,
+                shares: bare.status.shares, connections: []))
+    }
+
+    /// The same reply with no live share session in it. A session names one
+    /// exact active trust, so a fixture that renames the epoch — a trust
+    /// this Mac learns of only after a relaunch — has to drop the sessions
+    /// with it, or status reports one that matches nothing.
+    private static func withoutRuntimeSessions(
+        _ reply: RotorFSServiceReply
+    ) -> RotorFSServiceReply {
+        RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: reply.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: reply.status.identity,
+                discoveryAvailable: reply.status.discoveryAvailable,
+                trustedPeers: reply.status.trustedPeers,
+                peerControl: reply.status.peerControl,
+                shares: reply.status.shares.map {
+                    RotorFSServiceShareStatus(
+                        share: $0.share, state: $0.state,
+                        processIdentifier: $0.processIdentifier,
+                        detail: $0.detail, runtimeSessions: [],
+                        runtimeSessionError: nil)
+                },
+                connections: reply.status.connections))
+    }
+
+    /// Runs `body` with `store` holding its one service-action lock, so a
+    /// verb that would reach the Agent is refused before it does.
+    private static func whileServiceActionIsHeld(
+        _ store: RotorFSUIStore, _ body: () async -> Void
+    ) async throws {
+        guard let share = store.snapshot.shares.first else {
+            fail("the catalog fixture carries one local share")
+        }
+        let holder = Task { @MainActor in
+            _ = await store.removeConfiguredItem(
+                itemID: share.id, isShare: true,
+                whileRefreshInFlight: { true },
+                stopOperation: { _ in
+                    fputs("FAIL: the lock holder must not reach the Agent\n", stderr)
+                    exit(1)
+                },
+                operation: { _ in
+                    fputs("FAIL: the lock holder must not reach the Agent\n", stderr)
+                    exit(1)
+                })
+        }
+        while !store.isPerformingServiceAction {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await body()
+        holder.cancel()
+        _ = await holder.value
+    }
+
+    /// Trust is a confirmation: the other Mac's Trust press prepares an
+    /// epoch here and commits nothing, and the person at this Mac answers
+    /// the question on the decision sheet. Status carries the question —
+    /// a prepared epoch marked as awaiting the answer here — and the sheet
+    /// is raised on a window and nowhere else, retired when the question
+    /// stops being asked, and answered by exactly one of two verbs.
+    private static func testTrustRequestArrivesFromTheOtherMac() async throws {
+        let now = Date(timeIntervalSinceReferenceDate: 100_000)
+        let untrusted = try catalogServiceReply()
+        let expected = RotorFSPairingCode.derive(
+            fingerprint("a"), fingerprint("c"))
+
+        let requestReply = trustPending(
+            untrusted, approval: .awaitingLocalApproval,
+            createdAt: now.addingTimeInterval(-5))
+
+        func requestedStore(
+            _ probe: TrustAnswerProbe = TrustAnswerProbe()
+        ) -> RotorFSUIStore {
+            let store = RotorFSUIStore()
+            store.catalogClock = { now }
+            store.approveTrustRequestCall = { try probe.approve($0) }
+            store.declineTrustRequestCall = { try probe.decline($0) }
+            store.apply(requestReply)
+            return store
+        }
+
+        // A request that arrives with the window closed raises no sheet
+        // where nobody could see it; the window reporting itself on screen
+        // presents the question then.
+        let arriving = requestedStore()
+        check(arriving.trustRequest == nil,
+              "a trust request that arrives with the window closed raises no sheet")
+        arriving.windowVisibilityChanged(to: true)
+        guard let request = arriving.trustRequest else {
+            fail("the window opening presents the request that arrived while it was closed")
+        }
+        check(expected != nil && request.code == expected &&
+                request.trustID == trustID &&
+                request.displayName == "Studio Mac" &&
+                request.peerFingerprint == fingerprint("c") &&
+                request.localFingerprint == fingerprint("a") &&
+                request.title == "Trust Studio Mac?" &&
+                request.message ==
+                    "Studio Mac shows the same code. Trust it only if the codes match.",
+              "the decision sheet names the Mac, both fingerprints, and the code both Macs derive")
+        check(arriving.windowModalActionReason ==
+                RotorFSUIStore.windowModalConnectReason,
+              "the decision sheet holds the window as every other sheet does")
+        check(arriving.menuBarBadgeSystemImage ==
+                RotorFSUIStore.pendingTrustRequestBadgeSystemImage &&
+                RotorFSUIStore.pendingTrustRequestBadgeSystemImage ==
+                    "shield.lefthalf.filled" &&
+                arriving.menuBarAccessibilityLabel ==
+                    "RotorFS, Ready, 1 Mac wants to trust this Mac",
+              "an unanswered request badges the menu bar with the prepared shield and says what it counts")
+        // The service outranks the question: a RotorFS that needs
+        // attention cannot act on a trust either, and the 18 pt glyph holds
+        // one badge. Each badge goes once what raised it has.
+        let troubled = requestedStore()
+        troubled.apply(RotorFSServiceReply(
+            success: false, message: "The RotorFS service needs attention.",
+            status: requestReply.status))
+        check(troubled.pendingTrustRequests.count == 1 &&
+                troubled.menuBarBadgeSystemImage ==
+                    "exclamationmark.circle.fill" &&
+                troubled.menuBarAccessibilityLabel ==
+                    "RotorFS, \(RotorFSServiceHealth.actionRequired("").title), 1 Mac wants to trust this Mac",
+              "a service that needs attention badges the menu bar over a waiting request, which the label still counts")
+        troubled.applyServiceFailure("The RotorFS service stopped answering.")
+        check(troubled.menuBarBadgeSystemImage == "xmark.circle.fill" &&
+                troubled.menuBarAccessibilityLabel ==
+                    "RotorFS, \(RotorFSServiceHealth.unavailable("").title)",
+              "an unavailable service badges the menu bar with the cross")
+        troubled.apply(requestReply)
+        check(troubled.menuBarBadgeSystemImage ==
+                RotorFSUIStore.pendingTrustRequestBadgeSystemImage,
+              "with the service back, the waiting request's shield returns")
+        arriving.apply(requestReply)
+        check(arriving.trustRequest?.trustID == trustID,
+              "the status that repeats the request leaves the open sheet alone")
+
+        // A sheet taken down under the reader — its binding cleared by
+        // the window — answers nothing. The question is still being asked,
+        // so the badge keeps counting it and the next status puts it back:
+        // a request is a live question, not news that goes stale.
+        arriving.dismissTrustRequest()
+        check(arriving.trustRequest == nil &&
+                arriving.windowModalActionReason == nil &&
+                arriving.pendingTrustRequests.count == 1,
+              "a dismissal closes the sheet, gives the window back, and leaves the request pending")
+        arriving.apply(requestReply)
+        check(arriving.trustRequest?.trustID == trustID,
+              "and the next status asks the question again")
+
+        // A press lands only on the request its sheet was drawn for: one
+        // meant for a sheet a status pass has already replaced does not
+        // put off, or answer, the request raised in its place.
+        let replaced = RotorFSTrustRequestState(
+            trustID: UUID(), displayName: request.displayName,
+            peerFingerprint: request.peerFingerprint,
+            localFingerprint: request.localFingerprint, code: request.code,
+            hardwareModel: request.hardwareModel, previousVolumeName: nil)
+        arriving.postponeTrustRequest(replaced)
+        await arriving.approveTrustRequest(replaced)
+        await arriving.declineTrustRequest(replaced)
+        check(arriving.trustRequest?.trustID == trustID,
+              "a press drawn for another request leaves the sheet that is up alone")
+
+        // Not Now — and Escape, its shortcut — answers nothing either, but
+        // the reader has put the question off, so neither the next status
+        // nor the window's next opening raises it again. The badge, the
+        // card and the menu bar still carry it, and Trust… raises it.
+        arriving.postponeTrustRequest(request)
+        check(arriving.trustRequest == nil &&
+                arriving.windowModalActionReason == nil &&
+                arriving.pendingTrustRequests.count == 1 &&
+                arriving.menuBarBadgeSystemImage ==
+                    RotorFSUIStore.pendingTrustRequestBadgeSystemImage,
+              "Not Now closes the sheet and leaves the request pending on the badge")
+        arriving.apply(requestReply)
+        check(arriving.trustRequest == nil,
+              "and the next status does not put a postponed question back")
+        arriving.windowVisibilityChanged(to: false)
+        arriving.windowVisibilityChanged(to: true)
+        check(arriving.trustRequest == nil,
+              "nor does the window opening again")
+        guard let postponed = arriving.pendingTrustRequests.first else {
+            fail("the postponed request is still pending")
+        }
+        arriving.showTrustRequest(postponed)
+        check(arriving.trustRequest?.trustID == trustID,
+              "Trust… raises the postponed question on request")
+        arriving.dismissTrustRequest()
+        arriving.apply(requestReply)
+        check(arriving.trustRequest?.trustID == trustID,
+              "and, asked again, it is back under the window's own rule")
+
+        // The card and the menu name the same question, and the card's
+        // verb is the decision rather than a Connect… that would start a
+        // second transaction over this one.
+        guard let card = arriving.macCards.first(where: {
+            $0.trustID == trustID
+        }) else {
+            fail("the request fixture makes a card for the Mac asking")
+        }
+        check(card.kind == .pending && card.offersTrustRequest &&
+                !card.offersTrustResume && !card.canTrust &&
+                card.pendingStateLine == "Wants to trust this Mac" &&
+                card.pairingCode == expected,
+              "the card of a Mac asking to trust this one leads with the question and its code")
+
+        // Trust answers it through the Agent's approve verb, and the
+        // status the reply carries no longer lists the request.
+        let approving = TrustAnswerProbe()
+        let approver = requestedStore(approving)
+        approver.windowVisibilityChanged(to: true)
+        approving.answer(with: trustActivated(untrusted, at: now))
+        await approver.approveTrustRequest(request)
+        check(approving.approved == [trustID] && approving.declined == [] &&
+                approver.trustRequest == nil &&
+                approver.pendingTrustRequests.isEmpty &&
+                approver.menuBarBadgeSystemImage == nil &&
+                approver.snapshot.trustedMacs.first?.state == .active &&
+                approver.sheetActionError == nil,
+              "Trust approves the epoch, retires the sheet, and takes the badge with it")
+
+        // Don't Trust asks nothing further: the sheet showed the code and
+        // said what a mismatch means, and the Agent aborts the epoch
+        // rather than revoking a trust that never existed.
+        let declining = TrustAnswerProbe()
+        let decliner = requestedStore(declining)
+        decliner.windowVisibilityChanged(to: true)
+        declining.answer(with: withoutTrustedPeers(untrusted))
+        await decliner.declineTrustRequest(request)
+        check(declining.declined == [trustID] && declining.approved == [] &&
+                decliner.trustRequest == nil &&
+                decliner.pendingTrustRequests.isEmpty &&
+                decliner.snapshot.trustedMacs.isEmpty &&
+                decliner.sheetActionError == nil,
+              "Don't Trust aborts the epoch through the decline verb, with no second alert")
+
+        // One press lands once. The epoch stays prepared until the other
+        // Mac commits, so the five-second poll would raise the same
+        // question over the answer the user just gave.
+        let racing = TrustAnswerProbe()
+        let pressedTwice = requestedStore(racing)
+        pressedTwice.windowVisibilityChanged(to: true)
+        racing.hold()
+        let firstPress = Task { await pressedTwice.approveTrustRequest(request) }
+        try await waitUntil(racing.isHolding, "the held approve call starts")
+        pressedTwice.apply(requestReply)
+        check(pressedTwice.trustRequest == nil,
+              "the status that repeats a request being answered raises no sheet over the answer")
+        pressedTwice.showTrustRequest(request)
+        check(pressedTwice.trustRequest == nil,
+              "and the menu bar cannot ask it again while the answer is in flight")
+        racing.answer(with: trustActivated(untrusted, at: now))
+        racing.release()
+        await firstPress.value
+        check(racing.approved == [trustID],
+              "and the request reaches the Agent exactly once")
+
+        // An answer the Agent refused leaves the request pending and the
+        // badge counting: the refusal is the window's alert, and the menu
+        // bar's Trust… is where the question is picked up again.
+        let refusing = TrustAnswerProbe()
+        let refused = requestedStore(refusing)
+        refused.windowVisibilityChanged(to: true)
+        refusing.answer(with: RotorFSServiceReply(
+            success: false,
+            message: "The RotorFS peer-control service is not running, so the trust request cannot be answered here.",
+            status: requestReply.status))
+        await refused.approveTrustRequest(request)
+        check(refused.trustRequest == nil &&
+                refused.sheetActionError?.step == "peer_trust_request" &&
+                refused.sheetActionError?.message ==
+                    "The RotorFS peer-control service is not running, so the trust request cannot be answered here." &&
+                refused.sheetActionError?.recovery ==
+                    "Resolve the service issue, then answer the request again." &&
+                refused.pendingTrustRequests.count == 1 &&
+                refused.menuBarBadgeSystemImage ==
+                    RotorFSUIStore.pendingTrustRequestBadgeSystemImage,
+              "an answer the Agent refused reports on the window and leaves the question standing")
+        // The refusal is the window's alert, so it holds the window as the
+        // sheets and the confirmations do: nothing begins over it, and the
+        // status that repeats the question raises no sheet over it.
+        refused.beginRemoveShare(refused.snapshot.shares[0])
+        refused.apply(requestReply)
+        check(refused.windowModalActionReason ==
+                RotorFSUIStore.windowModalConnectReason &&
+                !refused.canBeginShareFolder &&
+                refused.destructiveConfirmation == nil &&
+                refused.trustRequest == nil,
+              "the refusal holds the window: no flow begins over it, and the repeated request waits behind it")
+        refused.dismissSheetActionError()
+        check(refused.trustRequest?.trustID == trustID,
+              "and reading the refusal gives the window back to the question")
+
+        // A refusal that said what to do keeps its own recovery. The
+        // volume fence asks for an eject, and that sentence under a
+        // recovery about the service would send the reader looking for
+        // the wrong thing.
+        let fencedVolume = RotorFSPeerTrustPreviousVolumeMounted(
+            volumeName: "media")
+        let fencing = TrustAnswerProbe()
+        let fencedAnswer = requestedStore(fencing)
+        fencedAnswer.windowVisibilityChanged(to: true)
+        fencing.answer(with: RotorFSServiceReply(
+            success: false, message: fencedVolume.message,
+            status: requestReply.status, recovery: fencedVolume.recovery))
+        await fencedAnswer.approveTrustRequest(request)
+        check(fencedAnswer.sheetActionError?.message ==
+                fencedVolume.message &&
+                fencedAnswer.sheetActionError?.recovery ==
+                    fencedVolume.recovery &&
+                fencedAnswer.pendingTrustRequests.count == 1,
+              "the Agent's refusal reached the window without the eject it asks for")
+
+        let copiedRefusal = fencedAnswer.sheetActionError?.publicReport(build: "test-build", localMac: "Local Mac")
+        check(copiedRefusal?.mac == fencedAnswer.pendingTrustRequests.first?.displayName &&
+              copiedRefusal?.mac != "Local Mac" && copiedRefusal?.route == "Thunderbolt",
+              "the refused trust answer retains the requesting Mac and cable in its copied report")
+
+        // A trust inventory the last status could not vouch for says
+        // nothing about now: the request may have been answered or
+        // withdrawn during the outage. A stale inventory raises no sheet
+        // and takes an open one down.
+        let unvouched = requestedStore()
+        unvouched.applyServiceFailure("The service went away.")
+        unvouched.windowVisibilityChanged(to: true)
+        check(unvouched.trustRequest == nil,
+              "a request the last status could not vouch for raises no sheet")
+        let losing = requestedStore()
+        losing.windowVisibilityChanged(to: true)
+        check(losing.trustRequest != nil,
+              "the decision sheet is up before the service goes away")
+        losing.applyServiceFailure("The service went away.")
+        check(losing.trustRequest == nil,
+              "a service outage takes the decision sheet down with the inventory it vouched for")
+
+        // The request withdrawn while the sheet is up — the other Mac
+        // cancelled, quit, or unplugged, and the responder withdrew it —
+        // leaves nothing to answer, so the sheet goes rather than holding
+        // the window over a question nobody is asking.
+        let withdrawn = requestedStore()
+        withdrawn.windowVisibilityChanged(to: true)
+        check(withdrawn.trustRequest != nil,
+              "the decision sheet is up before the request is withdrawn")
+        withdrawn.apply(withoutTrustedPeers(untrusted))
+        check(withdrawn.trustRequest == nil &&
+                withdrawn.windowModalActionReason == nil,
+              "a request withdrawn while the sheet is up takes the sheet with it")
+
+        // An epoch that stops being the question this Mac owes is the same
+        // thing: approved here and waiting for the other Mac to commit, it
+        // is no longer a question at all.
+        let approved = requestedStore()
+        approved.windowVisibilityChanged(to: true)
+        approved.apply(trustPending(
+            untrusted, approval: nil,
+            createdAt: now.addingTimeInterval(-5)))
+        check(approved.trustRequest == nil &&
+                approved.pendingTrustRequests.isEmpty &&
+                approved.menuBarBadgeSystemImage == nil,
+              "an epoch nobody is waiting on here is no longer a question")
+
+        // The window going away takes the sheet with it — closed,
+        // miniaturised, or hidden with the app, which is one setter and
+        // one answer — and the question is still pending for the next
+        // window, and for the menu bar's Trust… in between.
+        let closing = requestedStore()
+        closing.windowVisibilityChanged(to: true)
+        check(closing.trustRequest != nil,
+              "the decision sheet is up before the window closes")
+        closing.windowVisibilityChanged(to: false)
+        check(closing.trustRequest == nil &&
+                closing.windowModalActionReason == nil &&
+                closing.pendingTrustRequests.count == 1,
+              "the window closing takes the decision sheet with it and answers nothing")
+        guard let waiting = closing.pendingTrustRequests.first else {
+            fail("the closed store still has the request waiting")
+        }
+        check(closing.trustRequestActionReason(for: waiting) == nil,
+              "the menu bar's Trust… is live while the window asks nothing else")
+        // The menu opens the Map first and the visibility signal follows a
+        // moment later, so the press presents the question rather than
+        // waiting for the window to report itself.
+        closing.showTrustRequest(waiting)
+        check(closing.trustRequest?.trustID == trustID,
+              "Trust… presents the question on the window the menu has just opened")
+        check(closing.trustRequestActionReason(for: waiting) == nil,
+              "and stays live over its own sheet, where the press only brings the Map forward")
+        closing.dismissTrustRequest()
+        closing.windowVisibilityChanged(to: true)
+        check(closing.trustRequest?.trustID == trustID,
+              "a window closed on rather than answered is offered the question again")
+
+        // The menu bar's Trust… on a window that is asking something else
+        // carries the store's reason, as Connect… does.
+        let busy = requestedStore()
+        busy.windowVisibilityChanged(to: true)
+        busy.dismissTrustRequest()
+        guard let share = busy.snapshot.shares.first else {
+            fail("the catalog fixture carries one local share")
+        }
+        busy.beginRemoveShare(share)
+        guard let queued = busy.pendingTrustRequests.first else {
+            fail("the busy store still has the request waiting")
+        }
+        check(busy.trustRequestActionReason(for: queued) ==
+                RotorFSUIStore.windowModalConnectReason,
+              "Trust… over a window asking something else carries the store's reason")
+        busy.showTrustRequest(queued)
+        check(busy.trustRequest == nil,
+              "and presents nothing over it")
+    }
+
+    /// The sheet that answers a request is the Map's, so a request that
+    /// arrives with no window asks for one, the way macOS puts a sign-in
+    /// code or a pairing request on screen. It asks once per epoch per
+    /// launch: a Map the user closed over the question must not be pulled
+    /// back up under them five seconds later, and the badge and the menu
+    /// bar's request line carry it from there.
+    private static func testTrustRequestAsksForTheWindow() async throws {
+        let now = Date(timeIntervalSinceReferenceDate: 100_000)
+        let untrusted = try catalogServiceReply()
+        // A counter the store writes and the checks read. It is a class so
+        // the escaping closure the store keeps shares one box with the test
+        // rather than capturing a copy of a local.
+        final class Requests {
+            var count = 0
+        }
+        let requests = Requests()
+
+        func requestedStore() -> RotorFSUIStore {
+            let store = RotorFSUIStore()
+            store.catalogClock = { now }
+            store.requestWindow = { requests.count += 1 }
+            store.apply(withoutTrustedPeers(untrusted))
+            store.apply(trustPending(
+                untrusted, approval: .awaitingLocalApproval,
+                createdAt: now.addingTimeInterval(-5)))
+            return store
+        }
+
+        let asking = requestedStore()
+        check(requests.count == 1 && asking.trustRequest == nil,
+              "a request that arrives with no window asks for one")
+        // The five-second poll repeats the same status until somebody
+        // answers; one window is asked for, not one per poll.
+        asking.apply(trustPending(
+            untrusted, approval: .awaitingLocalApproval,
+            createdAt: now.addingTimeInterval(-5)))
+        check(requests.count == 1,
+              "the status that repeats the same request does not ask again")
+        asking.windowVisibilityChanged(to: true)
+        check(asking.trustRequest?.trustID == trustID && requests.count == 1,
+              "the Map that opens is handed the question it was opened for")
+        // Closed with Cmd-W over the sheet, without answering: the request
+        // is still pending and still badged, and the window is not pulled
+        // back up under the user at the next poll.
+        asking.windowVisibilityChanged(to: false)
+        asking.apply(trustPending(
+            untrusted, approval: .awaitingLocalApproval,
+            createdAt: now.addingTimeInterval(-5)))
+        check(requests.count == 1 && asking.trustRequest == nil &&
+                asking.pendingTrustRequests.count == 1 &&
+                asking.menuBarBadgeSystemImage ==
+                    RotorFSUIStore.pendingTrustRequestBadgeSystemImage,
+              "a Map closed over the decision sheet is not opened again for the same request")
+        // A later epoch is a different question and asks for its own
+        // window: the bound is per epoch, not per Mac.
+        requests.count = 0
+        asking.apply(trustPending(
+            untrusted, approval: .awaitingLocalApproval,
+            createdAt: now, id: uuid(77)))
+        check(requests.count == 1 &&
+                asking.pendingTrustRequests.first?.trustID == uuid(77),
+              "a later request from the same Mac asks for a window of its own")
+
+        // With the Map already on screen there is nothing to ask for: the
+        // sheet is raised on the window that is there.
+        requests.count = 0
+        let watching = RotorFSUIStore()
+        watching.catalogClock = { now }
+        watching.requestWindow = { requests.count += 1 }
+        watching.apply(withoutTrustedPeers(untrusted))
+        watching.windowVisibilityChanged(to: true)
+        watching.apply(trustPending(
+            untrusted, approval: .awaitingLocalApproval,
+            createdAt: now.addingTimeInterval(-5)))
+        check(requests.count == 0 &&
+                watching.trustRequest?.trustID == trustID,
+              "a Map already on screen presents the question rather than asking for a window")
+        // And the sheet having been on screen once is what the window is
+        // asked for at most once by: a Map the user opened and then closed
+        // over the sheet is no more pulled back up under them than one
+        // opened for the request.
+        watching.windowVisibilityChanged(to: false)
+        watching.apply(trustPending(
+            untrusted, approval: .awaitingLocalApproval,
+            createdAt: now.addingTimeInterval(-5)))
+        check(requests.count == 0 && watching.trustRequest == nil &&
+                watching.pendingTrustRequests.count == 1,
+              "a Map opened by hand and closed over the decision sheet is not opened again for that request")
+
+        // A trust inventory the last status could not vouch for says
+        // nothing about now, so it neither raises a sheet nor opens a
+        // window for one.
+        requests.count = 0
+        let stale = requestedStore()
+        requests.count = 0
+        stale.applyServiceFailure("The service went away.")
+        check(requests.count == 0 && stale.trustRequest == nil,
+              "a status the Agent could not vouch for asks for no Map")
+
+        // A window that is already asking something else — here its own
+        // Trust sheet, over a different Mac — is not fronted onto a
+        // question it could not present. The next status finds it again
+        // once the window is free.
+        requests.count = 0
+        let asked = RotorFSUIStore()
+        asked.catalogClock = { now }
+        asked.requestWindow = { requests.count += 1 }
+        asked.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [physicalPeer(id: uuid(9))]),
+            observedAt: ContinuousClock().now)
+        asked.apply(withoutTrustedPeers(untrusted))
+        guard let peer = asked.snapshot.physicalPeers.first else {
+            fail("the discovery fixture maps one peer")
+        }
+        asked.beginPairing(with: peer)
+        asked.apply(trustPending(
+            untrusted, approval: .awaitingLocalApproval,
+            createdAt: now.addingTimeInterval(-5)))
+        check(requests.count == 0 && asked.pairing != nil,
+              "a window already asking something else is not opened onto a request")
+        asked.cancelPairing()
+        check(requests.count == 1,
+              "the window freed asks for the Map then, rather than at the next status")
+        asked.apply(trustPending(
+            untrusted, approval: .awaitingLocalApproval,
+            createdAt: now.addingTimeInterval(-5)))
+        check(requests.count == 1,
+              "and the status that follows does not ask a second time for the same epoch")
+    }
+
+    /// One window presents one thing, and no alert appears over a sheet, so
+    /// a request that arrives while the Map is asking something else raises
+    /// no sheet then. Every path that gives the window back asks the
+    /// deferred question again, and the sheet appears the moment the
+    /// window is free rather than at the next five-second status.
+    private static func testDeferredTrustRequestIsAskedAgainWhenTheWindowIsFree() async throws {
+        let now = Date(timeIntervalSinceReferenceDate: 200_000)
+        let untrusted = try catalogServiceReply()
+
+        /// A Map that is on screen, with a Mac on the cable to open the
+        /// Trust sheet over. That Mac is not the one the request comes
+        /// from, so the status that carries the request neither closes the
+        /// Trust sheet nor is answered by this Mac's own press: the
+        /// question is deferred rather than swallowed.
+        func deferringStore() -> RotorFSUIStore {
+            let store = RotorFSUIStore()
+            store.catalogClock = { now }
+            store.applyPhysicalPeerDiscovery(
+                physicalDiscovery(peers: [physicalPeer(id: uuid(9))]),
+                observedAt: ContinuousClock().now)
+            store.apply(withoutTrustedPeers(untrusted))
+            store.windowVisibilityChanged(to: true)
+            return store
+        }
+
+        func cabledPeer(
+            _ store: RotorFSUIStore
+        ) -> RotorFSPhysicalPeerPresentation {
+            guard let peer = store.snapshot.physicalPeers.first else {
+                fail("the discovery fixture maps one peer")
+            }
+            return peer
+        }
+
+        func requested(_ store: RotorFSUIStore) {
+            store.apply(trustPending(
+                untrusted, approval: .awaitingLocalApproval,
+                createdAt: now.addingTimeInterval(-2)))
+        }
+
+        // The sheet: the request lands under this Mac's own Trust sheet
+        // over another Mac, and Cancel is what frees the window.
+        let sheeted = deferringStore()
+        sheeted.beginPairing(with: cabledPeer(sheeted))
+        check(sheeted.pairing != nil,
+              "the Trust sheet is up before the request arrives")
+        requested(sheeted)
+        check(sheeted.trustRequest == nil && sheeted.pairing != nil &&
+                sheeted.pendingTrustRequests.count == 1,
+              "a request that lands under the Trust sheet raises no second sheet, and is not lost")
+        sheeted.cancelPairing()
+        check(sheeted.pairing == nil &&
+                sheeted.trustRequest?.trustID == trustID,
+              "cancelling the Trust sheet asks the waiting question again, without another status")
+
+        // An alert of the window's own holds it the same way, and its
+        // Cancel gives the window back the same way.
+        let confirming = deferringStore()
+        guard let share = confirming.snapshot.shares.first else {
+            fail("the catalog fixture carries one local share")
+        }
+        confirming.beginRemoveShare(share)
+        check(confirming.destructiveConfirmation != nil,
+              "the Remove Share confirmation is up before the request arrives")
+        requested(confirming)
+        check(confirming.trustRequest == nil &&
+                confirming.pendingTrustRequests.count == 1,
+              "a request that lands under one of the window's alerts raises no sheet over it")
+        confirming.cancelDestructiveConfirmation()
+        check(confirming.trustRequest?.trustID == trustID,
+              "answering the alert asks the waiting question again")
+
+        // The failure a confirmed verb leaves behind is the window's too:
+        // the alert is gone, but its refusal is still to be read, and the
+        // question waits for that rather than covering it.
+        let refused = deferringStore()
+        guard let refusedShare = refused.snapshot.shares.first else {
+            fail("the catalog fixture carries one local share")
+        }
+        let other: RotorFSAccess =
+            refusedShare.access == .readOnly ? .readWrite : .readOnly
+        try await whileServiceActionIsHeld(refused) {
+            await refused.applyAccessChange(refusedShare, to: other)
+        }
+        check(refused.sheetActionError?.code == "service_busy" &&
+                refused.accessChange == nil,
+              "the refused Change Access leaves its failure on the window")
+        requested(refused)
+        check(refused.trustRequest == nil &&
+                refused.pendingTrustRequests.count == 1,
+              "a request that lands while a failure is still to be read raises no sheet over it")
+        refused.dismissSheetActionError()
+        check(refused.trustRequest?.trustID == trustID,
+              "reading the failure gives the window back, and the question is asked again")
+    }
+
+    /// The Mac that presses Trust waits for the other one. Its own epoch
+    /// carries the mark while the person there decides, which is what the
+    /// sheet reads its waiting phase from — the Agent's verb does not
+    /// return until the answer lands. Cancel stays live through the wait,
+    /// a Don't Trust at the other Mac and a request nobody answered in
+    /// time each come back with their own sentence and a Retry, and two
+    /// people pressing Trust at once do not end up holding each other's
+    /// sheet.
+    private static func testTrustWaitsForThePeerToConfirm() async throws {
+        let untrusted = try catalogServiceReply()
+
+        func pressingStore() -> RotorFSUIStore {
+            let store = RotorFSUIStore()
+            store.applyPhysicalPeerDiscovery(
+                physicalDiscovery(peers: [physicalPeer(id: uuid(9))]),
+                observedAt: ContinuousClock().now)
+            store.apply(withoutTrustedPeers(untrusted))
+            store.windowVisibilityChanged(to: true)
+            return store
+        }
+
+        func press(_ store: RotorFSUIStore) {
+            guard let peer = store.snapshot.physicalPeers.first else {
+                fail("the discovery fixture maps one peer")
+            }
+            store.beginPairing(with: peer)
+            store.trust()
+        }
+
+        // The verb is in flight and the epoch this Mac prepared says who
+        // it is waiting for, so the sheet says it too.
+        let probe = TrustProbe()
+        let waiting = pressingStore()
+        waiting.trustPeerCall = { _, _, call in try probe.trust(call) }
+        press(waiting)
+        guard let inFlight = waiting.pairingTask else {
+            fail("Trust starts the Agent call")
+        }
+        try await waitUntil(probe.isHolding, "the held trust call starts")
+        check(waiting.pairing?.phase == .trusting,
+              "the sheet is trusting while the verb runs and nothing has been prepared")
+        waiting.apply(trustPending(
+            untrusted, approval: .awaitingRemoteApproval,
+            displayName: "MacBook", fingerprint: fingerprint("e")))
+        guard let sheet = waiting.pairing else {
+            fail("the waiting sheet is still up")
+        }
+        check(sheet.phase == .waitingForPeer && sheet.isTrusting &&
+                !sheet.canTrust &&
+                sheet.waitingNotice ==
+                    "Waiting for MacBook to confirm. Compare the codes.",
+              "this Mac's own awaiting-remote epoch turns the sheet into the wait, with Trust disabled")
+        guard let card = waiting.macCards.first(where: {
+            $0.fingerprint == fingerprint("e")
+        }) else {
+            fail("the waiting epoch makes a card")
+        }
+        check(card.pendingStateLine == "Waiting for MacBook" &&
+                !card.offersTrustResume && !card.offersTrustRequest &&
+                !card.canTrust,
+              "and its card says who it is waiting for and offers no verb")
+        // Cancel is still the cancellation of the call that is running:
+        // there is one verb, and it is waiting on a person.
+        waiting.cancelPairing()
+        await inFlight.value
+        check(probe.cancelledHandles == 1 && waiting.pairing == nil,
+              "Cancel through the wait cancels the Agent call and closes the sheet")
+
+        // The other Mac pressed Don't Trust. That is not this Mac's
+        // failure, so the sentence is the other Mac's own and Retry starts
+        // the sheet again with the code still on it.
+        for (code, message, recovery) in [
+            (
+                "peer_trust_declined",
+                "MacBook did not trust this Mac.",
+                "Ask the person at MacBook and try again."
+            ),
+            (
+                "peer_trust_approval_timeout",
+                "MacBook did not confirm in time.",
+                "Ask the person at MacBook and try again."
+            ),
+        ] {
+            let answered = pressingStore()
+            answered.trustPeerCall = { _, _, _ in
+                throw RotorFSCommandError(
+                    code: code, step: "peer_trust",
+                    message: message, recovery: recovery)
+            }
+            press(answered)
+            guard let task = answered.pairingTask else {
+                fail("Trust starts the Agent call (\(code))")
+            }
+            await task.value
+            check(answered.pairing?.error?.code == code &&
+                    answered.pairing?.error?.message == message &&
+                    answered.pairing?.error?.recovery == recovery,
+                  "the other Mac's answer reaches the sheet as its own sentence (\(code))")
+            // The failure asked the Agent for a status, which no test
+            // process can answer; the inventories it stales are what the
+            // card's own Trust rule reads, so they are given back before
+            // Retry is asked for the sheet the user would see.
+            answered.applyPhysicalPeerDiscovery(
+                physicalDiscovery(peers: [physicalPeer(id: uuid(9))]),
+                observedAt: ContinuousClock().now)
+            answered.apply(withoutTrustedPeers(untrusted))
+            answered.retryPairing()
+            check(answered.pairing?.phase == .ready &&
+                    answered.pairing?.canTrust == true,
+                  "and Retry offers Trust again with the code still on the sheet (\(code))")
+        }
+
+        // Both people pressed Trust over the same code. The person here
+        // has already answered — that is what the press was — so the
+        // mirror request is approved rather than put in front of them
+        // behind their own sheet, which is how two Macs would otherwise
+        // wait for each other until both requests expired.
+        let mirrorProbe = TrustProbe()
+        let answers = TrustAnswerProbe()
+        let mirroring = pressingStore()
+        mirroring.trustPeerCall = { _, _, call in try mirrorProbe.trust(call) }
+        mirroring.approveTrustRequestCall = { try answers.approve($0) }
+        mirroring.declineTrustRequestCall = { try answers.decline($0) }
+        answers.answer(with: trustActivated(
+            untrusted, at: Date(timeIntervalSinceReferenceDate: 1),
+            fingerprint: fingerprint("e")))
+        press(mirroring)
+        guard let mirrored = mirroring.pairingTask else {
+            fail("Trust starts the Agent call")
+        }
+        try await waitUntil(mirrorProbe.isHolding, "the held trust call starts")
+        mirroring.apply(trustPending(
+            untrusted, approval: .awaitingLocalApproval,
+            fingerprint: fingerprint("e")))
+        try await waitUntil(
+            answers.approved == [trustID],
+            "the mirror of this Mac's own press is approved without asking")
+        check(mirroring.trustRequest == nil,
+              "and no decision sheet is raised behind the Trust sheet")
+        mirroring.cancelPairing()
+        await mirrored.value
+
+        // A mirror the Agent refused takes no alert. It is answered under
+        // this Mac's own Trust sheet, and no alert appears over a sheet:
+        // one set behind it would say nothing to the person and hold the
+        // window modal with nothing on screen to dismiss. The activity log
+        // carries the refusal and the question itself stays pending.
+        let refusedMirror = TrustAnswerProbe()
+        let refusing = pressingStore()
+        let pendingMirror = trustPending(
+            untrusted, approval: .awaitingLocalApproval,
+            fingerprint: fingerprint("e"))
+        refusing.trustPeerCall = { _, _, call in try mirrorProbe.trust(call) }
+        refusing.approveTrustRequestCall = { try refusedMirror.approve($0) }
+        refusedMirror.answer(with: RotorFSServiceReply(
+            success: false,
+            message: "The RotorFS peer-control service is not running, so the trust request cannot be answered here.",
+            status: pendingMirror.status))
+        press(refusing)
+        guard let refusedTask = refusing.pairingTask else {
+            fail("Trust starts the Agent call")
+        }
+        try await waitUntil(mirrorProbe.isHolding, "the held trust call starts")
+        refusing.apply(pendingMirror)
+        try await waitUntil(
+            refusedMirror.approved == [trustID],
+            "the mirror of this Mac's own press is attempted")
+        check(refusing.sheetActionError == nil &&
+                refusing.pairing != nil &&
+                refusing.trustRequest == nil,
+              "a refused mirror raises no alert under the Trust sheet it was answered beneath")
+        check(refusing.activity.first?.message ==
+                "Answering the trust request failed: The RotorFS peer-control service is not running, so the trust request cannot be answered here.",
+              "and the refusal is the activity log's to carry")
+        // The press answers once. The refusal leaves the request pending,
+        // and every poll behind the sheet would otherwise send the same
+        // answer again for as long as the sheet stood.
+        for _ in 0..<3 {
+            refusing.apply(pendingMirror)
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        check(refusedMirror.approved == [trustID] &&
+                refusing.pendingTrustRequests.count == 1,
+              "and the polls behind the sheet do not answer it again, with the question still standing")
+        refusing.cancelPairing()
+        await refusedTask.value
+
+        // A mirror the Agent is bound to refuse is not answered at all:
+        // a folder from that Mac's revoked epoch is still mounted here,
+        // and the press carries one answer, which belongs to the status
+        // after the eject rather than to a refusal.
+        guard let askedPeer = pendingMirror.status.trustedPeers?.first else {
+            fail("the mirror fixture carries the epoch being asked about")
+        }
+        let strandedEpoch = RotorFSTrustedPeer(
+            id: uuid(46), displayName: askedPeer.displayName,
+            fingerprint: askedPeer.fingerprint, state: .revoked,
+            createdAt: Date(timeIntervalSinceReferenceDate: -500),
+            activatedAt: Date(timeIntervalSinceReferenceDate: -400),
+            revokedAt: Date(timeIntervalSinceReferenceDate: -100),
+            remoteRevocationAcknowledgedAt: nil,
+            routeHints: askedPeer.routeHints,
+            hardwareModel: askedPeer.hardwareModel,
+            catalog: nil, pendingApproval: nil)
+        let strandedMount = RotorFSServiceConnectionStatus(
+            connection: RotorFSConnectionRecord(
+                id: uuid(47), peerTrustID: strandedEpoch.id,
+                remoteShareID: uuid(4),
+                cachedPeerName: askedPeer.displayName,
+                cachedShareName: "media", cachedPort: 19_822,
+                mountPath: "/Volumes/media", mounted: true,
+                cachedAccess: .readOnly,
+                catalogObservedAt: Date(timeIntervalSinceReferenceDate: -300),
+                trustState: "revoked", runtimeTransport: nil,
+                routeClass: nil),
+            state: .failed, processIdentifier: nil, detail: nil)
+        let fencedMirrorStatus = RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier:
+                    pendingMirror.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: pendingMirror.status.identity,
+                discoveryAvailable: pendingMirror.status.discoveryAvailable,
+                trustedPeers: [strandedEpoch] +
+                    (pendingMirror.status.trustedPeers ?? []),
+                peerControl: pendingMirror.status.peerControl,
+                shares: pendingMirror.status.shares,
+                connections: [strandedMount]))
+        let fencedMirrorAnswers = TrustAnswerProbe()
+        let fencedMirror = pressingStore()
+        fencedMirror.trustPeerCall = { _, _, call in try mirrorProbe.trust(call) }
+        fencedMirror.approveTrustRequestCall = {
+            try fencedMirrorAnswers.approve($0)
+        }
+        press(fencedMirror)
+        guard let fencedMirrorTask = fencedMirror.pairingTask else {
+            fail("Trust starts the Agent call")
+        }
+        try await waitUntil(mirrorProbe.isHolding, "the held trust call starts")
+        for _ in 0..<3 {
+            fencedMirror.apply(fencedMirrorStatus)
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        check(fencedMirrorAnswers.approved.isEmpty &&
+                fencedMirror.pendingTrustRequests.first?.canApprove == false &&
+                fencedMirror.pendingTrustRequests.count == 1,
+              "the mirror spent its one answer on a request the Agent would refuse")
+        // The eject is what settles it: the status that carries no volume
+        // is the one the mirror answers.
+        fencedMirrorAnswers.answer(with: trustActivated(
+            untrusted, at: Date(timeIntervalSinceReferenceDate: 1),
+            fingerprint: fingerprint("e")))
+        fencedMirror.apply(pendingMirror)
+        try await waitUntil(
+            fencedMirrorAnswers.approved == [trustID],
+            "the mirror answers the request the eject gave back")
+        fencedMirror.cancelPairing()
+        await fencedMirrorTask.value
+
+        // A request from a different Mac is not the mirror of anything:
+        // the press said nothing about that Mac, so the question waits for
+        // the window rather than being answered by it.
+        let elsewhere = TrustAnswerProbe()
+        let unrelated = pressingStore()
+        unrelated.trustPeerCall = { _, _, call in try mirrorProbe.trust(call) }
+        unrelated.approveTrustRequestCall = { try elsewhere.approve($0) }
+        press(unrelated)
+        guard let running = unrelated.pairingTask else {
+            fail("Trust starts the Agent call")
+        }
+        try await waitUntil(mirrorProbe.isHolding, "the held trust call starts")
+        unrelated.apply(trustPending(
+            untrusted, approval: .awaitingLocalApproval,
+            fingerprint: fingerprint("c")))
+        check(elsewhere.approved.isEmpty &&
+                unrelated.pendingTrustRequests.count == 1 &&
+                unrelated.trustRequest == nil,
+              "a request from another Mac is not answered by a Trust pressed for this one")
+        unrelated.cancelPairing()
+        await running.value
+    }
+
+    /// The Agent's two answers to a trust request, driven without an
+    /// Agent: which trust ID each verb was given, a refusal to report, and
+    /// a hold so a second press can be attempted while the first is in
+    /// flight.
+    private final class TrustAnswerProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private var approvedIDs: [UUID] = []
+        private var declinedIDs: [UUID] = []
+        private var reply: RotorFSServiceReply?
+        private var holds = false
+        private var holding = false
+
+        var approved: [UUID] { lock.withLock { approvedIDs } }
+        var declined: [UUID] { lock.withLock { declinedIDs } }
+        var isHolding: Bool { lock.withLock { holding } }
+
+        func answer(with reply: RotorFSServiceReply) {
+            lock.withLock { self.reply = reply }
+        }
+
+        func hold() { lock.withLock { holds = true } }
+        func release() { lock.withLock { holds = false } }
+
+        func approve(_ trustID: UUID) throws -> RotorFSServiceReply {
+            lock.withLock { approvedIDs.append(trustID) }
+            return try answered()
+        }
+
+        func decline(_ trustID: UUID) throws -> RotorFSServiceReply {
+            lock.withLock { declinedIDs.append(trustID) }
+            return try answered()
+        }
+
+        private func answered() throws -> RotorFSServiceReply {
+            lock.withLock { holding = true }
+            defer { lock.withLock { holding = false } }
+            let deadline = Date().addingTimeInterval(5)
+            while lock.withLock({ holds }) {
+                guard Date() < deadline else {
+                    throw RotorFSCommandError(
+                        code: "test_timeout", step: "peer_trust_request",
+                        message: "The held answer was never released.",
+                        recovery: "Fix the test.")
+                }
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            guard let reply = lock.withLock({ self.reply }) else {
+                throw RotorFSCommandError(
+                    code: "test_unset", step: "peer_trust_request",
+                    message: "The test set no reply for the answer.",
+                    recovery: "Fix the test.")
+            }
+            return reply
+        }
+    }
+
+    /// The catalog fixture with the store's current trusted Macs carried
+    /// into status, so an epoch added by hand survives the next `apply`.
+    private static func catalogServiceReplyKeepingTrustedMacs(
+        _ store: RotorFSUIStore
+    ) throws -> RotorFSServiceReply {
+        let base = try catalogServiceReply()
+        let extra = store.snapshot.trustedMacs.filter {
+            $0.fingerprint == fingerprint("e")
+        }.map { mac in
+            RotorFSTrustedPeer(
+                id: mac.id, displayName: mac.displayName,
+                fingerprint: mac.fingerprint, state: .revoking,
+                createdAt: mac.createdAt, activatedAt: nil, revokedAt: nil,
+                remoteRevocationAcknowledgedAt: nil, routeHints: [],
+                hardwareModel: nil, catalog: nil)
+        }
+        return RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: base.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: base.status.identity,
+                discoveryAvailable: base.status.discoveryAvailable,
+                trustedPeers: (base.status.trustedPeers ?? []) + extra,
+                peerControl: base.status.peerControl,
+                shares: base.status.shares,
+                connections: base.status.connections))
+    }
+
+    /// The Trust sheet's Mac leaving the link before Trust is pressed turns
+    /// the sheet into its disappeared notice; a later scan does not
+    /// silently revive it.
+    private static func testPairingPeerDisappears() {
+        let store = RotorFSUIStore()
+        let start = ContinuousClock().now
+        let discovered = physicalPeer(id: uuid(9))
+        store.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [discovered]), observedAt: start)
+        guard let peer = store.snapshot.physicalPeers.first else {
+            fail("the discovery fixture maps one peer")
+        }
+        // The card's Trust rule is the sheet's, and it needs the service
+        // and a trust inventory this bare store has not been given.
+        store.snapshot.serviceAvailable = true
+        store.snapshot.trustInventoryAvailable = true
+        store.beginPairing(with: peer)
+        check(store.pairing?.phase == .ready && store.pairing?.code == nil &&
+                store.pairing?.canTrust == false &&
+                store.pairing?.codeInstruction == nil &&
+                store.pairing?.codeUnavailableNotice ==
+                    "RotorFS is still creating this Mac's identity. The code appears as soon as it exists.",
+              "without an identity the sheet opens, says why it has no code, and waits for it")
+
+        store.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: []),
+            observedAt: start.advanced(by: .seconds(1)))
+        check(store.pairing?.phase == .peerDisappeared &&
+                store.pairing?.disappearedNotice ==
+                    "MacBook is no longer on the cable.",
+              "a missing peer turns the Trust sheet into its disappeared notice")
+
+        store.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [discovered]),
+            observedAt: start.advanced(by: .seconds(2)))
+        check(store.pairing?.phase == .peerDisappeared,
+              "a reappearing peer does not revive the sheet on its own")
+        store.cancelPairing()
+        check(store.pairing == nil, "the disappeared sheet closes with Cancel")
+    }
+
+    /// The trust can arrive without this sheet finishing it: the other Mac
+    /// may press Trust first, and a Trust from this Mac may commit the
+    /// mutual trust and still end in an error — the catalog fetch after it,
+    /// or the reply itself, failing. Whatever phase the sheet is in when
+    /// status carries the trust, there is nothing left to verify and
+    /// nothing to Try Again, so ready, failed and disappeared sheets all
+    /// close. A sheet mid-Trust is the exception: its own task settles it,
+    /// and status leaves it alone.
+    private static func testStatusTrustClosesThePairingSheet() async throws {
+        let untrusted = try catalogServiceReply()
+        let trusted = trustingDiscoveredPeer(untrusted)
+
+        func openSheet() -> RotorFSUIStore {
+            let store = RotorFSUIStore()
+            store.applyPhysicalPeerDiscovery(
+                physicalDiscovery(peers: [physicalPeer(id: uuid(9))]),
+                observedAt: ContinuousClock().now)
+            store.apply(untrusted)
+            guard let peer = store.snapshot.physicalPeers.first else {
+                fail("the discovery fixture maps one peer")
+            }
+            store.beginPairing(with: peer)
+            check(store.pairing?.canTrust == true,
+                  "the Trust sheet opens ready over the untrusted Mac")
+            return store
+        }
+
+        let ready = openSheet()
+        ready.apply(trusted)
+        check(ready.pairing == nil,
+              "status listing the sheet's Mac as trusted closes a ready sheet")
+
+        let failed = openSheet()
+        failed.pairing?.phase = .failed(RotorFSActionErrorPresentation(
+            code: "peer_catalog", step: "peer_trust",
+            message: "The folder list could not be read.",
+            recovery: "Confirm the cable and try again."))
+        failed.apply(trusted)
+        check(failed.pairing == nil,
+              "a failure raised after the trust committed does not outlive the status that carries the trust")
+
+        let disappeared = openSheet()
+        disappeared.pairing?.phase = .peerDisappeared
+        disappeared.apply(trusted)
+        check(disappeared.pairing == nil,
+              "the disappeared notice closes once the Mac is trusted")
+
+        let trusting = openSheet()
+        trusting.pairing?.phase = .trusting
+        trusting.apply(trusted)
+        check(trusting.pairing?.phase == .trusting &&
+                trusting.pairing?.peer.id == uuid(9),
+              "a sheet mid-Trust is left for its own task to settle")
+
+        // A prepared epoch is the durable first step of a transaction that
+        // may still fail; it is not authorization, and a pending card
+        // offers no verb, so the sheet stays for Try Again.
+        let prepared = trustingDiscoveredPeer(untrusted, state: .prepared)
+        let readyOverPrepared = openSheet()
+        readyOverPrepared.apply(prepared)
+        check(readyOverPrepared.pairing?.phase == .ready,
+              "a prepared epoch does not close a ready sheet")
+        let failedOverPrepared = openSheet()
+        failedOverPrepared.pairing?.phase = .failed(RotorFSActionErrorPresentation(
+            code: "peer_prepare_wait", step: "peer_trust",
+            message: "The other Mac did not finish preparing.",
+            recovery: "Try again."))
+        failedOverPrepared.apply(prepared)
+        check(failedOverPrepared.pairing?.error != nil,
+              "a failure over a prepared epoch keeps the sheet and its Try Again")
+
+        // The race itself: the Agent commits the trust, status carries it
+        // while the sheet is mid-Trust, then the call fails (the catalog
+        // fetch or the reply). The task asks status and closes the sheet as
+        // a success instead of showing a failure over a trusted Mac.
+        let committed = openSheet()
+        let gate = GatedTrustFailure()
+        committed.trustPeerCall = { _, _, _ in try gate.trust() }
+        committed.trust()
+        guard let task = committed.pairingTask else {
+            fail("Trust starts the Agent call")
+        }
+        committed.apply(trusted)
+        check(committed.pairing?.phase == .trusting,
+              "status landing mid-Trust leaves the sheet to its task")
+        gate.release()
+        await task.value
+        // The record is the authority on the trust, so it names the Mac:
+        // here the advertisement says MacBook and the record says Studio
+        // Mac, and one event must not be logged under both names.
+        check(committed.pairing == nil &&
+                committed.activity.contains {
+                    $0.message == "Trusted Studio Mac."
+                } &&
+                !committed.activity.contains { $0.message == "Trusted MacBook." } &&
+                !committed.activity.contains { $0.message.hasPrefix("Trust failed") },
+              "a failure reported after the trust committed closes the sheet as a success, under the trusted record's own name")
+    }
+
+    /// A trust call that waits until the test releases it, then fails the
+    /// way a lost catalog fetch does.
+    private final class GatedTrustFailure: @unchecked Sendable {
+        private let gate = DispatchSemaphore(value: 0)
+        func release() { gate.signal() }
+        func trust() throws -> RotorFSTrustResult {
+            gate.wait()
+            throw RotorFSCommandError(
+                code: "peer_catalog", step: "peer_trust",
+                message: "The folder list could not be read.",
+                recovery: "Confirm the cable and try again.")
+        }
+    }
+
+    /// The catalog fixture as status reports it once the discovered Mac is
+    /// trusted: the same active trust, carrying the discovery fixture's
+    /// fingerprint instead of its own.
+    private static func trustingDiscoveredPeer(
+        _ reply: RotorFSServiceReply,
+        state: RotorFSTrustedPeerState? = nil
+    ) -> RotorFSServiceReply {
+        guard let peer = reply.status.trustedPeers?.first else {
+            fail("the fixture carries one trusted peer")
+        }
+        let matching = RotorFSTrustedPeer(
+            id: peer.id, displayName: peer.displayName,
+            fingerprint: fingerprint("e"), state: state ?? peer.state,
+            createdAt: peer.createdAt, activatedAt: peer.activatedAt,
+            revokedAt: peer.revokedAt,
+            remoteRevocationAcknowledgedAt:
+                peer.remoteRevocationAcknowledgedAt,
+            routeHints: peer.routeHints,
+            hardwareModel: peer.hardwareModel, catalog: peer.catalog)
+        return RotorFSServiceReply(
+            success: reply.success, message: reply.message,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: reply.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: reply.status.identity,
+                discoveryAvailable: reply.status.discoveryAvailable,
+                trustedPeers: [matching],
+                peerControl: reply.status.peerControl,
+                shares: reply.status.shares,
+                connections: reply.status.connections))
+    }
+
+    /// A Trust sheet opened before this Mac's identity exists has no code
+    /// and no Trust; it does not need a Cancel and reopen to get them.
+    /// Status reporting the identity gives the same sheet the code and
+    /// enables Trust, and so does the store's own identity creation; a
+    /// sheet that a later status leaves without an identity loses the code
+    /// again; and a sheet mid-Trust keeps the code the user verified.
+    private static func testPairingSheetFollowsIdentity() async throws {
+        let store = RotorFSUIStore()
+        let discovered = physicalPeer(id: uuid(9))
+        store.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [discovered]),
+            observedAt: ContinuousClock().now)
+        let configured = try catalogServiceReply()
+        let missing = withoutIdentity(configured)
+        store.apply(missing)
+        guard let peer = store.snapshot.physicalPeers.first else {
+            fail("the discovery fixture maps one peer")
+        }
+        let expected = RotorFSPairingCode.derive(fingerprint("a"), peer.fingerprint)
+        check(expected != nil, "the fixture fingerprints derive a code")
+
+        store.beginPairing(with: peer)
+        check(store.pairing?.phase == .ready && store.pairing?.code == nil &&
+                store.pairing?.localFingerprint == nil &&
+                store.pairing?.canTrust == false,
+              "before the identity exists the sheet opens ready with no code and no Trust")
+
+        store.apply(configured)
+        check(store.pairing?.peer.id == peer.id &&
+                store.pairing?.phase == .ready &&
+                store.pairing?.localFingerprint == fingerprint("a") &&
+                store.pairing?.code == expected &&
+                store.pairing?.canTrust == true,
+              "status reporting the identity gives the open sheet its code and enables Trust")
+
+        store.apply(missing)
+        check(store.pairing?.code == nil && store.pairing?.canTrust == false,
+              "status losing the identity takes the code back")
+
+        store.apply(configured)
+        store.pairing?.phase = .trusting
+        store.apply(missing)
+        check(store.pairing?.code == expected &&
+                store.pairing?.localFingerprint == fingerprint("a"),
+              "a sheet mid-Trust keeps the code the user verified")
+        store.pairing?.phase = .ready
+        store.apply(missing)
+        check(store.pairing?.code == nil,
+              "once no longer trusting the sheet follows the identity again")
+        store.cancelPairing()
+
+        // The store's own identity creation is the other source of the
+        // fingerprint: the sheet gets the code as soon as the Agent's
+        // creation result lands, before the refresh that follows it.
+        let probe = IdentityProbe()
+        store.requestIdentityCreation = { try probe.create() }
+        store.beginPairing(with: peer)
+        check(store.pairing?.code == nil,
+              "the sheet reopens without a code while the identity is missing")
+        store.ensureIdentity()
+        guard let creation = store.identityTask else {
+            fail("ensureIdentity creates the missing identity")
+        }
+        await creation.value
+        guard var pairing = store.pairing else {
+            fail("the sheet stays open across the identity creation")
+        }
+        check(probe.creations == 1 &&
+                pairing.localFingerprint == fingerprint("a") &&
+                pairing.code == expected,
+              "the identity the store creates gives the open sheet its code")
+        // The refresh after the creation may have failed the sheet for the
+        // service; Try Again returns it to ready, where the code now
+        // enables Trust.
+        pairing.retry()
+        check(pairing.phase == .ready && pairing.canTrust,
+              "with its code the sheet offers Trust")
+    }
+
+    /// Trust runs only while the discovered card would offer it, by the
+    /// card's own rule re-derived at the press: a scan gone stale since the
+    /// sheet opened, or a service gone away, turns the sheet into its
+    /// failure without reaching the Agent, the service reason outranking
+    /// the stale one; a Mac gone from the inventory is the disappeared
+    /// notice; and the service going away while the sheet is ready fails it
+    /// at once. A current scan with the Mac present lets Trust proceed.
+    /// The sheet exists to verify one pair of fingerprints, and the Agent's
+    /// verb takes a discovery ID that it re-resolves when it runs. So the
+    /// sheet holds the discovery ID to the identity the displayed code was
+    /// derived from, and a status that could not read this Mac's identity
+    /// does not take that code away.
+    private static func testPairingSheetPinsTheIdentityItShows() throws {
+        let store = RotorFSUIStore()
+        let discovered = physicalPeer(id: uuid(9))
+        store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [discovered]))
+        store.apply(try catalogServiceReply())
+        guard let peer = store.snapshot.physicalPeers.first else {
+            fail("the discovery fixture maps one peer")
+        }
+        store.beginPairing(with: peer)
+        let code = store.pairing?.code
+        check(code != nil && store.pairing?.canTrust == true,
+              "the sheet opens with the code both Macs show")
+
+        // An identity inventory that failed reports no identity at all and
+        // says why in presentationError. Keeping it is what leaves the
+        // code the user is comparing on the sheet.
+        let base = try catalogServiceReply()
+        let unreadable = RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: base.status.agentProcessIdentifier,
+                inventoryError: nil,
+                presentationError: "identity status: the keychain is locked.",
+                identity: nil,
+                discoveryAvailable: base.status.discoveryAvailable,
+                trustedPeers: nil,
+                peerControl: base.status.peerControl,
+                shares: base.status.shares,
+                connections: base.status.connections))
+        store.apply(unreadable)
+        check(store.pairing?.code == code &&
+                store.pairing?.canTrust == true &&
+                store.snapshot.identity?.state == .configured &&
+                store.setupChecklist.items[2].state == .done,
+              "a status whose identity inventory failed keeps the identity it last read, so the sheet keeps its code")
+
+        // The same discovery ID now advertises another identity: that is
+        // the substitution the code exists to defeat, not a Mac that left.
+        let impostor = RotorFSPhysicalPeer(
+            discoveryID: uuid(9), displayName: "MacBook",
+            hostName: "macbook.local", address: "fe80::2%en5",
+            identityFingerprint: fingerprint("f"), controlPort: 19_819,
+            protocolVersion: 2,
+            linkLayerAddress: "36:a0:02:0c:0d:40", bridgeMember: "en5",
+            rdmaDevice: "rdma_en5", mappingState: .ready,
+            disabledReason: nil)
+        store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [impostor]))
+        check(store.pairing?.error?.code == "peer_identity_changed" &&
+                store.pairing?.canTrust == false &&
+                store.pairing?.phase != .peerDisappeared,
+              "a discovery ID that changed identity under an open sheet fails it rather than reading as a Mac that left")
+        check(store.pairing?.error?.recovery ==
+                "Click Try Again to see the new code, then compare it on both Macs.",
+              "the refusal names the button that shows the new code")
+
+        // Try Again shows the code for the Mac that is there now, which is
+        // what the reader compares next; the old code is gone with it. The
+        // trusted Macs are readable again first, so the sheet can offer
+        // Trust at all.
+        store.apply(try catalogServiceReply())
+        store.retryPairing()
+        let localFingerprint = store.snapshot.identity?.fingerprint
+        check(store.pairing?.phase == .ready &&
+                store.pairing?.peer.fingerprint == fingerprint("f") &&
+                store.pairing?.code != code &&
+                store.pairing?.code == localFingerprint.flatMap {
+                    RotorFSPairingCode.derive($0, fingerprint("f"))
+                } &&
+                store.pairing?.canTrust == true,
+              "Try Again after a changed identity shows the new Mac's own code")
+    }
+
+    /// The request carries exactly what the sheet says. A sheet with one
+    /// cable to choose between shows no line and carries no port, so the
+    /// Agent pairs over the link it has. A ready sheet follows its own
+    /// Mac's card, so a second cable plugged in under it moves the line
+    /// under the code before anyone presses Trust; that press carries the
+    /// port to the Agent; and a scan that lands while the request is in
+    /// flight moves nothing, because the line is then what the request
+    /// carries. Either refusal — the Mac has left the port the sheet
+    /// named, or a second link appeared under a sheet that named none —
+    /// says so in the sheet's own words, and the Retry each offers reads
+    /// the card again, so the next press names the link the sheet names
+    /// then.
+    private static func testPairingSheetFollowsTheCardItPairsOver() async throws {
+        let store = RotorFSUIStore()
+        store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
+            physicalPeer(id: uuid(9), bridgeMember: "en7"),
+        ]))
+        store.apply(try catalogServiceReply())
+        let probe = TrustLinkProbe()
+        store.trustPeerCall = { _, expectation, call in
+            try probe.trust(expectation, call)
+        }
+        guard let peer = store.snapshot.physicalPeers.first else {
+            fail("the discovery fixture maps one peer")
+        }
+        store.beginPairing(with: peer)
+        let code = store.pairing?.code
+        check(code != nil && store.pairing?.peer.bridgeMember == "en7" &&
+                store.pairing?.linkLine == nil,
+              "the sheet opens over its card's own port, with one cable and nothing to choose between")
+
+        // With nothing to choose between, the sheet names no cable and its
+        // press binds none: the Agent is asked for the link it has, and
+        // the refusal below cannot follow a line this sheet never showed.
+        store.trust()
+        guard let unnamed = store.pairingTask else {
+            fail("Trust starts the Agent call")
+        }
+        try await waitUntil(probe.isHolding, "the one-link trust call starts")
+        check(probe.expectations == [.single],
+              "a sheet with one cable to name did not ask for that one link")
+        store.cancelPairing()
+        await unnamed.value
+        check(store.pairing == nil,
+              "the cancelled one-link trust closed the sheet")
+
+        // That cancellation asked the Agent for a status no test process
+        // can answer, so the inventories the card's Trust rule reads are
+        // given back — with the Mac where it was, on one cable — and the
+        // sheet is opened over it again.
+        store.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [
+                physicalPeer(id: uuid(9), bridgeMember: "en7"),
+            ]),
+            observedAt: ContinuousClock().now)
+        store.apply(try catalogServiceReply())
+        guard let again = store.snapshot.physicalPeers.first else {
+            fail("the discovery fixture maps one peer")
+        }
+        store.beginPairing(with: again)
+        check(store.pairing?.canTrust == true &&
+                store.pairing?.linkLine == nil,
+              "the sheet did not come back ready over the one cable it had")
+
+        // A second cable, into a lower-numbered port: one Mac, one card,
+        // now that port's and two links. It is the same pairing — the same
+        // code — and the line names the cable the Trust would run over.
+        store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
+            physicalPeer(id: uuid(9), bridgeMember: "en5",
+                         portLabel: "Thunderbolt 4", linkCount: 2),
+        ]))
+        check(store.pairing?.peer.bridgeMember == "en5" &&
+                store.pairing?.linkLine == "Pairing over Thunderbolt 4." &&
+                store.pairing?.code == code &&
+                store.pairing?.canTrust == true,
+              "a ready sheet did not follow its Mac's card to the port the pairing would take")
+
+        store.trust()
+        guard let inFlight = store.pairingTask else {
+            fail("Trust starts the Agent call")
+        }
+        try await waitUntil(probe.isHolding, "the held trust call starts")
+        check(probe.expectations == [.single, .named("en5")],
+              "the trust request did not carry the port the sheet named")
+
+        // The Agent is proving en5, so the sheet keeps saying en5: a scan
+        // that moves the card back while the request is in flight leaves
+        // the line where the request is.
+        store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
+            physicalPeer(id: uuid(9), bridgeMember: "en7"),
+        ]))
+        check(store.pairing?.isTrusting == true &&
+                store.pairing?.peer.bridgeMember == "en5" &&
+                store.pairing?.linkLine == "Pairing over Thunderbolt 4.",
+              "the sheet followed a scan while its trust was with the Agent")
+        store.cancelPairing()
+        await inFlight.value
+        check(store.pairing == nil && store.pairingTask == nil,
+              "the cancelled trust closed the sheet")
+
+        // The Agent refuses a press whose port its own scan no longer puts
+        // the Mac on. Only a sheet that named a port can be refused that
+        // way, so this one starts over a Mac on two cables — with no
+        // System Settings name for the port it pairs over, the line falls
+        // back to the interface. That refusal is the reader's, so the
+        // sheet says it in its own words, and the Retry it offers reads
+        // the card again: the next press carries the port the sheet names
+        // then, which is what the recovery promises.
+        let refused = RotorFSUIStore()
+        refused.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
+            physicalPeer(id: uuid(9), bridgeMember: "en7", linkCount: 2),
+        ]))
+        refused.apply(try catalogServiceReply())
+        let gonePort = RefusedTrustProbe(
+            message: "The link this sheet named is no longer one this Mac can pair over.",
+            recovery: "Try again. The next attempt pairs over the link this Mac has to that Mac now.")
+        refused.trustPeerCall = { _, expectation, _ in
+            try gonePort.trust(expectation)
+        }
+        guard let left = refused.snapshot.physicalPeers.first else {
+            fail("the discovery fixture maps one peer")
+        }
+        refused.beginPairing(with: left)
+        check(refused.pairing?.linkLine == "Pairing over en7.",
+              "the refusable sheet did not name the cable its press binds the trust to")
+        refused.trust()
+        guard let refusedTrust = refused.pairingTask else {
+            fail("Trust starts the Agent call")
+        }
+        await refusedTrust.value
+        check(refused.pairing?.error?.code == "peer_mapping_disabled" &&
+                refused.pairing?.error?.message ==
+                    "The link this sheet named is no longer one this Mac can pair over." &&
+                refused.pairing?.error?.recovery ==
+                    "Try again. The next attempt pairs over the link this Mac has to that Mac now.",
+              "the refused link does not reach the sheet in its own words")
+
+        // The failure asked the Agent for a status no test process can
+        // answer, so the inventories the card's Trust rule reads are given
+        // back — with the Mac where the next scan finds it, a second cable
+        // into a lower-numbered port.
+        refused.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [
+                physicalPeer(id: uuid(9), bridgeMember: "en5",
+                             portLabel: "Thunderbolt 4", linkCount: 2),
+            ]),
+            observedAt: ContinuousClock().now)
+        refused.apply(try catalogServiceReply())
+        refused.retryPairing()
+        check(refused.pairing?.phase == .ready &&
+                refused.pairing?.canTrust == true &&
+                refused.pairing?.linkLine == "Pairing over Thunderbolt 4.",
+              "Retry after the refusal does not come back on the link the next attempt would take")
+        refused.trust()
+        guard let retried = refused.pairingTask else {
+            fail("Retry's Trust starts the Agent call")
+        }
+        await retried.value
+        check(gonePort.expectations == [.named("en7"), .named("en5")],
+              "Retry's request did not carry the port the sheet named after the scan moved the Mac")
+
+        // The other refusal is the one a sheet with nothing to name can
+        // draw: a second cable plugged in between the press and the
+        // Agent's own scan folds two links into one card, and the press
+        // named neither of them. The Agent refuses rather than proving one
+        // of the two, in its own words; Retry reads the card again, which
+        // now has two links and so a line, and the next press names the
+        // link the pairing takes.
+        let appeared = RotorFSUIStore()
+        appeared.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
+            physicalPeer(id: uuid(9), bridgeMember: "en7"),
+        ]))
+        appeared.apply(try catalogServiceReply())
+        let secondLink = RefusedTrustProbe(
+            message: "A second link to this Mac appeared while the sheet was open.",
+            recovery: "Try again. The sheet then says which link the pairing runs over.")
+        appeared.trustPeerCall = { _, expectation, _ in
+            try secondLink.trust(expectation)
+        }
+        guard let alone = appeared.snapshot.physicalPeers.first else {
+            fail("the discovery fixture maps one peer")
+        }
+        appeared.beginPairing(with: alone)
+        check(appeared.pairing?.linkLine == nil &&
+                appeared.pairing?.linkExpectation == .single,
+              "the one-cable sheet did not bind its press to the one link it was opened over")
+        appeared.trust()
+        guard let refusedSingle = appeared.pairingTask else {
+            fail("Trust starts the Agent call")
+        }
+        await refusedSingle.value
+        check(appeared.pairing?.error?.code == "peer_mapping_disabled" &&
+                appeared.pairing?.error?.message ==
+                    "A second link to this Mac appeared while the sheet was open." &&
+                appeared.pairing?.error?.recovery ==
+                    "Try again. The sheet then says which link the pairing runs over.",
+              "the second link that appeared under the sheet does not reach it in its own words")
+
+        // That failure asked the Agent for a status no test process can
+        // answer, so the inventories the card's Trust rule reads are given
+        // back — with the Mac on the two cables the Agent's scan found.
+        appeared.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [
+                physicalPeer(id: uuid(9), bridgeMember: "en5",
+                             portLabel: "Thunderbolt 4", linkCount: 2),
+            ]),
+            observedAt: ContinuousClock().now)
+        appeared.apply(try catalogServiceReply())
+        appeared.retryPairing()
+        check(appeared.pairing?.phase == .ready &&
+                appeared.pairing?.canTrust == true &&
+                appeared.pairing?.linkLine == "Pairing over Thunderbolt 4.",
+              "Retry after the refusal does not say which link the pairing runs over")
+        appeared.trust()
+        guard let namedAfterRetry = appeared.pairingTask else {
+            fail("Retry's Trust starts the Agent call")
+        }
+        await namedAfterRetry.value
+        check(secondLink.expectations == [.single, .named("en5")],
+              "the press after Retry did not name the link the sheet then shows")
+    }
+
+    /// A row's error is shown on that row and dismissed from it, so an
+    /// error for a row the projection no longer produces has nowhere to
+    /// live and is dropped rather than kept for the life of the process.
+    private static func testRowErrorsDoNotOutliveTheirRows() throws {
+        let store = RotorFSUIStore()
+        let reply = try catalogServiceReply()
+        store.apply(reply)
+        store.setFileSystemExtensionState(.requiresApproval)
+        let card = store.macCards[0]
+        let renders = card.folders[1]
+        store.connect(renders, of: card)
+        check(store.folderErrors[renders.id] != nil,
+              "the refused Connect records its error on the row")
+
+        store.apply(try serviceReply(peerState: "revoked"))
+        check(store.macCards.allSatisfy { card in
+                  card.folders.allSatisfy { $0.id != renders.id }
+              } && store.folderErrors.isEmpty,
+              "an error for a row the projection no longer produces is dropped, since nothing could dismiss it")
+    }
+
+    private static func testTrustRequiresCurrentEligibility() async throws {
+        let store = RotorFSUIStore()
+        let discovered = physicalPeer(id: uuid(9))
+        store.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [discovered]),
+            observedAt: ContinuousClock().now)
+        store.apply(try catalogServiceReply())
+        guard let peer = store.snapshot.physicalPeers.first else {
+            fail("the discovery fixture maps one peer")
+        }
+        let counter = TrustCallCounter()
+        store.trustPeerCall = { _, _, _ in try counter.trust() }
+        store.beginPairing(with: peer)
+        check(store.pairing?.canTrust == true &&
+                store.macCards.contains {
+                    $0.discoveryID == peer.id && $0.canTrust
+                },
+              "the Trust sheet opens ready while the card offers Trust")
+
+        store.snapshot.physicalPeerInventoryStale = true
+        store.trust()
+        check(counter.calls == 0 && store.pairingTask == nil &&
+                store.pairing?.error?.step == "peer_trust" &&
+                store.pairing?.error?.message ==
+                    RotorFSUISnapshot.staleDiscoveryTrustDisabledReason &&
+                store.pairing?.error?.recovery ==
+                    "Check the Thunderbolt cable, then wait for RotorFS to scan again." &&
+                store.macCards.contains {
+                    $0.discoveryID == peer.id && !$0.canTrust &&
+                        $0.trustDisabledReason ==
+                            RotorFSUISnapshot.staleDiscoveryTrustDisabledReason
+                },
+              "Trust after a stale scan fails the sheet with the card's reason and never calls the Agent")
+        store.retryPairing()
+        check(store.pairing?.canTrust == false &&
+                store.pairing?.error?.message ==
+                    RotorFSUISnapshot.staleDiscoveryTrustDisabledReason,
+              "Try Again while the scan is still stale fails the sheet again with the current reason")
+        store.snapshot.physicalPeerInventoryStale = false
+        store.retryPairing()
+        check(store.pairing?.canTrust == true, "Try Again returns the sheet to ready once the Mac is eligible again")
+
+        store.applyServiceFailure("The service went away.")
+        check(counter.calls == 0 &&
+                store.pairing?.error?.message ==
+                    RotorFSUISnapshot.serviceUnavailableTrustDisabledReason &&
+                store.pairing?.error?.recovery ==
+                    "Wait for RotorFS's background service to come back, then try again.",
+              "the service going away fails a ready sheet at once")
+        // The sheet draws `store.pairing`, not the state it was presented
+        // on, so this failed phase is what the user sees: Retry, no Trust.
+        check(store.pairing?.canTrust == false &&
+                store.pairing?.phase != .ready,
+              "the failed sheet the Map draws from the store offers no Trust")
+        store.trust()
+        check(counter.calls == 0 && store.pairing?.error != nil &&
+                store.pairingTask == nil,
+              "Trust on a failed sheet does nothing")
+        store.pairing?.retry()
+        store.snapshot.physicalPeerInventoryStale = true
+        store.trust()
+        check(counter.calls == 0 &&
+                store.pairing?.error?.message ==
+                    RotorFSUISnapshot.serviceUnavailableTrustDisabledReason,
+              "the missing service outranks the stale scan, as on the card")
+
+        store.snapshot.physicalPeerInventoryStale = false
+        store.apply(try catalogServiceReply())
+        store.pairing?.retry()
+        store.snapshot.physicalPeers = []
+        store.trust()
+        check(counter.calls == 0 && store.pairing?.phase == .peerDisappeared,
+              "Trust for a Mac gone from the inventory is the disappeared notice")
+
+        store.cancelPairing()
+        store.snapshot.physicalPeers = [peer]
+        store.beginPairing(with: peer)
+        check(store.pairing?.canTrust == true,
+              "a current scan with the Mac present reopens the sheet ready")
+        store.trust()
+        guard let task = store.pairingTask else {
+            fail("Trust with a current scan starts the Agent call")
+        }
+        await task.value
+        check(counter.calls == 1 && store.pairing?.error?.code == "test_refused",
+              "Trust with a current scan reaches the Agent once and shows its refusal")
+    }
+
+    /// Share Folder… needs the service and this Mac's identity, the thing a
+    /// saved share is published under: while the identity is still being
+    /// created, failed, or unreadable the button is disabled with its
+    /// reason and `beginShareFolder()` opens nothing. Finder integration
+    /// does not gate it; the service's absence disables it without the
+    /// identity reason, since the checklist already says so.
+    private static func testShareFolderRequiresIdentity() throws {
+        let store = readyStore()
+        store.snapshot.fileSystemExtension = .requiresApproval
+        check(store.canBeginShareFolder &&
+                store.shareFolderDisabledReason == nil &&
+                store.setupChecklist.mode == .checklist,
+              "a configured identity lets Share Folder begin from the checklist, Finder integration pending or not")
+
+        for state in [RotorFSIdentityState.notConfigured, .inaccessible,
+                      .unavailable] {
+            store.snapshot.identity = RotorFSIdentityPresentation(
+                state: state, fingerprint: nil, detail: nil)
+            store.beginShareFolder()
+            check(!store.canBeginShareFolder &&
+                    store.shareFolderSheet == nil &&
+                    !store.isChoosingShareFolder &&
+                    store.shareFolderDisabledReason ==
+                        "Share Folder needs this Mac's identity first.",
+                  "an identity that is \(state.rawValue) disables Share Folder with its reason and opens nothing")
+        }
+        store.snapshot.identity = nil
+        store.beginShareFolder()
+        check(!store.canBeginShareFolder && store.shareFolderSheet == nil &&
+                store.shareFolderDisabledReason != nil,
+              "no identity report at all disables Share Folder")
+
+        store.applyServiceFailure("The service went away.")
+        check(!store.canBeginShareFolder &&
+                store.shareFolderDisabledReason == nil,
+              "without the service the checklist explains itself and the button carries no identity reason")
+
+        store.apply(try catalogServiceReply())
+        check(store.snapshot.identity?.state == .configured &&
+                store.canBeginShareFolder &&
+                store.shareFolderDisabledReason == nil,
+              "status reporting a configured identity makes Share Folder live again")
+        store.shareFolderSheet = RotorFSShareFolderSheetState()
+        check(!store.canBeginShareFolder &&
+                store.shareFolderDisabledReason ==
+                    RotorFSUIStore.windowModalConnectReason,
+              "an open sheet holds Share Folder with the modal sentence, not an identity reason")
+    }
+
+    /// A Finder request can arrive before the initial service snapshot.
+    /// It owns one ordinary confirmation sheet while preparation runs,
+    /// without opening the Agent's chooser or authorizing a share.
+    private static func testFinderFolderAdmission() async throws {
+        let store = RotorFSUIStore()
+        let invalidURL = URL(string: "https://example.invalid/folder")!
+        check(store.beginShareFolder(from: invalidURL),
+              "Finder can enter before cold-start readiness has arrived")
+        guard let sheet = store.shareFolderSheet else {
+            fail("Finder reserves a confirmation sheet immediately")
+        }
+        check(sheet.access == .readOnly && !sheet.canCreate &&
+                store.isPreparingSelectedShareFolder &&
+                !store.isChoosingShareFolder,
+              "Finder preparation keeps read-only default, no usable grant and no Agent chooser")
+        check(!store.beginShareFolder(from: invalidURL) &&
+                store.shareFolderSheet?.id == sheet.id,
+              "a second Finder request cannot replace the pending selection")
+        store.chooseShareFolder()
+        await store.createShareFromSheet()
+        check(!store.isChoosingShareFolder &&
+                store.shareFolderSheet?.isCreating == false,
+              "Choose and Share cannot bypass pending selection adoption")
+        try await waitUntil(!store.isPreparingSelectedShareFolder,
+                            "invalid Finder selection finishes")
+        check(store.shareFolderSheet?.id == sheet.id &&
+                store.shareFolderSheet?.error?.code == "invalid_path" &&
+                store.shareFolderSheet?.folder == nil &&
+                !store.isChoosingShareFolder,
+              "a preparation failure stays on the same sheet without sharing or opening a picker")
+        store.retryShareFolder()
+        store.chooseShareFolder()
+        check(!store.canChooseShareFolder && !store.isChoosingShareFolder,
+              "Retry from a cold-start failure cannot bypass service and identity readiness with Choose")
+
+        let busy = readyStore()
+        let existing = RotorFSShareFolderSheetState()
+        busy.shareFolderSheet = existing
+        check(!busy.beginShareFolder(from: invalidURL) &&
+                busy.shareFolderSheet == existing &&
+                !busy.isPreparingSelectedShareFolder,
+              "Finder cannot enter over another modal flow")
+    }
+
+    /// Validate the original URL before bookmark construction can resolve
+    /// an alias to its target. These failures never need a live Agent.
+    private static func testFinderFolderSelectionValidation() async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(
+            "rotorfs-finder-selection-\(UUID().uuidString)", isDirectory: true)
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        let folder = root.appendingPathComponent("Folder", isDirectory: true)
+        let package = root.appendingPathComponent("Package.app", isDirectory: true)
+        let file = root.appendingPathComponent("file.txt")
+        let link = root.appendingPathComponent("link")
+        let alias = root.appendingPathComponent("Folder alias")
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        try files.createDirectory(at: package, withIntermediateDirectories: false)
+        try Data("fixture".utf8).write(to: file)
+        try files.createSymbolicLink(at: link, withDestinationURL: folder)
+        let aliasBookmark = try folder.bookmarkData(
+            options: [.suitableForBookmarkFile],
+            includingResourceValuesForKeys: nil, relativeTo: nil)
+        try URL.writeBookmarkData(aliasBookmark, to: alias)
+        for selected in [file, package, link, alias] {
+            let store = readyStore()
+            check(store.beginShareFolder(from: selected),
+                  "the selected URL enters asynchronous validation")
+            try await waitUntil(!store.isPreparingSelectedShareFolder,
+                                "original Finder selection is checked")
+            check(store.shareFolderSheet?.error?.code == "invalid_path" &&
+                    store.shareFolderSheet?.folder == nil &&
+                    !store.isChoosingShareFolder,
+                  "files, packages, symbolic links and aliases cannot become shared-folder grants")
+        }
+    }
+
+    private static func testFinderFolderCancellationAndReplacement() async throws {
+        let selected = URL(string: "https://example.invalid/folder")!
+        let replacement = RotorFSShareFolderSheetState(
+            folder: RotorFSShareFolderSelection(
+                path: "/Users/tester/Other", name: "Other", grant: Data([1])))
+        for cancel in [false, true] {
+            let store = readyStore()
+            check(store.beginShareFolder(from: selected),
+                  "Finder preparation starts before replacement")
+            if cancel { store.cancelShareFolder() }
+            store.shareFolderSheet = replacement
+            try await waitUntil(!store.isPreparingSelectedShareFolder,
+                                "superseded Finder request finishes")
+            check(store.shareFolderSheet == replacement &&
+                    !store.isChoosingShareFolder,
+                  "a late selection error or cancellation cannot alter a different confirmation sheet")
+        }
+
+        let terminating = readyStore()
+        check(terminating.beginShareFolder(from: selected),
+              "Finder request is admitted before termination")
+        terminating.cancelActiveOperationsForTermination()
+        try await waitUntil(!terminating.isPreparingSelectedShareFolder,
+                            "termination cancels Finder preparation")
+        check(terminating.shareFolderSheet?.error == nil &&
+                terminating.shareFolderSheet?.folder == nil,
+              "termination discards selection work without presenting a failure")
+    }
+
+    /// A readiness result can publish the new identity before the main
+    /// refresh publishes service availability. The selected-folder status
+    /// must fill that missing state without rolling the identity back.
+    private static func testFinderFolderStartupStatusRaces() throws {
+        let oldIdentity = RotorFSIdentityStatus(
+            status: "not_configured", fingerprint: nil, detail: nil)
+        let olderStatus = RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: 123,
+                inventoryError: nil, presentationError: nil,
+                identity: oldIdentity, discoveryAvailable: false,
+                trustedPeers: [],
+                peerControl: RotorFSServicePeerControlStatus(
+                    state: .running, processIdentifier: 123, detail: nil),
+                shares: [], connections: []))
+        let configuredIdentity = RotorFSIdentityPresentation(
+            state: .configured, fingerprint: fingerprint("a"), detail: nil)
+
+        let partial = RotorFSUIStore()
+        let observedAt = partial.snapshot.lastUpdated
+        let observedIdentity = partial.snapshot.identity
+        partial.snapshot.identity = configuredIdentity
+        partial.applySelectedShareFolderStatus(
+            olderStatus, observedAt: observedAt,
+            observedIdentity: observedIdentity)
+        check(partial.snapshot.serviceAvailable &&
+                partial.snapshot.identity == configuredIdentity &&
+                partial.snapshot.agentProcessIdentifier == 123 &&
+                partial.snapshot.lastUpdated != nil &&
+                partial.canBeginShareFolder,
+              "partial startup progress preserves the configured identity and still learns service availability")
+
+        let newer = RotorFSUIStore()
+        let beforeRefreshAt = newer.snapshot.lastUpdated
+        let beforeRefreshIdentity = newer.snapshot.identity
+        newer.apply(try catalogServiceReply())
+        let completedSnapshot = newer.snapshot
+        newer.applySelectedShareFolderStatus(
+            olderStatus, observedAt: beforeRefreshAt,
+            observedIdentity: beforeRefreshIdentity)
+        check(newer.snapshot == completedSnapshot,
+              "a full newer refresh wins over every field in the selected-folder reply")
+
+        let unchanged = RotorFSUIStore()
+        unchanged.applySelectedShareFolderStatus(
+            olderStatus, observedAt: unchanged.snapshot.lastUpdated,
+            observedIdentity: unchanged.snapshot.identity)
+        check(unchanged.snapshot.serviceAvailable &&
+                unchanged.snapshot.identity == RotorFSIdentityPresentation(oldIdentity) &&
+                unchanged.snapshot.lastUpdated != nil,
+              "an unchanged cold-start snapshot accepts the selected-folder status and its identity")
+    }
+
+    /// One modal flow at a time on the window, in both directions. The
+    /// Trust sheet, the Share a Folder sheet and the window's alerts each
+    /// hold Share Folder… — the This Mac card's button, the menu's, and
+    /// Cmd-N all read `canBeginShareFolder` — and each holds Connect…,
+    /// whose reason the card and the menu show; the menu's Connect… is
+    /// reachable while the window is modal, so it must be disabled by that
+    /// reason rather than by the Trust sheet alone. The other way round,
+    /// an open sheet holds Change Access… and Remove Trust…, whose alerts
+    /// would not appear over it: both are on menu rows that stay clickable
+    /// while the window is modal, so both refuse and both carry the
+    /// reason. `sheetActionError`, the last arm, is the store's own to set:
+    /// `testTrustRequestArrivesFromTheOtherMac()` raises one with a refused
+    /// answer and holds the window with it.
+    private static func testOneModalFlowAtATime() throws {
+        let store = RotorFSUIStore()
+        store.apply(try catalogServiceReply())
+        store.setFileSystemExtensionState(.enabled)
+        store.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [physicalPeer(id: uuid(9))]))
+        guard let peer = store.snapshot.physicalPeers.first else {
+            fail("the discovery fixture yields one Mac on the cable")
+        }
+        guard let discovered = store.macCards.first(where: {
+            $0.kind == .discovered
+        }) else {
+            fail("the Mac on the cable that no trust claims is one card")
+        }
+        let trusted = store.snapshot.trustedMacs[0]
+        let localShare = store.snapshot.shares[0]
+        check(store.canBeginShareFolder && discovered.canTrust &&
+                store.connectDisabledReason(for: discovered) == nil,
+              "with nothing presented, both flows may begin")
+
+        store.beginPairing(with: peer)
+        check(store.pairing != nil, "Connect… opens the Trust sheet")
+        store.beginShareFolder()
+        check(!store.canBeginShareFolder && store.shareFolderSheet == nil &&
+                !store.isChoosingShareFolder &&
+                store.shareFolderDisabledReason ==
+                    RotorFSUIStore.windowModalConnectReason &&
+                store.connectDisabledReason(for: discovered) ==
+                    "Finish or cancel the open Trust sheet first.",
+              "the open Trust sheet holds Share Folder…, which opens nothing, and names itself on Connect…")
+        store.beginAccessChange(localShare)
+        store.beginTrustRevocation(trusted)
+        check(store.accessChange == nil && store.trustRevocation == nil &&
+                store.pairing != nil &&
+                store.windowModalActionReason ==
+                    RotorFSUIStore.windowModalConnectReason,
+              "the open Trust sheet refuses Change Access… and Remove Trust…, which would ask over a sheet, and gives them their reason")
+        store.cancelPairing()
+
+        store.shareFolderSheet = RotorFSShareFolderSheetState()
+        store.beginPairing(with: peer)
+        check(store.pairing == nil && !store.canBeginShareFolder &&
+                store.connectDisabledReason(for: discovered) ==
+                    RotorFSUIStore.windowModalConnectReason,
+              "the open Share a Folder sheet refuses a Trust sheet and disables Connect… with its reason")
+        store.beginAccessChange(localShare)
+        store.beginTrustRevocation(trusted)
+        check(store.accessChange == nil && store.trustRevocation == nil &&
+                store.shareFolderSheet != nil &&
+                store.windowModalActionReason ==
+                    RotorFSUIStore.windowModalConnectReason,
+              "the open Share a Folder sheet refuses Change Access… and Remove Trust… too, with the same reason")
+        store.cancelShareFolder()
+        check(store.canBeginShareFolder && store.shareFolderSheet == nil &&
+                store.connectDisabledReason(for: discovered) == nil &&
+                store.windowModalActionReason == nil,
+              "closing the sheet gives every flow back")
+
+        store.trustRevocation = RotorFSTrustRevocationState(mac: trusted)
+        store.beginShareFolder()
+        store.beginPairing(with: peer)
+        store.beginAccessChange(localShare)
+        check(!store.canBeginShareFolder && store.shareFolderSheet == nil &&
+                !store.isChoosingShareFolder && store.pairing == nil &&
+                store.accessChange == nil &&
+                store.connectDisabledReason(for: discovered) ==
+                    RotorFSUIStore.windowModalConnectReason,
+              "the Remove Trust alert holds every flow and opens none")
+        store.cancelTrustRevocation()
+
+        store.accessChange = RotorFSAccessChangeState(share: localShare)
+        store.beginShareFolder()
+        store.beginPairing(with: peer)
+        store.beginTrustRevocation(trusted)
+        check(!store.canBeginShareFolder && store.shareFolderSheet == nil &&
+                !store.isChoosingShareFolder && store.pairing == nil &&
+                store.trustRevocation == nil &&
+                store.connectDisabledReason(for: discovered) ==
+                    RotorFSUIStore.windowModalConnectReason,
+              "the Change Access alert holds every flow and opens none")
+        store.cancelAccessChange()
+        check(store.canBeginShareFolder && store.windowModalActionReason == nil &&
+                store.connectDisabledReason(for: discovered) == nil,
+              "with every alert answered, every flow may begin again")
+        store.beginAccessChange(localShare)
+        check(store.accessChange != nil,
+              "with the window free, Change Access… opens its alert")
+        store.cancelAccessChange()
+
+        // The two destructive confirmations are alerts of this window too,
+        // so they are held by it and hold it in turn. Held on the row they
+        // came from, they were invisible here and the menu bar could raise
+        // a sheet over one.
+        store.beginRemoveShare(localShare)
+        check(store.destructiveConfirmation?.id ==
+                "remove-share-\(localShare.id.uuidString)",
+              "with the window free, Remove Share… opens its confirmation")
+        store.beginShareFolder()
+        store.beginPairing(with: peer)
+        store.beginAccessChange(localShare)
+        store.beginTrustRevocation(trusted)
+        check(!store.canBeginShareFolder && store.shareFolderSheet == nil &&
+                !store.isChoosingShareFolder && store.pairing == nil &&
+                store.accessChange == nil && store.trustRevocation == nil &&
+                store.connectDisabledReason(for: discovered) ==
+                    RotorFSUIStore.windowModalConnectReason,
+              "the Remove Share confirmation holds every flow and opens none")
+        store.cancelDestructiveConfirmation()
+
+        guard let mount = store.snapshot.mounts.first else {
+            fail("the catalog fixture carries one saved connection")
+        }
+        store.accessChange = RotorFSAccessChangeState(share: localShare)
+        store.beginRemoveShare(localShare)
+        store.beginForgetConnection(mount)
+        check(store.destructiveConfirmation == nil &&
+                store.windowModalActionReason ==
+                    RotorFSUIStore.windowModalConnectReason,
+              "an open alert refuses both destructive confirmations, which would ask over it")
+        store.cancelAccessChange()
+        store.beginForgetConnection(mount)
+        check(store.destructiveConfirmation?.id ==
+                "forget-connection-\(mount.id.uuidString)",
+              "with the window free again, Forget Connection… opens its confirmation")
+        store.cancelDestructiveConfirmation()
+        check(store.canBeginShareFolder && store.windowModalActionReason == nil,
+              "cancelling the confirmation gives every flow back")
+    }
+
+    /// A verb confirmed in one of the window's alerts and refused because
+    /// another change already holds the one service-action lock says so.
+    /// The alert is dismissed by the press itself, so returning in silence
+    /// left the user with no change, no error and nothing to read — and the
+    /// lock is reachable from the menu bar, whose row verbs stay clickable
+    /// while the window asks.
+    private static func testConfirmedAlertVerbsReportABusyRotorFS() async throws {
+        let store = RotorFSUIStore()
+        store.apply(try catalogServiceReply())
+        let share = store.snapshot.shares[0]
+        let mac = store.snapshot.trustedMacs[0]
+        let other: RotorFSAccess =
+            share.access == .readOnly ? .readWrite : .readOnly
+        check(mac.canRemoveTrust && !store.isPerformingServiceAction &&
+                store.windowModalActionReason == nil,
+              "the fixture starts with the lock free and an active trust")
+
+        // A removal transaction takes the lock and then waits, so it holds
+        // it without reaching the Agent; cancelling ends its wait.
+        let holder = Task { @MainActor in
+            _ = await store.removeConfiguredItem(
+                itemID: share.id, isShare: true,
+                whileRefreshInFlight: { true },
+                stopOperation: { _ in
+                    fputs("FAIL: the lock holder must not reach the Agent\n", stderr)
+                    exit(1)
+                },
+                operation: { _ in
+                    fputs("FAIL: the lock holder must not reach the Agent\n", stderr)
+                    exit(1)
+                })
+        }
+        while !store.isPerformingServiceAction {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        await store.applyAccessChange(share, to: other)
+        check(store.sheetActionError?.code == "service_busy" &&
+                store.sheetActionError?.step == "share_access" &&
+                store.snapshot.shares[0].access == share.access &&
+                !store.snapshot.shareInventoryStale,
+              "Change Access refused for a busy RotorFS reports it and leaves the inventories current")
+        store.dismissSheetActionError()
+        await store.removeTrust(mac)
+        check(store.sheetActionError?.code == "service_busy" &&
+                store.sheetActionError?.step == "trust_revocation" &&
+                store.snapshot.trustedMacs.count == 1 &&
+                !store.snapshot.trustInventoryStale,
+              "Remove Trust does the same rather than closing its alert over nothing")
+        check(store.sheetActionError?.publicReport(build: "test-build", localMac: "Local Mac")?.mac == mac.displayName,
+              "a raced Remove Trust refusal retains the remote Mac in its copied report")
+        store.dismissSheetActionError()
+        check(!store.isPerformingWindowAlertAction,
+              "neither refusal claims the window while nothing of theirs runs")
+
+        holder.cancel()
+        _ = await holder.value
+        check(!store.isPerformingServiceAction &&
+                store.windowModalActionReason == nil,
+              "the transaction gives the lock back and the window is free again")
+    }
+
+    /// A row's own verb the Agent refuses while its status is coherent.
+    /// The removal transaction stops the share first, and the refusal it
+    /// gets back is the row's error — so the This Mac card's Background
+    /// sharing item stays done rather than failing over a service that
+    /// answered and repeating the row's sentence in a banner.
+    private static func testRefusedRowVerbStaysOnItsRow() async throws {
+        let store = RotorFSUIStore()
+        let coherent = try catalogServiceReply()
+        store.apply(coherent)
+        store.setFileSystemExtensionState(.enabled)
+        let share = store.snapshot.shares[0]
+        let refusal = RotorFSServiceReply(
+            success: false,
+            message: "RotorFS could not stop sharing \(share.name).",
+            status: coherent.status)
+        let rowError = await store.removeConfiguredItem(
+            itemID: share.id, isShare: true,
+            whileRefreshInFlight: { false },
+            stopOperation: { _ in refusal },
+            operation: { _ in
+                fputs("FAIL: a refused stop must not remove the share\n", stderr)
+                exit(1)
+            })
+        let checklist = store.setupChecklist
+        check(rowError?.code == "service_action_failed" &&
+                rowError?.message == refusal.message &&
+                store.snapshot.serviceAvailable &&
+                store.snapshot.serviceTrouble == nil &&
+                checklist.items[0].state == .done &&
+                checklist.mode == .ready &&
+                checklist.banner == nil,
+              "a refused stop is the row's error and leaves background sharing done")
+    }
+
+    /// The injected trust call for the eligibility test: it counts its
+    /// calls and refuses, so the test can tell whether the Agent would
+    /// have been reached.
+    private final class TrustCallCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+
+        var calls: Int { lock.withLock { count } }
+
+        func trust() throws -> RotorFSTrustResult {
+            lock.withLock { count += 1 }
+            throw RotorFSCommandError(
+                code: "test_refused", step: "peer_trust",
+                message: "The test refused the trust.",
+                recovery: "Nothing to do.")
+        }
+    }
+
+    /// Cancel on the Trust sheet while Trust is running cancels the Agent
+    /// call through its client, the way a user verb cancels a browse; the
+    /// task's cancellation then closes the sheet without recording a
+    /// failure. Cancel while not trusting simply closes the sheet.
+    private static func testCancelPairingWhileTrusting() async throws {
+        let store = RotorFSUIStore()
+        // The sheet's Mac is on the cable by a current scan, as it is when
+        // the sheet opens from its discovered card.
+        store.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [physicalPeer(id: uuid(9))]),
+            observedAt: ContinuousClock().now)
+        store.apply(try catalogServiceReply())
+        let probe = TrustProbe()
+        store.trustPeerCall = { _, _, call in try probe.trust(call) }
+        guard let peer = store.snapshot.physicalPeers.first else {
+            fail("the discovery fixture maps one peer")
+        }
+        store.beginPairing(with: peer)
+        check(store.pairing?.canTrust == true, "the Trust sheet opens ready")
+        store.cancelPairing()
+        check(store.pairing == nil && store.pairingTask == nil,
+              "Cancel before Trust closes the sheet")
+
+        store.beginPairing(with: peer)
+        let failuresBefore = trustFailures(store)
+        store.trust()
+        guard let inFlight = store.pairingTask else {
+            fail("Trust starts the Agent call")
+        }
+        check(store.pairing?.isTrusting == true &&
+                store.pairing?.canTrust == false,
+              "the sheet is trusting while the call runs")
+        // The call is waiting on the Agent the way an XPC request does,
+        // with its client registered on the cancellation handle.
+        try await waitUntil(probe.isHolding, "the held trust call starts")
+        store.cancelPairing()
+        check(store.pairing?.isTrusting == true &&
+                store.pairingTask != nil && inFlight.isCancelled,
+              "Cancel while trusting cancels the call rather than closing the sheet on its own")
+        await inFlight.value
+        check(store.pairing == nil && store.pairingTask == nil &&
+                probe.cancelledHandles == 1 &&
+                trustFailures(store) == failuresBefore,
+              "the cancelled call ends through its handle, closes the sheet, and records no failure")
+    }
+
+    private static func trustFailures(_ store: RotorFSUIStore) -> Int {
+        store.activity.filter { $0.message.hasPrefix("Trust failed") }.count
+    }
+
+    /// Background catalog browsing is for online active Macs only, once
+    /// per refresh interval at most, with one browse in flight per Mac; a
+    /// user verb cancels it, and a cancelled attempt does not count
+    /// against the interval — though the cancelled batch keeps its slot
+    /// until its own request has unwound, so no second batch browses
+    /// beside it. Online is the card's own test: on the cable, or with a
+    /// folder in Finder over a live route.
+    /// A background browse replaces the catalog and nothing else: the
+    /// route evidence a Mac carries — its newest authenticated route's
+    /// link and moment — stays with it, so a browse that answered cannot
+    /// take the Ethernet line away; the status poll behind the browse is
+    /// what carries the hint the browse refreshed.
+    private static func testCatalogRefreshKeepsRouteEvidence() async throws {
+        let current = try serviceReply(peerState: "active")
+        guard let peer = current.status.trustedPeers?.first,
+              let connection = current.status.connections.first else {
+            fail("the catalog fixture carries one trusted peer and one connection")
+        }
+        let contact = Date()
+        let store = RotorFSUIStore()
+        let probe = CatalogProbe(
+            now: contact.addingTimeInterval(120), shares: [])
+        store.catalogClock = { probe.now }
+        store.browseCatalog = { _, call in try probe.browse(call) }
+        store.apply(RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: current.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: current.status.identity,
+                discoveryAvailable: current.status.discoveryAvailable,
+                trustedPeers: [RotorFSTrustedPeer(
+                    id: peer.id, displayName: peer.displayName,
+                    fingerprint: peer.fingerprint, state: peer.state,
+                    createdAt: peer.createdAt,
+                    activatedAt: peer.activatedAt,
+                    revokedAt: peer.revokedAt,
+                    remoteRevocationAcknowledgedAt:
+                        peer.remoteRevocationAcknowledgedAt,
+                    routeHints: [RotorFSPeerRouteHint(
+                        host: "studio.lan", controlPort: 19_819,
+                        directAddress: nil, rdmaDevice: nil,
+                        authenticatedAt: contact.addingTimeInterval(-5),
+                        linkClass: .ethernet)],
+                    hardwareModel: peer.hardwareModel,
+                    catalog: peer.catalog)],
+                peerControl: current.status.peerControl,
+                shares: current.status.shares,
+                connections: [RotorFSServiceConnectionStatus(
+                    connection: connection.connection.withLiveState(
+                        mounted: true, trustState: "verified",
+                        runtimeTransport: "authenticated_tcp",
+                        routeClass: "wifi"),
+                    state: .running,
+                    processIdentifier: connection.processIdentifier,
+                    detail: nil)])))
+        store.setFileSystemExtensionState(.enabled)
+        store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: []))
+        check(store.macCards[0].fasterLinkLine ==
+                RotorFSMacFolderRow.offer(
+                    "Ethernet is available.",
+                    naming: store.macCards[0].folders.first(
+                        where: \.ethernetIsAvailable)?.name ?? ""),
+              "the fixture says Ethernet is available before the browse")
+        store.refreshCatalogsIfNeeded()
+        await settleCatalogRefreshes(store)
+        check(probe.browses == 1 &&
+                store.snapshot.trustedMacs[0].lastAuthenticatedLinkClass ==
+                    .ethernet &&
+                store.macCards[0].fasterLinkLine ==
+                    RotorFSMacFolderRow.offer(
+                        "Ethernet is available.",
+                        naming: store.macCards[0].folders.first(
+                            where: \.ethernetIsAvailable)?.name ?? ""),
+              "a browse that replaced the catalog left the route evidence, and the Ethernet line, in place")
+    }
+
+    private static func testInterruptedShareAvailability() async throws {
+        let store = RotorFSUIStore()
+        let now = Date(timeIntervalSince1970: 1_700_000_061)
+        let stopped = RotorFSRemoteShare(
+            id: shareID, name: "Engineering", port: 19_821, access: .readOnly,
+            desiredState: .stopped, available: false,
+            unavailableReason: "The share is stopped.")
+        let stoppedProbe = CatalogProbe(now: now, shares: [stopped])
+        store.catalogClock = { stoppedProbe.now }
+        store.browseCatalog = { _, call in try stoppedProbe.browse(call) }
+        let interrupted = try interruptedReply(eventID: uuid(88))
+        store.apply(interrupted)
+        store.setFileSystemExtensionState(.enabled)
+        let before = store.macCards[0]
+        check(!before.isOnline && before.folders[0].offersReconnect,
+              "the interrupted session no longer proves a live route")
+        store.reconnectConnectionCall = { _, _, _ in
+            RotorFSServiceReply(success: false, message: "Studio is unreachable.",
+                                status: interrupted.status)
+        }
+        store.reconnect(before.folders[0], of: before)
+        try await waitUntil(store.pendingFolders.isEmpty, "the unreachable reconnect settles")
+        check(store.macCards[0].folders[0].attentionLine == "Studio is unreachable.",
+              "a failed attempt is visible before newer catalog evidence arrives")
+        store.refreshCatalogsIfNeeded()
+        await settleCatalogRefreshes(store)
+        let unavailable = store.macCards[0].folders[0]
+        check(stoppedProbe.browses == 1 && !unavailable.offersReconnect &&
+                unavailable.attentionLine == "The share is stopped." &&
+                unavailable.activeError == nil && unavailable.attentionRemedy == nil,
+              "a successful browse supersedes the previous failure with the current unavailable share")
+        let reconnectProbe = ConnectProbe()
+        store.reconnectConnectionCall = { id, event, _ in
+            reconnectProbe.noteReconnect(id: id, eventID: event)
+            throw CancellationError()
+        }
+        store.reconnect(before.folders[0], of: before)
+        check(store.pendingFolders.isEmpty && reconnectProbe.reconnects.isEmpty,
+              "a press from before the stop is revalidated against the current catalog")
+        store.refreshCatalogsIfNeeded()
+        await settleCatalogRefreshes(store)
+        check(stoppedProbe.browses == 1, "recovery browsing keeps the ordinary throttle")
+
+        let readyProbe = CatalogProbe(now: now.addingTimeInterval(20), shares: [
+            RotorFSRemoteShare(
+                id: shareID, name: "Engineering", port: 19_821, access: .readOnly,
+                desiredState: .running, available: true, unavailableReason: nil)])
+        store.catalogClock = { readyProbe.now }
+        store.browseCatalog = { _, call in try readyProbe.browse(call) }
+        store.refreshCatalogsIfNeeded()
+        await settleCatalogRefreshes(store)
+        let available = store.macCards[0].folders[0]
+        check(readyProbe.browses == 1 && available.offersReconnect &&
+                available.recoveryLine != nil &&
+                available.attentionLine == "Last reconnect attempt: Studio is unreachable." &&
+                !available.isConnected,
+              "a later available share retains the earlier failure as history without pretending to have resumed it")
+        for (appearance, name) in appearances {
+            for (row, state) in [(unavailable, "stopped"), (available, "available")] {
+                captureForReview(
+                    RotorFSFolderRowView(row: row, style: .card, store: store,
+                                        connect: {}, reconnect: {}).padding(18)
+                        .frame(width: 300, height: 180)
+                        .background(Color(nsColor: .windowBackgroundColor)),
+                    width: 300, height: 180, appearance: appearance,
+                    as: "share-recovery-\(state)-\(name)",
+                    "the recovery row renders its availability in \(name)")
+            }
+        }
+        readyProbe.advance(by: 60)
+        readyProbe.fails = true
+        store.refreshCatalogsIfNeeded()
+        await settleCatalogRefreshes(store)
+        check(store.macCards[0].folders[0].recoveryLine == nil &&
+                store.macCards[0].folders[0].offersReconnect,
+              "an expired catalog and failed browse restore a manual retry without claiming availability")
+        store.snapshot.mountInventoryAvailable = false
+        readyProbe.advance(by: 20)
+        store.refreshCatalogsIfNeeded()
+        check(store.catalogRefreshTask == nil,
+              "an unreadable mount inventory cannot authorize recovery browsing")
+    }
+
+    private static func testCatalogRefreshThrottle() async throws {
+        let store = RotorFSUIStore()
+        let probe = CatalogProbe(
+            now: Date(timeIntervalSinceReferenceDate: 1_000),
+            shares: [
+                RotorFSRemoteShare(
+                    id: shareID, name: "Engineering", port: 19_821,
+                    access: .readOnly, desiredState: .running,
+                    available: true, unavailableReason: nil),
+                RotorFSRemoteShare(
+                    id: uuid(4), name: "Renders", port: 19_822,
+                    access: .readWrite, desiredState: .running,
+                    available: true, unavailableReason: nil),
+            ])
+        store.catalogClock = { probe.now }
+        store.browseCatalog = { _, call in try probe.browse(call) }
+        let current = try serviceReply(peerState: "active")
+        // The fixture's connection is in Finder over authenticated TCP, so
+        // the Mac is online without the cable; a Mac with nothing in
+        // Finder, nobody reading this Mac's shares, and no cable is not.
+        let offline = RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: current.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: current.status.identity,
+                discoveryAvailable: current.status.discoveryAvailable,
+                trustedPeers: current.status.trustedPeers,
+                peerControl: current.status.peerControl,
+                shares: current.status.shares.map {
+                    RotorFSServiceShareStatus(
+                        share: $0.share, state: $0.state,
+                        processIdentifier: $0.processIdentifier,
+                        detail: $0.detail, runtimeSessions: [],
+                        runtimeSessionError: nil)
+                },
+                connections: [RotorFSServiceConnectionStatus(
+                    connection: current.status.connections[0].connection
+                        .withLiveState(
+                            mounted: false, trustState: "pinned_unverified",
+                            runtimeTransport: nil, routeClass: nil),
+                    state: .stopped, processIdentifier: nil, detail: nil)]))
+        store.apply(offline)
+
+        store.refreshCatalogsIfNeeded()
+        check(store.catalogRefreshTask == nil && probe.browses == 0,
+              "a trusted Mac that is not on the cable and has nothing in Finder is not browsed")
+
+        store.apply(current)
+        store.refreshCatalogsIfNeeded()
+        check(store.catalogRefreshTask != nil &&
+                store.macCards[0].isOnline,
+              "a trusted Mac with a folder in Finder over the network is online and browsed without the cable")
+        await settleCatalogRefreshes(store)
+        check(probe.browses == 1 &&
+                store.snapshot.trustedMacs[0].catalog?.observedAt == probe.now &&
+                store.snapshot.trustedMacs[0].catalog?.shares.map(\.id) ==
+                    [shareID, uuid(4)] &&
+                store.macCards[0].folders.map(\.name) ==
+                    ["Engineering", "Renders"] &&
+                store.macCards[0].folders[1].offersConnect,
+              "the browse result becomes the Mac's catalog and the card's folders")
+
+        let cabled = RotorFSPhysicalPeer(
+            discoveryID: uuid(9), displayName: "Studio Mac",
+            hostName: "peer-a.local", address: "fe80::1%en3",
+            identityFingerprint: fingerprint("c"), controlPort: 19_819,
+            protocolVersion: 2, bridgeMember: "en3", rdmaDevice: "rdma_en3",
+            mappingState: .ready, disabledReason: nil)
+        store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [cabled]))
+        store.refreshCatalogsIfNeeded()
+        probe.advance(by: 7)
+        store.refreshCatalogsIfNeeded()
+        check(store.catalogRefreshTask == nil && probe.browses == 1,
+              "a catalog inside the refresh interval is not browsed again, not even when the cable appears")
+
+        probe.advance(by: 9)
+        store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [cabled]))
+        check(store.catalogRefreshTask != nil,
+              "a Mac seen on the cable with a catalog past the interval is browsed again")
+        await settleCatalogRefreshes(store)
+        check(probe.browses == 2 &&
+                store.snapshot.trustedMacs[0].catalog?.observedAt == probe.now,
+              "the second browse refreshes the catalog's observation time")
+
+        probe.fails = true
+        probe.advance(by: 20)
+        let before = store.snapshot.trustedMacs[0].catalog
+        store.refreshCatalogsIfNeeded()
+        await settleCatalogRefreshes(store)
+        store.refreshCatalogsIfNeeded()
+        check(probe.browses == 3 && store.catalogRefreshTask == nil &&
+                store.snapshot.trustedMacs[0].catalog == before,
+              "a failed browse keeps the last catalog and is not retried within the interval")
+
+        probe.fails = false
+        probe.holds = true
+        probe.advance(by: 20)
+        store.refreshCatalogsIfNeeded()
+        guard let inFlight = store.catalogRefreshTask else {
+            fail("a stale catalog is browsed after a failed attempt ages out")
+        }
+        // The browse is waiting on the Agent the way an XPC request does,
+        // with its client registered on the cancellation handle.
+        try await waitUntil(probe.isHolding, "the held browse starts")
+        let warningsBefore = catalogWarnings(store)
+        store.cancelBackgroundCatalogRefreshes()
+        // The cancelled browse is still on the Agent's serial peer-verb
+        // queue while it unwinds. A refresh asked for in that window must
+        // not open a second coordinator beside it: the batch keeps its slot
+        // until its own request has come back.
+        let browsesWhileUnwinding = probe.browses
+        store.refreshCatalogsIfNeeded()
+        check(store.catalogRefreshTask == inFlight &&
+                probe.browses == browsesWhileUnwinding,
+              "a refresh while the cancelled batch is still unwinding starts no second browse")
+        await inFlight.value
+        check(store.catalogRefreshTask == nil &&
+                probe.cancelledHandles == 1 &&
+                store.snapshot.trustedMacs[0].catalog == before &&
+                catalogWarnings(store) == warningsBefore,
+              "a user verb cancels the browse in flight through its client, and the request's failure is the cancellation, not a warning")
+        store.refreshCatalogsIfNeeded()
+        check(store.catalogRefreshTask != nil,
+              "a cancelled browse does not count as the interval's attempt")
+        await settleCatalogRefreshes(store)
+        check(probe.browses == 5 &&
+                store.snapshot.trustedMacs[0].catalog?.observedAt == probe.now,
+              "the browse after a cancelled one lands")
+
+        // A scan that fails after the cable was seen keeps the peer rows
+        // but no longer proves the cable: with nothing in Finder the Mac
+        // is offline and left alone until a scan succeeds again.
+        store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [cabled]))
+        store.apply(offline)
+        probe.advance(by: 20)
+        store.snapshot.physicalPeerInventoryStale = true
+        store.refreshCatalogsIfNeeded()
+        check(store.catalogRefreshTask == nil &&
+                store.snapshot.physicalPeers.contains {
+                    $0.isPresent && $0.fingerprint == fingerprint("c")
+                } &&
+                !store.macCards[0].isOnline,
+              "a Mac a stale scan still lists as ready is neither online nor browsed")
+        store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [cabled]))
+        check(store.catalogRefreshTask != nil && store.macCards[0].isOnline,
+              "a scan that succeeds again puts the Mac back online and browses it")
+        await settleCatalogRefreshes(store)
+
+        let browsesSoFar = probe.browses
+        store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: []))
+        let browsed = store.snapshot.trustedMacs[0].catalog
+        store.apply(offline)
+        probe.advance(by: 20)
+        store.refreshCatalogsIfNeeded()
+        check(store.catalogRefreshTask == nil &&
+                probe.browses == browsesSoFar,
+              "a Mac off the cable with nothing in Finder is not browsed again")
+        // The Agent's status carries its own cached peer list, which the
+        // browse did not touch; it must not take the folders it found back
+        // off the Map.
+        check(browsed != nil && store.snapshot.trustedMacs[0].catalog == browsed,
+              "a status reply that carries no catalog leaves the browsed one alone")
+    }
+
+    /// The Agent runs every browse on one serial peer-verb queue whose
+    /// deadline starts at enqueue, so background browsing may not start
+    /// them together: a slow Mac would spend the deadlines of the healthy
+    /// Macs queued behind it, and each of them would count a failure it
+    /// never got to attempt. One coordinator walks the due Macs in turn,
+    /// in a fair order, and stops where a user verb cancels it. The order
+    /// is measured from the browses that started, which a cancellation does
+    /// not rewrite, so a run of verbs cannot leave the leading Mac ahead
+    /// for good while the Macs behind it are never browsed.
+    private static func testCatalogRefreshIsFair() async throws {
+        let store = RotorFSUIStore()
+        let probe = FairCatalogProbe(
+            now: Date(timeIntervalSinceReferenceDate: 5_000),
+            shares: [RotorFSRemoteShare(
+                id: shareID, name: "Engineering", port: 19_821,
+                access: .readOnly, desiredState: .running,
+                available: true, unavailableReason: nil)])
+        store.catalogClock = { probe.now }
+        store.browseCatalog = { trustID, call in
+            try probe.browse(trustID, call)
+        }
+        store.apply(try fairTrustedMacsReply())
+        check(store.catalogRefreshTask == nil && probe.browses == 0,
+              "trusted Macs with neither a cable nor a folder in Finder are not browsed")
+
+        // Studio and Lab come up on the cable; Desk stays away.
+        let start = probe.now
+        store.applyPhysicalPeerDiscovery(physicalDiscovery(
+            peers: [fairPeer(studioMacID, "c"), fairPeer(labMacID, "d")]))
+        check(store.catalogRefreshTask != nil && probe.browses == 0,
+              "one coordinator is scheduled for the two Macs that came online, and no browse has started yet")
+        // Studio does not answer. Every browse spends time on the wire,
+        // whichever way it ends.
+        probe.fails = [studioMacID]
+        await settleCatalogRefreshes(store)
+        check(probe.browsedIDs == [studioMacID, labMacID] &&
+                catalogWarnings(store) == 1,
+              "the batch browses one Mac at a time and only the Mac that failed is reported")
+        check(store.snapshot.trustedMacs[0].catalog == nil &&
+                store.snapshot.trustedMacs[1].catalog?.shares.map(\.id) ==
+                    [shareID],
+              "the healthy Mac behind the failing one still gets its catalog")
+        check(store.catalogRefreshAttempts[studioMacID] == start &&
+                store.catalogRefreshAttempts[labMacID] ==
+                    start.addingTimeInterval(probe.step),
+              "each Mac's interval is stamped when its own browse started, not when the batch was scheduled")
+        check(store.catalogRefreshTask == nil,
+              "the batch releases its slot when it is done")
+
+        // Studio's failure is Studio's alone: Lab keeps the catalog it
+        // fetched, and neither is browsed again inside its own interval.
+        probe.fails = []
+        store.refreshCatalogsIfNeeded()
+        check(store.catalogRefreshTask == nil && probe.browses == 2,
+              "neither Mac is browsed again within the interval its own browse started")
+
+        // Both are due again. Studio, whose browse started first, waited
+        // longest, so it leads; its browse is held on the wire.
+        probe.advance(by: 20)
+        let secondBatchStart = probe.now
+        probe.holds = studioMacID
+        store.refreshCatalogsIfNeeded()
+        guard let inFlight = store.catalogRefreshTask else {
+            fail("a batch is scheduled once both Macs are due again")
+        }
+        try await waitUntil(probe.isHolding, "the held browse starts")
+        check(probe.browsedIDs.last == studioMacID,
+              "the Mac waiting longest since its own browse leads the batch")
+
+        // Desk comes online while the batch runs. It must wait for the
+        // next batch rather than open a second one behind this browse.
+        store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
+            fairPeer(studioMacID, "c"), fairPeer(labMacID, "d"),
+            fairPeer(deskMacID, "e"),
+        ]))
+        check(probe.browsedIDs.count == 3 &&
+                store.macCards.count == 3,
+              "a Mac that becomes due while a batch runs starts no second batch")
+
+        let labAttempt = store.catalogRefreshAttempts[labMacID]
+        store.cancelBackgroundCatalogRefreshes()
+        await inFlight.value
+        check(probe.cancelledHandles == 1 &&
+                probe.browsedIDs.count == 3 &&
+                store.catalogRefreshAttempts[studioMacID] == nil &&
+                store.catalogRefreshAttempts[labMacID] == labAttempt &&
+                store.catalogRefreshAttempts[deskMacID] == nil,
+              "a user verb stops the batch at the browse in flight: the Macs behind it are never started and keep their own stamps")
+
+        // The next batch takes the Mac never attempted first — Desk — then
+        // Lab, and Studio last: the cancelled browse gave Studio its stamp
+        // back, so it is due again at once, but it did take its turn, and
+        // the order is measured from the browses that started. Ranking on
+        // the throttle stamp instead would hand the lead back to the Mac the
+        // verb interrupted, batch after batch.
+        store.refreshCatalogsIfNeeded()
+        await settleCatalogRefreshes(store)
+        check(Array(probe.browsedIDs.dropFirst(3)) ==
+                [deskMacID, labMacID, studioMacID],
+              "the next batch rotates: the Macs waiting longest since their own browse first, the cancelled leader last")
+        check(store.snapshot.trustedMacs.allSatisfy {
+                $0.catalog?.shares.map(\.id) == [shareID]
+              } && catalogWarnings(store) == 1 &&
+                store.catalogRefreshAttempts[deskMacID] != nil &&
+                secondBatchStart < probe.now,
+              "every Mac ends the batch with its catalog and its own attempt time")
+
+        // Two user verbs in a row, each cancelling the batch at its leader.
+        // The lead has to move on with every cancellation, or the Macs
+        // behind the leader are never browsed at all.
+        probe.advance(by: 20)
+        probe.holds = deskMacID
+        let beforeFirstCancellation = probe.browses
+        store.refreshCatalogsIfNeeded()
+        guard let firstCancelled = store.catalogRefreshTask else {
+            fail("a batch is scheduled once every Mac is due again")
+        }
+        try await waitUntil(probe.isHolding, "the held browse starts")
+        check(Array(probe.browsedIDs.dropFirst(beforeFirstCancellation)) ==
+                [deskMacID],
+              "the Mac that has waited longest since its own browse leads this batch")
+        store.cancelBackgroundCatalogRefreshes()
+        await firstCancelled.value
+
+        probe.holds = labMacID
+        let beforeSecondCancellation = probe.browses
+        store.refreshCatalogsIfNeeded()
+        guard let secondCancelled = store.catalogRefreshTask else {
+            fail("a batch is scheduled again after the first cancellation")
+        }
+        try await waitUntil(probe.isHolding, "the second held browse starts")
+        check(Array(probe.browsedIDs.dropFirst(beforeSecondCancellation)) ==
+                [labMacID],
+              "the batch after a cancellation leads with the Mac behind the cancelled leader, not the cancelled leader again")
+        store.cancelBackgroundCatalogRefreshes()
+        await secondCancelled.value
+
+        // Studio was behind both cancelled leaders and has been browsed
+        // least recently of the three: the third batch reaches it first,
+        // and reaches every Mac.
+        store.refreshCatalogsIfNeeded()
+        await settleCatalogRefreshes(store)
+        check(Array(probe.browsedIDs.dropFirst(6)) ==
+                [deskMacID, labMacID,
+                 studioMacID, deskMacID, labMacID] &&
+                probe.cancelledHandles == 3,
+              "two cancellations in a row still leave the Macs behind the leader browsed")
+    }
+
+    /// The Share a Folder sheet asks for one share, by ID. A create whose
+    /// reply is lost fails with Retry while the Agent may already have
+    /// committed the share; Retry must therefore ask for the same share
+    /// again — with the same ID — instead of sending a second unnamed add
+    /// for the same reusable grant, which would export the folder twice as
+    /// "Projects" and "Projects 2". A changed Access before Retry travels
+    /// under that same ID, so the Agent can answer with the share it made
+    /// or refuse the change rather than adding a second export.
+    private static func testShareSheetRetryAsksForTheSameShare() async throws {
+        let store = RotorFSUIStore()
+        let probe = ShareCreationProbe()
+        store.addShareCall = { id, bookmark, readOnly in
+            try probe.add(id, bookmark, readOnly)
+        }
+        let grant = Data([0x0b, 0x0c, 0x0d])
+        store.shareFolderSheet = RotorFSShareFolderSheetState(
+            folder: RotorFSShareFolderSelection(
+                path: "/Users/tester/Projects", name: "Projects",
+                grant: grant))
+        guard let sheetID = store.shareFolderSheet?.id else {
+            fail("the sheet carries the share ID it is asking for")
+        }
+
+        await store.createShareFromSheet()
+        check(store.shareFolderSheet?.error?.code == "service_unavailable" &&
+                probe.calls.count == 1 &&
+                probe.calls[0].id == sheetID &&
+                probe.calls[0].bookmark == grant &&
+                probe.calls[0].readOnly,
+              "a create whose reply is lost leaves the sheet failed, having asked for the sheet's own share ID")
+
+        store.shareFolderSheet?.retry()
+        check(store.shareFolderSheet?.phase == .editing,
+              "Retry puts the sheet back to editing")
+        await store.createShareFromSheet()
+        check(probe.calls.count == 2 && probe.calls[1].id == sheetID &&
+                probe.calls[1].bookmark == grant &&
+                probe.calls[1].readOnly,
+              "Retry asks for the same share again rather than a second one")
+
+        // Access changed before Retry: the same share, the new setting.
+        store.shareFolderSheet?.retry()
+        store.shareFolderSheet?.access = .readWrite
+        // The Agent's recovery comes from the shared command-error catalog,
+        // which names no dialog; the sheet says it in its own words.
+        probe.failure = RotorFSCommandError(
+            code: "conflicting_request", step: "share_creation",
+            message: "This request already created the shared folder 'Projects' with Read only access.",
+            recovery: "The folder is already shared under this request. Change the existing share's access instead of creating another.")
+        await store.createShareFromSheet()
+        check(probe.calls.count == 3 && probe.calls[2].id == sheetID &&
+                !probe.calls[2].readOnly,
+              "a changed Access travels under the same share ID")
+        check(store.shareFolderSheet?.error?.code == "conflicting_request" &&
+                store.shareFolderSheet?.error?.message.contains(
+                    "already created the shared folder") == true &&
+                store.shareFolderSheet?.error?.recovery ==
+                    "Click Cancel, then choose Change Access… on the folder under This Mac.",
+              "the sheet shows the Agent's conflicting-request refusal and says, in its own words, where the setting lives")
+        check(store.shareFolderSheet?.id == sheetID,
+              "the sheet keeps the share ID it has been asking for")
+    }
+
+    /// A create that never answers, the way a lost reply reads.
+    private final class ShareCreationProbe: @unchecked Sendable {
+        struct Call: Sendable {
+            let id: UUID
+            let bookmark: Data
+            let readOnly: Bool
+        }
+
+        private let lock = NSLock()
+        private var recorded: [Call] = []
+        private var thrown: Error?
+
+        var calls: [Call] { lock.withLock { recorded } }
+        var failure: Error? {
+            get { lock.withLock { thrown } }
+            set { lock.withLock { thrown = newValue } }
+        }
+
+        func add(
+            _ id: UUID, _ bookmark: Data, _ readOnly: Bool
+        ) throws -> RotorFSShareRecord {
+            let failure = lock.withLock { () -> Error? in
+                recorded.append(
+                    Call(id: id, bookmark: bookmark, readOnly: readOnly))
+                return thrown
+            }
+            if let failure { throw failure }
+            throw RotorFSCommandError(
+                code: "service_unavailable", step: "share_creation",
+                message: "The RotorFS background service did not answer.",
+                recovery: "Retry sharing the folder.")
+        }
+    }
+
+    private static let studioMacID = uuid(11)
+    private static let labMacID = uuid(12)
+    private static let deskMacID = uuid(13)
+
+    /// Three active trusted Macs, none with a catalog and none with a
+    /// saved connection, so each is online exactly while the cable has it.
+    private static func fairTrustedMacsReply() throws -> RotorFSServiceReply {
+        let current = try serviceReply(peerState: "active")
+        guard let peer = current.status.trustedPeers?.first else {
+            fail("the service fixture carries one trusted peer")
+        }
+        let macs = [
+            (studioMacID, "Studio Mac", fingerprint("c")),
+            (labMacID, "Lab Mac", fingerprint("d")),
+            (deskMacID, "Desk Mac", fingerprint("e")),
+        ].map { id, displayName, print in
+            RotorFSTrustedPeer(
+                id: id, displayName: displayName, fingerprint: print,
+                state: peer.state, createdAt: peer.createdAt,
+                activatedAt: peer.activatedAt, revokedAt: nil,
+                remoteRevocationAcknowledgedAt: nil, routeHints: [],
+                hardwareModel: nil, catalog: nil)
+        }
+        return RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: current.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: current.status.identity,
+                discoveryAvailable: current.status.discoveryAvailable,
+                trustedPeers: macs, peerControl: current.status.peerControl,
+                shares: current.status.shares, connections: []))
+    }
+
+    private static func fairPeer(
+        _ discoveryID: UUID, _ character: Character
+    ) -> RotorFSPhysicalPeer {
+        RotorFSPhysicalPeer(
+            discoveryID: discoveryID, displayName: "Mac",
+            hostName: "mac.local", address: "fe80::1%en3",
+            identityFingerprint: fingerprint(character), controlPort: 19_819,
+            protocolVersion: 2, bridgeMember: "en3", rdmaDevice: "rdma_en3",
+            mappingState: .ready, disabledReason: nil)
+    }
+
+    private static func settleCatalogRefreshes(_ store: RotorFSUIStore) async {
+        await store.catalogRefreshTask?.value
+    }
+
+    private static func catalogWarnings(_ store: RotorFSUIStore) -> Int {
+        store.activity.filter {
+            $0.message.hasPrefix("Could not read the shared folders")
+        }.count
+    }
+
+    /// Polls a condition off another thread for up to five seconds.
+    private static func waitUntil(
+        _ condition: @autoclosure () -> Bool, _ what: String
+    ) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !condition() {
+            guard ContinuousClock.now < deadline else {
+                fail("\(what) within five seconds")
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    /// The injected trust call for the Cancel-while-trusting test: it waits
+    /// the way an XPC request does until its handle is cancelled, then
+    /// fails as unavailable the way the client reports an invalidated
+    /// connection.
+    private final class TrustProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private var holding = false
+        private var cancelledHandleCount = 0
+
+        var isHolding: Bool { lock.withLock { holding } }
+        var cancelledHandles: Int { lock.withLock { cancelledHandleCount } }
+
+        func trust(
+            _ call: RotorFSCancellableClientCall
+        ) throws -> RotorFSTrustResult {
+            lock.withLock { holding = true }
+            let deadline = Date().addingTimeInterval(5)
+            while !call.isCancelled {
+                guard Date() < deadline else {
+                    lock.withLock { holding = false }
+                    throw RotorFSCommandError(
+                        code: "test_timeout", step: "peer_trust",
+                        message: "The held trust call was never cancelled.",
+                        recovery: "Fix the test.")
+                }
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            lock.withLock {
+                holding = false
+                cancelledHandleCount += 1
+            }
+            throw RotorFSServiceClientError.unavailable(
+                "The connection to the RotorFS service was invalidated.")
+        }
+    }
+
+    /// The injected trust call for the link test: it records what each
+    /// request expected — the port its sheet named, or the one link a
+    /// sheet with no line was opened over — then holds the way an XPC
+    /// request does until its handle is cancelled, so the sheet stays
+    /// trusting while the scan moves under it.
+    private final class TrustLinkProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private var observed = [RotorFSTrustLinkExpectation]()
+        private var holding = false
+
+        var expectations: [RotorFSTrustLinkExpectation] {
+            lock.withLock { observed }
+        }
+        var isHolding: Bool { lock.withLock { holding } }
+
+        func trust(
+            _ expectation: RotorFSTrustLinkExpectation,
+            _ call: RotorFSCancellableClientCall
+        ) throws -> RotorFSTrustResult {
+            lock.withLock {
+                observed.append(expectation)
+                holding = true
+            }
+            let deadline = Date().addingTimeInterval(5)
+            while !call.isCancelled {
+                guard Date() < deadline else {
+                    lock.withLock { holding = false }
+                    throw RotorFSCommandError(
+                        code: "test_timeout", step: "peer_trust",
+                        message: "The held trust call was never cancelled.",
+                        recovery: "Fix the test.")
+                }
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            lock.withLock { holding = false }
+            throw RotorFSServiceClientError.unavailable(
+                "The connection to the RotorFS service was invalidated.")
+        }
+    }
+
+    /// The injected trust call for the refusal round trips: it records
+    /// what each request expected and refuses it in the words the Agent
+    /// refuses it with — the port its own scan no longer puts the Mac on,
+    /// or the second link that appeared under a sheet that showed one.
+    private final class RefusedTrustProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private var observed = [RotorFSTrustLinkExpectation]()
+        private let message: String
+        private let recovery: String
+
+        init(message: String, recovery: String) {
+            self.message = message
+            self.recovery = recovery
+        }
+
+        var expectations: [RotorFSTrustLinkExpectation] {
+            lock.withLock { observed }
+        }
+
+        func trust(
+            _ expectation: RotorFSTrustLinkExpectation
+        ) throws -> RotorFSTrustResult {
+            lock.withLock { observed.append(expectation) }
+            throw RotorFSCommandError(
+                code: "peer_mapping_disabled", step: "peer_trust",
+                message: message, recovery: recovery)
+        }
+    }
+
+    /// The injected clock and browse for the catalog-refresh test. A held
+    /// browse waits the way an XPC request does, until the cancellation
+    /// handle it received is cancelled, and then fails as unavailable the
+    /// way the client reports an invalidated connection.
+    private final class CatalogProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private let shares: [RotorFSRemoteShare]
+        private var current: Date
+        private var browseCount = 0
+        private var shouldFail = false
+        private var shouldHold = false
+        private var holding = false
+        private var cancelledHandleCount = 0
+
+        init(now: Date, shares: [RotorFSRemoteShare]) {
+            current = now
+            self.shares = shares
+        }
+
+        var now: Date { lock.withLock { current } }
+        var browses: Int { lock.withLock { browseCount } }
+        var fails: Bool {
+            get { lock.withLock { shouldFail } }
+            set { lock.withLock { shouldFail = newValue } }
+        }
+        /// The next browse holds until its handle is cancelled.
+        var holds: Bool {
+            get { lock.withLock { shouldHold } }
+            set { lock.withLock { shouldHold = newValue } }
+        }
+        var isHolding: Bool { lock.withLock { holding } }
+        var cancelledHandles: Int { lock.withLock { cancelledHandleCount } }
+
+        func advance(by seconds: TimeInterval) {
+            lock.withLock { current = current.addingTimeInterval(seconds) }
+        }
+
+        func browse(
+            _ call: RotorFSCancellableClientCall
+        ) throws -> [RotorFSRemoteShare] {
+            let (fail, hold) = lock.withLock {
+                browseCount += 1
+                let hold = shouldHold
+                shouldHold = false
+                holding = hold
+                return (shouldFail, hold)
+            }
+            if hold {
+                let deadline = Date().addingTimeInterval(5)
+                while !call.isCancelled {
+                    guard Date() < deadline else {
+                        lock.withLock { holding = false }
+                        throw RotorFSCommandError(
+                            code: "test_timeout", step: "peer_catalog",
+                            message: "The held browse was never cancelled.",
+                            recovery: "Fix the test.")
+                    }
+                    Thread.sleep(forTimeInterval: 0.005)
+                }
+                lock.withLock {
+                    holding = false
+                    cancelledHandleCount += 1
+                }
+                throw RotorFSServiceClientError.unavailable(
+                    "The connection to the RotorFS service was invalidated.")
+            }
+            if fail {
+                throw RotorFSCommandError(
+                    code: "peer_unreachable", step: "peer_catalog",
+                    message: "The Mac did not answer.", recovery: "Retry.")
+            }
+            return shares
+        }
+    }
+
+    /// A browse that spends time on the wire, whichever way it ends: the
+    /// shared clock moves inside the call, so a stamp taken when a request
+    /// starts is not the stamp the batch was scheduled with. Each browse
+    /// records the Mac it was for, so the batch's order is observable.
+    private final class FairCatalogProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private let shares: [RotorFSRemoteShare]
+        private var current: Date
+        private var order: [UUID] = []
+        private var failing: Set<UUID> = []
+        private var holdID: UUID?
+        private var holdingID: UUID?
+        private var cancelledHandleCount = 0
+
+        /// How long one browse takes; shorter than the refresh interval,
+        /// so a batch does not leave its own Macs due again behind it.
+        let step: TimeInterval = 5
+
+        init(now: Date, shares: [RotorFSRemoteShare]) {
+            current = now
+            self.shares = shares
+        }
+
+        var now: Date { lock.withLock { current } }
+        var browsedIDs: [UUID] { lock.withLock { order } }
+        var browses: Int { lock.withLock { order.count } }
+        var fails: Set<UUID> {
+            get { lock.withLock { failing } }
+            set { lock.withLock { failing = newValue } }
+        }
+        /// The next browse of this Mac holds until its handle is cancelled.
+        var holds: UUID? {
+            get { lock.withLock { holdID } }
+            set { lock.withLock { holdID = newValue } }
+        }
+        var isHolding: Bool { lock.withLock { holdingID != nil } }
+        var cancelledHandles: Int { lock.withLock { cancelledHandleCount } }
+
+        func advance(by seconds: TimeInterval) {
+            lock.withLock { current = current.addingTimeInterval(seconds) }
+        }
+
+        func browse(
+            _ trustID: UUID, _ call: RotorFSCancellableClientCall
+        ) throws -> [RotorFSRemoteShare] {
+            let (fail, hold) = lock.withLock { () -> (Bool, Bool) in
+                order.append(trustID)
+                let hold = holdID == trustID
+                if hold {
+                    holdID = nil
+                    holdingID = trustID
+                }
+                current = current.addingTimeInterval(step)
+                return (failing.contains(trustID), hold)
+            }
+            if hold {
+                let deadline = Date().addingTimeInterval(5)
+                while !call.isCancelled {
+                    guard Date() < deadline else {
+                        lock.withLock { holdingID = nil }
+                        throw RotorFSCommandError(
+                            code: "test_timeout", step: "peer_catalog",
+                            message: "The held browse was never cancelled.",
+                            recovery: "Fix the test.")
+                    }
+                    Thread.sleep(forTimeInterval: 0.005)
+                }
+                lock.withLock {
+                    holdingID = nil
+                    cancelledHandleCount += 1
+                }
+                throw RotorFSServiceClientError.unavailable(
+                    "The connection to the RotorFS service was invalidated.")
+            }
+            if fail {
+                throw RotorFSCommandError(
+                    code: "peer_unreachable", step: "peer_catalog",
+                    message: "The Mac did not answer.", recovery: "Retry.")
+            }
+            return shares
+        }
+    }
+
+    /// A failed identity creation shows on the checklist's Identity item
+    /// with Retry and is not repeated on its own; Retry is
+    /// `retryIdentity()`, which clears the failure and tries again; and a
+    /// status that reports the identity as configured clears a stored
+    /// failure without a Retry.
+    private static func testIdentityRetry() async throws {
+        let store = RotorFSUIStore()
+        let probe = IdentityProbe()
+        store.requestIdentityCreation = { try probe.create() }
+        let configured = try catalogServiceReply()
+        let missing = withoutIdentity(configured)
+        store.apply(missing)
+        check(store.setupChecklist.items[2].state == .pending &&
+                store.setupChecklist.items[2].detail == "Creating…",
+              "a missing identity is pending on the checklist while the store creates it")
+
+        probe.fails = true
+        store.ensureIdentity()
+        guard let first = store.identityTask else {
+            fail("ensureIdentity creates a missing identity once the service is available")
+        }
+        await first.value
+        check(probe.creations == 1 &&
+                store.identityError?.step == "identity_creation" &&
+                store.setupChecklist.items[2].state == .failed &&
+                store.setupChecklist.items[2].detail ==
+                    "The identity could not be saved." &&
+                store.setupChecklist.items[2].remedy == .retryIdentity,
+              "a failed creation shows on the Identity item with its message and Retry")
+        store.ensureIdentity()
+        check(store.identityTask == nil && probe.creations == 1,
+              "a failed creation is not repeated on its own within the epoch")
+
+        store.retryIdentity()
+        guard let second = store.identityTask else {
+            fail("Retry runs the creation again")
+        }
+        check(store.identityError == nil,
+              "Retry clears the failure while the new attempt runs")
+        await second.value
+        check(probe.creations == 2 && store.identityError != nil &&
+                store.setupChecklist.items[2].state == .failed,
+              "a Retry that fails shows the new failure with Retry again")
+
+        store.apply(configured)
+        check(store.identityError == nil &&
+                store.setupChecklist.items[2].state == .done &&
+                store.setupChecklist.items[2].remedy == nil,
+              "status reporting a configured identity clears the stored failure")
+
+        store.apply(missing)
+        probe.fails = false
+        store.retryIdentity()
+        guard let third = store.identityTask else {
+            fail("Retry runs the creation again after status lost the identity")
+        }
+        await third.value
+        check(probe.creations == 3 && store.identityError == nil &&
+                store.snapshot.identity?.state == .configured &&
+                store.snapshot.identity?.fingerprint == fingerprint("a") &&
+                store.setupChecklist.items[2].state == .done,
+              "a Retry that succeeds makes the identity configured with no failure left")
+    }
+
+    /// The same status with this Mac's identity not configured, as the
+    /// Agent reports it before the automatic creation has run.
+    private static func withoutIdentity(
+        _ reply: RotorFSServiceReply
+    ) -> RotorFSServiceReply {
+        RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: reply.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: RotorFSIdentityStatus(
+                    status: "not_configured", fingerprint: nil, detail: nil),
+                discoveryAvailable: reply.status.discoveryAvailable,
+                trustedPeers: reply.status.trustedPeers,
+                peerControl: reply.status.peerControl,
+                shares: reply.status.shares,
+                connections: reply.status.connections))
+    }
+
+    /// The injected identity creation for the identity-retry and
+    /// pairing-sheet tests.
+    private final class IdentityProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private var creationCount = 0
+        private var shouldFail = false
+
+        var creations: Int { lock.withLock { creationCount } }
+        var fails: Bool {
+            get { lock.withLock { shouldFail } }
+            set { lock.withLock { shouldFail = newValue } }
+        }
+
+        func create() throws -> RotorFSIdentityStatus {
+            let fail = lock.withLock {
+                creationCount += 1
+                return shouldFail
+            }
+            if fail {
+                throw RotorFSCommandError(
+                    code: "identity_store", step: "identity_creation",
+                    message: "The identity could not be saved.",
+                    recovery: "Unlock this Mac and retry.")
+            }
+            return RotorFSIdentityStatus(
+                status: "configured",
+                fingerprint: String(repeating: "a", count: 64),
+                detail: nil, hardwareModel: "MacBook Pro (14-inch, 2024)")
+        }
+    }
+
+    /// Status carries each Mac's hardware model, its persisted catalog and
+    /// its route hints; `apply()` lifts them onto the trusted-Mac row, and
+    /// the Map projection lists the catalog as the card's folders.
+    private static func testCatalogMapping() throws {
+        let store = RotorFSUIStore()
+        store.apply(try catalogServiceReply())
+        let current = try serviceReply(peerState: "active")
+        let mac = store.snapshot.trustedMacs[0]
+        check(mac.hardwareModel == "Mac Studio (2025)" &&
+                mac.glyph == "macstudio" &&
+                mac.catalog?.observedAt ==
+                    Date(timeIntervalSinceReferenceDate: 9) &&
+                mac.catalog?.shares.map(\.id) == [shareID, uuid(4)] &&
+                mac.catalog?.shares[1].access == .readWrite &&
+                mac.lastAuthenticatedAt ==
+                    Date(timeIntervalSinceReferenceDate: 50),
+              "status lifts the hardware model, the persisted catalog and the newest authentication onto the trusted-Mac row")
+        check(store.snapshot.identity?.hardwareModel ==
+                "MacBook Pro (14-inch, 2024)" &&
+                store.snapshot.identity?.glyph == "macbook",
+              "status lifts this Mac's hardware model onto its identity")
+
+        let cards = store.snapshot.macCards()
+        check(cards.count == 1 && cards[0].kind == .trusted &&
+                cards[0].id == fingerprint("c") && cards[0].isOnline &&
+                cards[0].folders.map(\.shareID) == [shareID, uuid(4)] &&
+                cards[0].folders[0].isMounted && cards[0].folders[0].canReveal &&
+                !cards[0].folders[0].offersConnect &&
+                cards[0].folders[1].mount == nil &&
+                cards[0].folders[1].offersConnect &&
+                cards[0].pairingCode ==
+                    RotorFSPairingCode.derive(fingerprint("a"), fingerprint("c")) &&
+                cards[0].pairingCode != nil,
+              "apply() with a catalog fixture populates the card's folders and code")
+
+        // A status that never carried a catalog lists the saved
+        // connection as the Mac's only folder.
+        let bareStore = RotorFSUIStore()
+        bareStore.apply(current)
+        let bare = bareStore.snapshot.macCards()
+        check(bare.count == 1 && bare[0].folders.map(\.shareID) == [shareID] &&
+                bare[0].folders[0].presence == .listed &&
+                bareStore.snapshot.trustedMacs[0].catalog == nil &&
+                bareStore.snapshot.trustedMacs[0].lastAuthenticatedAt == nil,
+              "without a persisted catalog the saved connections are the folder list")
+
+        // The Agent caches its peer list and refreshes it only when it
+        // reloads its presentation, so a status reply in the seconds after
+        // a browse still carries the catalog from before it. Newest wins:
+        // an older catalog, or none at all, does not take the Mac's
+        // folders off the Map.
+        store.apply(current)
+        check(store.snapshot.trustedMacs[0].catalog?.shares.map(\.id) ==
+                [shareID, uuid(4)] &&
+                store.snapshot.macCards()[0].folders.count == 2,
+              "a status reply carrying no catalog leaves the newer one this Mac observed alone")
+        let stale = try catalogServiceReply(
+            catalogObservedAt: Date(timeIntervalSinceReferenceDate: 5),
+            catalogShareCount: 1)
+        store.apply(stale)
+        check(store.snapshot.trustedMacs[0].catalog?.observedAt ==
+                Date(timeIntervalSinceReferenceDate: 9) &&
+                store.snapshot.trustedMacs[0].catalog?.shares.count == 2,
+              "a status catalog older than the one on hand does not replace it")
+        let newer = try catalogServiceReply(
+            catalogObservedAt: Date(timeIntervalSinceReferenceDate: 90),
+            catalogShareCount: 1)
+        store.apply(newer)
+        check(store.snapshot.trustedMacs[0].catalog?.observedAt ==
+                Date(timeIntervalSinceReferenceDate: 90) &&
+                store.snapshot.trustedMacs[0].catalog?.shares.count == 1,
+              "a newer status catalog is the Mac's catalog")
+        // A revoked epoch's catalog is cleared by the Agent deliberately,
+        // so nothing is kept for it.
+        let revoked = try revokingCatalogPeer(newer)
+        store.apply(revoked)
+        check(store.snapshot.trustedMacs[0].catalog == nil,
+              "a peer that is no longer active keeps no catalog of its own")
+    }
+
+    /// The catalog fixture's peer with its epoch revoked and no catalog,
+    /// the shape the Agent reports once a trust is removed.
+    private static func revokingCatalogPeer(
+        _ reply: RotorFSServiceReply
+    ) throws -> RotorFSServiceReply {
+        guard let peer = reply.status.trustedPeers?.first else {
+            fail("the catalog fixture carries one trusted peer")
+        }
+        let revoked = RotorFSTrustedPeer(
+            id: peer.id, displayName: peer.displayName,
+            fingerprint: peer.fingerprint, state: .revoked,
+            createdAt: peer.createdAt, activatedAt: peer.activatedAt,
+            revokedAt: Date(timeIntervalSinceReferenceDate: 95),
+            remoteRevocationAcknowledgedAt: nil,
+            routeHints: peer.routeHints, hardwareModel: peer.hardwareModel,
+            catalog: nil)
+        return RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: reply.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: reply.status.identity,
+                discoveryAvailable: reply.status.discoveryAvailable,
+                trustedPeers: [revoked],
+                peerControl: reply.status.peerControl,
+                shares: reply.status.shares,
+                connections: reply.status.connections))
+    }
+
+    private static func testFinderOpenRequiresCurrentExactMount() throws {
+        let current = try serviceReply(peerState: "active")
+        check(
+            RotorFSFinderOpenPolicy.currentMountPath(
+                connectionID: connectionID, reply: current) ==
+                "/Volumes/Engineering",
+            "Finder opens only the current exact running mount")
+
+        func statusReply(
+            _ connection: RotorFSServiceConnectionStatus
+        ) -> RotorFSServiceReply {
+            RotorFSServiceReply(
+                success: true, message: nil,
+                status: RotorFSServiceStatus(
+                    agentProcessIdentifier:
+                        current.status.agentProcessIdentifier,
+                    inventoryError: nil, presentationError: nil,
+                    identity: current.status.identity,
+                    discoveryAvailable: current.status.discoveryAvailable,
+                    trustedPeers: current.status.trustedPeers,
+                    peerControl: current.status.peerControl,
+                    shares: current.status.shares,
+                    connections: [connection]))
+        }
+        // A stopped connection that took its volume with it has only a
+        // stale cached path, and Finder must not be sent to it.
+        let stoppedConnection = RotorFSServiceConnectionStatus(
+            connection: current.status.connections[0].connection
+                .withLiveState(
+                    mounted: false, trustState: "pinned_unverified",
+                    runtimeTransport: nil, routeClass: nil),
+            state: .stopped, processIdentifier: nil, detail: nil)
+        check(
+            RotorFSFinderOpenPolicy.currentMountPath(
+                connectionID: connectionID,
+                reply: statusReply(stoppedConnection)) == nil,
+            "Finder rejects a saved path after Stop")
+        // A session told to stop cannot take its volume with it, and that
+        // stranded volume is the one the row tells the user to eject, so
+        // the reveal that sits beside the instruction has to work.
+        let strandedConnection = RotorFSServiceConnectionStatus(
+            connection: current.status.connections[0].connection,
+            state: .stopped, processIdentifier: nil,
+            detail: "RotorFS disconnected it. The volume is still mounted.")
+        check(
+            RotorFSFinderOpenPolicy.currentMountPath(
+                connectionID: connectionID,
+                reply: statusReply(strandedConnection)) ==
+                "/Volumes/Engineering",
+            "Finder opens a volume a stopped connection left mounted")
+
+        let duplicateStatus = RotorFSServiceStatus(
+            agentProcessIdentifier: current.status.agentProcessIdentifier,
+            inventoryError: nil, presentationError: nil,
+            identity: current.status.identity,
+            discoveryAvailable: current.status.discoveryAvailable,
+            trustedPeers: current.status.trustedPeers,
+            peerControl: current.status.peerControl,
+            shares: current.status.shares,
+            connections: [
+                current.status.connections[0],
+                current.status.connections[0],
+            ])
+        check(
+            RotorFSFinderOpenPolicy.currentMountPath(
+                connectionID: connectionID,
+                reply: RotorFSServiceReply(
+                    success: true, message: nil, status: duplicateStatus)) == nil,
+            "Finder rejects ambiguous current connection inventory")
+
+        for (label, detail) in [
+            (
+                "wrong-mount",
+                "RotorFS Connection Needs Attention. The mount location does not contain the exact RotorFS connection."
+            ),
+            (
+                "inspection-unavailable",
+                "RotorFS Connection Needs Attention. RotorFS could not confirm the mount state."
+            ),
+        ] {
+            let unresolvedConnection = RotorFSServiceConnectionStatus(
+                connection: current.status.connections[0].connection
+                    .withLiveState(
+                        mounted: false, trustState: "pinned_unverified",
+                        runtimeTransport: nil, routeClass: nil),
+                state: .failed, processIdentifier: 777,
+                detail: detail)
+            let unresolvedStatus = RotorFSServiceStatus(
+                agentProcessIdentifier:
+                    current.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: current.status.identity,
+                discoveryAvailable: current.status.discoveryAvailable,
+                trustedPeers: current.status.trustedPeers,
+                peerControl: current.status.peerControl,
+                shares: current.status.shares,
+                connections: [unresolvedConnection])
+            let unresolvedReply = RotorFSServiceReply(
+                success: true, message: nil, status: unresolvedStatus)
+            check(
+                RotorFSFinderOpenPolicy.currentMountPath(
+                    connectionID: connectionID,
+                    reply: unresolvedReply) == nil,
+                "Finder rejects a \(label) unproved Stop state")
+
+            let store = RotorFSUIStore()
+            store.apply(unresolvedReply)
+            let mount = store.snapshot.mounts[0]
+            check(
+                mount.state == .failed && !mount.isMounted &&
+                    mount.sessionActive && mount.isOn &&
+                    !mount.canReveal &&
+                    mount.state.title == "Needs attention" &&
+                    mount.rowDetail == detail &&
+                    mount.accessibilitySummary.contains(
+                        "connection session active"),
+                "the UI presents \(label) Stop truth as Needs Attention with the live session on and Finder disabled")
+        }
+
+        let exitedUnprovedDetail =
+            "RotorFS Connection Needs Attention. The connection process ended, and RotorFS could not read the mount table: the test mount table is unavailable."
+        let exitedUnprovedConnection = RotorFSServiceConnectionStatus(
+            connection: current.status.connections[0].connection
+                .withLiveState(
+                    mounted: false, trustState: "pinned_unverified",
+                    runtimeTransport: nil, routeClass: nil),
+            state: .failed, processIdentifier: nil,
+            detail: exitedUnprovedDetail)
+        let exitedUnprovedReply = RotorFSServiceReply(
+            success: false, message: exitedUnprovedDetail,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier:
+                    current.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: current.status.identity,
+                discoveryAvailable: current.status.discoveryAvailable,
+                trustedPeers: current.status.trustedPeers,
+                peerControl: current.status.peerControl,
+                shares: current.status.shares,
+                connections: [exitedUnprovedConnection]))
+        check(
+            RotorFSFinderOpenPolicy.currentMountPath(
+                connectionID: connectionID,
+                reply: exitedUnprovedReply) == nil,
+            "Finder rejects an unproved Stop after its session exits")
+        let exitedUnprovedStore = RotorFSUIStore()
+        exitedUnprovedStore.apply(exitedUnprovedReply)
+        let exitedUnprovedMount = exitedUnprovedStore.snapshot.mounts[0]
+        check(
+            exitedUnprovedMount.state == .failed &&
+                !exitedUnprovedMount.isMounted &&
+                !exitedUnprovedMount.sessionActive &&
+                !exitedUnprovedMount.isOn &&
+                exitedUnprovedMount.offersConnect &&
+                exitedUnprovedMount.canClearFailure &&
+                !exitedUnprovedMount.canReveal &&
+                exitedUnprovedMount.state.title == "Needs attention" &&
+                exitedUnprovedMount.rowDetail == exitedUnprovedDetail,
+            "the UI retains visible Needs Attention detail, offers Connect, and disables Finder after an unproved Stop's session exits")
+
+        let stoppedLiveState = current.status.connections[0].connection
+            .withLiveState(
+                mounted: false, trustState: "pinned_unverified",
+                runtimeTransport: nil, routeClass: nil)
+        let stoppingAfterSuccessfulStop = RotorFSServiceConnectionStatus(
+            connection: stoppedLiveState,
+            state: .stopping, processIdentifier: 778,
+            detail: "The mount stopped, but its directory was preserved.")
+        let stoppingStore = RotorFSUIStore()
+        stoppingStore.apply(RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier:
+                    current.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: current.status.identity,
+                discoveryAvailable: current.status.discoveryAvailable,
+                trustedPeers: current.status.trustedPeers,
+                peerControl: current.status.peerControl,
+                shares: current.status.shares,
+                connections: [stoppingAfterSuccessfulStop])))
+        let stoppingMount = stoppingStore.snapshot.mounts[0]
+        check(
+            stoppingMount.sessionActive &&
+                stoppingMount.state == .stopping &&
+                !stoppingMount.isOn && !stoppingMount.offersConnect &&
+                !stoppingMount.canClearFailure &&
+                !stoppingMount.canReveal &&
+                !stoppingMount.accessibilitySummary.contains(
+                    "connection session active"),
+            "a successful Stop shows its teardown alone, with no Connect yet")
+
+        let exactAbsentInterruption = RotorFSConnectionInterruption(
+            eventID: UUID(), connectionID: connectionID,
+            occurredAt: Date(timeIntervalSince1970: 10),
+            previousTransport: "authenticated_tcp",
+            cause: .transportLost, mountOutcome: .exactAbsent,
+            detail: "The exact mount is absent.",
+            resumable: false,
+            diagnosticReason: .relayEnded)
+        let interruptedWithTeardownPID = RotorFSServiceConnectionStatus(
+            connection: stoppedLiveState,
+            state: .stopping, processIdentifier: 779, detail: nil,
+            interruption: exactAbsentInterruption)
+        let interruptedStore = RotorFSUIStore()
+        interruptedStore.apply(RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier:
+                    current.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: current.status.identity,
+                discoveryAvailable: current.status.discoveryAvailable,
+                trustedPeers: current.status.trustedPeers,
+                peerControl: current.status.peerControl,
+                shares: current.status.shares,
+                connections: [interruptedWithTeardownPID])))
+        let interruptedMount = interruptedStore.snapshot.mounts[0]
+        check(
+            interruptedMount.sessionActive &&
+                interruptedMount.interruption?.mountOutcome == .exactAbsent &&
+                !interruptedMount.isOn &&
+                !interruptedMount.offersConnect &&
+                !interruptedMount.canClearFailure &&
+                !interruptedMount.canReveal,
+            "an exact-absent interruption shows its teardown alone, with no Connect yet")
+    }
+
+    /// The peer epoch a reply carries is the trust's authority: the state
+    /// it names reaches the trusted Mac and its connections whatever the
+    /// runtime text says, a pending activation authorizes nothing, and the
+    /// remote acknowledgment decides whether a revoked tombstone still
+    /// waits on the other Mac. What each state is called, and how a row
+    /// says it, is the model's and is checked in RotorFSUITests.
+    private static func testPeerEpochIsTrustAuthority() throws {
+        let store = RotorFSUIStore()
+        store.apply(try serviceReply(peerState: "revoked"))
+
+        let mount = store.snapshot.mounts[0]
+        check(mount.trust == .revoked && !mount.trust.isTrusted,
+              "a revoked peer disables a connection even when its runtime text says verified")
+        check(store.snapshot.trustedMacs[0].state == .revoked &&
+                store.snapshot.trustedMacs[0]
+                    .remoteRevocationAcknowledgmentPending,
+              "an unacknowledged revoked tombstone keeps its pending acknowledgment")
+
+        let pendingStore = RotorFSUIStore()
+        pendingStore.apply(try serviceReply(
+            peerState: "active_pending_confirmation"))
+        check(
+            pendingStore.snapshot.shares[0].trustedMacs == 0 &&
+                pendingStore.snapshot.trustedMacs[0].state ==
+                    .activePendingConfirmation &&
+                pendingStore.snapshot.trustedMacs[0].canUseTrust == false,
+            "a pending activation never counts as an authorized trusted Mac")
+
+        let revokingStore = RotorFSUIStore()
+        revokingStore.apply(try serviceReply(peerState: "revoking"))
+        check(
+            revokingStore.snapshot.trustedMacs[0].state == .revoking &&
+                !revokingStore.snapshot.trustedMacs[0]
+                    .remoteRevocationAcknowledgmentPending,
+            "revoking remains in progress without a remote-acknowledgment claim")
+
+        let acknowledgedRevoked = RotorFSUIStore()
+        acknowledgedRevoked.apply(try serviceReply(
+            peerState: "revoked", remoteAcknowledgedAt: 3))
+        check(
+            !acknowledgedRevoked.snapshot.trustedMacs[0]
+                .remoteRevocationAcknowledgmentPending,
+            "an acknowledged revoked tombstone does not report pending remote acknowledgment")
+    }
+
+    /// A removed trust leaves no card — a revoked record with no saved
+    /// connection draws none — but the Agent keeps the record, and the
+    /// link reads that rather than the cards. A Mac that has trusted one
+    /// before is not waiting for its first any more.
+    private static func testLinkRemembersARemovedTrust() throws {
+        let base = try serviceReply(peerState: "revoked")
+        let removed = RotorFSUIStore()
+        removed.apply(RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: base.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: base.status.identity,
+                discoveryAvailable: base.status.discoveryAvailable,
+                trustedPeers: base.status.trustedPeers,
+                peerControl: base.status.peerControl,
+                shares: [], connections: [])))
+        check(removed.macCards.isEmpty &&
+                removed.snapshot.trustedMacs.count == 1 &&
+                removed.snapshot.trustedMacs[0].state == .revoked &&
+                removed.snapshot.hasEverTrustedAMac &&
+                linkState(of: removed).subtitle == "No Mac on the cable",
+              "a removed trust keeps its record, and the empty cable drops the \"yet\"")
+
+        let virgin = readyStore()
+        check(virgin.macCards.isEmpty &&
+                !virgin.snapshot.hasEverTrustedAMac &&
+                linkState(of: virgin).subtitle == "No Mac on the cable yet",
+              "a Mac with no trust record of any kind is still waiting for its first")
+
+        // The Agent going quiet un-trusts nothing. The records it last
+        // described are still what this Mac has had, so the link must not
+        // take the promise back for the length of an outage.
+        removed.applyServiceFailure("The service went away.")
+        check(removed.macCards.isEmpty &&
+                removed.snapshot.trustInventoryStale &&
+                removed.snapshot.hasEverTrustedAMac &&
+                linkState(of: removed).subtitle == "No Mac on the cable",
+              "a trust inventory that goes stale keeps the record, and the \"yet\" stays gone")
+    }
+
+    /// The link as `RotorFSMapView.linkState` asks for it.
+    private static func linkState(
+        of store: RotorFSUIStore
+    ) -> RotorFSMapLinkState {
+        RotorFSMapLinkState.current(
+            cards: store.macCards,
+            hasLiveConnection: store.snapshot.hasLiveConnection,
+            hasTrustRecord: store.snapshot.hasEverTrustedAMac)
+    }
+
+    private static func testRuntimeSessionsRequireExactActiveTrust() throws {
+        let wrongFingerprint = RotorFSUIStore()
+        wrongFingerprint.apply(try serviceReply(
+            peerState: "active", sessionFingerprint: fingerprint("d")))
+        assertRejectedRuntimeSession(
+            in: wrongFingerprint,
+            "a wrong client fingerprint cannot become a confirmed session")
+        check(wrongFingerprint.snapshot.trustedMacs[0].canRemoveTrust,
+              "session inconsistency does not block fail-closed trust removal")
+
+        for state in ["active_pending_confirmation", "revoked"] {
+            let inactiveTrust = RotorFSUIStore()
+            inactiveTrust.apply(try serviceReply(peerState: state))
+            assertRejectedRuntimeSession(
+                in: inactiveTrust,
+                "an exact \(state) trust ID cannot authorize a runtime session")
+        }
+    }
+
+    private static func assertRejectedRuntimeSession(
+        in store: RotorFSUIStore, _ message: String
+    ) {
+        let share = store.snapshot.shares[0]
+        let mac = store.snapshot.trustedMacs[0]
+        check(
+            share.runtimeSessions.isEmpty &&
+                share.runtimeSessionsStale &&
+                share.runtimeSessionError?.contains(
+                    "one exact active trust fingerprint") == true &&
+                mac.activeSessionCount == nil &&
+                mac.sessionInventoryStale &&
+                mac.sessionSummary == "Session status unavailable" &&
+                mac.accessibilitySummary.contains(
+                    "Session status unavailable"),
+            message)
+    }
+
+    private static func testPhysicalPeerPresentationRetention() throws {
+        let store = RotorFSUIStore()
+        // The service is there, so the card's reason is the Mac's own.
+        store.apply(try catalogServiceReply())
+        let peerID = uuid(9)
+        // The Mac is on two of this Mac's ports, so the record kept for it
+        // while it is briefly away has both links and the port it presents
+        // to carry: a retained row that drops them is a Trust sheet that
+        // stops saying which cable it pairs over.
+        let peer = physicalPeer(
+            id: peerID, portLabel: "Thunderbolt 4", linkCount: 2)
+        let start = ContinuousClock().now
+
+        store.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [peer]), observedAt: start)
+        check(store.snapshot.physicalPeers.first?.isSelectable == true,
+              "a current physical peer is selectable")
+
+        guard let current = store.snapshot.physicalPeers.first else {
+            fail("the discovery fixture maps one peer")
+        }
+        store.beginPairing(with: current)
+        check(store.pairing?.phase == .ready,
+              "the Trust sheet opens for the peer on the cable")
+        let disappearedAt = start.advanced(by: .seconds(1))
+        store.applyPhysicalPeerDiscovery(
+            physicalDiscovery(
+                status: .noLink, peers: [], detail: "No cable is connected."),
+            observedAt: disappearedAt)
+
+        let retained = store.snapshot.physicalPeers.first
+        check(store.snapshot.physicalPeers.count == 1 &&
+                retained?.mappingState == .recentlyUnavailable &&
+                retained?.isSelectable == false &&
+                retained?.disabledReason ==
+                    "Plug the Macs together again to set up trust.",
+              "a missing physical peer remains briefly with truthful disabled detail that names no command RotorFS lacks")
+        check(retained?.linkCount == 2 && retained?.portLabel == "Thunderbolt 4",
+              "the record kept for a Mac off the link lost the cables it was found on")
+        let retainedCards = store.macCards.filter { $0.kind == .discovered }
+        check(retainedCards.count == 1 &&
+                retainedCards[0].kind == .discovered &&
+                !retainedCards[0].isOnline && retainedCards[0].isFaded &&
+                !retainedCards[0].canTrust &&
+                retainedCards[0].trustDisabledReason?.contains(
+                    "Plug the Macs together again") == true,
+              "the vanished peer stays a dimmed discovered card that cannot be trusted")
+        check(store.pairing?.phase == .peerDisappeared,
+              "the Trust sheet for the missing peer shows its disappeared notice")
+        store.trust()
+        check(store.pairing?.phase == .peerDisappeared &&
+                store.pairing?.isTrusting == false,
+              "Trust is refused for a retained unavailable peer")
+        store.cancelPairing()
+
+        let reappearedAt = disappearedAt.advanced(by: .seconds(2))
+        store.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [peer]), observedAt: reappearedAt)
+        check(store.snapshot.physicalPeers.count == 1 &&
+                store.snapshot.physicalPeers[0].isSelectable &&
+                store.snapshot.physicalPeers[0].mappingState == .ready,
+              "a reappearing peer immediately returns to selectable current state")
+
+        let secondDisappearance = reappearedAt.advanced(by: .seconds(1))
+        store.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: []), observedAt: secondDisappearance)
+        store.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: []),
+            observedAt: secondDisappearance.advanced(by: .seconds(14)))
+        check(store.snapshot.physicalPeers.count == 1,
+              "the missing peer remains during the retention horizon")
+        store.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: []),
+            observedAt: secondDisappearance.advanced(by: .seconds(16)))
+        check(store.snapshot.physicalPeers.isEmpty &&
+                !store.macCards.contains { $0.kind == .discovered },
+              "a later successful scan prunes the peer after the retention horizon")
+
+        // A retained row's trust association is derived, not observed: a
+        // trust revoked while the Mac is off the cable must not be
+        // re-injected by the next scan, or the Mac loses its card
+        // altogether — the trusted loop skips a revoked record and the
+        // discovered loop skips a peer a trust claims.
+        let revoking = RotorFSUIStore()
+        let studioPeer = RotorFSPhysicalPeer(
+            discoveryID: uuid(9), displayName: "Studio Mac",
+            hostName: "peer-a.local", address: "fe80::1%en3",
+            identityFingerprint: fingerprint("c"), controlPort: 19_819,
+            protocolVersion: 2, bridgeMember: "en3", rdmaDevice: "rdma_en3",
+            mappingState: .ready, disabledReason: nil)
+        revoking.browseCatalog = { _, _ in throw CancellationError() }
+        revoking.apply(try! serviceReply(peerState: "active"))
+        revoking.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [studioPeer]), observedAt: start)
+        check(revoking.snapshot.physicalPeers[0].trustedPeerID == trustID,
+              "a Mac on the cable that an active trust claims carries its trust")
+        revoking.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: []),
+            observedAt: start.advanced(by: .seconds(5)))
+        revoking.apply(try! serviceReply(peerState: "revoked"))
+        check(revoking.snapshot.physicalPeers[0].trustedPeerID == nil &&
+                revoking.macCards.count == 1,
+              "revoking the trust of a retained Mac leaves it one card")
+        revoking.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: []),
+            observedAt: start.advanced(by: .seconds(10)))
+        check(revoking.snapshot.physicalPeers[0].trustedPeerID == nil &&
+                revoking.macCards.count == 1,
+              "the next scan does not re-inject the revoked trust and blank the Mac's card")
+
+        // A Mac that left while discovery was unavailable has an unknown
+        // age: the first scan after the outage must not stamp it as having
+        // left just now.
+        let afterOutage = RotorFSUIStore()
+        afterOutage.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [peer]), observedAt: start)
+        afterOutage.applyServiceFailure("The service went away.")
+        afterOutage.snapshot.physicalPeerInventoryStale = true
+        afterOutage.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: []),
+            observedAt: start.advanced(by: .seconds(1)))
+        check(afterOutage.snapshot.physicalPeers.isEmpty,
+              "a Mac missing from the first scan after a discovery outage is not reported as having just left")
+    }
+
+    private static func testFingerprintGrid() {
+        let full = RotorFSFingerprintText.grid(of: fingerprint("a"))
+        let lines = full.split(separator: "\n")
+        check(lines.count == 4,
+              "a 64-character fingerprint draws as four lines, never an orphan")
+        check(lines.allSatisfy { $0.split(separator: " ").count == 4 },
+              "every line carries four groups")
+        check(lines.allSatisfy { line in
+            line.split(separator: " ").allSatisfy { $0.count == 4 }
+        }, "every group is four characters")
+        check(full.filter { !$0.isWhitespace } == fingerprint("a"),
+              "the grid reorders nothing; only spacing separates it from the value")
+        check(RotorFSFingerprintText.grid(of: "abc") == "abc",
+              "a short fingerprint still renders rather than vanishing")
+        check(RotorFSFingerprintText.grid(of: "").isEmpty,
+              "an empty fingerprint draws nothing")
+    }
+
+    /// Appearance › Folder color is a global preference, so the folder
+    /// tiles wear what Finder's folders wear: each name the picker offers
+    /// maps to its system colour, Automatic (no value) and an unknown name
+    /// fall to the accent, and the store re-reads it on every refresh.
+    private static func testFolderTilesFollowFinder() {
+        check(RotorFSPalette.folderColorKey == "AppleIconAppearanceTintColor",
+              "the folder colour is read from the preference Appearance writes")
+        let named: [(String, Color)] = [
+            ("Blue", .blue), ("Purple", .purple), ("Pink", .pink),
+            ("Red", .red), ("Orange", .orange), ("Yellow", .yellow),
+            ("Green", .green), ("Graphite", .gray)]
+        check(named.allSatisfy { RotorFSPalette.folderColor(named: $0.0) == $0.1 },
+              "every folder colour the picker offers maps to its system colour")
+        check(RotorFSPalette.folderColor(named: nil) == RotorFSPalette.accent &&
+                RotorFSPalette.folderColor(named: "Mauve") == RotorFSPalette.accent,
+              "Automatic and a name this build does not know wear the accent")
+        // The store's copy: set in this process's own domain, which sits over
+        // the global one the way a value set in Appearance would.
+        let defaults = UserDefaults.standard
+        let before = defaults.string(forKey: RotorFSPalette.folderColorKey)
+        defer {
+            if let before { defaults.set(before, forKey: RotorFSPalette.folderColorKey) }
+            else { defaults.removeObject(forKey: RotorFSPalette.folderColorKey) }
+        }
+        let store = RotorFSUIStore()
+        defaults.set("Pink", forKey: RotorFSPalette.folderColorKey)
+        store.readFolderColor()
+        check(store.folderColorName == "Pink",
+              "a refresh reads the folder colour Appearance set")
+        defaults.removeObject(forKey: RotorFSPalette.folderColorKey)
+        store.readFolderColor()
+        check(store.folderColorName == RotorFSPalette.currentFolderColorName(),
+              "a refresh follows the folder colour back to Automatic")
+    }
+
+    /// A Mac seen today is named by the time alone: the time already says
+    /// today, so the word spent header width on nothing.
+    /// `Not connected \u{00B7} Last seen 1:49 AM` is then one line, because
+    /// the header gives the subtitle the card's own column rather than the
+    /// room left beside the shield. Yesterday and older keep the day that
+    /// makes them readable, and those two forms are past that column and
+    /// take the header's second line.
+    private static func testLastSeenNamesTheDay() {
+        let calendar = Calendar(identifier: .gregorian)
+        guard let today = calendar.date(
+            bySettingHour: 1, minute: 49, second: 0, of: Date()),
+            let yesterday = calendar.date(
+                byAdding: .day, value: -1, to: today),
+            let older = calendar.date(byAdding: .day, value: -8, to: today)
+        else { fail("the calendar can name a time today and two before it") }
+        let time = today.formatted(date: .omitted, time: .shortened)
+        check(RotorFSDateText.lastSeenText(today, calendar: calendar) == time,
+              "a Mac last seen today is named by the time alone")
+        check(RotorFSDateText.lastSeenText(yesterday, calendar: calendar) ==
+                "yesterday at \(yesterday.formatted(date: .omitted, time: .shortened))",
+              "yesterday keeps the word that tells it from today")
+        check(RotorFSDateText.lastSeenText(older, calendar: calendar) ==
+                older.formatted(date: .abbreviated, time: .shortened),
+              "anything older is the full date")
+    }
+
+    /// The Map and its cards lay out in every state the design draws:
+    /// first run, an online trusted Mac with the link live, that Mac
+    /// offline, a folder it no longer shares, an approval banner over the
+    /// SHARING list, a Mac found on the cable, and a trust in progress.
+    /// What the Map draws is compared where its captures are; the folder
+    /// row is then compared pixel for pixel across the one value each pair
+    /// changes.
+    private static func testMapViewsRender() throws {
+        guard sessionHasGraphicAccess else {
+            print("SKIP: Map rendering needs a session with graphic access")
+            return
+        }
+        let performance = RotorFSPerformanceModel()
+        check(!render(Color.clear, width: 200, height: 200, within: 0.3),
+              "the render check rejects a capture that holds no drawing")
+
+        let firstRun = readyStore()
+        firstRun.snapshot.fileSystemExtension = .requiresApproval
+        // First run is also when macOS has not been asked about
+        // notifications, so This Mac's offer is on screen in this capture
+        // — under the checklist, and without changing what it says.
+        firstRun.snapshot.notificationAuthorization = .notDetermined
+        let firstRunChecklist = firstRun.setupChecklist
+        check(firstRunChecklist.mode == .checklist &&
+                firstRunChecklist.headline == "One step left" &&
+                firstRun.snapshot.offersNotificationAuthorization &&
+                firstRun.macCards.isEmpty,
+              "a Mac with no share and Finder integration pending is one step from ready, and is offered notifications")
+        checkLaysOut(RotorFSMapView(store: firstRun, performance: performance),
+                     width: 920,
+                     "the first-run Map lays out the checklist and the waiting column")
+
+        let online = RotorFSUIStore()
+        online.apply(try catalogServiceReply())
+        online.setFileSystemExtensionState(.enabled)
+        online.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        check(online.macCards.count == 1 && online.macCards[0].isTrusted &&
+                online.macCards[0].isOnline &&
+                online.snapshot.hasLiveConnection &&
+                online.setupChecklist.mode == .ready &&
+                RotorFSMapLinkState.current(
+                    cards: online.macCards,
+                    hasLiveConnection: online.snapshot.hasLiveConnection,
+                    hasTrustRecord: online.snapshot.hasEverTrustedAMac)
+                    == .live,
+              "the catalog fixture on the cable is one online trusted Mac with a live link")
+        checkLaysOut(RotorFSMapView(store: online, performance: performance),
+                     width: 920,
+                     "the online trusted Map lays out with the live link")
+
+        let offline = RotorFSUIStore()
+        offline.apply(try catalogServiceReply(connectionIsLive: false))
+        offline.setFileSystemExtensionState(.enabled)
+        // The fixture's share is still being read by the other Mac, which
+        // keeps that Mac online and the link live with no cable and
+        // nothing of theirs in Finder; drop that session for the no-cable
+        // picture.
+        check(offline.macCards[0].isOnline &&
+                offline.macCards[0].stateLine == nil &&
+                offline.macCards[0].route?.title == "Thunderbolt" &&
+                RotorFSMapLinkState.current(
+                    cards: offline.macCards,
+                    hasLiveConnection: offline.snapshot.hasLiveConnection,
+                    hasTrustRecord: offline.snapshot.hasEverTrustedAMac)
+                    == .live,
+              "a Mac reading a share of this one is online by its own session, and keeps the link live without a cable")
+        offline.apply(try catalogServiceReply(
+            connectionIsLive: false, sharesHaveSessions: false))
+        let offlineCard = offline.macCards[0]
+        check(!offlineCard.isOnline && offlineCard.isFaded &&
+                offlineCard.folders.count == 2 &&
+                offlineCard.folders.allSatisfy(\.isFaded) &&
+                offlineCard.stateLine == "Not connected" &&
+                offlineCard.route == nil &&
+                RotorFSMapLinkState.current(
+                    cards: offline.macCards,
+                    hasLiveConnection: offline.snapshot.hasLiveConnection,
+                    hasTrustRecord: offline.snapshot.hasEverTrustedAMac)
+                    == .noCable(everTrusted: true),
+              "a trusted Mac off the cable with nothing in Finder is offline with its folders last known")
+        // "yet" belongs to a Map that has never trusted a Mac. This one
+        // has, so its empty cable is a plain fact.
+        check(RotorFSMapLinkState.noCable(everTrusted: true).subtitle ==
+                "No Mac on the cable" &&
+                RotorFSMapLinkState.noCable(everTrusted: false).subtitle ==
+                    "No Mac on the cable yet" &&
+                RotorFSMapLinkState.current(
+                    cards: [], hasLiveConnection: false,
+                    hasTrustRecord: false)
+                    == .noCable(everTrusted: false) &&
+                !RotorFSMapLinkState.everTrusted(cards: []),
+              "the link says \"yet\" only before the first trust")
+        checkLaysOut(RotorFSMapView(store: offline, performance: performance),
+                     width: 920,
+                     "the offline Map lays out the faded card")
+
+        let dropped = RotorFSUIStore()
+        dropped.apply(try catalogServiceReply(
+            catalogShares: [rendersShare],
+            catalogObservedAt: Date(timeIntervalSinceReferenceDate: 100)))
+        dropped.setFileSystemExtensionState(.enabled)
+        dropped.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        let droppedRows = dropped.macCards[0].folders
+        check(droppedRows.count == 2 &&
+                droppedRows[1].presence == .dropped &&
+                droppedRows[1].attentionLine ==
+                    "No longer shared by Studio Mac.",
+              "a saved connection the newer catalog no longer lists reads as dropped")
+        // No Connect the other Mac is bound to refuse. This one's volume
+        // is still in Finder, so Show in Finder keeps the trailing edge
+        // and Forget waits behind the eject; the row with nothing mounted
+        // is the one that offers Forget there.
+        check(!droppedRows[1].offersConnect &&
+                droppedRows[1].occupiesSessionOrVolume &&
+                droppedRows[1].mustEjectToDisconnect,
+              "a dropped row whose volume is still in Finder offers no Connect and keeps Show in Finder")
+        checkLaysOut(RotorFSMapView(store: dropped, performance: performance),
+                     width: 920,
+                     "the dropped-folder Map lays out the attention line")
+
+        // The same folder with nothing left in Finder: the row that used
+        // to offer Connect now offers Forget, which is all there is to do
+        // with a connection the other Mac no longer serves.
+        let droppedIdle = RotorFSUIStore()
+        droppedIdle.apply(try catalogServiceReply(
+            catalogShares: [rendersShare],
+            catalogObservedAt: Date(timeIntervalSinceReferenceDate: 100),
+            connectionIsLive: false))
+        droppedIdle.setFileSystemExtensionState(.enabled)
+        droppedIdle.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        let idleRow = droppedIdle.macCards[0].folders[1]
+        check(idleRow.presence == .dropped && !idleRow.offersConnect &&
+                !idleRow.occupiesSessionOrVolume && idleRow.canForget &&
+                idleRow.mount != nil,
+              "a dropped row with nothing in Finder offers no Connect and can be forgotten")
+        checkLaysOut(
+            RotorFSMapView(store: droppedIdle, performance: performance),
+            width: 920,
+            "the dropped-folder Map lays out Forget Connection… where Connect used to be")
+
+        let approval = RotorFSUIStore()
+        approval.apply(try catalogServiceReply())
+        approval.setFileSystemExtensionState(.requiresApproval)
+        let approvalChecklist = approval.setupChecklist
+        check(approvalChecklist.mode == .sharing &&
+                approvalChecklist.banner?.item.kind == .finderIntegration &&
+                approvalChecklist.banner?.title ==
+                    "Finder integration needs your approval",
+              "a share with Finder integration pending puts a banner over the SHARING list")
+        checkLaysOut(RotorFSMapView(store: approval, performance: performance),
+                     width: 920,
+                     "the approval-banner Map lays out")
+
+        // The Agent answers and reports an inventory it could not read:
+        // the service stays available, its health turns action-required,
+        // the shares carried forward go stale and their actions with them.
+        // The Map has no notice of its own, so the This Mac card is where
+        // that text has to reach the window — the banner over the SHARING
+        // list, with the Retry the trouble implies.
+        let unreadableError =
+            "RotorFS could not read the share inventory."
+        let unreadable = RotorFSUIStore()
+        unreadable.apply(try catalogServiceReply())
+        unreadable.setFileSystemExtensionState(.enabled)
+        unreadable.apply(try catalogServiceReply(
+            inventoryError: unreadableError))
+        let unreadableChecklist = unreadable.setupChecklist
+        check(unreadable.snapshot.serviceAvailable &&
+                unreadable.snapshot.serviceHealth ==
+                    .actionRequired(unreadableError) &&
+                unreadable.snapshot.notice == unreadableError &&
+                unreadable.snapshot.shareInventoryState == .stale &&
+                !unreadableChecklist.allDone &&
+                unreadableChecklist.mode == .sharing &&
+                unreadableChecklist.items[0].state == .failed &&
+                unreadableChecklist.items[0].detail == unreadableError &&
+                unreadableChecklist.banner?.item.kind == .backgroundSharing &&
+                unreadableChecklist.banner?.message == unreadableError &&
+                unreadableChecklist.banner?.remedy == .refresh,
+              "an inventory the Agent could not read reaches the window through the This Mac card, not a Ready headline over disabled actions")
+        checkLaysOut(RotorFSMapView(store: unreadable, performance: performance),
+                     width: 920,
+                     "the Map lays out the service notice the This Mac card carries")
+
+        // The same trouble before any inventory ever arrived: nothing is
+        // left to list, so the card is the checklist and its headline is
+        // not Ready.
+        let unreadableFirst = RotorFSUIStore()
+        unreadableFirst.apply(try catalogServiceReply(
+            inventoryError: unreadableError))
+        unreadableFirst.setFileSystemExtensionState(.enabled)
+        let firstChecklist = unreadableFirst.setupChecklist
+        check(unreadableFirst.snapshot.shares.isEmpty &&
+                unreadableFirst.snapshot.shareInventoryState == .unavailable &&
+                firstChecklist.mode == .checklist &&
+                firstChecklist.headline != "Ready" &&
+                firstChecklist.items[0].state == .failed &&
+                firstChecklist.items[0].detail == unreadableError &&
+                firstChecklist.items[0].remedy == .refresh,
+              "with no inventory ever read the same trouble is the checklist's own item, Retry and all")
+        checkLaysOut(
+            RotorFSMapView(store: unreadableFirst, performance: performance),
+            width: 920,
+            "the Map lays out the checklist that carries the service notice")
+
+        // A folder that failed to start is the row's own trouble, not the
+        // service's: the Agent answered, its inventories are current, and
+        // background sharing — which is working — stays done. Sweeping it
+        // into the checklist put the row's own sentence in a banner over
+        // the row that already says it.
+        let shareFailure = "The folder could not be shared."
+        let failedShare = RotorFSUIStore()
+        failedShare.apply(try catalogServiceReply(
+            failedShareDetail: shareFailure))
+        failedShare.setFileSystemExtensionState(.enabled)
+        let failedShareChecklist = failedShare.setupChecklist
+        check(failedShare.snapshot.serviceAvailable &&
+                failedShare.snapshot.serviceTrouble == nil &&
+                failedShare.snapshot.serviceHealth ==
+                    .actionRequired(shareFailure) &&
+                failedShare.snapshot.shares.contains {
+                    $0.state == .failed && $0.detail == shareFailure
+                } &&
+                failedShareChecklist.items[0].state == .done &&
+                failedShareChecklist.mode == .ready &&
+                failedShareChecklist.headline == "Ready" &&
+                failedShareChecklist.banner == nil,
+              "a share that failed to start is the row's trouble: background sharing stays done and no banner repeats the row's sentence")
+        checkLaysOut(RotorFSMapView(store: failedShare, performance: performance),
+                     width: 920,
+                     "the Map lays out a failed share on its row, under a Ready headline")
+
+        // A Start the Agent refused is the row's trouble too. The status
+        // that came with the refusal is coherent, so the service has
+        // nothing wrong with itself, and the row shows the sentence with
+        // its own Dismiss — the checklist must not say it again. The menu
+        // bar's notice still speaks it, as it speaks a row's failed
+        // runtime: only the service's own trouble is scoped away.
+        let refusedStart = RotorFSUIStore()
+        let coherent = try catalogServiceReply()
+        refusedStart.apply(coherent)
+        refusedStart.setFileSystemExtensionState(.enabled)
+        refusedStart.apply(
+            RotorFSServiceReply(
+                success: false,
+                message: "RotorFS could not share Engineering.",
+                status: coherent.status),
+            attribution: .row)
+        let refusedChecklist = refusedStart.setupChecklist
+        check(refusedStart.snapshot.serviceAvailable &&
+                refusedStart.snapshot.serviceTrouble == nil &&
+                refusedStart.snapshot.serviceHealth ==
+                    .actionRequired("RotorFS could not share Engineering.") &&
+                refusedChecklist.items[0].state == .done &&
+                refusedChecklist.mode == .ready &&
+                refusedChecklist.headline == "Ready" &&
+                refusedChecklist.banner == nil,
+              "a refused Start leaves background sharing done: the row carries the refusal, not the checklist")
+        checkLaysOut(
+            RotorFSMapView(store: refusedStart, performance: performance),
+            width: 920,
+            "the Map lays out a refused row verb under a Ready headline")
+
+        // The same for a connection to another Mac that dropped: it is the
+        // other Mac's card that says so, and this Mac's background sharing
+        // is not what needs attention.
+        let connectionFailure =
+            "Disconnected unexpectedly. Connect to open it again."
+        let droppedConnection = RotorFSUIStore()
+        droppedConnection.apply(try catalogServiceReply(
+            failedConnectionDetail: connectionFailure))
+        droppedConnection.setFileSystemExtensionState(.enabled)
+        let droppedChecklist = droppedConnection.setupChecklist
+        check(droppedConnection.snapshot.serviceTrouble == nil &&
+                droppedConnection.snapshot.serviceHealth ==
+                    .actionRequired(connectionFailure) &&
+                droppedChecklist.items[0].state == .done &&
+                droppedChecklist.mode == .ready &&
+                droppedChecklist.banner == nil,
+              "a connection that dropped belongs to the other Mac's card, not to this Mac's setup")
+        checkLaysOut(
+            RotorFSMapView(store: droppedConnection, performance: performance),
+            width: 920,
+            "the Map lays out a dropped connection without a This Mac banner")
+
+        // The Agent stops answering after reporting an inventory it could
+        // not read. A service that is gone has no current inventory
+        // verdict, so both surfaces say the newer sentence: the card's
+        // item and the menu's notice cannot disagree.
+        let stoppedDetail = "The RotorFS service stopped answering."
+        let stopped = RotorFSUIStore()
+        stopped.apply(try catalogServiceReply(inventoryError: unreadableError))
+        stopped.setFileSystemExtensionState(.enabled)
+        stopped.applyServiceFailure(stoppedDetail)
+        let stoppedChecklist = stopped.setupChecklist
+        check(stopped.snapshot.notice == stoppedDetail &&
+                stopped.snapshot.serviceTrouble == stoppedDetail &&
+                stoppedChecklist.items[0].state == .failed &&
+                stoppedChecklist.items[0].detail == stoppedDetail &&
+                stoppedChecklist.items[0].remedy == .refresh,
+              "a service that stopped answering after an inventory error leaves one sentence on both surfaces")
+
+        // The trust records the Mac cards come from could not be
+        // described. The menu says "Other Macs unavailable."; the Map's
+        // dashed card may not go on inviting the user to connect a Mac it
+        // cannot know is absent, nor claim it is still looking.
+        let macsUnavailable = RotorFSUIStore()
+        macsUnavailable.apply(try catalogServiceReply(
+            inventoryError: unreadableError))
+        macsUnavailable.setFileSystemExtensionState(.enabled)
+        check(macsUnavailable.macCards.isEmpty &&
+                macsUnavailable.snapshot.trustInventoryState == .unavailable &&
+                macsUnavailable.snapshot.macsOutage ==
+                    RotorFSUISnapshot.macsUnavailablePlaceholder &&
+                macsUnavailable.snapshot.macsOutage ==
+                    macsUnavailable.snapshot.macsPlaceholder(
+                        empty: "No other Mac yet."),
+              "with the trust inventory unreadable the Map's column has the sentence the menu draws")
+        checkLaysOut(
+            RotorFSMacColumn(store: macsUnavailable),
+            width: 340,
+            "the Mac column lays out the outage in place of the invitation")
+        // The invitation itself is what a list confirmed empty draws, and
+        // a cold launch has nothing to report either way.
+        check(readyStore().snapshot.macsOutage == nil &&
+                RotorFSUIStore().snapshot.macsOutage == nil,
+              "a Macs list that is current, or not described yet, is no outage")
+
+        let discovered = readyStore()
+        discovered.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [physicalPeer(id: uuid(9))]))
+        let discoveredCard = discovered.macCards.first
+        check(discoveredCard?.kind == .discovered &&
+                discoveredCard?.canTrust == true &&
+                discoveredCard?.pairingCode != nil &&
+                RotorFSMapLinkState.current(
+                    cards: discovered.macCards, hasLiveConnection: false,
+                    hasTrustRecord: discovered.snapshot.hasEverTrustedAMac)
+                    == .discovered,
+              "a Mac on the cable that no trust claims is a discovered card with its code")
+        checkLaysOut(RotorFSMapView(store: discovered, performance: performance),
+                     width: 920,
+                     "the discovered Map lays out the dashed card and link")
+
+        let pending = RotorFSUIStore()
+        pending.apply(try serviceReply(
+            peerState: "active_pending_confirmation"))
+        pending.setFileSystemExtensionState(.enabled)
+        check(pending.macCards.first?.kind == .pending &&
+                pending.macCards.first?.pendingStateLine == "Confirming trust…",
+              "a trust awaiting confirmation is a pending card")
+        checkLaysOut(RotorFSMapView(store: pending, performance: performance),
+                     width: 920,
+                     "the pending-trust Map lays out")
+        // The same Mac found on the cable: the link says so rather than
+        // "no Mac on the cable" because the card is pending, not discovered.
+        pending.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        // (The fixture's share is being read, so the live link wins; the
+        // cable rule is asked without it.)
+        check(pending.macCards.first?.kind == .pending &&
+                pending.macCards.first?.isOnline == true &&
+                RotorFSMapLinkState.current(
+                    cards: pending.macCards, hasLiveConnection: false,
+                    hasTrustRecord: pending.snapshot.hasEverTrustedAMac)
+                    == .discovered,
+              "an online pending Mac is on the cable for the link")
+
+        // A prepared epoch is the one pending state the user can finish:
+        // its card offers Connect… while the Mac is on the cable.
+        let prepared = RotorFSUIStore()
+        prepared.apply(try serviceReply(peerState: "prepared"))
+        prepared.setFileSystemExtensionState(.enabled)
+        prepared.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        check(prepared.macCards.first?.kind == .pending &&
+                prepared.macCards.first?.trustState == .prepared &&
+                prepared.macCards.first?.canTrust == true,
+              "a prepared trust on the cable is a pending card that can be resumed")
+        checkLaysOut(RotorFSMapView(store: prepared, performance: performance),
+                     width: 920,
+                     "the prepared-trust Map lays out its card with Connect…")
+
+        // The folder row, one value at a time.
+        let revealRow = folderRow(
+            mount: mountedConnection(mountPath: "/Volumes/Engineering"))
+        let connectRow = folderRow(mount: nil)
+        check(revealRow.canReveal && !revealRow.offersConnect &&
+                connectRow.offersConnect && !connectRow.canReveal,
+              "a mounted row offers Show in Finder and a catalog-only row offers Connect")
+
+        // The row a lost link leaves behind: the volume is still in
+        // Finder, the sentence names the press that resumes it, and the
+        // trailing edge carries that press instead of Show in Finder,
+        // which keeps its place in the row's menu.
+        let reconnectRow = folderRow(mount: interruptedConnection(
+            mountPath: "/Volumes/Engineering"))
+        check(reconnectRow.offersReconnect && !reconnectRow.offersConnect &&
+                !reconnectRow.isReconnecting && reconnectRow.canReveal &&
+                reconnectRow.attentionLine ==
+                    "Disconnected unexpectedly. Reconnect to use it again.",
+              "the interrupted fixture row offers Reconnect under its own sentence")
+        let reconnectCapture = folderRowCapture(reconnectRow, height: 140)
+        saveCapture(
+            reconnectCapture, as: "folder-row-reconnect",
+            "the interrupted folder row captures with Reconnect")
+        let revealTall = folderRowCapture(revealRow, height: 140)
+        check(reconnectCapture != nil && revealTall != nil &&
+                reconnectCapture?.tiffRepresentation !=
+                    revealTall?.tiffRepresentation,
+              "the interrupted row draws its own verb and sentence, not the mounted row's Show in Finder")
+
+        // The cable is there and this folder is not on it: the row gains
+        // one quiet line and nothing else — no verb moves, no orange, and
+        // the status line still says the access. The line is the Mac
+        // details popover's sentence too, which is why the row reads it
+        // from the one place it is written.
+        let overNetwork = folderRow(
+            mount: mountedConnection(
+                mountPath: "/Volumes/Engineering",
+                transport: .authenticatedTCP),
+            cableIsAvailable: true)
+        let overNetworkOnly = folderRow(
+            mount: mountedConnection(
+                mountPath: "/Volumes/Engineering",
+                transport: .authenticatedTCP))
+        // The wired link one rank down says the same thing in the same
+        // shape, and the cable's sentence wins on a row where both are
+        // true: one eject and Connect is the whole remedy either way.
+        let overWiFi = folderRow(
+            mount: mountedConnection(
+                mountPath: "/Volumes/Engineering",
+                transport: .authenticatedTCP),
+            ethernetIsAvailable: true)
+        let overWiFiBesideCable = folderRow(
+            mount: mountedConnection(
+                mountPath: "/Volumes/Engineering",
+                transport: .authenticatedTCP),
+            cableIsAvailable: true, ethernetIsAvailable: true)
+        check(overNetwork.fasterLinkLine ==
+                RotorFSMacFolderRow.cableAvailableLine &&
+                overWiFi.fasterLinkLine ==
+                    RotorFSMacFolderRow.ethernetAvailableLine &&
+                overWiFiBesideCable.fasterLinkLine ==
+                    RotorFSMacFolderRow.cableAvailableLine &&
+                overNetworkOnly.fasterLinkLine == nil &&
+                overNetwork.attentionLine == nil &&
+                overWiFi.attentionLine == nil &&
+                overNetwork.statusLine == overNetworkOnly.statusLine &&
+                overWiFi.statusLine == overNetworkOnly.statusLine &&
+                overNetwork.offersConnect == overNetworkOnly.offersConnect &&
+                overNetwork.offersReconnect == overNetworkOnly.offersReconnect &&
+                overWiFi.offersConnect == overNetworkOnly.offersConnect &&
+                overWiFi.offersReconnect == overNetworkOnly.offersReconnect &&
+                overNetwork.accessibilitySummary.contains(
+                    RotorFSMacFolderRow.cableAvailableLine) &&
+                overWiFi.accessibilitySummary.contains(
+                    RotorFSMacFolderRow.ethernetAvailableLine),
+              "the faster link's line is all the row gains, whichever link it names, and a reader who hears the row hears it")
+        let cableAvailable = folderRowCapture(overNetwork, height: 140)
+        let wiredAvailable = folderRowCapture(overWiFi, height: 140)
+        let cableUnmentioned = folderRowCapture(overNetworkOnly, height: 140)
+        saveCapture(
+            cableAvailable, as: "folder-row-cable-available",
+            "the folder row captures its line about the unused cable")
+        saveCapture(
+            wiredAvailable, as: "folder-row-ethernet-available",
+            "the folder row captures its line about the wired link it is not on")
+        check(cableAvailable != nil && cableUnmentioned != nil &&
+                wiredAvailable != nil &&
+                cableAvailable?.tiffRepresentation !=
+                    cableUnmentioned?.tiffRepresentation &&
+                wiredAvailable?.tiffRepresentation !=
+                    cableUnmentioned?.tiffRepresentation &&
+                wiredAvailable?.tiffRepresentation !=
+                    cableAvailable?.tiffRepresentation,
+              "each faster-link line is what a row over the slower one draws, and the two lines are not the same row")
+
+        // The refused rows are captured as tall as the others here: an
+        // orange sentence with a button under it does not fit a plain row's
+        // 60 pt of height, and a clipped capture would let the comparison
+        // pass on a button that was never drawn. The width stays the
+        // card's own 264 pt of content, which is what the button has to say
+        // "Open System Settings…" in.
+        let refusal = RotorFSActionErrorPresentation(
+            code: "fskit_not_enabled", step: "connection",
+            message: "RotorFS Finder integration is not enabled.",
+            recovery: "Open System Settings, enable RotorFS in File System Extensions, then retry.")
+        let gated = folderRow(mount: nil, error: refusal)
+        let remedied = folderRow(
+            mount: nil,
+            error: RotorFSActionErrorPresentation(
+                code: refusal.code, step: refusal.step,
+                message: refusal.message, recovery: refusal.recovery,
+                remedy: .openFileSystemExtensionsSettings))
+        check(gated.attentionLine != nil && connectRow.attentionLine == nil,
+              "the store's own error is the row's attention line")
+        check(remedied.attentionRemedy == .openFileSystemExtensionsSettings &&
+                gated.attentionRemedy == nil,
+              "only an error with a remedy puts a button under the attention line")
+        let tallConnect = folderRowCapture(connectRow, height: 140)
+        let attention = folderRowCapture(gated, height: 140)
+        let remedyCapture = folderRowCapture(remedied, height: 140)
+        check(tallConnect != nil &&
+                revealTall?.tiffRepresentation !=
+                    tallConnect?.tiffRepresentation,
+              "Show in Finder and Connect draw different rows")
+        check(attention != nil,
+              "a folder row renders with its attention line")
+        check(attention?.tiffRepresentation != tallConnect?.tiffRepresentation,
+              "the attention line is what an attended row draws")
+        check(remedyCapture != nil &&
+                remedyCapture?.tiffRepresentation !=
+                    attention?.tiffRepresentation,
+              "the remedy button is what a refused row draws under its attention line")
+
+        // The location alone: a row's mount path also decides Show in
+        // Finder, so the label is compared by itself.
+        let located = capture(
+            RotorFSCardRowLabel(
+                title: "Engineering", status: "Connected",
+                location: "/Volumes/Engineering")
+                .padding(18),
+            width: 300, height: 96)
+        let unlocated = capture(
+            RotorFSCardRowLabel(
+                title: "Engineering", status: "Connected", location: nil)
+                .padding(18),
+            width: 300, height: 96)
+        check(located != nil && unlocated != nil,
+              "the row label renders with and without a location")
+        check(located?.tiffRepresentation != unlocated?.tiffRepresentation,
+              "the location line is what a row label draws for its path")
+    }
+
+    /// This Mac's card grows with its SHARING list, so at the window's
+    /// 920x600 minimum a Mac sharing fourteen folders would push its lower
+    /// rows and Share Folder… below the footer, out of reach. Its column
+    /// scrolls the card instead: the Map still renders, and the band under
+    /// the footer text stays one flat window background, which a card
+    /// spilling out of its column — its fill and its two side borders —
+    /// could not leave uniform.
+    private static func testMapColumnsScroll() throws {
+        guard sessionHasGraphicAccess else {
+            print("SKIP: Map rendering needs a session with graphic access")
+            return
+        }
+        let performance = RotorFSPerformanceModel()
+        let crowded = crowdedStore()
+        check(crowded.setupChecklist.mode == .ready &&
+                crowded.macCards.isEmpty,
+              "a ready Mac sharing fourteen folders is the SHARING list alone")
+        // In both appearances: the Map's ground is one flat colour, so a
+        // card that reached the footer would show as a second one there.
+        for (appearance, name) in appearances {
+            let crowdedMap = capture(
+                RotorFSMapView(store: crowded, performance: performance),
+                width: 920, height: 600, appearance: appearance)
+            saveCapture(
+                crowdedMap, as: "map-crowded-\(name)",
+                "the \(name) Map with fourteen shares captures at its minimum size")
+            guard let crowdedMap else {
+                fail("the \(name) Map with fourteen shares captures")
+            }
+            check(distinctColorCount(
+                inBottom: 12, of: crowdedMap, height: 600) == 1,
+                  "This Mac's column scrolls its card instead of reaching the \(name) footer")
+        }
+    }
+
+    /// One Mac keeps the single link. More than one and the Map draws a
+    /// segment per card: each aligned to its own card, on its own Mac's
+    /// state, rate and history, with a drop from the first cable elbowing
+    /// into every further one. The segments share the cards' scroller,
+    /// since a segment aligned to a card has to move with it, and the
+    /// column is still the 520 pt the link and the Mac column took apart.
+    private static func testMapDrawsALinkPerMacCard() throws {
+        // The rules first, outside the graphic-access guard, so a session
+        // that cannot host a window still proves which segment each card
+        // earns.
+        let two = RotorFSUIStore()
+        two.apply(try catalogServiceReply())
+        two.setFileSystemExtensionState(.enabled)
+        two.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
+            cabledStudioMac(), cabledPeer(id: uuid(19), name: "MacBook",
+                                          fingerprint: fingerprint("f")),
+        ]))
+        let twoCards = two.macCards
+        guard twoCards.count == 2, let liveTrust = twoCards[0].trustID else {
+            fail("the catalog fixture beside a Mac on the cable is two cards")
+        }
+        check(twoCards[0].isTrusted && twoCards[0].isOnline &&
+                twoCards[1].kind == .discovered && twoCards[1].isOnline &&
+                two.snapshot.hasLiveConnection(with: liveTrust) &&
+                RotorFSMapLinkState.segment(
+                    card: twoCards[0],
+                    hasLiveConnection:
+                        two.snapshot.hasLiveConnection(with: liveTrust))
+                    == .live &&
+                RotorFSMapLinkState.segment(
+                    card: twoCards[1], hasLiveConnection: false)
+                    == .discovered,
+              "each card gets the segment its own Mac earns: the busy one live, the one found on the cable dashed")
+
+        // The trusted Mac off the cable with nothing of its in Finder. The
+        // single link would say no Mac is on the cable; a segment cannot,
+        // because the Mac it belongs to is drawn right beside it — so it
+        // says what that card says.
+        let parted = RotorFSUIStore()
+        parted.apply(try catalogServiceReply(
+            connectionIsLive: false, sharesHaveSessions: false))
+        parted.setFileSystemExtensionState(.enabled)
+        parted.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
+            cabledPeer(id: uuid(19), name: "MacBook",
+                       fingerprint: fingerprint("f")),
+        ]))
+        let partedCards = parted.macCards
+        guard partedCards.count == 2, let partedTrust = partedCards[0].trustID
+        else {
+            fail("a trusted Mac off the cable still has a card beside the discovered one")
+        }
+        check(!partedCards[0].isOnline &&
+                !parted.snapshot.hasLiveConnection(with: partedTrust) &&
+                RotorFSMapLinkState.segment(
+                    card: partedCards[0], hasLiveConnection: false)
+                    == .offline &&
+                RotorFSMapLinkState.offline.subtitle == "Not connected" &&
+                RotorFSMapLinkState.noCable(everTrusted: true).subtitle ==
+                    "No Mac on the cable" &&
+                !RotorFSMapLinkState.offline.isSolid,
+              "a segment says Not connected where the single link says no Mac is on the cable, and stays dashed")
+
+        // The same Mac off a current scan while an RDMA volume still
+        // reports running: the cable is what that volume runs over and the
+        // scan settles the cable, so the card reads Not connected and the
+        // segment beside it has to say the same rather than draw rates
+        // over a cable the scan denies.
+        let cabled = try catalogServiceReply(sharesHaveSessions: false)
+        let unreapedReply = RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: cabled.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: cabled.status.identity,
+                discoveryAvailable: cabled.status.discoveryAvailable,
+                trustedPeers: cabled.status.trustedPeers,
+                peerControl: cabled.status.peerControl,
+                shares: cabled.status.shares,
+                connections: cabled.status.connections.map {
+                    RotorFSServiceConnectionStatus(
+                        connection: $0.connection.withLiveState(
+                            mounted: true, trustState: "verified",
+                            runtimeTransport: "rdma", routeClass: nil),
+                        state: .running,
+                        processIdentifier: $0.processIdentifier,
+                        detail: nil)
+                }))
+        let unreaped = RotorFSUIStore()
+        unreaped.apply(unreapedReply)
+        unreaped.setFileSystemExtensionState(.enabled)
+        unreaped.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
+            cabledPeer(id: uuid(19), name: "MacBook",
+                       fingerprint: fingerprint("f")),
+        ]))
+        let unreapedCards = unreaped.macCards
+        guard let unreapedTrust = unreapedCards.first?.trustID else {
+            fail("the unreaped-volume fixture keeps its trusted card")
+        }
+        check(!unreapedCards[0].isOnline &&
+                unreapedCards[0].stateLine == "Not connected" &&
+                !unreaped.snapshot.hasLiveConnection(with: unreapedTrust) &&
+                RotorFSMapLinkState.segment(
+                    card: unreapedCards[0],
+                    hasLiveConnection: unreaped.snapshot
+                        .hasLiveConnection(with: unreapedTrust))
+                    == .offline,
+              "an RDMA volume the Agent has not reaped draws no live segment beside a card that reads Not connected")
+        // The same volume with nothing else on the cable: one card, and
+        // the single link the aggregate draws. It has to leave: a dashed
+        // link over a card reading Not connected, rather than a live cable
+        // and a minute of zeros.
+        let alone = RotorFSUIStore()
+        alone.apply(unreapedReply)
+        alone.setFileSystemExtensionState(.enabled)
+        alone.applyPhysicalPeerDiscovery(physicalDiscovery(peers: []))
+        let aloneCards = alone.macCards
+        check(aloneCards.count == 1 && !aloneCards[0].isOnline &&
+                aloneCards[0].stateLine == "Not connected" &&
+                !alone.snapshot.hasLiveConnection &&
+                RotorFSMapLinkState.current(
+                    cards: aloneCards,
+                    hasLiveConnection: alone.snapshot.hasLiveConnection,
+                    hasTrustRecord: alone.snapshot.hasEverTrustedAMac)
+                    == .noCable(everTrusted: true),
+              "the same volume draws no live single link")
+
+        // The same Mac back on the cable with nothing open: the segment is
+        // solid and counts its own card's folders, not the column's.
+        let quiet = RotorFSUIStore()
+        quiet.apply(try catalogServiceReply(
+            connectionIsLive: false, sharesHaveSessions: false))
+        quiet.setFileSystemExtensionState(.enabled)
+        quiet.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        guard let quietCard = quiet.macCards.first else {
+            fail("the quiet fixture has a card")
+        }
+        check(quietCard.isOnline && quietCard.mountedVolumeCount == 0 &&
+                RotorFSMapLinkState.segment(
+                    card: quietCard, hasLiveConnection: false)
+                    == .trusted(openFolders: 0, toEject: 0) &&
+                RotorFSMapLinkState.trusted(openFolders: 0, toEject: 0).subtitle ==
+                    "No folders open" &&
+                RotorFSMapLinkState.trusted(openFolders: 0, toEject: 0).isSolid,
+              "a trusted Mac on the cable with nothing open draws a solid segment over its own count")
+
+        // The same Mac with a volume a restart found still mounted: no
+        // folder is open, and the one waiting on its eject is what the
+        // segment, the single link and the Network row all count, from
+        // the one sentence the route writes.
+        let quietReply = try catalogServiceReply(
+            connectionIsLive: false, sharesHaveSessions: false)
+        let adopted = RotorFSUIStore()
+        adopted.apply(RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: quietReply.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: quietReply.status.identity,
+                discoveryAvailable: quietReply.status.discoveryAvailable,
+                trustedPeers: quietReply.status.trustedPeers,
+                peerControl: quietReply.status.peerControl,
+                shares: quietReply.status.shares,
+                connections: quietReply.status.connections.map {
+                    RotorFSServiceConnectionStatus(
+                        connection: $0.connection.withLiveState(
+                            mounted: true, trustState: "pinned_unverified",
+                            runtimeTransport: "rdma", routeClass: nil),
+                        state: .failed, processIdentifier: nil,
+                        detail: "RotorFS Connection Needs Attention. RotorFS restarted and the volume is still mounted.",
+                        interruption: RotorFSConnectionInterruption(
+                            eventID: uuid(95),
+                            connectionID: $0.connection.id,
+                            occurredAt: Date(timeIntervalSinceReferenceDate: 60),
+                            previousTransport: "rdma",
+                            cause: .agentRestarted,
+                            mountOutcome: .exactPresent,
+                            detail: "RotorFS restarted and the volume is still mounted.",
+                            resumable: false,
+                            diagnosticReason: .mountAdoptedAtAgentStart))
+                })))
+        adopted.setFileSystemExtensionState(.enabled)
+        adopted.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        guard let adoptedCard = adopted.macCards.first else {
+            fail("the restart-adopted fixture has a card")
+        }
+        check(adoptedCard.isOnline && adoptedCard.mountedVolumeCount == 1 &&
+                adoptedCard.foldersToEject == 1 &&
+                adoptedCard.route?.openFolders == 0 &&
+                RotorFSMapLinkState.segment(
+                    card: adoptedCard, hasLiveConnection: false)
+                    == .trusted(openFolders: 0, toEject: 1) &&
+                RotorFSMapLinkState.current(
+                    cards: adopted.macCards,
+                    hasLiveConnection: adopted.snapshot.hasLiveConnection,
+                    hasTrustRecord: adopted.snapshot.hasEverTrustedAMac)
+                    == .trusted(openFolders: 0, toEject: 1) &&
+                RotorFSMapLinkState.trusted(openFolders: 0, toEject: 1)
+                    .isSolid,
+              "a volume a restart left mounted is a folder to eject on the segment and the link, not a folder open")
+        // The route writes the sentence that counts them, and the link and
+        // the Network row both read it from there; its forms are the
+        // route's own, in RotorFSUITests.
+        check([(0, 1), (0, 3), (2, 1)].allSatisfy { open, eject in
+                RotorFSMapLinkState.trusted(
+                    openFolders: open, toEject: eject).subtitle ==
+                    RotorFSMacRoute.openFoldersLine(open, toEject: eject)
+            } &&
+                RotorFSNetworkRow.parts(for: adoptedCard).first ==
+                    RotorFSMacRoute.openFoldersLine(0, toEject: 1),
+              "the segment, the single link and the Network row count folders in the route's own sentence")
+
+        // A Mac reached only over the network, with a folder open. Its
+        // route is the one that keeps it online, and that is the word its
+        // segment has to carry: a segment falls back to `.trusted`
+        // whenever the rate cannot be attributed to this Mac — a share
+        // two Macs are reading — and that state is never labelled by a
+        // cable this Mac is not on.
+        let idleNetwork = RotorFSUIStore()
+        let tcp = try catalogServiceReply(sharesHaveSessions: false)
+        idleNetwork.apply(RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: tcp.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: tcp.status.identity,
+                discoveryAvailable: tcp.status.discoveryAvailable,
+                trustedPeers: tcp.status.trustedPeers,
+                peerControl: tcp.status.peerControl,
+                shares: tcp.status.shares,
+                connections: tcp.status.connections.map {
+                    RotorFSServiceConnectionStatus(
+                        connection: $0.connection.withLiveState(
+                            mounted: true, trustState: "verified",
+                            runtimeTransport: "authenticated_tcp",
+                            routeClass: nil),
+                        state: .running,
+                        processIdentifier: $0.processIdentifier,
+                        detail: nil)
+                })))
+        idleNetwork.setFileSystemExtensionState(.enabled)
+        guard let idleCard = idleNetwork.macCards.first,
+              let idleTrust = idleCard.trustID else {
+            fail("the idle network fixture keeps its trusted card")
+        }
+        check(idleCard.isOnline && idleCard.route?.title == "Network" &&
+                idleCard.mountedVolumeCount == 1 &&
+                RotorFSMapLinkState.segment(
+                    card: idleCard, hasLiveConnection: false)
+                    == .trusted(openFolders: 1, toEject: 0),
+              "a Mac reached only over the network reports the network as its route, on a solid segment over its own folder count")
+
+        // The same Mac where the session proved which network it ran
+        // over: the card names the link rather than the network with no
+        // name, all the way through the store.
+        let idleEthernet = RotorFSUIStore()
+        idleEthernet.apply(RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: tcp.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: tcp.status.identity,
+                discoveryAvailable: tcp.status.discoveryAvailable,
+                trustedPeers: tcp.status.trustedPeers,
+                peerControl: tcp.status.peerControl,
+                shares: tcp.status.shares,
+                connections: tcp.status.connections.map {
+                    RotorFSServiceConnectionStatus(
+                        connection: $0.connection.withLiveState(
+                            mounted: true, trustState: "verified",
+                            runtimeTransport: "authenticated_tcp",
+                            routeClass: "ethernet"),
+                        state: .running,
+                        processIdentifier: $0.processIdentifier,
+                        detail: nil)
+                })))
+        idleEthernet.setFileSystemExtensionState(.enabled)
+        guard let idleEthernetCard = idleEthernet.macCards.first else {
+            fail("the idle Ethernet fixture keeps its trusted card")
+        }
+        check(idleEthernetCard.isOnline &&
+                idleEthernetCard.route?.title == "Ethernet" &&
+                idleEthernet.snapshot.mounts.first?.routeClass == .ethernet,
+              "a Mac reached over wired Ethernet is named by that link rather than by the network with no name")
+
+        // Both Macs trusted, on their own cables and moving bytes: the
+        // MultiMacLive artboard.
+        let live = RotorFSUIStore()
+        live.apply(try twoTrustedMacsReply())
+        live.setFileSystemExtensionState(.enabled)
+        live.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
+            cabledStudioMac(),
+            cabledPeer(id: uuid(20), name: "Lab Mac mini",
+                       fingerprint: fingerprint("e")),
+        ]))
+        let liveCards = live.macCards
+        guard liveCards.count == 2, let firstTrust = liveCards[0].trustID,
+              let secondTrust = liveCards[1].trustID else {
+            fail("the two-trust fixture is two trusted cards")
+        }
+        check(liveCards.allSatisfy(\.isTrusted) &&
+                liveCards.allSatisfy(\.isOnline) &&
+                live.snapshot.hasLiveConnection(with: firstTrust) &&
+                live.snapshot.hasLiveConnection(with: secondTrust) &&
+                liveCards.map(\.displayName) ==
+                    ["Studio Mac", "Lab Mac mini"] &&
+                RotorFSMapLinkState.segment(
+                    card: liveCards[1],
+                    hasLiveConnection:
+                        live.snapshot.hasLiveConnection(with: secondTrust))
+                    == .live,
+              "two Macs each moving bytes are two live segments, one per card")
+        let liveModel = performanceModel(trusts: [firstTrust, secondTrust])
+        check(liveModel.ratesByTrust[firstTrust]?.readBytesPerSecond ==
+                1_000_000_000 &&
+                liveModel.ratesByTrust[secondTrust]?.readBytesPerSecond ==
+                    2_000_000_000 &&
+                !liveModel.history(for: firstTrust).isEmpty &&
+                !liveModel.history(for: secondTrust).isEmpty &&
+                liveModel.peakBytesPerSecond(for: firstTrust) <
+                    liveModel.peakBytesPerSecond(for: secondTrust),
+              "each segment draws its own Mac's rate and its own Mac's minute")
+
+        // Three cards: the two trusted Macs and a third found on the cable.
+        let three = RotorFSUIStore()
+        three.apply(try twoTrustedMacsReply())
+        three.setFileSystemExtensionState(.enabled)
+        three.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
+            cabledStudioMac(),
+            cabledPeer(id: uuid(20), name: "Lab Mac mini",
+                       fingerprint: fingerprint("e")),
+            cabledPeer(id: uuid(21), name: "MacBook",
+                       fingerprint: fingerprint("f")),
+        ]))
+        check(three.macCards.count == 3 &&
+                three.macCards[2].kind == .discovered,
+              "a third Mac on the cable is a third card, and so a third segment")
+
+        // One Mac is unchanged: the single link over the aggregate.
+        let one = RotorFSUIStore()
+        one.apply(try catalogServiceReply())
+        one.setFileSystemExtensionState(.enabled)
+        one.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        check(one.macCards.count == 1 &&
+                RotorFSMapLinkState.current(
+                    cards: one.macCards,
+                    hasLiveConnection: one.snapshot.hasLiveConnection,
+                    hasTrustRecord: one.snapshot.hasEverTrustedAMac)
+                    == .live,
+              "one Mac keeps the single link and the aggregate under it")
+
+        guard sessionHasGraphicAccess else {
+            print("SKIP: Map rendering needs a session with graphic access")
+            return
+        }
+        // The link and the cards together are the 520 pt the single link
+        // and the Mac column take apart, so the window's content is the
+        // width it always was. Measured, not assumed.
+        let column = NSHostingView(
+            rootView: RotorFSMapLinkColumn(
+                store: two, performance: liveModel))
+        check(column.fittingSize.width ==
+                RotorFSLinkView.width + RotorFSMapLinkColumn.cardWidth,
+              "a segment and its card take the 520 pt the link and the Mac column took between them")
+
+        // A further segment's cable begins at its elbow, and it is hidden
+        // up to there rather than laid out short: a cable given 36 pt less
+        // width centres its bolt 18 pt right of the first one's, so the
+        // bolts would step across the column and sit off-centre under
+        // their own labels, where the MultiMac artboards draw them on one
+        // vertical line. Measured: past the elbow the two segments are the
+        // same drawing, pixel for pixel.
+        let elbowEnd =
+            RotorFSMapLinkColumn.dropX + RotorFSMapLinkColumn.elbowRadius
+        func segmentCable(inset: CGFloat) -> NSBitmapImageRep? {
+            capture(
+                RotorFSLinkView(
+                    link: .trusted(openFolders: 1, toEject: 0),
+                    performance: RotorFSPerformanceModel(),
+                    cableInset: inset)
+                    .background(RotorFSPalette.ground(.dark)),
+                width: RotorFSLinkView.width, height: 140,
+                appearance: .darkAqua)
+        }
+        let firstCable = segmentCable(inset: 0)
+        let furtherCable = segmentCable(inset: elbowEnd)
+        check(firstCable != nil && furtherCable != nil &&
+                capturesMatch(
+                    firstCable, furtherCable, fromX: elbowEnd + 2,
+                    width: RotorFSLinkView.width),
+              "a further segment hides its cable up to the elbow and draws everything past it where the first one does, so every bolt sits on one line")
+
+        // The label under an idle segment: the card's own route, and the
+        // cable's name only where the card has none. A folder open over
+        // authenticated TCP draws a different word from one over the
+        // cable.
+        // A route carrying the one thing a cable's label reads, its name.
+        // How many folders are open is the link state's here, and the
+        // link of each of them is the Network row's.
+        func labelRoute(_ title: String) -> RotorFSMacRoute {
+            RotorFSMacRoute(
+                link: RotorFSLinkClass.allCases.first {
+                    $0.routeTitle == title
+                } ?? .unknown,
+                title: title, folderLinks: [])
+        }
+        func idleLabel(
+            trustID: UUID?, routeTitle: String?
+        ) -> NSBitmapImageRep? {
+            capture(
+                RotorFSLinkView(
+                    link: .trusted(openFolders: 1, toEject: 0),
+                    performance: RotorFSPerformanceModel(),
+                    trustID: trustID,
+                    macName: trustID == nil ? nil : "Studio Mac",
+                    route: routeTitle.map(labelRoute))
+                    .background(RotorFSPalette.ground(.dark)),
+                width: RotorFSLinkView.width, height: 140,
+                appearance: .darkAqua)
+        }
+        let network = idleLabel(trustID: idleTrust, routeTitle: "Network")
+        let thunderbolt =
+            idleLabel(trustID: idleTrust, routeTitle: "Thunderbolt")
+        let routeless = idleLabel(trustID: idleTrust, routeTitle: nil)
+        // Each named link draws its own word, so a folder open over the
+        // office Ethernet and one over the same Mac's Wi-Fi are told
+        // apart on the label and not only in the popover.
+        let ethernet = idleLabel(trustID: idleTrust, routeTitle: "Ethernet")
+        let wifi = idleLabel(trustID: idleTrust, routeTitle: "Wi-Fi")
+        // The single link takes the one card's route the same way: with
+        // two Macs this is a segment, and with one it is the whole cable,
+        // and neither may call the network Thunderbolt.
+        let singleNetwork = idleLabel(trustID: nil, routeTitle: "Network")
+        let singleRouteless = idleLabel(trustID: nil, routeTitle: nil)
+        let namedLabels = [network, thunderbolt, ethernet, wifi]
+        check(network != nil && thunderbolt != nil && routeless != nil &&
+                ethernet != nil && wifi != nil &&
+                singleNetwork != nil && singleRouteless != nil &&
+                Set(namedLabels.compactMap(\.?.tiffRepresentation)).count ==
+                    namedLabels.count &&
+                thunderbolt?.tiffRepresentation ==
+                    routeless?.tiffRepresentation &&
+                singleNetwork?.tiffRepresentation !=
+                    singleRouteless?.tiffRepresentation,
+              "an idle cable is labelled by its Mac's own route, one word per named link, segment or single link, and falls back to the cable's name only where the card carries none")
+
+        // The live single link, drawn rather than read from the source.
+        // It takes the one card's route the same way the idle link does,
+        // and reaches for the samples' own title only where they carry
+        // more than one transport, which one route cannot say, or where
+        // the card names no route at all. Every pair below is captured
+        // over one model, so the only thing that can differ is the word.
+        func liveLabel(
+            routeTitle: String?, performance: RotorFSPerformanceModel
+        ) -> NSBitmapImageRep? {
+            capture(
+                RotorFSLinkView(
+                    link: .live, performance: performance,
+                    route: routeTitle.map(labelRoute))
+                    .background(RotorFSPalette.ground(.dark)),
+                width: RotorFSLinkView.width, height: 240,
+                appearance: .darkAqua)
+        }
+        // Both models sit idle: these captures are compared for the word
+        // under the cable, and a link moving bytes breathes under it.
+        let overNetwork = performanceModel(
+            trusts: [idleTrust], transports: ["authenticated_tcp"],
+            moving: false)
+        let overBoth = performanceModel(
+            trusts: [idleTrust], transports: ["rdma", "authenticated_tcp"],
+            moving: false)
+        let unsampled = RotorFSPerformanceModel()
+        let liveWired = liveLabel(
+            routeTitle: "Ethernet", performance: overNetwork)
+        let liveRouteless = liveLabel(
+            routeTitle: nil, performance: overNetwork)
+        let liveSampled = liveLabel(
+            routeTitle: "Network", performance: overNetwork)
+        let liveMixedRouted = liveLabel(
+            routeTitle: "Ethernet", performance: overBoth)
+        let liveMixed = liveLabel(routeTitle: nil, performance: overBoth)
+        let liveQuiet = liveLabel(
+            routeTitle: nil, performance: unsampled)
+        let liveCable = liveLabel(
+            routeTitle: "Thunderbolt", performance: unsampled)
+        check(
+            liveWired != nil && liveRouteless != nil && liveMixed != nil &&
+                liveQuiet != nil &&
+                liveWired?.tiffRepresentation !=
+                    liveRouteless?.tiffRepresentation &&
+                liveRouteless?.tiffRepresentation ==
+                    liveSampled?.tiffRepresentation &&
+                liveMixedRouted?.tiffRepresentation ==
+                    liveMixed?.tiffRepresentation &&
+                liveQuiet?.tiffRepresentation ==
+                    liveCable?.tiffRepresentation,
+            "a live single link is labelled by its Mac's own route, by the samples' own title where it carries more than one transport or where the route has no name, and by the cable's name where it has neither")
+
+        // Two Macs and three are captured below, for review and against the
+        // footer; the Mac off the cable is laid out here.
+        checkLaysOut(
+            RotorFSMapView(store: parted, performance: liveModel),
+            width: 920,
+            "the Map lays out a Not connected segment beside the Mac it belongs to")
+        // The segments alone, over a model of their own: a Map that is on
+        // screen begins observing, and a poller that cannot reach the
+        // Agent clears the rates it was given, so the window's captures
+        // show a live link at zero. This is the drawing to compare with
+        // the MultiMacLive artboard, rates and sparklines and all — and
+        // the same column over a model that has sampled nothing draws
+        // neither, which is what proves the numbers under a cable are the
+        // Mac's own.
+        // On the Map's own ground, which the column alone does not paint:
+        // a segment's label and its spine are drawn against it.
+        func segmentColumn(_ model: RotorFSPerformanceModel) -> some View {
+            RotorFSMapLinkColumn(store: live, performance: model)
+                .padding(.top, 26)
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: .topLeading)
+                .background(RotorFSPalette.ground(.dark))
+        }
+        let segmentWidth =
+            RotorFSLinkView.width + RotorFSMapLinkColumn.cardWidth
+        let segments = capture(
+            segmentColumn(
+                performanceModel(trusts: [firstTrust, secondTrust])),
+            width: segmentWidth, height: 640, appearance: .darkAqua)
+        let idleSegments = capture(
+            segmentColumn(RotorFSPerformanceModel()),
+            width: segmentWidth, height: 640, appearance: .darkAqua)
+        saveCapture(
+            segments, as: "map-multi-mac-live-segments",
+            "the two live segments capture with their own rates and lines")
+        check(segments != nil && idleSegments != nil &&
+                segments?.tiffRepresentation !=
+                    idleSegments?.tiffRepresentation,
+              "each segment draws the rate and the minute its own Mac's counters carry")
+        // The cable breathes while the Mac under it is moving bytes, and
+        // which Mac that is, is that Mac's own rate. One model carries a
+        // Mac that is moving bytes and a Mac that is not: the busy Mac's
+        // segment breathes, the still Mac's segment beside it does not,
+        // and the single link — which has no Mac to attribute anything to
+        // — takes the aggregate, which is active while either of them
+        // moves. Nothing but a live cable breathes at all.
+        let mixed = oneBusyMacModel(busy: firstTrust, still: secondTrust)
+        let stilled = performanceModel(trusts: [firstTrust], moving: false)
+        check(mixed.state == .active &&
+                mixed.ratesByTrust[secondTrust] == .zero &&
+                stilled.state == .idle,
+              "one Mac moving bytes beside a Mac that is not leaves the link active and that Mac's own rate at zero")
+        func segmentMoves(
+            _ link: RotorFSMapLinkState, _ model: RotorFSPerformanceModel,
+            trustID: UUID?
+        ) -> Bool {
+            RotorFSLinkView(
+                link: link, performance: model, trustID: trustID)
+                .isMovingBytes
+        }
+        check(segmentMoves(.live, mixed, trustID: firstTrust) &&
+                !segmentMoves(.live, mixed, trustID: secondTrust) &&
+                segmentMoves(.live, mixed, trustID: nil) &&
+                !segmentMoves(.live, stilled, trustID: nil) &&
+                !segmentMoves(.trusted(openFolders: 1, toEject: 0), mixed,
+                              trustID: firstTrust) &&
+                !segmentMoves(.discovered, mixed, trustID: firstTrust) &&
+                !segmentMoves(.offline, mixed, trustID: firstTrust) &&
+                !segmentMoves(.noCable(everTrusted: true), mixed,
+                              trustID: nil),
+              "the ring breathes for the Mac whose own rate is moving, for the single link while the aggregate is, and for no other state of the cable")
+
+        // What the breath draws. Reduce Motion asks for the state without
+        // the movement, and gets the breath's wide end standing still:
+        // one step wider and one step stronger than rest, with the glyph
+        // exactly where it was. SwiftUI's own `accessibilityReduceMotion`
+        // is not writable into a test's environment, so the two ends are
+        // captured through the node the cable hands its motion to — the
+        // same drawing a segment makes.
+        func ringCapture(_ motion: RotorFSLinkNodeMotion) -> NSBitmapImageRep? {
+            capture(
+                RotorFSMapLinkNode(
+                    isSolid: true, tint: RotorFSPalette.accent,
+                    linkClass: .thunderbolt, motion: motion),
+                width: ringBox, height: ringBox, appearance: .darkAqua,
+                colorFloor: 4)
+        }
+        guard let resting = ringCapture(.rest),
+              let held = ringCapture(.held) else {
+            fail("the node captures at rest and held at the wide end")
+        }
+        saveCapture(
+            held, as: "map-link-node-held",
+            "the held ring captures for comparison with the resting one")
+        // Two points down the middle of the node, in points from its
+        // top: one past the resting ring, one inside both rings. The ring
+        // is drawn over nothing, so what is measured at each is the
+        // ring's own alpha.
+        func ringAlpha(_ rep: NSBitmapImageRep, y: CGFloat) -> CGFloat {
+            color(of: rep, x: ringBox / 2, y: y, width: ringBox)
+                .alphaComponent
+        }
+        let beyond = ringBox / 2 -
+            (RotorFSMapLinkNode.ringDiameter / 2 + 1.5)
+        let within = ringBox / 2 - (RotorFSMapLinkNode.ringDiameter / 2 - 3)
+        check(ringAlpha(resting, y: beyond) == 0 &&
+                ringAlpha(held, y: beyond) > 0 &&
+                ringAlpha(held, y: within) > ringAlpha(resting, y: within) &&
+                ringAlpha(resting, y: within) > 0,
+              "a held ring reaches past the resting one and is stronger where both of them draw")
+        // Each end is drawn at its own declared weight, to the byte the
+        // capture can carry, so a ring that breathed to some other
+        // strength would be caught rather than merely be "different".
+        func drawn(_ alpha: CGFloat, at weight: Double) -> Bool {
+            abs(alpha - CGFloat(weight)) < 0.01
+        }
+        check(drawn(ringAlpha(resting, y: within),
+                    at: RotorFSMapLinkNode.ringOpacity) &&
+                drawn(ringAlpha(held, y: within),
+                      at: RotorFSMapLinkNode.pulseRingOpacity) &&
+                drawn(ringAlpha(held, y: beyond),
+                      at: RotorFSMapLinkNode.pulseRingOpacity),
+              "the ring is drawn at its resting weight and the held one at the breath's, and at nothing in between")
+        // The glyph never moves: the disc and the bolt on it are the same
+        // drawing whichever end of the breath the ring is at.
+        check(color(of: resting, x: ringBox / 2, y: ringBox / 2,
+                    width: ringBox) ==
+                color(of: held, x: ringBox / 2, y: ringBox / 2,
+                      width: ringBox) &&
+                color(of: resting, x: ringBox / 2, y: ringBox / 2 - 10,
+                      width: ringBox) ==
+                color(of: held, x: ringBox / 2, y: ringBox / 2 - 10,
+                      width: ringBox),
+              "the glyph and the disc it sits on stand still while the ring breathes")
+        // The breath starts when the ring appears, which is the one thing
+        // a pair of captures cannot show: each capture hosts the node
+        // afresh and reads its own first moment, so two of them agree
+        // however still the ring is. One node, held on screen and read
+        // again and again, tells a ring that breathes from a ring drawn
+        // at the wide end and left there — which is what a node built
+        // while its Mac is already moving bytes would be, and both ways
+        // back to the Map build one. A held ring and a resting one are
+        // the same number every time they are read.
+        let breathing = ringAlphas(.pulsing, y: within, samples: 6)
+        let heldOverTime = ringAlphas(.held, y: within, samples: 4)
+        let restingOverTime = ringAlphas(.rest, y: within, samples: 4)
+        check(breathing.count == 6 && heldOverTime.count == 4 &&
+                restingOverTime.count == 4 &&
+                (breathing.max() ?? 0) - (breathing.min() ?? 1) > 0.05 &&
+                Set(heldOverTime.map(channel)).count == 1 &&
+                Set(restingOverTime.map(channel)).count == 1 &&
+                drawn(heldOverTime[0],
+                      at: RotorFSMapLinkNode.pulseRingOpacity) &&
+                drawn(restingOverTime[0],
+                      at: RotorFSMapLinkNode.ringOpacity),
+              "a node that arrives while the bytes are moving breathes from its first frame, and a held ring and a resting one stand at their own weight and never move")
+        // And a breath already in flight ends when the motion under it
+        // changes: a user who turns Reduce Motion on because the movement
+        // bothers them is the one who most needs it to stop, and the
+        // bytes are still moving, so nothing else would stop it. Sampled
+        // over a node that starts pulsing and is handed the held motion
+        // while it breathes, every reading past the change is the one
+        // number a held ring stands at.
+        let interrupted = ringAlphas(
+            .pulsing, y: within, samples: 6, becoming: .held, after: 2)
+        check(interrupted.count == 6 && interrupted[1] > interrupted[0] &&
+                Set(interrupted.suffix(3).map(channel)).count == 1 &&
+                drawn(interrupted.suffix(3).first ?? 0,
+                      at: RotorFSMapLinkNode.pulseRingOpacity),
+              "a ring handed the held motion while it is breathing stops at the wide end, rather than breathing on under a drawing that says it is still")
+
+        // The four pictures a node has for a link, and the one it falls
+        // back to. The Ethernet glyph is whichever name this system's
+        // symbol set holds, since a name it does not hold would draw a
+        // blank circle on the cable.
+        check(RotorFSMapLinkNode.glyph(for: .thunderbolt) == "bolt.fill" &&
+                RotorFSMapLinkNode.glyph(for: .ethernet) ==
+                RotorFSMapLinkNode.ethernetSymbolName &&
+                RotorFSMapLinkNode.glyph(for: .wifi) == "wifi" &&
+                RotorFSMapLinkNode.glyph(for: .unknown) == "bolt.fill" &&
+                RotorFSMapLinkNode.glyph(for: nil) == "bolt.fill" &&
+                ["cable.connector.horizontal", "cable.connector", "network"]
+                .contains(RotorFSMapLinkNode.ethernetSymbolName),
+              "the node draws the bolt for the cable, a connector for Ethernet, the waves for Wi-Fi and the bolt for a link with no name")
+        // Drawn, not only named: a node told it is Ethernet and one told
+        // it is Wi-Fi are three different pictures with the bolt, and a
+        // link with no name is the bolt itself, to the pixel.
+        func glyphCapture(_ linkClass: RotorFSLinkClass?) -> NSBitmapImageRep? {
+            capture(
+                RotorFSMapLinkNode(
+                    isSolid: true, tint: RotorFSPalette.accent,
+                    linkClass: linkClass, motion: .rest),
+                width: ringBox, height: ringBox, appearance: .darkAqua,
+                colorFloor: 4)
+        }
+        let cableNode = glyphCapture(.thunderbolt)
+        let namedNodes = [
+            cableNode, glyphCapture(.ethernet), glyphCapture(.wifi),
+        ]
+        check(namedNodes.allSatisfy { $0 != nil } &&
+                Set(namedNodes.compactMap(\.?.tiffRepresentation)).count ==
+                    namedNodes.count &&
+                glyphCapture(.unknown)?.tiffRepresentation ==
+                    cableNode?.tiffRepresentation &&
+                glyphCapture(nil)?.tiffRepresentation ==
+                    cableNode?.tiffRepresentation,
+              "an Ethernet cable and a Wi-Fi cable draw their own glyph, and a link with no name draws the cable's own bolt")
+
+        captureForReview(
+            RotorFSMapView(store: two, performance: liveModel),
+            width: 920, height: 640, appearance: .darkAqua,
+            as: "map-multi-mac",
+            "the two-Mac Map captures for comparison against the MultiMac artboard")
+        captureForReview(
+            RotorFSMapView(store: live, performance: liveModel),
+            width: 920, height: 640, appearance: .darkAqua,
+            as: "map-multi-mac-live",
+            "the two-connected-Macs Map captures for comparison against the MultiMacLive artboard")
+
+        // The segments scroll with their cards rather than reaching the
+        // footer: three cards at the window's minimum height leave the
+        // band under the footer text one flat colour.
+        for (appearance, name) in appearances {
+            let crowded = capture(
+                RotorFSMapView(store: three, performance: liveModel),
+                width: 920, height: 600, appearance: appearance)
+            saveCapture(
+                crowded, as: "map-multi-mac-crowded-\(name)",
+                "the \(name) Map with three Macs captures at its minimum size")
+            guard let crowded else {
+                fail("the \(name) Map with three Macs captures")
+            }
+            check(distinctColorCount(
+                inBottom: 12, of: crowded, height: 600) == 1,
+                  "the segments scroll with their cards instead of reaching the \(name) footer")
+        }
+    }
+
+    /// A second trusted Mac beside the catalog fixture's, with its own
+    /// folder and its own running connection: two Macs on two cables, both
+    /// moving bytes, which is what a segment per card exists for.
+    private static func twoTrustedMacsReply() throws -> RotorFSServiceReply {
+        let base = try catalogServiceReply()
+        guard let first = base.status.trustedPeers?.first else {
+            fail("the catalog fixture carries one trusted peer")
+        }
+        let secondTrust = uuid(21)
+        let captures = RotorFSRemoteShare(
+            id: uuid(22), name: "Captures", port: 19_823,
+            access: .readWrite, desiredState: .running,
+            available: true, unavailableReason: nil)
+        let second = RotorFSTrustedPeer(
+            id: secondTrust, displayName: "Lab Mac mini",
+            fingerprint: fingerprint("e"), state: first.state,
+            createdAt: first.createdAt, activatedAt: first.activatedAt,
+            revokedAt: nil, remoteRevocationAcknowledgedAt: nil,
+            routeHints: first.routeHints,
+            hardwareModel: "Mac mini (2024)",
+            catalog: RotorFSPeerCatalogSnapshot(
+                observedAt: Date(timeIntervalSinceReferenceDate: 9),
+                shares: [captures]))
+        let connection = RotorFSServiceConnectionStatus(
+            connection: RotorFSConnectionRecord(
+                id: uuid(23), peerTrustID: secondTrust,
+                remoteShareID: captures.id,
+                cachedPeerName: "Lab Mac mini", cachedShareName: "Captures",
+                cachedPort: captures.port, mountPath: "/Volumes/Captures",
+                mounted: true, cachedAccess: .readWrite,
+                catalogObservedAt: Date(timeIntervalSinceReferenceDate: 9),
+                trustState: "verified", runtimeTransport: "rdma",
+                routeClass: nil),
+            state: .running, processIdentifier: 790, detail: nil)
+        return RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: base.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: base.status.identity,
+                discoveryAvailable: base.status.discoveryAvailable,
+                trustedPeers: [first, second],
+                peerControl: base.status.peerControl,
+                shares: base.status.shares,
+                connections: base.status.connections + [connection]))
+    }
+
+    /// A Mac on the cable under a fingerprint of its own, so two trusted
+    /// Macs — or a trusted Mac and a stranger — can be on it at once.
+    private static func cabledPeer(
+        id: UUID, name: String, fingerprint: String
+    ) -> RotorFSPhysicalPeer {
+        RotorFSPhysicalPeer(
+            discoveryID: id, displayName: name,
+            hostName: "\(id.uuidString.prefix(4)).local",
+            address: "fe80::\(id.uuidString.prefix(2))%en5",
+            identityFingerprint: fingerprint, controlPort: 19_819,
+            protocolVersion: 2, bridgeMember: "en5", rdmaDevice: "rdma_en5",
+            mappingState: .ready, disabledReason: nil)
+    }
+
+    /// The box a node is captured in: wide enough for the ring at the top
+    /// of a breath and for the points measured just past it.
+    private static let ringBox: CGFloat = 64
+
+    /// One node's ring alpha, read `samples` times over the second it
+    /// takes the breath to ease out. The node is hosted once and kept on
+    /// screen, because the breath begins when the ring appears: two
+    /// separate captures would each read their own first moment of it.
+    /// `y` is a point down the middle of the node, in points from its
+    /// top, where the ring draws over nothing. `becoming` is a motion the
+    /// node on screen is handed after `after` readings, which is how a
+    /// breath already in flight can be watched as the motion under it
+    /// changes.
+    private static func ringAlphas(
+        _ motion: RotorFSLinkNodeMotion, y: CGFloat, samples: Int,
+        every interval: TimeInterval = 0.18,
+        becoming: RotorFSLinkNodeMotion? = nil, after change: Int = 0
+    ) -> [CGFloat] {
+        _ = applicationConfigured
+        let bounds = NSRect(x: 0, y: 0, width: ringBox, height: ringBox)
+        func node(_ motion: RotorFSLinkNodeMotion) -> some View {
+            RotorFSMapLinkNode(
+                isSolid: true, tint: RotorFSPalette.accent,
+                linkClass: .thunderbolt, motion: motion)
+                .frame(width: ringBox, height: ringBox)
+        }
+        let hosting = NSHostingView(rootView: node(motion))
+        hosting.frame = bounds
+        let window = NSWindow(
+            contentRect: bounds, styleMask: [.titled],
+            backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = hosting
+        window.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        var alphas: [CGFloat] = []
+        for index in 0..<samples {
+            // The node on screen is handed the new motion where the Map
+            // would hand it one, rather than being built again: what the
+            // ring does with a breath already in flight is the whole
+            // question.
+            if let becoming, index == change {
+                hosting.rootView = node(becoming)
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(interval))
+            hosting.layoutSubtreeIfNeeded()
+            guard let bitmap = hosting.bitmapImageRepForCachingDisplay(
+                in: bounds) else { return alphas }
+            hosting.cacheDisplay(in: bounds, to: bitmap)
+            alphas.append(
+                color(of: bitmap, x: ringBox / 2, y: y, width: ringBox)
+                    .alphaComponent)
+        }
+        return alphas
+    }
+
+    /// A model where one Mac is moving bytes and another is not: the
+    /// first Mac's counter climbs, the second's stands still. The
+    /// aggregate is active throughout, which is what makes the still
+    /// Mac's own zero the only thing that can keep its segment at rest.
+    private static func oneBusyMacModel(
+        busy: UUID, still: UUID
+    ) -> RotorFSPerformanceModel {
+        let model = RotorFSPerformanceModel()
+        for second in 1...12 {
+            model.consume(RotorFSServicePerformanceSnapshot(
+                sampledAtNanoseconds: UInt64(second) * 1_000_000_000,
+                state: .available,
+                counters: [
+                    RotorFSServicePerformanceCounter(
+                        sourceID: uuid(200), sessionID: uuid(210),
+                        kind: .connection,
+                        readBytes: UInt64(second) * 1_000_000_000,
+                        writtenBytes: UInt64(second) * 40_000_000,
+                        completedAtNanoseconds: nil, isFinal: false,
+                        trustID: busy),
+                    RotorFSServicePerformanceCounter(
+                        sourceID: uuid(201), sessionID: uuid(211),
+                        kind: .connection,
+                        readBytes: 1_000_000_000, writtenBytes: 40_000_000,
+                        completedAtNanoseconds: nil, isFinal: false,
+                        trustID: still),
+                ],
+                transports: ["rdma"], detail: nil))
+        }
+        return model
+    }
+
+    /// A performance model carrying a rate and a minute for each Mac, so a
+    /// live segment captures with the numbers and the line the artboard
+    /// draws rather than a fresh baseline's zeros. The second Mac moves
+    /// twice the first's bytes, which is what proves a segment is scaled
+    /// against its own Mac rather than the link.
+    ///
+    /// `moving` is what the model's own state is decided by: counters that
+    /// climb are a link moving bytes, counters that stand still are a link
+    /// sitting idle with its folders open. A capture compared to another
+    /// capture is taken over a still link, because the node's ring
+    /// breathes while the bytes move and two captures of a breath are two
+    /// moments of it.
+    private static func performanceModel(
+        trusts: [UUID], transports: [String] = ["rdma"], moving: Bool = true
+    ) -> RotorFSPerformanceModel {
+        let model = RotorFSPerformanceModel()
+        for second in 1...12 {
+            let elapsed = moving ? second : 1
+            model.consume(RotorFSServicePerformanceSnapshot(
+                sampledAtNanoseconds: UInt64(second) * 1_000_000_000,
+                state: .available,
+                counters: trusts.enumerated().map { index, trust in
+                    RotorFSServicePerformanceCounter(
+                        sourceID: uuid(200 + index),
+                        sessionID: uuid(210 + index),
+                        kind: .connection,
+                        readBytes: UInt64(elapsed * (index + 1)) *
+                            1_000_000_000,
+                        writtenBytes: UInt64(elapsed * (index + 1)) *
+                            40_000_000,
+                        completedAtNanoseconds: nil, isFinal: false,
+                        trustID: trust)
+                },
+                transports: transports, detail: nil))
+        }
+        return model
+    }
+
+    /// The pairing code on a Mac this one has not trusted yet, drawn the
+    /// size the Trust sheet draws it. Both Macs derive the code from the
+    /// two fingerprints alone, so it is on both cards the moment the cable
+    /// is in; making it the loudest thing on the card is what lets the two
+    /// people read it to each other before either of them presses
+    /// Connect…, whichever Mac that turns out to be.
+    private static func testDiscoveredCardShowsTheCodeLarge() throws {
+        // 34 pt is the sheet's size and the card takes it unscaled, so the
+        // fit is measured rather than assumed: the widest code the
+        // alphabet can spell has to stay inside the card's content width,
+        // which is the 300 pt card less its 18 pt sides. Measured here, a
+        // change to the size, the weight or the tracking is caught by a
+        // failing test rather than by a clipped code on someone's screen.
+        let system = NSFont.systemFont(ofSize: 34, weight: .semibold)
+        let rounded = system.fontDescriptor.withDesign(.rounded)
+            .flatMap { NSFont(descriptor: $0, size: 34) } ?? system
+        func codeWidth(_ text: String) -> CGFloat {
+            NSAttributedString(string: text, attributes: [
+                .font: rounded, .kern: 2,
+            ]).size().width
+        }
+        guard let widest = RotorFSPairingCode.alphabet.max(by: {
+            codeWidth(String($0)) < codeWidth(String($1))
+        }) else { fail("the pairing alphabet has a widest symbol") }
+        let worstCase = RotorFSPairingCode.display(
+            String(repeating: widest, count: RotorFSPairingCode.length))
+        check(codeWidth(worstCase) <= 300 - 36,
+              "the widest code the alphabet can spell fits the card at the Trust sheet's own size")
+
+        let discovered = readyStore()
+        discovered.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [physicalPeer(id: uuid(9))]))
+        guard let card = discovered.macCards.first else {
+            fail("the discovered fixture is one card")
+        }
+        check(card.kind == .discovered && card.pairingCode != nil &&
+                card.accessibilitySummary.contains(
+                    "pairing code \(RotorFSPairingCode.display(card.pairingCode!))"),
+              "the discovered card has a code, and says it once as a card")
+
+        // A Mac whose own identity has no fingerprint derives no code, so
+        // the card draws no plate rather than a large dash nothing on the
+        // card explains. The two captures differ for that reason alone.
+        let codeless = readyStore()
+        codeless.snapshot.identity = RotorFSIdentityPresentation(
+            state: .configured, fingerprint: nil, detail: nil,
+            hardwareModel: "Mac Studio (2025)")
+        codeless.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [physicalPeer(id: uuid(9))]))
+        guard let codelessCard = codeless.macCards.first else {
+            fail("the codeless fixture is one card")
+        }
+        check(codelessCard.kind == .discovered &&
+                codelessCard.pairingCode == nil,
+              "a Mac with no fingerprint of its own has a discovered card and no code")
+
+        // A disabled Connect… writes its reason under the button as well
+        // as into its tooltip: a dimmed button whose explanation is a
+        // hover away leaves the reader of the card with nothing to read.
+        // The open Trust sheet is that reason here.
+        let refused = readyStore()
+        refused.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [physicalPeer(id: uuid(9))]))
+        guard let refusedPeer = refused.snapshot.physicalPeers.first,
+              let refusedCard = refused.macCards.first else {
+            fail("the refused fixture is one discovered Mac")
+        }
+        refused.beginPairing(with: refusedPeer)
+        check(refused.connectDisabledReason(for: refusedCard) ==
+                "Finish or cancel the open Trust sheet first.",
+              "an open Trust sheet is why Connect… on the card behind it is disabled")
+
+        guard sessionHasGraphicAccess else {
+            print("SKIP: card rendering needs a session with graphic access")
+            return
+        }
+        // The reason takes room the card did not need without one, which
+        // is what proves it is drawn rather than only held.
+        let unexplained = NSHostingView(
+            rootView: RotorFSMacCard(card: card, store: discovered)
+                .frame(width: 300))
+        unexplained.layoutSubtreeIfNeeded()
+        let explained = NSHostingView(
+            rootView: RotorFSMacCard(card: refusedCard, store: refused)
+                .frame(width: 300))
+        explained.layoutSubtreeIfNeeded()
+        check(explained.fittingSize.height > unexplained.fittingSize.height,
+              "a disabled Connect… on the card says nothing under the button")
+        // The card at its own width, in both appearances, so the code can
+        // be read against the rest of the card rather than against a
+        // window's worth of other drawing.
+        for (appearance, name) in appearances {
+            let withCode = capture(
+                RotorFSMacCard(card: card, store: discovered).padding(20),
+                width: 340, height: 260, appearance: appearance)
+            saveCapture(withCode, as: "mac-card-discovered-\(name)",
+                        "the \(name) discovered card captures with its code")
+            let withoutCode = capture(
+                RotorFSMacCard(card: codelessCard, store: codeless)
+                    .padding(20),
+                width: 340, height: 260, appearance: appearance)
+            saveCapture(withoutCode, as: "mac-card-discovered-codeless-\(name)",
+                        "the \(name) discovered card captures without a code")
+            check(withCode != nil && withoutCode != nil &&
+                    withCode?.tiffRepresentation
+                        != withoutCode?.tiffRepresentation,
+                  "the \(name) discovered card draws its code plate, and drops it with no code to draw")
+        }
+    }
+
+    /// The header a reader sees most — a trusted Mac off the cable, whose
+    /// state line carries the time it left — is one line. The subtitle used
+    /// to share its row with the shield and the "…" button, which left it
+    /// about 130 pt of the card's 264 pt of content while the line itself
+    /// measures about 185, so it wrapped and the header grew past the
+    /// glyph's own height. The name shares that row instead, and the
+    /// subtitle spans the text column.
+    ///
+    /// Both halves measure rather than assume: the width against the
+    /// column the header gives it, then the card's own laid-out height
+    /// against the same card whose subtitle is the state word alone. The
+    /// string is the one the view will draw, so a locale whose time format
+    /// is far longer than `8:29 PM` fails this honestly rather than being
+    /// waved through by a literal.
+    private static func testMacCardHeaderKeepsTheSubtitleOnOneLine() throws {
+        let offline = RotorFSUIStore()
+        offline.apply(try catalogServiceReply(
+            connectionIsLive: false, sharesHaveSessions: false))
+        offline.setFileSystemExtensionState(.enabled)
+        // The Mac was on the cable a moment ago, so the card is dated by
+        // the clock and its subtitle takes the `Last seen <time>` form.
+        let seen = ContinuousClock().now
+        offline.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]), observedAt: seen)
+        offline.applyPhysicalPeerDiscovery(
+            physicalDiscovery(
+                status: .noLink, peers: [], detail: "No cable is connected."),
+            observedAt: seen.advanced(by: .seconds(1)))
+        guard let card = offline.macCards.first else {
+            fail("the offline fixture is one card")
+        }
+        check(card.kind == .trusted && !card.isOnline && card.lastSeen != nil,
+              "the fixture is one trusted Mac off the cable, dated by when it left")
+
+        let line = RotorFSMacCard.subtitle(for: card)
+        let width = NSAttributedString(string: line, attributes: [
+            .font: NSFont.preferredFont(forTextStyle: .subheadline),
+        ]).size().width
+        // The column the header gives the subtitle: the 300 pt card less
+        // its 18 pt sides, less the glyph and the gap after it.
+        check(width <= 300 - 36 - 44 - 12,
+              "a trusted Mac's state line with its last-seen time fits the header's own column")
+
+        guard sessionHasGraphicAccess else {
+            print("SKIP: card layout needs a session with graphic access")
+            return
+        }
+        // Two cards differing in one value: the time. A card whose Mac has
+        // no last-seen date says the state word alone, which is one line
+        // at any width, so a card no taller than that one is a card whose
+        // time laid out on the state line rather than under it.
+        let dated = NSHostingView(
+            rootView: RotorFSMacCard(card: card, store: offline))
+        dated.layoutSubtreeIfNeeded()
+        let undated = NSHostingView(
+            rootView: RotorFSMacCard(
+                card: withoutLastSeen(card), store: offline))
+        undated.layoutSubtreeIfNeeded()
+        check(abs(dated.fittingSize.height - undated.fittingSize.height) < 1,
+              "the card off the cable is no taller than the same card whose subtitle is the state word alone")
+    }
+
+    /// The same card with nothing to say about when its Mac was last seen:
+    /// its subtitle is then the state line alone, which is one line at any
+    /// width, so two cards that differ in that one value differ in nothing
+    /// but the line being measured.
+    private static func withoutLastSeen(
+        _ card: RotorFSMacCardPresentation
+    ) -> RotorFSMacCardPresentation {
+        RotorFSMacCardPresentation(
+            id: card.id, kind: card.kind, displayName: card.displayName,
+            fingerprint: card.fingerprint, hardwareModel: card.hardwareModel,
+            trustID: card.trustID, trustState: card.trustState,
+            trustedSince: card.trustedSince, discoveryID: card.discoveryID,
+            isOnline: card.isOnline, lastSeen: nil,
+            pairingCode: card.pairingCode, route: card.route,
+            canTrust: card.canTrust,
+            trustDisabledReason: card.trustDisabledReason,
+            allowsFolderActions: card.allowsFolderActions,
+            hasCatalog: card.hasCatalog, folders: card.folders)
+    }
+
+    /// The two appearances every Map capture is taken in. Dark is the
+    /// approved look and has to stay it; light is the one the Map owed.
+    private static let appearances: [(NSAppearance.Name, String)] = [
+        (.aqua, "light"), (.darkAqua, "dark"),
+    ]
+
+    /// A ready Mac sharing fourteen folders: the SHARING list that outgrows
+    /// the window at its minimum height.
+    private static func crowdedStore() -> RotorFSUIStore {
+        let crowded = readyStore()
+        crowded.snapshot.shares = (0..<14).map { index in
+            RotorFSSharePresentation(
+                id: uuid(60 + index), name: "Folder \(index + 1)",
+                path: "/Users/tester/Folder \(index + 1)",
+                port: UInt16(19_900 + index), access: .readOnly,
+                desiredState: .running, state: .running, trustedMacs: 1,
+                detail: nil)
+        }
+        return crowded
+    }
+
+    /// The Map in both appearances, measured rather than merely rendered.
+    /// A card reads lighter than the ground it sits on in each: in dark
+    /// that is the approved look, and in light the one a card that took
+    /// the same level in both appearances had backwards. An offline card
+    /// fades what it says while its fill and border stay at full strength.
+    private static func testMapSurfacesFollowTheAppearance() throws {
+        guard sessionHasGraphicAccess else {
+            print("SKIP: appearance rendering needs a session with graphic access")
+            return
+        }
+        let performance = RotorFSPerformanceModel()
+        let online = RotorFSUIStore()
+        online.apply(try catalogServiceReply())
+        online.setFileSystemExtensionState(.enabled)
+        online.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        check(online.macCards.count == 1 && !online.macCards[0].isFaded,
+              "the online fixture is one card at full strength")
+
+        let offline = RotorFSUIStore()
+        offline.apply(try catalogServiceReply(
+            connectionIsLive: false, sharesHaveSessions: false))
+        offline.setFileSystemExtensionState(.enabled)
+        // The Mac was on the cable a moment ago, so the card is dated by
+        // the clock rather than by the fixture's epoch, and the capture
+        // carries the header a reader sees most:
+        // `Not connected \u{00B7} Last seen 1:49 AM`.
+        let seen = ContinuousClock().now
+        offline.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]), observedAt: seen)
+        offline.applyPhysicalPeerDiscovery(
+            physicalDiscovery(
+                status: .noLink, peers: [], detail: "No cable is connected."),
+            observedAt: seen.advanced(by: .seconds(1)))
+        guard let offlineCard = offline.macCards.first,
+              let lastSeen = offlineCard.lastSeen else {
+            fail("the offline fixture is one card dated by when its Mac left")
+        }
+        check(offline.macCards.count == 1 && offlineCard.isFaded &&
+                !offlineCard.isOnline && offlineCard.kind == .trusted &&
+                // The faded card still carries its verbs, so the capture
+                // is of a card with live buttons on greyed rows.
+                offlineCard.allowsFolderActions &&
+                offlineCard.folders.contains(where: \.offersConnect) &&
+                Calendar.current.isDateInToday(lastSeen) &&
+                !RotorFSDateText.lastSeenText(lastSeen).contains("today"),
+              "the offline fixture is one faded card whose Mac left the cable today")
+
+        var grounds: [String: CGFloat] = [:]
+        for (appearance, name) in appearances {
+            let onlineMap = capture(
+                RotorFSMapView(store: online, performance: performance),
+                width: 920, height: 640, appearance: appearance)
+            saveCapture(onlineMap, as: "map-online-\(name)",
+                        "the \(name) Map captures with a trusted Mac online")
+            let offlineMap = capture(
+                RotorFSMapView(store: offline, performance: performance),
+                width: 920, height: 640, appearance: appearance)
+            saveCapture(offlineMap, as: "map-offline-\(name)",
+                        "the \(name) Map captures with the faded card")
+            guard let onlineMap, let offlineMap else {
+                fail("the \(name) Map captures online and offline")
+            }
+
+            // The window beside This Mac's card, and the card's own fill
+            // 6 pt below its top edge, where its 18 pt of padding leaves
+            // nothing but the fill. The columns start 50 pt in.
+            let ground = color(of: onlineMap, x: 20, y: 32, width: 920)
+            let card = color(of: onlineMap, x: 200, y: 32, width: 920)
+            grounds[name] = luminance(ground)
+            check(ground.alphaComponent == 1,
+                  "the \(name) Map paints its own ground rather than leaving the window to it")
+            check(luminance(card) > luminance(ground) + 0.005,
+                  "a card reads lighter than the \(name) Map it sits on")
+
+            // The same two points on the offline Map, plus the faded Mac
+            // card in the right column, which starts 570 pt in. Its fill
+            // is the unfaded card's: only the content fades.
+            let fadedCard = color(of: offlineMap, x: 700, y: 32, width: 920)
+            let unfadedCard = color(of: offlineMap, x: 200, y: 32, width: 920)
+            check(luminance(unfadedCard) >
+                    luminance(color(of: offlineMap, x: 20, y: 32, width: 920)) + 0.005,
+                  "the \(name) offline Map keeps its cards lighter than its ground")
+            check(abs(luminance(fadedCard) - luminance(unfadedCard)) < 0.004,
+                  "an offline card fades its content, never its \(name) fill")
+        }
+
+        // Every check above compares a capture with itself, so all of them
+        // would pass on two captures of the same appearance — which is what
+        // a capture window that ignored the appearance it was handed would
+        // write. The two grounds are most of the scale apart, so one
+        // comparison across the pair proves each capture is the appearance
+        // it is named for.
+        guard let darkGround = grounds["dark"], let lightGround = grounds["light"] else {
+            fail("the Map captures in both appearances")
+        }
+        check(darkGround + 0.3 < lightGround,
+              "the dark Map is darker than the light one, so each capture took the appearance it asked for")
+    }
+
+    /// The Trust sheet on the store's current pairing state, as the Map
+    /// presents it.
+    private static func pairingSheet(
+        _ store: RotorFSUIStore, showsFingerprints: Bool = false
+    ) -> RotorFSPairingSheet {
+        guard let state = store.pairing else {
+            fail("the Trust sheet needs a pairing state to present")
+        }
+        return RotorFSPairingSheet(
+            state: state, store: store, showsFingerprints: showsFingerprints)
+    }
+
+    private static func shareFolderSheet(
+        _ store: RotorFSUIStore
+    ) -> RotorFSShareFolderSheet {
+        guard let sheet = store.shareFolderSheet else {
+            fail("the Share a Folder sheet needs a sheet state to present")
+        }
+        return RotorFSShareFolderSheet(sheet: sheet, store: store)
+    }
+
+    /// The Map's sheets and popover lay out in each phase the store puts
+    /// them in: the Trust sheet ready, trusting, with its Mac gone and
+    /// failed; the decision sheet, and its refusal; Share a Folder with a
+    /// folder, without one, and failed; the Mac details popover for an
+    /// online trusted Mac and for one off the cable. Each draws where two
+    /// captures differ by one line, or, for the two sheets nothing else
+    /// compares, in one capture of its fullest phase.
+    private static func testMapSheetsRender() throws {
+        guard sessionHasGraphicAccess else {
+            print("SKIP: sheet rendering needs a session with graphic access")
+            return
+        }
+        let pairing = readyStore()
+        pairing.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [physicalPeer(id: uuid(9))]))
+        guard let peer = pairing.snapshot.physicalPeers.first else {
+            fail("the discovery fixture yields one Mac on the cable")
+        }
+        pairing.beginPairing(with: peer)
+        check(pairing.pairing?.phase == .ready &&
+                pairing.pairing?.canTrust == true &&
+                pairing.pairing?.code?.count == 6 &&
+                pairing.pairing?.code.map(RotorFSPairingCode.display)?.count == 9 &&
+                pairing.pairing?.title == "Trust MacBook?",
+              "Connect… on a discovered Mac opens the Trust sheet with the code derived")
+        check(pairing.pairing?.linkLine == nil,
+              "one cable to a Mac put a line about the cable on its sheet")
+
+        // The same sheet for a Mac on both of this Mac's ports: one more
+        // line under the code, naming the port the pairing runs over. The
+        // two captures differ for that line alone.
+        let twoLinks = readyStore()
+        twoLinks.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
+            physicalPeer(id: uuid(9), portLabel: "Thunderbolt 4",
+                         linkCount: 2),
+        ]))
+        guard let twoLinkPeer = twoLinks.snapshot.physicalPeers.first else {
+            fail("the two-link fixture yields one Mac on the cable")
+        }
+        twoLinks.beginPairing(with: twoLinkPeer)
+        check(twoLinks.pairing?.linkLine == "Pairing over Thunderbolt 4.",
+              "a Mac found on two ports did not carry the port its sheet pairs over")
+        // The same count reaches the Map: the card carries the links the
+        // scan has the Mac on now, and the cable's label says how many
+        // once there is more than one — in words to VoiceOver, which would
+        // read the sign as "times". A label that names another transport
+        // takes no count, since the count is of Thunderbolt links.
+        check(twoLinks.macCards.first?.thunderboltLinks == 2 &&
+                pairing.macCards.first?.thunderboltLinks == 1,
+              "a discovered card counts the Thunderbolt links the scan found")
+        let trustedTwoLinks = RotorFSUIStore()
+        trustedTwoLinks.apply(try twoTrustedMacsReply())
+        trustedTwoLinks.setFileSystemExtensionState(.enabled)
+        trustedTwoLinks.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
+            cabledStudioMac(),
+            RotorFSPhysicalPeer(
+                discoveryID: uuid(20), displayName: "Lab Mac mini",
+                hostName: "lab.local", address: "fe80::20%en5",
+                identityFingerprint: fingerprint("e"), controlPort: 19_819,
+                protocolVersion: 2, bridgeMember: "en5",
+                rdmaDevice: "rdma_en5", mappingState: .ready,
+                disabledReason: nil, linkCount: 2),
+        ]))
+        let trustedLinks = Dictionary(uniqueKeysWithValues:
+            trustedTwoLinks.macCards.map { ($0.displayName, $0.thunderboltLinks) })
+        var staleScan = trustedTwoLinks.snapshot
+        staleScan.physicalPeerInventoryStale = true
+        check(trustedLinks["Lab Mac mini"] == 2 &&
+                trustedLinks.values.filter { $0 == 1 }.count == 1 &&
+                staleScan.macCards().allSatisfy { $0.thunderboltLinks == 1 },
+              "a trusted card counts its Mac's links while the scan is current, and one when it is not")
+        check(RotorFSLinkView.title(transport: "Thunderbolt", thunderboltLinks: 2) ==
+                "Thunderbolt · 2 links" &&
+                RotorFSLinkView.title(transport: "Thunderbolt", thunderboltLinks: 1) ==
+                    "Thunderbolt" &&
+                RotorFSLinkView.title(transport: "Ethernet", thunderboltLinks: 2) ==
+                    "Ethernet" &&
+                RotorFSLinkView.title(
+                    transport: "Thunderbolt + Network", thunderboltLinks: 3) ==
+                    "Thunderbolt + Network" &&
+                RotorFSLinkView.spokenTitle(transport: "Thunderbolt", thunderboltLinks: 3) ==
+                    "Thunderbolt, 3 links",
+              "the cable's label counts its Thunderbolt links, and says the count in words")
+        if sessionHasGraphicAccess {
+            let oneLink = capture(pairingSheet(pairing), width: 560, height: 430)
+            let bothLinks = capture(
+                pairingSheet(twoLinks), width: 560, height: 430)
+            check(oneLink != nil && bothLinks != nil &&
+                    oneLink?.tiffRepresentation != bothLinks?.tiffRepresentation,
+                  "the Trust sheet draws the same thing with one cable and with two")
+        }
+        // Each phase the store puts the sheet in lays out; what Trust and
+        // Retry may do in each is the sheet state's own, in RotorFSUITests.
+        pairing.pairing?.phase = .trusting
+        checkLaysOut(pairingSheet(pairing),
+                     width: 560,
+                     "the Trust sheet lays out its progress")
+        // The wait on the other Mac's person: the same sheet, the same
+        // code, a spinner and the sentence that keeps the comparison in
+        // front of both of them, with Cancel live and Trust disabled.
+        // Captured in both appearances, since it is the half of a pairing
+        // a person spends the longest looking at.
+        pairing.pairing?.phase = .waitingForPeer
+        for (appearance, name) in appearances {
+            captureForReview(
+                pairingSheet(pairing)
+                    .background(Color(nsColor: .windowBackgroundColor)),
+                width: RotorFSPairingSheet.width,
+                height: RotorFSPairingSheet.height,
+                appearance: appearance,
+                as: "trust-waiting-\(name)",
+                "the \(name) Trust sheet captures its wait for the other Mac")
+        }
+        pairing.pairing?.phase = .peerDisappeared
+        checkLaysOut(pairingSheet(pairing),
+                     width: 560,
+                     "the Trust sheet lays out the Mac having left the cable")
+        pairing.pairing?.phase = .failed(RotorFSActionErrorPresentation(
+            code: "peer_unreachable", step: "peer_trust",
+            message: "MacBook did not answer on the Thunderbolt link.",
+            recovery: "Confirm the Thunderbolt cable and the code on the other Mac, then try again."))
+        checkLaysOut(pairingSheet(pairing),
+                     width: 560,
+                     "the Trust sheet lays out its failure and Retry")
+        // The failed sheet's own laid-out height, taken with the
+        // fingerprints expanded so the measurement is the content's
+        // rather than the 430 pt floor's. It is compared with the ready
+        // sheet's below, where that one is measured.
+        let failedSheet = NSHostingView(
+            rootView: pairingSheet(pairing, showsFingerprints: true))
+        failedSheet.layoutSubtreeIfNeeded()
+        let failedHeight = failedSheet.fittingSize.height
+        pairing.retryPairing()
+        check(pairing.pairing?.phase == .ready,
+              "Retry returns the Trust sheet to ready")
+        // Expanded, the sheet still fits the window it is presented on:
+        // the two fingerprints sit side by side and the sheet is capped at
+        // 560 pt, so the footer draws inside the frame rather than being
+        // pushed off the bottom of the window.
+        check(pairing.pairing?.localFingerprint != nil,
+              "the ready sheet has both fingerprints to show")
+        // The sheet's own laid-out height, not merely that something draws
+        // at the bottom: stacked, the two grids measure 622 pt, which the
+        // cap then clamps to exactly 560 — the clamp that cut the title
+        // and the buttons off both ends. Two columns lay out at 517, so
+        // the strict comparison is what tells the two apart.
+        let expandedSheet = NSHostingView(
+            rootView: pairingSheet(pairing, showsFingerprints: true))
+        expandedSheet.layoutSubtreeIfNeeded()
+        check(expandedSheet.fittingSize.height <
+                RotorFSPairingSheet.maximumHeight,
+              "the expanded Trust sheet lays out inside its cap instead of being clamped to it")
+        // The standing explanation leaves the sheet while a failure is on
+        // it. The failure's message and recovery lay out within 2 pt of
+        // the instruction they replace, so the two sheets are comparable:
+        // a sheet keeping the sentence measures 519 against this one's
+        // 517, and one withholding it measures 475 — the paragraph's two
+        // lines and the spacing above them.
+        check(failedHeight + 20 < expandedSheet.fittingSize.height,
+              "the Trust sheet kept its standing explanation under the failure")
+        // A failure long enough to want more than the cap is the one case
+        // the cap cannot fit; the well scrolls it, so the sheet still
+        // draws its title and its buttons.
+        pairing.pairing?.phase = .failed(RotorFSActionErrorPresentation(
+            code: "invalid_configuration", step: "peer_trust",
+            message: "The transport probe did not prove the selected RDMA route between the two Macs on this cable.",
+            recovery: "Confirm the Thunderbolt cable and the code on the other Mac, then try again, and remove the trust on both Macs and pair them again if it still fails."))
+        checkLaysOut(pairingSheet(pairing, showsFingerprints: true),
+                     width: RotorFSPairingSheet.width,
+                     "the Trust sheet lays out a long failure under the expanded fingerprints")
+        pairing.retryPairing()
+
+        // The decision sheet on the Mac the other one is asking to trust:
+        // the Trust sheet's own drawing — the two Macs, the cable, the
+        // code, the fingerprints behind their button — asking the same
+        // question, with Don't Trust where Cancel sits. Captured in both
+        // appearances, since it is the one sheet a person meets without
+        // asking for it.
+        let asked = RotorFSUIStore()
+        let askedNow = Date(timeIntervalSinceReferenceDate: 100_000)
+        asked.catalogClock = { askedNow }
+        asked.apply(trustPending(
+            try catalogServiceReply(), approval: .awaitingLocalApproval,
+            createdAt: askedNow.addingTimeInterval(-5)))
+        asked.windowVisibilityChanged(to: true)
+        guard let request = asked.trustRequest else {
+            fail("the request fixture raises the decision sheet")
+        }
+        check(asked.windowModalActionReason ==
+                RotorFSUIStore.windowModalConnectReason,
+              "the window's other verbs carry their reason while the decision sheet is up")
+        for (appearance, name) in appearances {
+            // A sheet paints no background of its own — the window it is
+            // presented on does — so the capture supplies the window's, or
+            // the dark one would be its own label colour on nothing.
+            captureForReview(
+                RotorFSTrustRequestSheet(request: request, store: asked)
+                    .background(Color(nsColor: .windowBackgroundColor)),
+                width: RotorFSTrustRequestSheet.width,
+                height: RotorFSTrustRequestSheet.height,
+                appearance: appearance,
+                as: "trust-request-\(name)",
+                "the \(name) decision sheet captures with its code and both buttons")
+        }
+        // The same cap the Trust sheet keeps, reached the same way: two
+        // columns rather than two stacked grids.
+        let expandedRequest = NSHostingView(
+            rootView: RotorFSTrustRequestSheet(
+                request: request, store: asked, showsFingerprints: true))
+        expandedRequest.layoutSubtreeIfNeeded()
+        check(expandedRequest.fittingSize.height <
+                RotorFSTrustRequestSheet.maximumHeight,
+              "the expanded decision sheet lays out inside its cap instead of being clamped to it")
+
+        // The one thing that withholds Trust on this sheet: a folder this
+        // Mac still holds from that same Mac's revoked epoch. The Agent
+        // refuses that answer, so the sheet states the refusal in the
+        // Agent's own words and the press is withheld until the eject;
+        // Don't Trust is not, since refusing asks nothing of the mount
+        // table.
+        let base = try catalogServiceReply()
+        guard let knownPeer = base.status.trustedPeers?.first else {
+            fail("the fixture carries one trusted peer")
+        }
+        let askedAgain = trustPending(
+            base, approval: .awaitingLocalApproval,
+            createdAt: askedNow.addingTimeInterval(-5), id: uuid(44))
+        let removedEpoch = RotorFSTrustedPeer(
+            id: knownPeer.id, displayName: knownPeer.displayName,
+            fingerprint: knownPeer.fingerprint, state: .revoked,
+            createdAt: askedNow.addingTimeInterval(-500),
+            activatedAt: askedNow.addingTimeInterval(-400),
+            revokedAt: askedNow.addingTimeInterval(-100),
+            remoteRevocationAcknowledgedAt: nil,
+            routeHints: knownPeer.routeHints,
+            hardwareModel: knownPeer.hardwareModel,
+            catalog: nil, pendingApproval: nil)
+        let strandedVolume = RotorFSServiceConnectionStatus(
+            connection: RotorFSConnectionRecord(
+                id: uuid(45), peerTrustID: knownPeer.id,
+                remoteShareID: uuid(4),
+                cachedPeerName: knownPeer.displayName,
+                cachedShareName: "media",
+                cachedPort: 19_822, mountPath: "/Volumes/media",
+                mounted: true, cachedAccess: .readOnly,
+                catalogObservedAt: askedNow.addingTimeInterval(-300),
+                trustState: "revoked", runtimeTransport: nil,
+                routeClass: nil),
+            state: .failed, processIdentifier: nil, detail: nil)
+        let fenced = RotorFSUIStore()
+        fenced.catalogClock = { askedNow }
+        fenced.apply(RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier:
+                    askedAgain.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: askedAgain.status.identity,
+                discoveryAvailable: askedAgain.status.discoveryAvailable,
+                trustedPeers: [removedEpoch] +
+                    (askedAgain.status.trustedPeers ?? []),
+                peerControl: askedAgain.status.peerControl,
+                shares: askedAgain.status.shares,
+                connections: [strandedVolume])))
+        fenced.windowVisibilityChanged(to: true)
+        guard let fencedRequest = fenced.trustRequest else {
+            fail("the fenced request fixture raises the decision sheet")
+        }
+        check(!fencedRequest.canApprove &&
+                fencedRequest.refusal?.message ==
+                "\u{201C}media\u{201D} is still mounted from the previous trust." &&
+                fencedRequest.refusal?.recovery ==
+                "Eject it in Finder, then trust again.",
+              "the decision sheet offered Trust over a volume the Agent would refuse, or lost the refusal's own words")
+        checkRenders(
+            RotorFSTrustRequestSheet(request: fencedRequest, store: fenced),
+            width: RotorFSTrustRequestSheet.width,
+            height: RotorFSTrustRequestSheet.maximumHeight,
+            "the decision sheet renders its refusal under the code")
+
+        let sharing = readyStore()
+        sharing.shareFolderSheet = RotorFSShareFolderSheetState(
+            folder: RotorFSShareFolderSelection(
+                path: "/Users/test/notes", name: "notes", grant: Data([1])),
+            access: .readWrite)
+        checkLaysOut(shareFolderSheet(sharing),
+                     width: 560,
+                     "the Share a Folder sheet lays out with its folder")
+        sharing.setShareFolderAccess(.readOnly)
+        check(sharing.shareFolderSheet?.access == .readOnly,
+              "the sheet's Access picker writes through the store")
+        sharing.shareFolderSheet = RotorFSShareFolderSheetState()
+        checkLaysOut(shareFolderSheet(sharing),
+                     width: 560,
+                     "the Share a Folder sheet lays out before a folder is chosen")
+        sharing.shareFolderSheet = RotorFSShareFolderSheetState(
+            folder: RotorFSShareFolderSelection(
+                path: "/Users/test/notes", name: "notes", grant: Data([1])),
+            phase: .failed(RotorFSActionErrorPresentation(
+                code: "share_exists", step: "share_creation",
+                message: "A share already uses this folder.",
+                recovery: "Resolve the issue and retry sharing the folder.")))
+        checkRenders(shareFolderSheet(sharing),
+                     width: 560, height: 290,
+                     "the Share a Folder sheet renders its failure and Try Again")
+        sharing.setShareFolderAccess(.readWrite)
+        check(sharing.shareFolderSheet?.access == .readOnly,
+              "a failed sheet keeps its access until Try Again")
+        sharing.retryShareFolder()
+        check(sharing.shareFolderSheet?.phase == .editing,
+              "Try Again returns the Share a Folder sheet to editing")
+
+        let online = RotorFSUIStore()
+        online.apply(try catalogServiceReply())
+        online.setFileSystemExtensionState(.enabled)
+        online.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        let onlineCard = online.macCards[0]
+        check(onlineCard.isTrusted && onlineCard.isOnline &&
+                onlineCard.pairingCode != nil &&
+                onlineCard.route?.title == "Thunderbolt" &&
+                onlineCard.mountedVolumeCount == 1 &&
+                onlineCard.folders.count == 2,
+              "the online trusted Mac has a code, the cable as its route, and one of two folders open")
+        // Each sentence the alert adds is earned by a count taken from
+        // this Mac's card as the alert opens, never by the alert's own
+        // guess: of the card's two folders one has a saved connection,
+        // and that one is in Finder.
+        online.beginTrustRevocation(online.snapshot.trustedMacs[0])
+        check(onlineCard.savedConnectionCount == 1 &&
+                online.trustRevocation?.mountedFolderCount == 1 &&
+                online.trustRevocation?.savedConnectionCount == 1 &&
+                online.trustRevocation?.message.contains(
+                    RotorFSTrustRevocationState.forgottenConnections)
+                    == true &&
+                online.trustRevocation?.message.hasSuffix(
+                    RotorFSTrustRevocationState.mountedConsequence) == true,
+              "Remove Trust over a Mac with a folder in Finder takes both counts from its card, says the saved connection goes, and names the eject step")
+        online.cancelTrustRevocation()
+        checkLaysOut(RotorFSMacDetailsPopover(card: onlineCard, store: online),
+                     width: 360,
+                     "the Mac details popover lays out for an online trusted Mac")
+        check(onlineCard.pairingCode?.count == 6 &&
+                onlineCard.pairingCodeDisplay ==
+                    onlineCard.pairingCode.map(RotorFSPairingCode.display),
+              "the card carries the canonical code Copy Pairing Code copies and the display form it draws")
+
+        // The same Mac with its open folder running over the network
+        // while a current scan has it on the cable: the route reads
+        // Network, and under it the popover repeats the sentence the rows
+        // of those folders carry. The same fixture over the cable is the
+        // comparison: one value apart, and the line is the difference.
+        let routed = try catalogServiceReply(sharesHaveSessions: false)
+        func storeRouting(_ transport: String) -> RotorFSUIStore {
+            let store = RotorFSUIStore()
+            store.apply(RotorFSServiceReply(
+                success: true, message: nil,
+                status: RotorFSServiceStatus(
+                    agentProcessIdentifier:
+                        routed.status.agentProcessIdentifier,
+                    inventoryError: nil, presentationError: nil,
+                    identity: routed.status.identity,
+                    discoveryAvailable: routed.status.discoveryAvailable,
+                    trustedPeers: routed.status.trustedPeers,
+                    peerControl: routed.status.peerControl,
+                    shares: routed.status.shares,
+                    connections: routed.status.connections.map {
+                        RotorFSServiceConnectionStatus(
+                            connection: $0.connection.withLiveState(
+                                mounted: true, trustState: "verified",
+                                runtimeTransport: transport, routeClass: nil),
+                            state: .running,
+                            processIdentifier: $0.processIdentifier,
+                            detail: nil)
+                    })))
+            store.setFileSystemExtensionState(.enabled)
+            store.applyPhysicalPeerDiscovery(
+                physicalDiscovery(peers: [cabledStudioMac()]))
+            return store
+        }
+        let cableUnused = storeRouting("authenticated_tcp")
+        let cableInUse = storeRouting("rdma")
+        let cableUnusedCard = cableUnused.macCards[0]
+        let cableInUseCard = cableInUse.macCards[0]
+        let cableUnusedFolder = cableUnusedCard.folders.first(
+            where: \.cableIsAvailable)?.name ?? ""
+        check(cableUnusedCard.route?.title == "Network" &&
+                cableUnusedCard.fasterLinkLine ==
+                    RotorFSMacFolderRow.offer(
+                        "Thunderbolt is available.", naming: cableUnusedFolder) &&
+                cableUnusedCard.folders.contains {
+                    $0.fasterLinkLine == RotorFSMacFolderRow.cableAvailableLine
+                } &&
+                cableInUseCard.route?.title == "Thunderbolt" &&
+                cableInUseCard.fasterLinkLine == nil &&
+                cableInUseCard.folders.allSatisfy {
+                    $0.fasterLinkLine == nil
+                },
+              "a Mac whose folder runs over the network while the cable reaches it carries the line; the same folder on the cable does not")
+        let unusedCapture = capture(
+            RotorFSMacDetailsPopover(card: cableUnusedCard, store: cableUnused),
+            width: 360, height: 420)
+        try checkVisibleOffer(unusedCapture, opening: "Thunderbolt is available.",
+                              folder: cableUnusedFolder)
+        let inUseCapture = capture(
+            RotorFSMacDetailsPopover(card: cableInUseCard, store: cableInUse),
+            width: 360, height: 420)
+        saveCapture(
+            unusedCapture, as: "mac-details-cable-available",
+            "the Mac details popover captures its line about the unused cable")
+        check(unusedCapture != nil && inUseCapture != nil &&
+                unusedCapture?.tiffRepresentation !=
+                    inUseCapture?.tiffRepresentation,
+              "the line under the route is what the popover draws while the cable is there and unused")
+
+        // No cable at all, the folder running over Wi-Fi, and the Mac's
+        // newest authenticated route wired and recent: the popover reads
+        // `Wi-Fi` and says under it that Ethernet is there. The
+        // comparisons are the same fixture whose newest route is the
+        // Wi-Fi one, and the one whose wired route no browse has replaced
+        // for minutes: a remembered wired route is no claim at all.
+        func storeOverWiFi(
+            newestIsWired: Bool, wiredAnsweredSecondsAgo: TimeInterval = 5
+        ) -> RotorFSUIStore {
+            let contact = Date()
+            guard let peer = routed.status.trustedPeers?.first else {
+                fail("the catalog fixture carries one trusted peer")
+            }
+            let store = RotorFSUIStore()
+            store.apply(RotorFSServiceReply(
+                success: true, message: nil,
+                status: RotorFSServiceStatus(
+                    agentProcessIdentifier:
+                        routed.status.agentProcessIdentifier,
+                    inventoryError: nil, presentationError: nil,
+                    identity: routed.status.identity,
+                    discoveryAvailable: routed.status.discoveryAvailable,
+                    trustedPeers: [RotorFSTrustedPeer(
+                        id: peer.id, displayName: peer.displayName,
+                        fingerprint: peer.fingerprint, state: peer.state,
+                        createdAt: peer.createdAt,
+                        activatedAt: peer.activatedAt,
+                        revokedAt: peer.revokedAt,
+                        remoteRevocationAcknowledgedAt:
+                            peer.remoteRevocationAcknowledgedAt,
+                        routeHints: [
+                            RotorFSPeerRouteHint(
+                                host: "peer-a.local", controlPort: 19_819,
+                                directAddress: nil, rdmaDevice: nil,
+                                authenticatedAt: contact.addingTimeInterval(
+                                    newestIsWired
+                                        ? -wiredAnsweredSecondsAgo - 5 : 0),
+                                linkClass: .wifi),
+                            RotorFSPeerRouteHint(
+                                host: "studio.lan", controlPort: 19_819,
+                                directAddress: nil, rdmaDevice: nil,
+                                authenticatedAt: contact.addingTimeInterval(
+                                    -wiredAnsweredSecondsAgo),
+                                linkClass: .ethernet),
+                        ],
+                        hardwareModel: peer.hardwareModel,
+                        catalog: peer.catalog)],
+                    peerControl: routed.status.peerControl,
+                    shares: routed.status.shares,
+                    connections: routed.status.connections.map {
+                        RotorFSServiceConnectionStatus(
+                            connection: $0.connection.withLiveState(
+                                mounted: true, trustState: "verified",
+                                runtimeTransport: "authenticated_tcp",
+                                routeClass: "wifi"),
+                            state: .running,
+                            processIdentifier: $0.processIdentifier,
+                            detail: nil)
+                    })))
+            store.setFileSystemExtensionState(.enabled)
+            store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: []))
+            return store
+        }
+        let wiredAvailable = storeOverWiFi(newestIsWired: true)
+        let wiredRemembered = storeOverWiFi(newestIsWired: false)
+        let wiredStale = storeOverWiFi(
+            newestIsWired: true,
+            wiredAnsweredSecondsAgo:
+                RotorFSUISnapshot.wiredRouteProofInterval + 5)
+        let wiredCard = wiredAvailable.macCards[0]
+        let rememberedCard = wiredRemembered.macCards[0]
+        let staleCard = wiredStale.macCards[0]
+        check(wiredCard.route?.title == "Wi-Fi" &&
+                wiredCard.fasterLinkLine ==
+                    RotorFSMacFolderRow.offer(
+                        "Ethernet is available.",
+                        naming: wiredCard.folders.first(
+                            where: \.ethernetIsAvailable)?.name ?? "") &&
+                wiredCard.folders.contains {
+                    $0.fasterLinkLine ==
+                        RotorFSMacFolderRow.ethernetAvailableLine
+                } &&
+                rememberedCard.route?.title == "Wi-Fi" &&
+                rememberedCard.fasterLinkLine == nil &&
+                rememberedCard.folders.allSatisfy {
+                    $0.fasterLinkLine == nil
+                } &&
+                staleCard.route?.title == "Wi-Fi" &&
+                staleCard.fasterLinkLine == nil &&
+                staleCard.folders.allSatisfy { $0.fasterLinkLine == nil },
+              "a Mac whose newest authenticated route is wired and recent says Ethernet is available under a Wi-Fi route; one whose newest route is the Wi-Fi one, and one whose wired route no browse has replaced in minutes, say nothing")
+        let wiredCapture = capture(
+            RotorFSMacDetailsPopover(card: wiredCard, store: wiredAvailable),
+            width: 360, height: 420)
+        let rememberedCapture = capture(
+            RotorFSMacDetailsPopover(
+                card: rememberedCard, store: wiredRemembered),
+            width: 360, height: 420)
+        saveCapture(
+            wiredCapture, as: "mac-details-ethernet-available",
+            "the Mac details popover captures its line about the wired link")
+        check(wiredCapture != nil && rememberedCapture != nil &&
+                wiredCapture?.tiffRepresentation !=
+                    rememberedCapture?.tiffRepresentation,
+              "the wired line under the route is what the popover draws while Ethernet answered last")
+
+        let offline = RotorFSUIStore()
+        offline.apply(try catalogServiceReply(
+            connectionIsLive: false, sharesHaveSessions: false))
+        offline.setFileSystemExtensionState(.enabled)
+        check(!offline.macCards[0].isOnline &&
+                offline.macCards[0].route == nil,
+              "the same Mac off the cable, with nobody reading this Mac's shares, is offline in its popover, with no route")
+        checkLaysOut(
+            RotorFSMacDetailsPopover(card: offline.macCards[0], store: offline),
+            width: 360,
+            "the Mac details popover lays out for a Mac off the cable")
+    }
+
+    /// A store whose service is up, identity configured, and inventories
+    /// current and empty: this Mac ready for its first share, no Mac yet.
+    private static func readyStore() -> RotorFSUIStore {
+        let store = RotorFSUIStore()
+        store.snapshot.serviceAvailable = true
+        store.snapshot.serviceHealth = .ready
+        store.snapshot.identity = RotorFSIdentityPresentation(
+            state: .configured, fingerprint: fingerprint("a"), detail: nil,
+            hardwareModel: "Mac Studio (2025)")
+        store.snapshot.fileSystemExtension = .enabled
+        store.snapshot.shareInventoryAvailable = true
+        store.snapshot.mountInventoryAvailable = true
+        store.snapshot.trustInventoryAvailable = true
+        store.snapshot.lastUpdated = Date()
+        return store
+    }
+
+    /// The catalog fixture's Mac on the cable, so its card is online.
+    private static func cabledStudioMac() -> RotorFSPhysicalPeer {
+        RotorFSPhysicalPeer(
+            discoveryID: uuid(9), displayName: "Studio Mac",
+            hostName: "peer-a.local", address: "fe80::1%en3",
+            identityFingerprint: fingerprint("c"), controlPort: 19_819,
+            protocolVersion: 2, bridgeMember: "en3", rdmaDevice: "rdma_en3",
+            mappingState: .ready, disabledReason: nil)
+    }
+
+    /// One folder row for the render pairs: Engineering from Studio Mac,
+    /// listed by an online trusted Mac whose inventories are current.
+    private static func folderRow(
+        mount: RotorFSMountPresentation?,
+        cableIsAvailable: Bool = false,
+        ethernetIsAvailable: Bool = false,
+        moreLinksAreAvailable: Bool = false,
+        error: RotorFSActionErrorPresentation? = nil
+    ) -> RotorFSMacFolderRow {
+        RotorFSMacFolderRow(
+            id: RotorFSMacFolderRow.ID(trustID: trustID, shareID: shareID),
+            macID: fingerprint("c"), macDisplayName: "Studio Mac",
+            name: "Engineering", access: .readWrite,
+            share: RotorFSRemoteSharePresentation(
+                id: shareID, name: "Engineering", port: 19_821,
+                access: .readWrite, desiredState: .running,
+                available: true, detail: nil),
+            mount: mount, presence: .listed, allowsActions: true,
+            allowsRecordActions: true,
+            cableIsAvailable: cableIsAvailable,
+            ethernetIsAvailable: ethernetIsAvailable,
+            isPending: false, error: error,
+            moreLinksAreAvailable: moreLinksAreAvailable)
+    }
+
+    private static func mountedConnection(
+        mountPath: String, transport: RotorFSTransport = .rdma
+    ) -> RotorFSMountPresentation {
+        RotorFSMountPresentation(
+            id: connectionID, peerTrustID: trustID, remoteShareID: shareID,
+            name: "Engineering", peerName: "Studio Mac",
+            shareName: "Engineering", mountPath: mountPath,
+            access: .readWrite,
+            catalogObservedAt: Date(timeIntervalSince1970: 1_700_000_030),
+            state: .running, mounted: true, transport: transport,
+            routeClass: nil,
+            trust: .active, detail: nil)
+    }
+
+    /// The same mounted connection after its session ended under it: the
+    /// exact volume RotorFS mounted is still there, which is the one
+    /// outcome a Reconnect resumes.
+    private static func interruptedConnection(
+        mountPath: String
+    ) -> RotorFSMountPresentation {
+        RotorFSMountPresentation(
+            id: connectionID, peerTrustID: trustID, remoteShareID: shareID,
+            name: "Engineering", peerName: "Studio Mac",
+            shareName: "Engineering", mountPath: mountPath,
+            access: .readWrite,
+            catalogObservedAt: Date(timeIntervalSince1970: 1_700_000_030),
+            state: .failed, mounted: true, transport: .rdma,
+            routeClass: nil,
+            trust: .active, detail: "The Thunderbolt link was lost.",
+            interruption: RotorFSConnectionInterruption(
+                eventID: uuid(88), connectionID: connectionID,
+                occurredAt: Date(timeIntervalSince1970: 1_700_000_041),
+                previousTransport: "rdma", cause: .transportLost,
+                mountOutcome: .exactPresent,
+                detail: "The Thunderbolt link was lost.",
+                resumable: true,
+                diagnosticReason: .relayEnded))
+    }
+
+    private static func folderRowCapture(
+        _ row: RotorFSMacFolderRow, height: CGFloat
+    ) -> NSBitmapImageRep? {
+        capture(
+            RotorFSFolderRowView(
+                row: row, style: .card, store: RotorFSUIStore(),
+                connect: {}, reconnect: {})
+                .padding(18),
+            width: 300, height: height)
+    }
+
+    /// The menu bar extra lays out in each state it shows: the service not
+    /// ready, one trusted Mac with its folders and a live rate, a Mac found
+    /// on the cable, and nothing on the cable at all. Each is captured and
+    /// written to `ROTORFS_UI_CAPTURE_DIR` when that is set, for comparison
+    /// against the approved Popover screen; what the menu draws is checked
+    /// where its captures differ by one name.
+    private static func testMenuBarRenders() throws {
+        guard sessionHasGraphicAccess else {
+            print("SKIP: menu bar rendering needs a session with graphic access")
+            return
+        }
+        let idle = RotorFSPerformanceModel()
+        let width = RotorFSMenuBarView.width
+
+        let checking = RotorFSUIStore()
+        check(checking.snapshot.serviceHealth == .checking &&
+                checking.snapshot.notice == "Checking the RotorFS service." &&
+                checking.macCards.isEmpty,
+              "a fresh store is still checking the service, with nothing on the cable")
+        captureForReview(
+            RotorFSMenuBarView(store: checking, performance: idle),
+            width: width, height: 360,
+            as: "menu-service-not-ready",
+            "the menu bar extra renders while the service is not ready")
+
+        let online = RotorFSUIStore()
+        online.apply(try catalogServiceReply())
+        online.setFileSystemExtensionState(.enabled)
+        online.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        let live = RotorFSPerformanceModel()
+        let source = uuid(70)
+        let session = uuid(71)
+        // The model prunes against the monotonic clock when a surface
+        // appears, so the samples sit just before now.
+        let now = monotonicNanoseconds()
+        for (at, read, written) in [
+            (now - 2_000_000_000, UInt64(1_000_000_000), UInt64(100_000_000)),
+            (now - 1_000_000_000, UInt64(6_630_000_000), UInt64(218_000_000)),
+        ] {
+            live.consume(RotorFSServicePerformanceSnapshot(
+                sampledAtNanoseconds: at, state: .available,
+                counters: [RotorFSServicePerformanceCounter(
+                    sourceID: source, sessionID: session, kind: .connection,
+                    readBytes: read, writtenBytes: written,
+                    completedAtNanoseconds: nil, isFinal: false,
+                    trustID: trustID)],
+                transports: ["rdma"], detail: nil))
+        }
+        check(live.ratesByTrust[trustID] == RotorFSPerformanceRate(
+                readBytesPerSecond: 5_630_000_000,
+                writeBytesPerSecond: 118_000_000),
+              "two samples attribute a live rate to the trusted Mac")
+        check(online.macCards.count == 1 && online.macCards[0].isOnline &&
+                online.macCards[0].route?.title == "Thunderbolt" &&
+                online.macCards[0].folders.count == 2 &&
+                online.snapshot.shares.count == 1,
+              "the online fixture has one trusted Mac with two folders and one share")
+        for (appearance, name) in appearances {
+            captureForReview(
+                RotorFSMenuBarView(store: online, performance: live),
+                width: width, height: 420, appearance: appearance,
+                as: "menu-trusted-live-\(name)",
+                "the \(name) menu bar extra renders one trusted Mac with folders and a live rate")
+        }
+
+        // A Mac that is only reading a folder this Mac shares: no scan has
+        // the cable and nothing of theirs is in Finder here, so its live
+        // session is the whole route. The header names it and carries the
+        // rate rather than reading Not connected.
+        let inbound = RotorFSUIStore()
+        inbound.apply(try catalogServiceReply(connectionIsLive: false))
+        inbound.setFileSystemExtensionState(.enabled)
+        guard let inboundCard = inbound.macCards.first else {
+            fail("the catalog fixture is one trusted Mac")
+        }
+        check(inboundCard.isTrusted && inboundCard.isOnline &&
+                inboundCard.stateLine == nil &&
+                inboundCard.route?.title == "Thunderbolt" &&
+                inbound.snapshot.hasInboundSession(
+                    from: inbound.snapshot.trustedMacs[0]) &&
+                !inbound.snapshot.physicalPeerInventoryAvailable &&
+                inbound.snapshot.mounts.allSatisfy { $0.state != .running },
+              "a Mac reading this Mac's share is online in the menu with its session's route, with no scan and nothing mounted here")
+        captureForReview(
+            RotorFSMenuBarView(store: inbound, performance: live),
+            width: width, height: 420,
+            as: "menu-inbound-session",
+            "the menu bar extra renders a Mac that is only reading a folder this Mac shares")
+
+        // A Mac asking to trust this one: the line that leads the
+        // inventory, with Trust… beside it, and the badge the menu bar
+        // item wears while the question stands.
+        let asking = RotorFSUIStore()
+        asking.apply(trustPending(
+            try catalogServiceReply(), approval: .awaitingLocalApproval))
+        asking.setFileSystemExtensionState(.enabled)
+        asking.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        check(asking.pendingTrustRequests.count == 1 &&
+                asking.pendingTrustRequests[0].displayName == "Studio Mac" &&
+                asking.macCards.first?.pendingStateLine ==
+                    "Wants to trust this Mac" &&
+                asking.menuBarBadgeSystemImage == "shield.lefthalf.filled",
+              "the fixture's request leads the menu and badges the menu bar")
+        for (appearance, name) in appearances {
+            captureForReview(
+                RotorFSMenuBarView(store: asking, performance: idle),
+                width: width, height: 460, appearance: appearance,
+                as: "menu-trust-request-\(name)",
+                "the \(name) menu bar extra renders the request line leading its inventory")
+            // The rotor glyph under the badge is the app's own asset and
+            // no test bundle carries it, so what this capture holds is the
+            // badge on the 18 pt canvas it is placed in — which is the
+            // thing to look at, at the size it is read at. The item is a
+            // template image the menu bar tints, and the capture supplies
+            // the ground that tint is read against, as the sheet captures
+            // supply the window's. Whether there is a badge at all is the
+            // store's own answer, checked above.
+            captureForReview(
+                RotorFSMenuBarIcon(store: asking)
+                    .padding(12)
+                    .background(Color(nsColor: .windowBackgroundColor)),
+                width: 42, height: 42, appearance: appearance,
+                colorFloor: 2,
+                as: "menu-bar-icon-trust-request-\(name)",
+                "the \(name) menu bar item renders its trust-request badge")
+        }
+
+        // A name too long for the line it is on. The name is the only
+        // thing that may be cut, and it is cut in its middle, where a
+        // name's own ends are what tell two Macs apart: two Macs whose
+        // names differ only inside what a middle truncation elides draw
+        // the same request row, pixel for pixel, while a short name draws
+        // a different one — so the band compared is the band the name is
+        // drawn in. Said as one sentence beside the button, the words
+        // that say what the row is for were what the width took, and two
+        // long names would draw them cut at different places. The panel
+        // is captured at its own height, so the band is the top of the
+        // menu rather than wherever a taller frame centred it, and the
+        // three heights being equal is the name never taking a second
+        // line for itself.
+        let request = try catalogServiceReply()
+        func requestFrom(_ name: String) -> RotorFSUIStore {
+            let store = RotorFSUIStore()
+            store.apply(trustPending(
+                request, approval: .awaitingLocalApproval,
+                displayName: name))
+            store.setFileSystemExtensionState(.enabled)
+            store.applyPhysicalPeerDiscovery(
+                physicalDiscovery(peers: [cabledStudioMac()]))
+            return store
+        }
+        // The filler is what a middle truncation elides, so it is kept
+        // well away from both visible ends: a row a little wider — a
+        // shorter button, another locale, another font — shows more of
+        // the name's head and tail, and a fixture whose filler reached
+        // either one would fail for the width rather than for the rule
+        // being pinned here.
+        func longName(_ filler: Character) -> String {
+            "mac-laptop-on-the-second-floor-01" +
+                String(repeating: filler, count: 40) +
+                "-second-half-of-a-long-example"
+        }
+        func panelHeight(of store: RotorFSUIStore) -> CGFloat {
+            let panel = NSHostingView(
+                rootView: RotorFSMenuBarView(store: store, performance: idle)
+                    .frame(width: width))
+            panel.layoutSubtreeIfNeeded()
+            return panel.fittingSize.height
+        }
+        let longA = requestFrom(longName("a"))
+        let longB = requestFrom(longName("b"))
+        let short = requestFrom("mac-laptop")
+        let panel = panelHeight(of: longA)
+        check(longA.snapshot.serviceHealth == .ready &&
+                longA.pendingTrustRequests.count == 1 &&
+                longName("a") != longName("b") &&
+                longName("a").count > 70 &&
+                RotorFSTrustRequestState.stateLine ==
+                    "Wants to trust this Mac" &&
+                longA.macCards.first?.pendingStateLine ==
+                    RotorFSTrustRequestState.stateLine &&
+                panel > 0 &&
+                abs(panelHeight(of: longB) - panel) < 1 &&
+                abs(panelHeight(of: short) - panel) < 1,
+              "the long-name fixtures ask one question under two names, in the words the Mac's own card uses, and a name that does not fit costs the menu no height")
+        let longACapture = capture(
+            RotorFSMenuBarView(store: longA, performance: idle),
+            width: width, height: panel)
+        let longBCapture = capture(
+            RotorFSMenuBarView(store: longB, performance: idle),
+            width: width, height: panel)
+        let shortCapture = capture(
+            RotorFSMenuBarView(store: short, performance: idle),
+            width: width, height: panel)
+        saveCapture(
+            longACapture, as: "menu-trust-request-long-name",
+            "the menu bar extra renders the request line under a name too long for it")
+        check(longBCapture != nil && shortCapture != nil &&
+                !capturesMatch(
+                    longACapture, shortCapture, inTop: 40, height: panel) &&
+                capturesMatch(
+                    longACapture, longBCapture, inTop: 40, height: panel),
+              "the request row draws its name in the band compared, and draws two long names alike: the name's middle is what the width takes, and the words beside the button keep their own line")
+
+        let discovered = readyStore()
+        discovered.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [physicalPeer(id: uuid(9))]))
+        check(discovered.macCards.first?.kind == .discovered &&
+                discovered.macCards.first?.canTrust == true,
+              "a Mac on the cable that no trust claims is one discovered row")
+        captureForReview(
+            RotorFSMenuBarView(store: discovered, performance: idle),
+            width: width, height: 300,
+            as: "menu-discovered",
+            "the menu bar extra renders a Mac found on the cable with Connect…")
+
+        // The menu has no tooltip a reader will go looking for, so a
+        // disabled Connect… writes its reason under the button there too.
+        // The row is the discovered one above with the Trust sheet open,
+        // so the two captures differ by that reason alone.
+        let menuRefused = readyStore()
+        menuRefused.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [physicalPeer(id: uuid(9))]))
+        guard let menuPeer = menuRefused.snapshot.physicalPeers.first,
+              let menuCard = menuRefused.macCards.first else {
+            fail("the refused menu fixture is one discovered Mac")
+        }
+        menuRefused.beginPairing(with: menuPeer)
+        check(menuRefused.connectDisabledReason(for: menuCard) ==
+                "Finish or cancel the open Trust sheet first.",
+              "an open Trust sheet is why Connect… in the menu is disabled")
+        // The reason takes height the row did not need without one, which
+        // is what proves it is drawn rather than only held: a button that
+        // is merely dimmed leaves the row the height it always had.
+        check(panelHeight(of: menuRefused) > panelHeight(of: discovered),
+              "a disabled Connect… in the menu says nothing under the button")
+
+        // An interrupted trust the user can finish: the Agent's saved
+        // first step, with that Mac back on the cable. The menu row carries
+        // the card's own Connect…, so the menu is not the surface where a
+        // resumable trust dead-ends.
+        let incomplete = RotorFSUIStore()
+        incomplete.apply(try serviceReply(peerState: "prepared"))
+        incomplete.setFileSystemExtensionState(.enabled)
+        incomplete.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        guard let resumable = incomplete.macCards.first else {
+            fail("the prepared fixture is one pending Mac")
+        }
+        check(incomplete.macCards.count == 1 &&
+                resumable.kind == .pending &&
+                resumable.trustState == .prepared &&
+                resumable.pendingStateLine == "Trust incomplete" &&
+                incomplete.connectDisabledReason(for: resumable) == nil,
+              "a prepared trust whose Mac is back on the cable is one pending row with Connect… enabled")
+        captureForReview(
+            RotorFSMenuBarView(store: incomplete, performance: idle),
+            width: width, height: 300,
+            as: "menu-trust-incomplete",
+            "the menu bar extra renders a resumable trust with Connect…")
+        // The same trust with that Mac never seen by this scan: the row
+        // stays, its button says why it cannot finish yet.
+        let unplugged = RotorFSUIStore()
+        unplugged.apply(try serviceReply(peerState: "prepared"))
+        unplugged.setFileSystemExtensionState(.enabled)
+        unplugged.applyPhysicalPeerDiscovery(physicalDiscovery(peers: []))
+        guard let away = unplugged.macCards.first else {
+            fail("a prepared trust keeps its row with the Mac away")
+        }
+        check(away.kind == .pending && away.trustState == .prepared &&
+                unplugged.connectDisabledReason(for: away) ==
+                    "Plug the Macs together to finish setting up trust.",
+              "with that Mac away the row's Connect… is disabled and says why")
+
+        // A revoked trust whose connection is still saved: a pending card
+        // carrying a folder row. The menu drew the header and dropped the
+        // row, leaving the one place it can be forgotten out of reach.
+        let orphan = RotorFSUIStore()
+        orphan.apply(try serviceReply(peerState: "revoked"))
+        orphan.setFileSystemExtensionState(.enabled)
+        check(orphan.macCards.count == 1 &&
+                orphan.macCards[0].kind == .pending &&
+                orphan.macCards[0].folders.count == 1 &&
+                orphan.macCards[0].folders[0].canForget,
+              "a revoked trust with a saved connection is one pending card with a folder to forget")
+        captureForReview(
+            RotorFSMenuBarView(store: orphan, performance: idle),
+            width: width, height: 320,
+            as: "menu-pending-folders",
+            "the menu bar extra renders a pending Mac's folder rows")
+
+        let empty = readyStore()
+        check(empty.macCards.isEmpty && empty.snapshot.shares.isEmpty &&
+                empty.snapshot.notice == nil &&
+                empty.snapshot.sharesPlaceholder(
+                    empty: "No folders shared yet.") ==
+                    "No folders shared yet." &&
+                empty.snapshot.macsPlaceholder(empty: "No other Mac yet.") ==
+                    "No other Mac yet.",
+              "a ready Mac with nothing on the cable shows no notice, and its lists are confirmed empty")
+        captureForReview(
+            RotorFSMenuBarView(store: empty, performance: idle),
+            width: width, height: 240,
+            as: "menu-nothing-on-cable",
+            "the menu bar extra renders with nothing on the cable")
+
+        // A cold launch: the Agent has described nothing yet. Saying no
+        // folder is shared there contradicts the notice above it and makes
+        // saved shares look absent, so both lists read as loading.
+        let loading = RotorFSUIStore()
+        check(loading.snapshot.shares.isEmpty &&
+                loading.snapshot.shareInventoryState == .loading &&
+                loading.snapshot.trustInventoryState == .loading &&
+                loading.snapshot.sharesPlaceholder(
+                    empty: "No folders shared yet.") ==
+                    RotorFSUISnapshot.loadingPlaceholder &&
+                loading.snapshot.macsPlaceholder(empty: "No other Mac yet.") ==
+                    RotorFSUISnapshot.loadingPlaceholder,
+              "a cold launch has no inventory to call empty")
+        captureForReview(
+            RotorFSMenuBarView(store: loading, performance: idle),
+            width: width, height: 260,
+            as: "menu-inventory-loading",
+            "the menu bar extra renders the loading placeholders under its notice")
+
+        // The Agent answered with an inventory it could not read, before
+        // any share or trust was ever listed: the lists are unavailable,
+        // not empty.
+        let unavailable = RotorFSUIStore()
+        unavailable.apply(try catalogServiceReply(
+            inventoryError: "RotorFS could not read the share inventory."))
+        check(unavailable.snapshot.shares.isEmpty &&
+                unavailable.macCards.isEmpty &&
+                unavailable.snapshot.shareInventoryState == .unavailable &&
+                unavailable.snapshot.trustInventoryState == .unavailable &&
+                unavailable.snapshot.sharesPlaceholder(
+                    empty: "No folders shared yet.") ==
+                    RotorFSUISnapshot.sharesUnavailablePlaceholder &&
+                unavailable.snapshot.macsPlaceholder(
+                    empty: "No other Mac yet.") ==
+                    RotorFSUISnapshot.macsUnavailablePlaceholder,
+              "an inventory the Agent could not read leaves both menu lists unavailable, never empty")
+        captureForReview(
+            RotorFSMenuBarView(store: unavailable, performance: idle),
+            width: width, height: 280,
+            as: "menu-inventory-unavailable",
+            "the menu bar extra renders the unavailable placeholders under its notice")
+
+        // A notice the scroll arm cannot shrink: the inventory keeps its
+        // 96 pt whatever the chrome measures, so a service error that wraps
+        // across the whole screen would otherwise size the panel past it.
+        // The content's laid-out height stops at the screen cap exactly,
+        // which is the clamp engaging on content that wanted more.
+        let flood = RotorFSUIStore()
+        flood.apply(try catalogServiceReply(
+            inventoryError: String(
+                repeating: "RotorFS could not read the share inventory. ",
+                count: 80)))
+        check((flood.snapshot.notice?.count ?? 0) > 3_000,
+              "the flooded store carries its long error as the menu notice")
+        let cap = RotorFSMenuLayout.maximumHeight(
+            visibleScreenHeight: NSScreen.main?.visibleFrame.height ?? 640)
+        let flooded = NSHostingView(
+            rootView: RotorFSMenuBarView(store: flood, performance: idle))
+        flooded.layoutSubtreeIfNeeded()
+        check(abs(flooded.fittingSize.height - cap) < 1,
+              "a notice taller than the screen leaves the menu bar content at the screen cap, not past it")
+    }
+
+    // MARK: - The window shell, Network and Monitoring
+
+    private static let macbookTrust = uuid(101)
+    private static let miniTrust = uuid(102)
+    private static let boothTrust = uuid(103)
+    private static let editBayTrust = uuid(104)
+    private static let notesShare = uuid(111)
+    private static let testShare = uuid(112)
+
+    /// The fixture the Network and Monitoring artboards are drawn from:
+    /// four trusted Macs over three links — two on the cable, one whose
+    /// two folders run over Ethernet and Wi-Fi while the cable is in and
+    /// unused, and one nothing reaches — and two folders this Mac shares,
+    /// one of them serving two Macs at once.
+    ///
+    /// The Map's own fixtures are built from a service reply; this one is
+    /// built on the snapshot, because four Macs over three links is four
+    /// trust records, four route classes and three scan rows, and a reply
+    /// carrying them would say nothing the presentation does not.
+    private static func networkStore(
+        macs: Bool = true,
+        shares: Bool = true,
+        sessionsAvailable: Bool = true,
+        sessionsStale: Bool = false,
+        sessionError: String? = nil,
+        macsStale: Bool = false
+    ) -> RotorFSUIStore {
+        let store = readyStore()
+        let calendar = Calendar(identifier: .gregorian)
+        let observed = Date()
+        // A wired proof recent by the snapshot's own moment, which is what
+        // lets the Sound Booth's folders be told a faster link is there.
+        let authenticated = observed.addingTimeInterval(-5)
+        guard let yesterdayEvening = calendar.date(
+            byAdding: .day, value: -1,
+            to: calendar.date(
+                bySettingHour: 18, minute: 12, second: 0, of: observed)
+                ?? observed) else {
+            fail("the calendar can name yesterday evening")
+        }
+        store.snapshot.lastUpdated = observed
+        store.snapshot.trustInventoryStale = macsStale
+        if macs {
+            store.snapshot.trustedMacs = [
+                networkTrustedMac(
+                    macbookTrust, "mac-laptop", "m",
+                    hardwareModel: "MacBook Pro (14-inch, 2024)",
+                    trustedSince: fixtureDate(2026, 9, 5),
+                    lastAuthenticatedAt: authenticated,
+                    lastAuthenticatedLinkClass: .thunderbolt),
+                networkTrustedMac(
+                    miniTrust, "Lab Mac mini", "n",
+                    hardwareModel: "Mac mini (2024)",
+                    trustedSince: fixtureDate(2026, 9, 7),
+                    lastAuthenticatedAt: authenticated,
+                    lastAuthenticatedLinkClass: .thunderbolt),
+                networkTrustedMac(
+                    boothTrust, "Sound Booth", "o",
+                    hardwareModel: "Mac mini (2024)",
+                    trustedSince: fixtureDate(2026, 9, 9),
+                    lastAuthenticatedAt: authenticated,
+                    lastAuthenticatedLinkClass: .ethernet),
+                networkTrustedMac(
+                    editBayTrust, "Edit Bay", "p",
+                    hardwareModel: "Mac Studio (2025)",
+                    trustedSince: fixtureDate(2026, 8, 30),
+                    lastAuthenticatedAt: yesterdayEvening,
+                    lastAuthenticatedLinkClass: .ethernet),
+            ]
+            store.snapshot.mounts = [
+                networkMount(
+                    uuid(201), trust: macbookTrust, share: uuid(211),
+                    name: "Projects", peer: "mac-laptop",
+                    transport: .rdma, routeClass: nil),
+                networkMount(
+                    uuid(202), trust: miniTrust, share: uuid(212),
+                    name: "Captures", peer: "Lab Mac mini",
+                    transport: .rdma, routeClass: nil),
+                networkMount(
+                    uuid(203), trust: boothTrust, share: uuid(213),
+                    name: "Takes", peer: "Sound Booth",
+                    transport: .authenticatedTCP, routeClass: .ethernet),
+                networkMount(
+                    uuid(204), trust: boothTrust, share: uuid(214),
+                    name: "Stems", peer: "Sound Booth",
+                    transport: .authenticatedTCP, routeClass: .wifi),
+            ]
+            // The three Macs whose folders are open are on the cable and
+            // the fourth is not: that is what lets the Sound Booth's rows
+            // say Thunderbolt is available while its folders run over the
+            // network, and what leaves Edit Bay under NOT CONNECTED.
+            store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
+                networkPeer(uuid(301), "mac-laptop", fingerprint("m")),
+                networkPeer(uuid(302), "Lab Mac mini", fingerprint("n")),
+                networkPeer(uuid(303), "Sound Booth", fingerprint("o")),
+            ]))
+        }
+        store.snapshot.shares = shares ? [
+            networkShare(
+                notesShare, "notes",
+                sessions: [
+                    runtimeSession(
+                        notesShare, macbookTrust, "m", .readWrite, .rdma),
+                    runtimeSession(
+                        notesShare, boothTrust, "o", .readWrite,
+                        .authenticatedTCP),
+                ],
+                available: sessionsAvailable, stale: sessionsStale,
+                error: sessionError),
+            networkShare(
+                testShare, "Project-Data",
+                sessions: [
+                    runtimeSession(
+                        testShare, macbookTrust, "m", .readOnly, .rdma),
+                ],
+                available: sessionsAvailable, stale: sessionsStale,
+                error: sessionError),
+        ] : []
+        return store
+    }
+
+    private static func networkTrustedMac(
+        _ id: UUID, _ name: String, _ character: Character,
+        hardwareModel: String, trustedSince: Date,
+        lastAuthenticatedAt: Date?,
+        lastAuthenticatedLinkClass: RotorFSLinkClass?
+    ) -> RotorFSTrustedMacPresentation {
+        RotorFSTrustedMacPresentation(
+            id: id, displayName: name, fingerprint: fingerprint(character),
+            state: .active, createdAt: trustedSince,
+            activatedAt: trustedSince, revokedAt: nil,
+            remoteRevocationAcknowledgedAt: nil, activeSessionCount: nil,
+            sessionTransports: [], sessionInventoryStale: false,
+            hardwareModel: hardwareModel, catalog: nil,
+            lastAuthenticatedAt: lastAuthenticatedAt,
+            lastAuthenticatedLinkClass: lastAuthenticatedLinkClass)
+    }
+
+    private static func networkMount(
+        _ id: UUID, trust: UUID, share: UUID, name: String, peer: String,
+        transport: RotorFSTransport, routeClass: RotorFSLinkClass?
+    ) -> RotorFSMountPresentation {
+        RotorFSMountPresentation(
+            id: id, peerTrustID: trust, remoteShareID: share, name: name,
+            peerName: peer, shareName: name,
+            mountPath: "/Volumes/\(name)", access: .readWrite,
+            catalogObservedAt: Date(timeIntervalSinceReferenceDate: 9),
+            state: .running, mounted: true, sessionActive: true,
+            transport: transport, routeClass: routeClass,
+            trust: .active, detail: nil)
+    }
+
+    private static func networkShare(
+        _ id: UUID, _ name: String,
+        sessions: [RotorFSRuntimeSessionPresentation],
+        available: Bool, stale: Bool, error: String?
+    ) -> RotorFSSharePresentation {
+        RotorFSSharePresentation(
+            id: id, name: name, path: "/Users/tester/\(name)",
+            port: 19_820, access: .readWrite, desiredState: .running,
+            state: .running, trustedMacs: 4, detail: nil,
+            runtimeSessionsAvailable: available, runtimeSessionsStale: stale,
+            runtimeSessionError: error, runtimeSessions: sessions)
+    }
+
+    private static func runtimeSession(
+        _ share: UUID, _ trust: UUID, _ character: Character,
+        _ access: RotorFSAccess, _ transport: RotorFSTransport
+    ) -> RotorFSRuntimeSessionPresentation {
+        RotorFSRuntimeSessionPresentation(
+            shareID: share, trustID: trust,
+            clientFingerprint: fingerprint(character),
+            access: access, transport: transport)
+    }
+
+    private static func networkPeer(
+        _ id: UUID, _ name: String, _ identity: String
+    ) -> RotorFSPhysicalPeer {
+        RotorFSPhysicalPeer(
+            discoveryID: id, displayName: name, hostName: "\(name).local",
+            address: "fe80::\(id.uuidString.prefix(2))%en5",
+            identityFingerprint: identity, controlPort: 19_819,
+            protocolVersion: 2, bridgeMember: "en5", rdmaDevice: "rdma_en5",
+            mappingState: .ready, disabledReason: nil)
+    }
+
+    private static func fixtureDate(
+        _ year: Int, _ month: Int, _ day: Int
+    ) -> Date {
+        guard let date = Calendar(identifier: .gregorian).date(
+            from: DateComponents(
+                year: year, month: month, day: day, hour: 12))
+        else { fail("the calendar can name a day the trust began") }
+        return date
+    }
+
+    /// The rates the artboards print, so a capture can be read against
+    /// the drawing it was made from: each Mac's own, and one counter no
+    /// Mac owns, which is the shared row's.
+    private static let artboardRates:
+        [(trust: UUID?, read: UInt64, write: UInt64)] = [
+        (macbookTrust, 5_630_000_000, 118_000_000),
+        (miniTrust, 1_210_000_000, 64_000_000),
+        (boothTrust, 112_000_000, 9_400_000),
+        (nil, 240_000_000, 12_000_000),
+    ]
+
+    /// A performance model whose minute ends now, carrying a rate and a
+    /// 60-second history for each source.
+    ///
+    /// The Map's own helper stamps its samples from the epoch, which the
+    /// window prunes away the moment the shell appears: the window
+    /// observes the model for its whole life, and `beginObserving` drops
+    /// a history older than its window — which a minute that ended at the
+    /// epoch entirely is. So these are stamped against the same clock the
+    /// pruning reads. That clock counts from boot, so on a Mac awake for
+    /// less than a minute the history is as many seconds as it has been
+    /// awake, rather than samples stamped before boot.
+    ///
+    /// Each second's bytes wobble around the Mac's rate and the last
+    /// second lands on it exactly, so the gauges and the rows print the
+    /// artboards' own numbers over a line that moves.
+    private static func livePerformance(
+        _ series: [(trust: UUID?, read: UInt64, write: UInt64)]
+    ) -> RotorFSPerformanceModel {
+        let model = RotorFSPerformanceModel()
+        let now = monotonicNanoseconds()
+        let seconds = max(1, min(60, Int(now / 1_000_000_000)))
+        var totals = series.map { _ in (read: UInt64(0), written: UInt64(0)) }
+        for second in 1...seconds {
+            let factor = UInt64(
+                second == seconds ? 100 : 55 + (second * 23) % 60)
+            for index in series.indices {
+                totals[index].read += series[index].read * factor / 100
+                totals[index].written += series[index].write * factor / 100
+            }
+            model.consume(RotorFSServicePerformanceSnapshot(
+                sampledAtNanoseconds: now - UInt64(seconds - second) *
+                    1_000_000_000,
+                state: .available,
+                counters: series.indices.map { index in
+                    RotorFSServicePerformanceCounter(
+                        sourceID: uuid(220 + index),
+                        sessionID: uuid(230 + index),
+                        kind: series[index].trust == nil
+                            ? .share : .connection,
+                        readBytes: totals[index].read,
+                        writtenBytes: totals[index].written,
+                        completedAtNanoseconds: nil, isFinal: false,
+                        trustID: series[index].trust)
+                },
+                transports: ["rdma", "authenticated_tcp"], detail: nil))
+        }
+        var response = RotorFSServicePerformanceSnapshot(
+            sampledAtNanoseconds: now, state: .available, counters: [],
+            transports: model.transports, detail: nil)
+        response.minute = model.projection(seconds: 60)
+        response.monitoring = response.minute
+        response.live = RotorFSPerformanceLive(
+            total: RotorFSPerformanceRate(readBytesPerSecond: model.readBytesPerSecond,
+                writeBytesPerSecond: model.writeBytesPerSecond),
+            byTrust: model.ratesByTrust, unattributed: model.unattributedRate)
+        model.consume(response)
+        return model
+    }
+
+    /// A folder reading over fewer Thunderbolt links than reach its Mac
+    /// says so as an offer, not a fault: a quiet note under the row, no
+    /// orange, no code, no verb moved. It needs the setting on, the folder
+    /// on RDMA with a lane count its session reported, and more standalone
+    /// ports in the current scan than that count; the bridge is a link for
+    /// the Map's label but never a lane, so it does not count here.
+    private static func testMoreThunderboltLinksHint() throws {
+        func withReadLanes(
+            _ lanes: Int?, _ reply: RotorFSServiceReply
+        ) -> RotorFSServiceReply {
+            let status = reply.status
+            return RotorFSServiceReply(
+                success: true, message: nil,
+                status: RotorFSServiceStatus(
+                    agentProcessIdentifier: status.agentProcessIdentifier,
+                    inventoryError: status.inventoryError,
+                    presentationError: status.presentationError,
+                    identity: status.identity,
+                    discoveryAvailable: status.discoveryAvailable,
+                    trustedPeers: status.trustedPeers,
+                    peerControl: status.peerControl,
+                    shares: status.shares,
+                    connections: status.connections.map { item in
+                        // The shared fixture's folder runs over TCP; this
+                        // one is on the cable, where lanes exist.
+                        var connection = item.connection.withLiveState(
+                            mounted: true, trustState: "verified",
+                            runtimeTransport: "rdma", routeClass: "thunderbolt")
+                        connection.readLanes = lanes
+                        return RotorFSServiceConnectionStatus(
+                            connection: connection, state: item.state,
+                            processIdentifier: item.processIdentifier,
+                            detail: item.detail)
+                    }))
+        }
+        func store(
+            lanes: Int?, standalone: Int, multiLink: Bool = true
+        ) throws -> RotorFSUIStore {
+            let value = RotorFSUIStore()
+            value.apply(withReadLanes(lanes, try catalogServiceReply()))
+            value.setFileSystemExtensionState(.enabled)
+            value.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
+                RotorFSPhysicalPeer(
+                    discoveryID: uuid(9), displayName: "Studio Mac",
+                    hostName: "peer-a.local", address: "fe80::1%en3",
+                    identityFingerprint: fingerprint("c"), controlPort: 19_819,
+                    protocolVersion: 2, bridgeMember: "en3",
+                    rdmaDevice: "rdma_en3", mappingState: .ready,
+                    disabledReason: nil, linkCount: 2,
+                    standaloneLinkCount: standalone),
+            ]))
+            value.snapshot.multiLinkEnabled = multiLink
+            return value
+        }
+        func mountedRow(_ value: RotorFSUIStore) -> RotorFSMacFolderRow? {
+            value.macCards.first?.folders.first(where: \.isMounted)
+        }
+        let oneOfTwo = try store(lanes: 1, standalone: 2)
+        guard let row = mountedRow(oneOfTwo) else {
+            fail("the live fixture mounts one folder")
+        }
+        check(row.moreLinksLine == RotorFSMacFolderRow.moreLinksLine &&
+                row.moreLinksLine ==
+                    "More Thunderbolt links are available. Eject it in Finder, then connect again to use them." &&
+                row.attentionLine == nil && row.fasterLinkLine == nil &&
+                row.accessibilitySummary.contains(RotorFSMacFolderRow.moreLinksLine) &&
+                oneOfTwo.macCards.first?.moreLinksLine ==
+                    RotorFSMacFolderRow.offer(
+                        "More Thunderbolt links are available.",
+                        naming: row.name, toUse: true) &&
+                oneOfTwo.macCards.first?.fasterLinkLine == nil,
+              "a folder on one of two standalone links says, quietly, that connecting again uses both")
+        let allLanes = try store(lanes: 2, standalone: 2)
+        let bridgeBeside = try store(lanes: 1, standalone: 1)
+        let settingOff = try store(lanes: 1, standalone: 2, multiLink: false)
+        let noLanes = try store(lanes: nil, standalone: 2)
+        check(mountedRow(allLanes)?.moreLinksLine == nil &&
+                mountedRow(bridgeBeside)?.moreLinksLine == nil &&
+                mountedRow(settingOff)?.moreLinksLine == nil &&
+                mountedRow(noLanes)?.moreLinksLine == nil &&
+                mountedRow(allLanes) != nil,
+              "no offer while every lane is used, the extra link is the bridge, the setting is off, or the session reported no lanes")
+        let quiet = folderRow(mount: mountedConnection(mountPath: "/Volumes/Engineering"))
+        let offered = folderRow(
+            mount: mountedConnection(mountPath: "/Volumes/Engineering"),
+            moreLinksAreAvailable: true)
+        check(offered.statusLine == quiet.statusLine &&
+                offered.offersConnect == quiet.offersConnect &&
+                offered.offersReconnect == quiet.offersReconnect &&
+                offered.attentionLine == nil &&
+                RotorFSReportCode.display(RotorFSMacFolderRow.moreLinksLine) ==
+                    RotorFSMacFolderRow.moreLinksLine,
+              "the offer moves no verb, adds no attention line, and carries no report code")
+        guard sessionHasGraphicAccess else { return }
+        let quietCapture = folderRowCapture(quiet, height: 140)
+        let offeredCapture = folderRowCapture(offered, height: 140)
+        saveCapture(offeredCapture, as: "folder-row-more-links",
+                    "the folder row captures with its more-links note")
+        check(quietCapture != nil && offeredCapture != nil &&
+                quietCapture?.tiffRepresentation != offeredCapture?.tiffRepresentation,
+              "the offer is drawn under the row")
+    }
+
+    /// A Network row's own line, which only this file can read: the
+    /// folders open, the lesser link a Mac's folders run over, and when it
+    /// was trusted, or when a Mac nothing reaches was last seen. Which
+    /// group each Mac is in, and the sentences the groups and their
+    /// placeholders share with the Map, are the snapshot's, and
+    /// RotorFSUITests checks them.
+    private static func testNetworkListsTheMacsByTheirLink() throws {
+        let groups = networkStore().networkGroups
+        guard groups.map({ $0.macs.map(\.displayName) }) == [
+            ["mac-laptop", "Lab Mac mini"], ["Sound Booth"], ["Edit Bay"],
+        ], let macbook = groups[0].macs.first,
+              let booth = groups[1].macs.first,
+              let editBay = groups[2].macs.first else {
+            fail("the fixture groups four Macs over three links, in the Mac column's own order")
+        }
+        // The days are the fixture's and their spelling is the locale's,
+        // so the expected lines are written by the formatter the rows use.
+        func since(_ month: Int, _ day: Int) -> String {
+            "Trusted since \(RotorFSDateText.shortDate(fixtureDate(2026, month, day)))"
+        }
+        check(RotorFSNetworkRow.subtitle(for: macbook) ==
+                "1 folder open · \(since(9, 5))",
+              "a Mac with one folder open reads the artboard's own line")
+        check(RotorFSNetworkRow.subtitle(for: booth) ==
+                "2 folders open · 1 over Wi-Fi · \(since(9, 9))",
+              "a Mac whose folders run over two links counts the lesser one")
+        // The time is the locale's too, so the sentence is measured rather
+        // than spelled.
+        guard let lastSeen = editBay.lastSeen else {
+            fail("the Mac nothing reaches is dated by when it was last seen")
+        }
+        check(RotorFSNetworkRow.subtitle(for: editBay) ==
+                "Last seen \(RotorFSDateText.lastSeenText(lastSeen)) · \(since(8, 30))" &&
+                RotorFSDateText.lastSeenText(lastSeen)
+                    .hasPrefix("yesterday at "),
+              "a Mac nothing reaches leads with when it was last seen, not with Not connected")
+    }
+
+    /// The shell and its two new pages draw, in both appearances, and each
+    /// capture is the appearance it is named for: the sidebar is its own
+    /// surface beside the page's ground in both, and each page paints that
+    /// ground with a card lighter than it. Which of the two reads lighter
+    /// is the direction the Sidebar and SidebarLight artboards take, and it
+    /// is checked by eye against those renders rather than pinned here —
+    /// the reason is with the checks themselves.
+    private static func testWindowSidebarAndPagesRender() throws {
+        // The rules first, outside the graphic-access guard. The View menu
+        // reaches every page with ⌘1, ⌘2 and ⌘3, in the sidebar's order;
+        // and a copied session row stays four cells, since a tab or a
+        // line break inside a name becomes a space rather than a new
+        // column or row.
+        check(RotorFSWindowPage.allCases.map(\.shortcut) == ["1", "2", "3"],
+              "the View menu lists the three pages with ⌘1–⌘3")
+        check(RotorFSMonitoringView.tsvCell("Tab\there") == "Tab here" &&
+                RotorFSMonitoringView.tsvCell("Line\nbreak\r\nend") ==
+                    "Line break end" &&
+                RotorFSMonitoringView.tsvCell("Plain") == "Plain",
+              "a copied session cell keeps its row's separators its own")
+        guard sessionHasGraphicAccess else {
+            print("SKIP: window rendering needs a session with graphic access")
+            return
+        }
+        let store = networkStore()
+        let model = livePerformance(artboardRates)
+        // The Map beside the sidebar is the Sidebar artboard's own: two
+        // trusted Macs on their own cables, each moving its own bytes.
+        let mapStore = RotorFSUIStore()
+        mapStore.apply(try twoTrustedMacsReply())
+        mapStore.setFileSystemExtensionState(.enabled)
+        mapStore.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
+            cabledStudioMac(),
+            cabledPeer(
+                id: uuid(20), name: "Lab Mac mini",
+                fingerprint: fingerprint("e")),
+        ]))
+        let mapCards = mapStore.macCards
+        guard mapCards.count == 2, let firstTrust = mapCards[0].trustID,
+              let secondTrust = mapCards[1].trustID else {
+            fail("the Sidebar artboard's fixture is two trusted cards")
+        }
+        let mapModel = livePerformance([
+            (firstTrust, artboardRates[0].read, artboardRates[0].write),
+            (secondTrust, artboardRates[1].read, artboardRates[1].write),
+        ])
+
+        var sidebars: [String: CGFloat] = [:]
+        var panes: [String: CGFloat] = [:]
+        for (appearance, name) in appearances {
+            for page in RotorFSWindowPage.allCases {
+                let shell = RotorFSWindowView(
+                    store: page == .map ? mapStore : store,
+                    performance: page == .map ? mapModel : model,
+                    page: page)
+                // The window over the Map is measured; over the other two
+                // pages it is for review, as their own captures below are
+                // what is measured.
+                guard page == .map else {
+                    captureForReview(
+                        shell, width: 1120, height: 640,
+                        appearance: appearance,
+                        as: "window-\(page.rawValue)-\(name)",
+                        "the \(name) window captures on \(page.title)")
+                    continue
+                }
+                let window = capture(
+                    shell, width: 1120, height: 640, appearance: appearance)
+                saveCapture(
+                    window, as: "window-\(page.rawValue)-\(name)",
+                    "the \(name) window captures on \(page.title)")
+                guard let window else {
+                    fail("the \(name) window captures on \(page.title)")
+                }
+                // Inside the sidebar's 200 pt, under its three rows, and
+                // inside the pane past the divider, under This Mac's card,
+                // where the Map draws nothing but its ground. (900, 560)
+                // sat on the second Mac's card, on its mount path's text.
+                sidebars[name] = luminance(
+                    color(of: window, x: 100, y: 560, width: 1120))
+                panes[name] = luminance(
+                    color(of: window, x: 400, y: 500, width: 1120))
+            }
+        }
+        guard let darkSidebar = sidebars["dark"],
+              let lightSidebar = sidebars["light"],
+              let darkPane = panes["dark"], let lightPane = panes["light"]
+        else { fail("the window captures in both appearances") }
+        // The sidebar is its own surface and not the page's ground, in
+        // both appearances. Which of the two reads lighter is the
+        // sidebar material's, and a material has nothing to blend with
+        // off screen — the captures draw the window's own colour there — so
+        // the direction the artboards take is checked by eye against
+        // Sidebar and SidebarLight rather than pinned to what an
+        // unblended capture happens to paint.
+        check(abs(darkSidebar - darkPane) > 0.004,
+              "the dark window's sidebar is its own surface beside the page's ground")
+        check(abs(lightSidebar - lightPane) > 0.004,
+              "the light window's sidebar is its own surface beside the page's ground")
+        check(darkPane + 0.3 < lightPane,
+              "the dark window is darker than the light one, so each capture took the appearance it asked for")
+
+        // The two new pages alone, at the width the Map is measured at.
+        var grounds: [String: CGFloat] = [:]
+        for (appearance, name) in appearances {
+            let network = capture(
+                RotorFSNetworkView(store: store, performance: model),
+                width: 920, height: 640, appearance: appearance)
+            saveCapture(network, as: "network-\(name)",
+                        "the \(name) Network page captures with four Macs")
+            // A model of its own: a window captured above on Network or
+            // Monitoring opens a surface on `model`, which drops the
+            // Agent's projection until the next poll, and the page would
+            // draw an empty chart.
+            let analytics = capture(
+                RotorFSMonitoringView(
+                    model: livePerformance(artboardRates), store: store,
+                    title: RotorFSActivityTitle.of(cards: store.macCards)),
+                width: 920, height: 640, appearance: appearance)
+            saveCapture(analytics, as: "monitoring-\(name)",
+                        "the \(name) Monitoring page captures with its sessions")
+            guard let network, let analytics else {
+                fail("the \(name) pages capture")
+            }
+            // The page's own ground beside the card, and the card's fill
+            // 6 pt below its top edge, where its 18 pt of padding leaves
+            // nothing but the fill. The card starts 40 pt in.
+            for (page, drawn) in [("Network", network), ("Monitoring", analytics)] {
+                let ground = color(of: drawn, x: 20, y: 32, width: 920)
+                let card = color(of: drawn, x: 460, y: 32, width: 920)
+                check(ground.alphaComponent == 1,
+                      "the \(name) \(page) page paints its own ground rather than leaving the window to it")
+                check(luminance(card) > luminance(ground) + 0.005,
+                      "a card reads lighter than the \(name) \(page) page it sits on")
+            }
+            grounds[name] = luminance(
+                color(of: network, x: 20, y: 32, width: 920))
+        }
+        guard let darkGround = grounds["dark"],
+              let lightGround = grounds["light"] else {
+            fail("the pages capture in both appearances")
+        }
+        check(darkGround + 0.3 < lightGround,
+              "the dark pages are darker than the light ones, so each capture took the appearance it asked for")
+
+        // Network's two empty states, and Monitoring with no session to
+        // list: one line stands where the rows would be.
+        // A page holding one sentence draws few enough colours to pass a
+        // floor of its own, as the menu bar's one small glyph does: the
+        // ground, the card, its hairline and the two lines of words.
+        let emptyPageFloor = 5
+        captureForReview(
+            RotorFSNetworkView(
+                store: networkStore(macs: false), performance: model),
+            width: 920, height: 640, appearance: .darkAqua,
+            colorFloor: emptyPageFloor,
+            as: "network-empty",
+            "Network captures with no Mac to list")
+        captureForReview(
+            RotorFSNetworkView(
+                store: networkStore(macs: false, macsStale: true),
+                performance: model),
+            width: 920, height: 640, appearance: .darkAqua,
+            colorFloor: emptyPageFloor,
+            as: "network-unreadable",
+            "Network captures with a trust inventory it could not read")
+        // The sessions card is what the page scrolls to, so its captures
+        // are taller than the window: at 640 the card is below the cut and
+        // a capture of it would hold nothing to read. The line that stands
+        // in for the rows is read off its capture; the table and a Mac that
+        // shares nothing are for review.
+        let scrolledHeight: CGFloat = 1_000
+        for (name, sessions, message) in [
+            ("monitoring-sessions", networkStore(),
+             "Monitoring captures the table of sessions"),
+            ("monitoring-no-shares", networkStore(shares: false),
+             "Monitoring captures a Mac that shares nothing"),
+        ] {
+            captureForReview(
+                RotorFSMonitoringView(
+                    model: model, store: sessions, title: "3 Macs"),
+                width: 920, height: scrolledHeight, appearance: .darkAqua,
+                as: name, message)
+        }
+        let stale = capture(
+            RotorFSMonitoringView(
+                model: model, store: networkStore(sessionsStale: true),
+                title: "3 Macs"),
+            width: 920, height: scrolledHeight, appearance: .darkAqua)
+        try checkVisibleReport(stale, code: "RFS-142",
+            sentence: RotorFSUISnapshot.sessionsUnavailablePlaceholder)
+        saveCapture(stale, as: "monitoring-sessions-stale",
+                    "Monitoring captures the line that stands in for its rows")
+    }
+
+    /// What the move of the seven presentations onto the shell is for. A
+    /// trust request that arrives while Network or Monitoring is selected
+    /// still reaches the store, and the window puts up its decision sheet
+    /// with that page in front. Left on the Map the sheet would not be in
+    /// the hierarchy at all, and `windowRequestedTrustIDs` — which the
+    /// sheet having been on screen spends — would suppress the ask for the
+    /// rest of the launch. Share a Folder reaches the same window from the
+    /// menu bar and from ⌘N, neither of which knows the page.
+    private static func testWindowPresentsAFlowRaisedOnAnyPage() throws {
+        let now = Date(timeIntervalSinceReferenceDate: 100_000)
+        let untrusted = try catalogServiceReply()
+        // A store per window: closing a sheet dismisses what raised it.
+        func requested() -> RotorFSUIStore {
+            let store = RotorFSUIStore()
+            store.catalogClock = { now }
+            store.apply(withoutTrustedPeers(untrusted))
+            store.apply(trustPending(
+                untrusted, approval: .awaitingLocalApproval,
+                createdAt: now.addingTimeInterval(-5)))
+            store.windowVisibilityChanged(to: true)
+            return store
+        }
+        check(requested().trustRequest?.trustID == trustID,
+              "a request that arrives with another page selected still reaches the window")
+        let asking = networkStore()
+        asking.beginShareFolder()
+        check(asking.shareFolderSheet != nil,
+              "the store raises Share a Folder from the menu bar")
+
+        guard sessionHasGraphicAccess else { return }
+        for page in [RotorFSWindowPage.network, .monitoring] {
+            check(windowPresentsSheet(RotorFSWindowView(
+                store: requested(), performance: RotorFSPerformanceModel(),
+                page: page)),
+                  "the window puts up the decision sheet with \(page.title) selected")
+        }
+        check(windowPresentsSheet(RotorFSWindowView(
+            store: asking, performance: RotorFSPerformanceModel(),
+            page: .network)),
+              "the window puts up Share a Folder with Network selected")
+    }
+
+    /// Hosts `view` as a window's content and waits for that window to put
+    /// up a sheet. A sheet is a window of its own, attached to the one that
+    /// presents it, so no capture of the content can show one.
+    private static func windowPresentsSheet<V: View>(_ view: V) -> Bool {
+        _ = applicationConfigured
+        let bounds = NSRect(x: 0, y: 0, width: 1120, height: 640)
+        let window = NSWindow(
+            contentRect: bounds, styleMask: [.titled],
+            backing: .buffered, defer: false)
+        window.contentView = NSHostingView(
+            rootView: view.frame(width: bounds.width, height: bounds.height))
+        window.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
+        window.orderFront(nil)
+        defer {
+            if let sheet = window.attachedSheet { window.endSheet(sheet) }
+            window.orderOut(nil)
+        }
+        // Attaching a sheet is a window-server round trip, the slowest work
+        // in this suite on a freshly booted virtual Mac; the loop ends as
+        // soon as it lands.
+        let deadline = Date().addingTimeInterval(10)
+        while window.attachedSheet == nil, Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        return window.attachedSheet != nil
+    }
+
+    /// Where a run writes its captures for comparison with the design:
+    /// `ROTORFS_UI_CAPTURE_DIR`, when that is set.
+    private static let captureDirectory: String? = {
+        guard let directory = ProcessInfo.processInfo
+            .environment["ROTORFS_UI_CAPTURE_DIR"], !directory.isEmpty
+        else { return nil }
+        return directory
+    }()
+
+    /// Fails on a nil capture; writes it as PNG under `ROTORFS_UI_CAPTURE_DIR`
+    /// when that directory is set, so a run can be compared with the design.
+    private static func saveCapture(
+        _ bitmap: NSBitmapImageRep?, as name: String, _ message: String
+    ) {
+        guard let bitmap else { fail(message) }
+        guard let directory = captureDirectory,
+              let png = bitmap.representation(using: .png, properties: [:])
+        else { return }
+        let url = URL(fileURLWithPath: directory)
+            .appendingPathComponent("\(name).png")
+        try? png.write(to: url)
+    }
+
+    /// A capture nothing in the run reads, taken for design review alone:
+    /// captured and written as `name` under `ROTORFS_UI_CAPTURE_DIR` when
+    /// that directory is set, and otherwise only laid out, which still
+    /// evaluates every body the view holds in its state. Skips where the
+    /// session cannot host a window.
+    private static func captureForReview<V: View>(
+        _ view: V, width: CGFloat, height: CGFloat,
+        appearance: NSAppearance.Name? = nil,
+        colorFloor: Int = renderedColorFloor,
+        as name: String, _ message: String
+    ) {
+        guard sessionHasGraphicAccess else { return }
+        guard captureDirectory != nil else {
+            checkLaysOut(view, width: width, message)
+            return
+        }
+        saveCapture(
+            capture(view, width: width, height: height,
+                    appearance: appearance, colorFloor: colorFloor),
+            as: name, message)
+    }
+
+    /// Settings shows a switch the Agent obeys and macOS can overrule.
+    /// Only the Agent can ask macOS, so the answer rides the status reply,
+    /// and the footer says so where the switch alone would read on over a
+    /// system that has never been asked, or that delivers nothing.
+    private static func testNotificationAuthorizationReachesSettings() throws {
+        let store = RotorFSUIStore()
+        let base = try serviceReply(peerState: "active")
+        func reply(_ authorization: String?) -> RotorFSServiceReply {
+            var status = base.status
+            status.notificationAuthorization = authorization
+            return RotorFSServiceReply(
+                success: true, message: nil, status: status)
+        }
+        store.apply(reply(nil))
+        check(
+            store.snapshot.notificationAuthorization == nil,
+            "an Agent that has not heard back leaves the authorization unknown")
+        store.apply(reply("denied"))
+        check(
+            store.snapshot.notificationAuthorization == .denied,
+            "a denied authorization reaches the snapshot")
+        store.apply(reply(nil))
+        check(
+            store.snapshot.notificationAuthorization == .denied,
+            "a reply with no answer keeps the last one rather than forgetting it")
+        store.apply(reply("bogus"))
+        check(
+            store.snapshot.notificationAuthorization == .denied,
+            "a status value the App does not know is not taken as an answer")
+        store.apply(reply("authorized"))
+        check(
+            store.snapshot.notificationAuthorization == .authorized,
+            "authorization restored reaches the snapshot too")
+
+        check(
+            RotorFSAppSettingsView.notificationsDeniedFooter ==
+                "Notifications are turned off for RotorFS in System Settings." &&
+                RotorFSAppSettingsView.notificationSettingsURL?
+                    .absoluteString ==
+                "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
+            "the denied footer says where the switch is overruled, and its button opens the Notifications pane")
+        // A switch that is already on is turned on by nobody, so on a
+        // fresh install the switch alone would never reach macOS. The
+        // unasked footer is the surface that does, and it says Turn On…
+        // in the words This Mac's own offer uses.
+        check(
+            RotorFSAppSettingsView.notificationsUnaskedFooter ==
+                "macOS has not been asked to allow RotorFS notifications yet." &&
+                RotorFSAppSettingsView.notificationsUnaskedButton ==
+                RotorFSThisMacCard.notificationsOfferButton &&
+                RotorFSAppSettingsView.notificationsUnaskedButton ==
+                "Turn On…",
+            "the unasked footer says macOS has not been asked, and offers the card's own Turn On…")
+        // The answer is what swaps the footer and puts each button there,
+        // which a capture of any one state cannot tell apart: captured at
+        // one size, the three answers draw three different panes.
+        guard sessionHasGraphicAccess else { return }
+        checkLaysOut(
+            RotorFSAppSettingsView(), width: 480,
+            "Settings lays out with the notification switch alone")
+        let panes: [Data?] = [
+            RotorFSNotificationAuthorization.authorized, .notDetermined,
+            .denied,
+        ].map {
+            capture(
+                RotorFSAppSettingsView(notificationAuthorization: $0),
+                width: 480, height: 380)?.tiffRepresentation
+        }
+        check(panes.allSatisfy { $0 != nil } &&
+                Set(panes.compactMap { $0 }).count == panes.count,
+              "the authorized, unasked and denied systems each draw their own Notifications footer")
+    }
+
+    /// The Status pane draws This Mac's checklist in each state an item
+    /// can be in, and the tabbed content it is one half of lays out with
+    /// it. The card draws the same list only until setup finishes, so the
+    /// capture of the pane's other three states is the one that proves the
+    /// items are readable after it.
+    private static func testSettingsStatusPaneRenders() throws {
+        check(RotorFSSettingsStatusView.buildLabel == "Build" &&
+                RotorFSSettingsStatusView.buildCopyTitle ==
+                "Copy Build Identifier",
+              "the pane names the build and offers the identifier to copy")
+        // A copy command's tooltip is its title in sentence case, which
+        // keeps a capitalised abbreviation whole.
+        check(RotorFSCopyButton.sentenceCase("Copy Build Identifier") ==
+                "Copy build identifier" &&
+                RotorFSCopyButton.sentenceCase("Copy Trust ID") ==
+                "Copy trust ID",
+              "a copy command's tooltip is its title in sentence case")
+
+        let complete = readyStore()
+        let completeChecklist = complete.setupChecklist
+        check(completeChecklist.allDone &&
+                completeChecklist.items.count == 3 &&
+                completeChecklist.items.allSatisfy { $0.remedy == nil },
+              "a Mac that is set up has three done items and nothing to press")
+        checkLaysOut(RotorFSSettingsStatusView(store: complete),
+                     width: 480,
+                     "the Status pane lays out a Mac that is set up")
+        // A `TabView` lays out the tab in front and no other, so this is
+        // the tabbed shell with General selected; the Status pane's own
+        // checks are the ones that reach its rows.
+        checkLaysOut(RotorFSSettingsContent(store: complete),
+                     width: 480,
+                     "Settings lays out as tabs, with General in front")
+
+        // The other three states in one capture: the service answered and
+        // reported trouble with itself, Finder integration is waiting on
+        // the user, and this Mac's identity has not been read yet.
+        let trouble = readyStore()
+        trouble.snapshot.serviceTrouble =
+            "RotorFS could not read the share inventory."
+        trouble.snapshot.fileSystemExtension = .requiresApproval
+        trouble.snapshot.identity = nil
+        let troubleItems = trouble.setupChecklist.items
+        check(troubleItems[0].state == .failed &&
+                troubleItems[0].remedy == .refresh &&
+                troubleItems[1].state == .needsApproval &&
+                troubleItems[1].remedy == .openFileSystemExtensionsSettings &&
+                troubleItems[2].state == .pending &&
+                troubleItems[2].remedy == nil,
+              "a failed item, one waiting on approval and one still being read are the pane's other three states")
+        checkRenders(RotorFSSettingsStatusView(store: trouble),
+                     width: 480, height: 460,
+                     "the Status pane renders a failure, an approval and a check in progress")
+    }
+
+    /// A symbol name the system does not know draws nothing at all, and
+    /// says nothing about it: no warning, no placeholder, just a gap where
+    /// the glyph belonged. `questionmark.shield` — the obvious name for a
+    /// trust the app cannot read — is not a name SF Symbols holds, and it
+    /// sat in the App for as long as it took someone to look at a pending
+    /// card and notice the shield was missing. So every name the App can
+    /// hand to SF Symbols is resolved here, from both of the places names
+    /// come from: the literals written at its call sites, and the
+    /// vocabularies the model picks from, which never pass a literal to a
+    /// call site at all.
+    private static func testEverySymbolTheAppNamesExists() throws {
+        var names = appSymbolVocabulary()
+        for path in try appSourcePaths() {
+            names.formUnion(symbolNames(inCallSitesOf: try source(path)))
+        }
+        for name in names.sorted() {
+            check(NSImage(
+                systemSymbolName: name, accessibilityDescription: nil) != nil,
+                  "the App's SF Symbol \(name) exists on this macOS")
+        }
+        // A sweep that stops matching still passes over the empty set, so
+        // the count is the floor under the check above, and the sentinels
+        // below prove each of the three ways a name reaches it.
+        check(names.count >= 30,
+              "the symbol sweep still reaches the App's glyphs")
+        check(names.contains("arrow.down") &&
+                names.contains("cable.connector.slash"),
+              "the sweep reads a symbol named at a call site")
+        // The pairing sheet's Fingerprints disclosure and the menu bar's
+        // notice line write the name on the line after the label, inside a
+        // ternary; a line-based read would miss exactly the arm a typo
+        // hides in.
+        check(names.contains("info.circle.fill") &&
+                names.contains("chevron.down"),
+              "the sweep reads a symbol named on the far arm of a ternary")
+        check(names.contains("shield.slash") &&
+                names.contains("macpro.gen3") &&
+                names.contains("xmark.circle.fill") &&
+                names.contains("arrow.triangle.2.circlepath"),
+              "the sweep reads a glyph the model chooses, not a call site")
+    }
+
+    /// Every SF Symbol name the App writes at a call site: the literals
+    /// passed to `systemName:`, `systemImage:`, `systemSymbolName:` and
+    /// `symbolName:`. The scan runs by call span rather than by line
+    /// because three real sites put the name on the line after the label,
+    /// inside a ternary. From the label the walk runs forward to the
+    /// closing parenthesis of the call, stepping over quoted regions so a
+    /// parenthesis inside a string cannot unbalance the depth, and the
+    /// label itself counts only where an argument label can stand — after
+    /// the open parenthesis, or after the comma of the argument before it
+    /// — so that a stored property named `systemImage` is not read as a
+    /// call.
+    private static func symbolNames(
+        inCallSitesOf source: String
+    ) -> Set<String> {
+        var names: Set<String> = []
+        let labels = [
+            "systemName:", "systemImage:", "systemSymbolName:", "symbolName:",
+        ]
+        for label in labels {
+            var searchStart = source.startIndex
+            while let found = source.range(
+                of: label, range: searchStart..<source.endIndex) {
+                searchStart = found.upperBound
+                let preceding = source[source.startIndex..<found.lowerBound]
+                    .last { !$0.isWhitespace }
+                guard preceding == "(" || preceding == "," else { continue }
+                names.formUnion(
+                    symbolLiterals(after: found.upperBound, in: source))
+            }
+        }
+        return names
+    }
+
+    /// The symbol-shaped string literals of one call, from just after its
+    /// argument label to the parenthesis that closes the call. The
+    /// look-ahead is bounded so that a call the walk cannot close — a
+    /// signature it mistook for a call, say — reads a few lines rather
+    /// than the rest of the file.
+    private static func symbolLiterals(
+        after start: String.Index, in source: String
+    ) -> Set<String> {
+        var names: Set<String> = []
+        var index = start
+        var depth = 0
+        var scanned = 0
+        while index < source.endIndex, scanned < 400 {
+            scanned += 1
+            let character = source[index]
+            if character == "\"" {
+                var literal = ""
+                index = source.index(after: index)
+                while index < source.endIndex, source[index] != "\"" {
+                    if source[index] == "\\" {
+                        index = source.index(after: index)
+                        guard index < source.endIndex else { break }
+                    }
+                    literal.append(source[index])
+                    index = source.index(after: index)
+                }
+                if index < source.endIndex {
+                    index = source.index(after: index)
+                }
+                if isSymbolShaped(literal) { names.insert(literal) }
+                continue
+            }
+            if character == "(" { depth += 1 }
+            if character == ")" {
+                if depth == 0 { break }
+                depth -= 1
+            }
+            index = source.index(after: index)
+        }
+        return names
+    }
+
+    /// An SF Symbol name is lowercase words joined by dots, sometimes
+    /// carrying a digit ("macpro.gen3"). Holding the sweep to that shape
+    /// keeps prose out of it if a call site one day passes a sentence
+    /// beside a symbol; a misspelled symbol still has the shape, so the
+    /// filter cannot hide the mistake the sweep exists to catch.
+    private static func isSymbolShaped(_ value: String) -> Bool {
+        guard !value.isEmpty,
+              !value.hasPrefix("."), !value.hasSuffix(".") else { return false }
+        return value.allSatisfy { $0 == "." || $0.isLowercase || $0.isNumber }
+    }
+
+    /// The glyphs the App chooses in code rather than at a call site: a
+    /// trust state's shield, a setup row's mark, a Mac's hardware family,
+    /// and the menu bar's badge. Each vocabulary is small and closed, so
+    /// it is listed here; the two badge names the store returns as
+    /// literals are the store's own answers in
+    /// `testTrustRequestArrivesFromTheOtherMac()`, which is what keeps
+    /// this list from drifting away from the store.
+    private static func appSymbolVocabulary() -> Set<String> {
+        var names: Set<String> = []
+        // The link node picks its glyph from the link it stands for, so
+        // the four names never reach a call site as literals.
+        for link in RotorFSLinkClass.allCases {
+            names.insert(RotorFSMapLinkNode.glyph(for: link))
+        }
+        names.insert(RotorFSMapLinkNode.glyph(for: nil))
+        let trustStates: [RotorFSTrustState] = [
+            .prepared, .activePendingConfirmation, .active,
+            .revoking, .revoked, .unavailable,
+        ]
+        for state in trustStates { names.insert(state.systemImage) }
+        for state in RotorFSSetupItemState.allCases {
+            names.insert(RotorFSSetupChecklistItem(
+                kind: .identity, state: state, detail: "", remedy: nil)
+                .systemImage)
+        }
+        let hardwareModels: [String?] = [
+            "MacBook Pro", "Mac mini", "Mac Studio", "Mac Pro", nil,
+        ]
+        for model in hardwareModels {
+            names.insert(RotorFSDeviceGlyph.symbolName(hardwareModel: model))
+        }
+        names.insert(RotorFSDeviceGlyph.fallbackSymbolName)
+        names.insert(RotorFSUIStore.pendingTrustRequestBadgeSystemImage)
+        names.insert("exclamationmark.circle.fill")
+        names.insert("xmark.circle.fill")
+        return names
+    }
+
+    /// A verified client that cannot use the service — it could not reach
+    /// it, or met another build — asks the update marker why. While the
+    /// background service from before an update is finishing — the marker
+    /// is from this boot and the process it names is alive — the notice,
+    /// the menu bar and This Mac say RotorFS is finishing an update, in
+    /// blue and with no badge, and the next answer from the new service
+    /// ends it. A copy of the app an update replaced says to quit and open
+    /// RotorFS again. Otherwise a service that does not answer is RFS-366,
+    /// another build is RFS-321, and every other failure shows its own
+    /// sentence.
+    private static func testServiceUpdateIsNotAnError() throws {
+        let unresponsive = RotorFSServiceClient.unresponsiveMessage
+        let unreachable = RotorFSServiceClientError.unavailable(unresponsive)
+        let otherBuild = RotorFSServiceClientError.incompatible
+        let written = Date(timeIntervalSince1970: 1_800_000_000)
+        func marker(
+            local: Int, inbound: Int, other: Int = 0
+        ) -> RotorFSServiceUpdateMarker {
+            RotorFSServiceUpdateMarker(
+                pid: getpid(),
+                census: RotorFSAgentRetirementCensus(
+                    localVolumes: local, inboundSessions: inbound,
+                    other: other),
+                updatedAt: written)
+        }
+
+        let plain = RotorFSUIStore()
+        plain.serviceUpdateMarkerRead = { nil }
+        plain.apply(try catalogServiceReply())
+        plain.applyServiceFailure(unreachable)
+        check(plain.snapshot.serviceHealth == .unavailable(unresponsive) &&
+                plain.snapshot.notice == unresponsive &&
+                RotorFSReportCode.matching(unresponsive)?.code == "RFS-366" &&
+                plain.snapshot.serviceHealth.isProblem &&
+                plain.menuBarBadgeSystemImage == "xmark.circle.fill" &&
+                plain.setupChecklist.items[0].state == .failed &&
+                plain.setupChecklist.items[0].detail == unresponsive &&
+                plain.setupChecklist.items[0].remedy == .refresh,
+              "without a marker a service that does not answer is RFS-366")
+        let waiting = marker(local: 1, inbound: 0)
+
+        // Unreachable — the bundle was overwritten or deleted — or another
+        // build — it was moved aside — the marker means the same. With
+        // neither volumes nor another Mac left, the first minute is the
+        // last moment; past it, RFS-375 with the Login Items recovery.
+        let cases: [(RotorFSServiceUpdateMarker, TimeInterval, RotorFSServiceUpdate)] = [
+            (marker(local: 1, inbound: 2), 600, .localVolumes),
+            (marker(local: 0, inbound: 1), 600, .anotherMac),
+            (marker(local: 0, inbound: 0, other: 2), 5, .finishing),
+            (marker(local: 0, inbound: 0), 5, .finishing),
+            (marker(local: 0, inbound: 0, other: 2), 61, .stalled),
+            (marker(local: 0, inbound: 0), 61, .stalled),
+        ]
+        for failure in [unreachable, otherBuild] {
+            for (found, age, update) in cases {
+                let store = RotorFSUIStore()
+                store.serviceUpdateMarkerRead = { found }
+                store.serviceUpdateClock = { written + age }
+                store.apply(try catalogServiceReply())
+                store.applyServiceFailure(failure)
+                let item = store.setupChecklist.items[0]
+                check(store.snapshot.serviceHealth == .updating(update) &&
+                        !store.snapshot.serviceAvailable &&
+                        store.snapshot.notice == update.sentence &&
+                        !store.snapshot.serviceHealth.isProblem &&
+                        store.menuBarBadgeSystemImage == nil &&
+                        store.menuBarAccessibilityLabel == "RotorFS, Updating" &&
+                        item.state == .updating &&
+                        item.detail == update.sentence &&
+                        item.remedy == nil &&
+                        store.setupChecklist.banner?.isProblem == false &&
+                        store.setupChecklist.headline == "Updating",
+                      "a marker says RotorFS is finishing an update: \(update) after \(failure)")
+                if update == .localVolumes, case .unavailable = failure {
+                    captureForReview(
+                        RotorFSThisMacCard(store: store), width: 420, height: 460,
+                        as: "this-mac-finishing-update",
+                        "This Mac's card says RotorFS is finishing an update above its folders")
+                    captureForReview(
+                        RotorFSMenuBarView(
+                            store: store, performance: RotorFSPerformanceModel()),
+                        width: RotorFSMenuBarView.width, height: 480,
+                        as: "menu-finishing-update",
+                        "the menu's notice says RotorFS is finishing an update")
+                }
+                // The next poll that reaches the new service is ready.
+                store.apply(try catalogServiceReply())
+                check(store.snapshot.serviceHealth == .ready &&
+                        store.snapshot.serviceAvailable &&
+                        store.snapshot.notice == nil,
+                      "the new service's first answer ends the update: \(update)")
+            }
+        }
+
+        // The App as it launches after an update: no answer yet, so no
+        // folders and no identity. The card is the checklist, and it says
+        // the update in grey under Updating, not setup left to do.
+        let launched = RotorFSUIStore()
+        launched.serviceUpdateMarkerRead = { waiting }
+        launched.serviceUpdateClock = { written }
+        launched.applyServiceFailure(unreachable)
+        let launchedChecklist = launched.setupChecklist
+        check(launched.snapshot.serviceHealth == .updating(.localVolumes) &&
+                launchedChecklist.mode == .checklist &&
+                launchedChecklist.items[0].state == .updating &&
+                launchedChecklist.headline == "Updating" &&
+                !launchedChecklist.headlineNeedsUser &&
+                launchedChecklist.headlineIsUpdating,
+              "an App launched after an update says Updating in grey on its checklist")
+        captureForReview(
+            RotorFSThisMacCard(store: launched), width: 420, height: 460,
+            as: "this-mac-launched-during-update",
+            "This Mac's card, launched while the service from before an update finishes")
+
+        // Copy Report finds RFS-375 for every coded sentence and copies
+        // the recovery the reader saw; the last moment has no code.
+        let entry = RotorFSReportCode.rfs375
+        let local = RotorFSServiceUpdate.localVolumes.sentence
+        let anotherMac = RotorFSServiceUpdate.anotherMac.sentence
+        let stalled = RotorFSServiceUpdate.stalled.sentence
+        check(RotorFSReportCode.matching(local)?.code == "RFS-375" &&
+                RotorFSReportCode.matching(anotherMac)?.code == "RFS-375" &&
+                RotorFSReportCode.matching(stalled)?.code == "RFS-375" &&
+                RotorFSReportCode.matching(
+                    RotorFSServiceUpdate.finishing.sentence) == nil &&
+                entry.recoveryIn(local) == entry.recovery &&
+                entry.recoveryIn(anotherMac) ==
+                    RotorFSServiceUpdate.anotherMacRecovery &&
+                entry.recoveryIn(stalled) ==
+                    RotorFSReportCode.rfs366.recovery &&
+                entry.fields(
+                    build: "build-123", mac: "Studio", route: .notConnected,
+                    recovery: entry.recoveryIn(anotherMac)
+                ).recovery == RotorFSServiceUpdate.anotherMacRecovery &&
+                entry.fields(
+                    build: "build-123", mac: "Studio", route: .notConnected,
+                    recovery: entry.recoveryIn(stalled)
+                ).recovery == RotorFSReportCode.rfs366.recovery &&
+                RotorFSReportCode.display(local) == local + " RFS-375",
+              "the update's sentences carry RFS-375 and their own recovery into a report")
+
+        // Without a marker another build is RFS-321, and a failure that
+        // names no client error never reads the marker.
+        let incompatible = RotorFSUIStore()
+        incompatible.serviceUpdateMarkerRead = { nil }
+        incompatible.applyServiceFailure(otherBuild)
+        let worded = RotorFSUIStore()
+        worded.serviceUpdateMarkerRead = { waiting }
+        worded.applyServiceFailure("The service went away.")
+        check(incompatible.snapshot.serviceHealth == .unavailable(
+                    otherBuild.localizedDescription) &&
+                RotorFSReportCode.matching(
+                    otherBuild.localizedDescription)?.code == "RFS-321" &&
+                worded.snapshot.serviceHealth ==
+                    .unavailable("The service went away."),
+              "without a marker another build is RFS-321, and a worded failure never reads the marker")
+
+        // A copy of the app an update replaced: with no marker to explain
+        // the failure, whichever service answers — the new one, as
+        // another build, or none — it says RFS-376, in orange, with
+        // nothing to press. A marker still comes first.
+        let replacedSentence = "RotorFS was updated. Quit RotorFS and open it again."
+        let failures: [Error] = [
+            unreachable, otherBuild,
+            RotorFSCodeSigningError.unavailable(
+                "RotorFS service control requires an Apple-signed build with a Team ID."),
+        ]
+        for failure in failures {
+            let store = RotorFSUIStore()
+            store.serviceUpdateMarkerRead = { nil }
+            store.applicationWasReplaced = { true }
+            store.apply(try catalogServiceReply())
+            store.applyServiceFailure(failure)
+            check(store.snapshot.serviceHealth == .applicationReplaced &&
+                    store.snapshot.notice == replacedSentence &&
+                    store.snapshot.serviceHealth.isProblem &&
+                    store.menuBarBadgeSystemImage == "exclamationmark.circle.fill" &&
+                    store.setupChecklist.items[0].state == .failed &&
+                    store.setupChecklist.items[0].detail == replacedSentence &&
+                    store.setupChecklist.items[0].remedy == nil &&
+                    RotorFSReportCode.matching(replacedSentence)?.code ==
+                        "RFS-376",
+                  "a replaced copy of the app asks to be quit and opened again: \(failure)")
+            if case RotorFSServiceClientError.incompatible = failure {
+                captureForReview(
+                    RotorFSThisMacCard(store: store), width: 420, height: 460,
+                    as: "this-mac-replaced-app",
+                    "This Mac's card in a copy of the app an update replaced")
+            }
+        }
+        let replacedWithMarker = RotorFSUIStore()
+        replacedWithMarker.serviceUpdateMarkerRead = { waiting }
+        replacedWithMarker.serviceUpdateClock = { written }
+        replacedWithMarker.applicationWasReplaced = { true }
+        replacedWithMarker.applyServiceFailure(unreachable)
+        let notReplaced = RotorFSUIStore()
+        notReplaced.serviceUpdateMarkerRead = { nil }
+        notReplaced.applicationWasReplaced = { false }
+        notReplaced.applyServiceFailure(otherBuild)
+        check(replacedWithMarker.snapshot.serviceHealth ==
+                .updating(.localVolumes) &&
+                notReplaced.snapshot.serviceHealth == .unavailable(
+                    otherBuild.localizedDescription) &&
+                RotorFSUIStore().applicationWasReplaced() == false,
+              "a marker comes before the replaced app, and an app that was not replaced shows the failure's own sentence")
+
+        // The check the launch sets: what stands at the app's place now
+        // against the code it launched with. Moved aside with a new copy
+        // in its place, or deleted, it was replaced; the same build was
+        // not; and an app whose own code could not be read at launch, or
+        // whose file was replaced before it could be, decides as such.
+        let launchedHash = Data(repeating: 0x7A, count: 20)
+        let newerHash = Data(repeating: 0x7B, count: 20)
+        let place = URL(fileURLWithPath: "/Applications/RotorFS.app")
+        let identity = RotorFSCodeIdentity(
+            uniqueHash: launchedHash, teamIdentifier: "TEAMID1234",
+            signingIdentifier: rotorFSAppSigningIdentifier)
+        struct Missing: Error {}
+        let movedAside = RotorFSUIStore.applicationReplacementCheck(
+            running: identity, bundleURL: place,
+            installedHash: { $0 == place ? newerHash : launchedHash })
+        let deleted = RotorFSUIStore.applicationReplacementCheck(
+            running: identity, bundleURL: place,
+            installedHash: { _ in throw Missing() })
+        let same = RotorFSUIStore.applicationReplacementCheck(
+            running: identity, bundleURL: place,
+            installedHash: { _ in launchedHash })
+        let unread = RotorFSUIStore.applicationReplacementCheck(
+            running: nil, bundleURL: place,
+            installedHash: { _ in newerHash })
+        let swappedAtLaunch = RotorFSUIStore.applicationReplacementCheck(
+            running: RotorFSCodeIdentity(
+                uniqueHash: nil, teamIdentifier: "TEAMID1234",
+                signingIdentifier: nil),
+            bundleURL: place, installedHash: { _ in launchedHash })
+        check(movedAside() && deleted() && !same() && !unread() &&
+                swappedAtLaunch(),
+              "the app was replaced when its place holds another build or nothing")
+        // Over real code: this test executable against itself is the
+        // same build, and against a place with nothing is replaced.
+        let running = try RotorFSCodeSigning.runningCodeIdentity()
+        guard let executable = Bundle.main.executableURL else {
+            fail("the test executable is known")
+        }
+        check(!RotorFSUIStore.applicationReplacementCheck(
+                running: running, bundleURL: executable)() &&
+                RotorFSUIStore.applicationReplacementCheck(
+                    running: running,
+                    bundleURL: executable.appendingPathExtension("missing"))(),
+              "the check reads the claimed hash of the code at the app's place")
+
+        // The marker as the Agent writes it: believed for a live process
+        // in this boot, ignored for one that is gone or another boot's.
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rotorfs-update-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent(
+            RotorFSServiceUpdateMarker.fileName)
+        try RotorFSServiceUpdateMarker.write(
+            marker(local: 1, inbound: 0), to: url)
+        let gone = RotorFSUIStore()
+        gone.serviceUpdateMarkerRead = {
+            RotorFSServiceUpdateMarker.read(at: url, isProcessAlive: { _ in false })
+        }
+        gone.applyServiceFailure(unreachable)
+        let alive = RotorFSUIStore()
+        alive.serviceUpdateMarkerRead = { RotorFSServiceUpdateMarker.read(at: url) }
+        alive.serviceUpdateClock = { written }
+        alive.applyServiceFailure(unreachable)
+        check(gone.snapshot.serviceHealth == .unavailable(unresponsive) &&
+                alive.snapshot.serviceHealth == .updating(.localVolumes),
+              "the App believes a marker only while the process it names is alive")
+        try RotorFSServiceUpdateMarker.write(
+            RotorFSServiceUpdateMarker(
+                pid: getpid(),
+                census: RotorFSAgentRetirementCensus(localVolumes: 1),
+                updatedAt: written, bootSession: UUID().uuidString),
+            to: url)
+        let earlierBoot = RotorFSUIStore()
+        earlierBoot.serviceUpdateMarkerRead = {
+            RotorFSServiceUpdateMarker.read(at: url)
+        }
+        earlierBoot.applyServiceFailure(unreachable)
+        check(earlierBoot.snapshot.serviceHealth == .unavailable(unresponsive),
+              "a marker from another boot, whose pid now names someone else, leaves RFS-366")
+        check(RotorFSUIStore().serviceUpdateMarkerRead() == nil,
+              "a process without the App Group reads no marker")
+    }
+
+    /// Reset RotorFS… is offered exactly while the Agent says its saved
+    /// data cannot be read, and only while the Agent is answering. It asks
+    /// in the window's alert, which is modal like the others; Cancel
+    /// leaves everything as it was; a refusal is said in the failure
+    /// alert with the Agent's own recovery; and a reset that went through
+    /// takes the lists back to an empty Mac.
+    private static func testConfigurationResetFlow() async throws {
+        let store = RotorFSUIStore()
+        let healthy = try catalogServiceReply()
+        store.apply(healthy)
+        // An inventory failure the Agent does not call a configuration
+        // problem keeps Try Again, and a reset cannot be begun over it.
+        store.apply(try catalogServiceReply(
+            inventoryError: "The RotorFS configuration commit is ambiguous after rename (missing): test"))
+        store.beginConfigurationReset()
+        check(store.snapshot.configurationProblem == nil &&
+                store.setupChecklist.items[0].remedy == .refresh &&
+                store.configurationReset == nil,
+              "an inventory failure that is not a configuration problem offers no reset")
+
+        let damaged = RotorFSReportCode.rfs367
+        var damagedStatus = try catalogServiceReply(
+            inventoryError: "\(damaged.message) \(damaged.recovery)").status
+        damagedStatus.configurationProblem = .unreadable
+        let damagedReply = RotorFSServiceReply(
+            success: false, message: damagedStatus.inventoryError,
+            status: damagedStatus)
+        store.apply(damagedReply)
+        check(store.snapshot.configurationProblem == .unreadable &&
+                store.setupChecklist.items[0].remedy == .resetConfiguration &&
+                store.setupChecklist.items[0].detail ==
+                    damagedStatus.inventoryError &&
+                RotorFSReportCode.matching(
+                    store.setupChecklist.items[0].detail)?.code == "RFS-367",
+              "a configuration the Agent cannot read offers Reset RotorFS…")
+        captureForReview(
+            RotorFSThisMacCard(store: store), width: 420, height: 460,
+            as: "this-mac-configuration-unreadable",
+            "This Mac's card with a configuration RotorFS cannot read lays out")
+        captureForReview(
+            RotorFSSettingsStatusView(store: store), width: 480, height: 420,
+            as: "settings-status-configuration-unreadable",
+            "Settings' Status pane with a configuration RotorFS cannot read lays out")
+        captureForReview(
+            RotorFSMenuBarView(
+                store: store, performance: RotorFSPerformanceModel()),
+            width: RotorFSMenuBarView.width, height: 480,
+            as: "menu-configuration-unreadable",
+            "the menu's notice with Reset RotorFS… under it lays out")
+
+        // The verdict is the Agent's, so it goes with the Agent.
+        store.applyServiceFailure("The RotorFS service stopped answering.")
+        store.beginConfigurationReset()
+        check(store.snapshot.configurationProblem == nil &&
+                store.setupChecklist.items[0].remedy == .refresh &&
+                store.configurationReset == nil,
+              "a service that stopped answering offers no reset")
+        store.apply(damagedReply)
+
+        // The alert is the window's: it holds the window while it is up,
+        // and Cancel leaves everything as it was.
+        let calls = ResetCallCounter()
+        store.resetConfigurationCall = {
+            calls.increment()
+            throw RotorFSServiceClientError.invalidReply
+        }
+        store.beginConfigurationReset()
+        check(store.configurationReset ==
+                RotorFSConfigurationResetState(problem: .unreadable) &&
+                store.windowModalActionReason != nil,
+              "Reset RotorFS… asks in the window's alert, which holds the window")
+        store.cancelConfigurationReset()
+        check(store.configurationReset == nil &&
+                store.windowModalActionReason == nil && calls.count == 0 &&
+                store.snapshot.configurationProblem == .unreadable,
+              "Cancel resets nothing and offers the reset again")
+
+        // A refusal comes back with the Agent's sentence and recovery.
+        let busy = RotorFSReportCode.rfs369
+        let refusedStatus = damagedStatus
+        store.resetConfigurationCall = {
+            calls.increment()
+            return RotorFSServiceReply(
+                success: false, message: busy.message,
+                status: refusedStatus, recovery: busy.recovery)
+        }
+        store.beginConfigurationReset()
+        await store.resetConfiguration()
+        check(calls.count == 1 && store.configurationReset == nil &&
+                store.sheetActionError?.step == "configuration_reset" &&
+                store.sheetActionError?.stepTitle == "Reset RotorFS" &&
+                store.sheetActionError?.message == busy.message &&
+                store.sheetActionError?.recovery == busy.recovery &&
+                store.snapshot.configurationProblem == .unreadable,
+              "a refused reset says the Agent's sentence and recovery in the failure alert")
+        // The failure alert holds the window, and the reset asks in the
+        // same window: it waits rather than ask over another alert.
+        store.beginConfigurationReset()
+        check(store.configurationReset == nil &&
+                store.sheetActionError != nil,
+              "Reset RotorFS… asked over the window's failure alert")
+        store.dismissSheetActionError()
+
+        // A reset that never answered says what to look at next.
+        store.resetConfigurationCall = {
+            calls.increment()
+            throw RotorFSServiceClientError.invalidReply
+        }
+        store.beginConfigurationReset()
+        await store.resetConfiguration()
+        check(calls.count == 2 &&
+                store.sheetActionError?.step == "configuration_reset" &&
+                store.sheetActionError?.recovery ==
+                    RotorFSUIStore.configurationResetRecovery,
+              "a reset that did not answer is reported with a next step")
+        store.dismissSheetActionError()
+        store.apply(damagedReply)
+
+        // A reset that went through answers with the empty inventory the
+        // Agent read after it, and the lists start over.
+        let emptied = RotorFSServiceStatus(
+            agentProcessIdentifier: healthy.status.agentProcessIdentifier,
+            inventoryError: nil, presentationError: nil,
+            identity: healthy.status.identity,
+            discoveryAvailable: healthy.status.discoveryAvailable,
+            trustedPeers: [], peerControl: healthy.status.peerControl,
+            shares: [], connections: [])
+        store.resetConfigurationCall = {
+            calls.increment()
+            return RotorFSServiceReply(
+                success: true, message: "RotorFS was reset on this Mac.",
+                status: emptied)
+        }
+        store.beginConfigurationReset()
+        await store.resetConfiguration()
+        check(calls.count == 3 && store.sheetActionError == nil &&
+                store.configurationReset == nil &&
+                store.snapshot.configurationProblem == nil &&
+                store.snapshot.shares.isEmpty &&
+                store.snapshot.mounts.isEmpty &&
+                store.snapshot.trustedMacs.isEmpty &&
+                store.activity.contains {
+                    $0.message == "RotorFS was reset on this Mac."
+                },
+              "a reset that went through empties the lists and says so")
+    }
+
+    private final class ResetCallCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var calls = 0
+        var count: Int { lock.withLock { calls } }
+        func increment() { lock.withLock { calls += 1 } }
+    }
+
+    /// The Agent's note that launchd started it from a copy that is not
+    /// installed, as the store reads it: there until taken.
+    private final class StrayAgentNote: @unchecked Sendable {
+        private let lock = NSLock()
+        private var present: Bool
+        init(present: Bool) { self.present = present }
+        func place() { lock.withLock { present = true } }
+        func take() -> Bool {
+            lock.withLock {
+                defer { present = false }
+                return present
+            }
+        }
+    }
+
+    /// The store's registration clock, moved by hand.
+    private final class RegistrationClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var uptime: TimeInterval = 1_000
+        var now: TimeInterval { lock.withLock { uptime } }
+        func advance(_ seconds: TimeInterval) {
+            lock.withLock { uptime += seconds }
+        }
+    }
+
+    /// A note from this boot that launchd started the Agent from a copy
+    /// that is not installed makes the App register the Agent again, once
+    /// per note, and a registration that fails is tried again a minute
+    /// later until one succeeds; a refresh without a note never unregisters
+    /// the Agent, whatever the service answers.
+    private static func testStrayAgentNoteReregisters() async throws {
+        let note = StrayAgentNote(present: false)
+        let reregistrations = ResetCallCounter()
+        let clock = RegistrationClock()
+        let interval = RotorFSUIStore.registrationRetryInterval
+        let store = RotorFSUIStore()
+        store.registrationClock = { clock.now }
+        store.strayAgentMarkerConsume = { note.take() }
+        store.agentJobIsMissing = { false }
+        store.serviceReregister = {
+            reregistrations.increment()
+            return .enabled
+        }
+        await store.refresh()
+        await store.refresh()
+        check(reregistrations.count == 0,
+              "without a note a refresh never registers the Agent again")
+        note.place()
+        await store.refresh()
+        check(reregistrations.count == 1,
+              "a note makes the next refresh register the Agent again")
+        clock.advance(interval)
+        await store.refresh()
+        await store.refresh()
+        check(reregistrations.count == 1,
+              "a note whose registration succeeded is acted on once")
+
+        // The note is gone once read, so a registration that fails stays
+        // pending: tried again once the retry interval has passed, not
+        // before, and no more once one succeeds.
+        note.place()
+        let failing = ResetCallCounter()
+        store.serviceReregister = {
+            failing.increment()
+            throw RotorFSInstallationError.applicationNotInstalled
+        }
+        await store.refresh()
+        await store.refresh()
+        check(failing.count == 1,
+              "a registration that fails is not tried again within the retry interval")
+        clock.advance(interval)
+        await store.refresh()
+        check(failing.count == 2,
+              "a registration that failed is tried again after the retry interval")
+        store.serviceReregister = {
+            reregistrations.increment()
+            return .enabled
+        }
+        clock.advance(interval)
+        await store.refresh()
+        clock.advance(interval)
+        await store.refresh()
+        check(reregistrations.count == 2 && failing.count == 2,
+              "once a registration succeeds the note is done with")
+
+        // launchd has no job although the registration is enabled: the
+        // Agent is registered again, and a job that does not come back is
+        // asked about again only after the retry interval; a note is acted
+        // on meanwhile all the same.
+        let missing = RotorFSUIStore()
+        let missingClock = RegistrationClock()
+        let missingRegistrations = ResetCallCounter()
+        let lookups = ResetCallCounter()
+        let missingNote = StrayAgentNote(present: false)
+        missing.registrationClock = { missingClock.now }
+        missing.strayAgentMarkerConsume = { missingNote.take() }
+        missing.agentJobIsMissing = {
+            lookups.increment()
+            return true
+        }
+        missing.serviceReregister = {
+            missingRegistrations.increment()
+            return .enabled
+        }
+        await missing.refresh()
+        check(missingRegistrations.count == 1,
+              "a missing job makes the next refresh register the Agent again")
+        await missing.refresh()
+        await missing.refresh()
+        check(missingRegistrations.count == 1 && lookups.count == 1,
+              "a job still missing is not asked about again within the retry interval")
+        missingNote.place()
+        await missing.refresh()
+        check(missingRegistrations.count == 2,
+              "a note is acted on within the retry interval")
+        missingClock.advance(interval)
+        await missing.refresh()
+        check(missingRegistrations.count == 3 && lookups.count == 2,
+              "a job still missing is asked about again after the retry interval")
+        check(interval == 60, "the retry interval is a minute")
+    }
+
+    /// What only the source can say. Each guard here is a property of how
+    /// the App is wired rather than of anything a state draws, so no store
+    /// check or capture can see it go: a Return that trusts a Mac or
+    /// removes a folder, an activation taken from the front app, an App
+    /// launched as an agent, an accent of its own, a presentation that
+    /// exists only while one page is in front, and a failed verb reported
+    /// under no step. Each reads its file without the whitespace, so
+    /// rewrapping a line leaves the guard standing.
+    private static func testSourceGuards() throws {
+        // The decision sheet can come up while the reader types in another
+        // app, so nothing on it is the default: a stray Return must not
+        // trust a Mac. Not Now is its cancel.
+        let requestSheet = unspaced(declaration(
+            "RotorFSTrustRequestSheet",
+            in: try source("App/UI/RotorFSPairingSheet.swift")))
+        check(requestSheet.contains(".keyboardShortcut(.cancelAction)") &&
+                !requestSheet.contains(".keyboardShortcut(.defaultAction)") &&
+                !requestSheet.contains(".keyboardShortcut(.return"),
+              "nothing on the decision sheet is the default, and Not Now is its cancel")
+        // The destructive confirmation has no default button either: Return
+        // removes nothing, and Cancel is Escape through its role. The OK
+        // that stands in for it when nothing can be removed is the default.
+        let confirmation = unspaced(declaration(
+            "RotorFSCardConfirmationAlert",
+            in: try source("App/UI/RotorFSRows.swift")))
+        let defaultSplit = confirmation.components(
+            separatedBy: ".keyboardShortcut(.defaultAction)")
+        check(defaultSplit.count == 2 &&
+                defaultSplit[0].range(of: "Button(\"OK\"", options: .backwards)
+                    .map { !defaultSplit[0][$0.upperBound...].contains("Button(") }
+                    == true,
+              "the destructive confirmation has no default button, and its lone OK is the default")
+
+        // Reset RotorFS erases this Mac's shares, connections and trusts,
+        // so its alert has no default button either: Cancel is Escape
+        // through its role, and Reset RotorFS is destructive.
+        let window = unspaced(try source("App/UI/RotorFSWindowView.swift"))
+        let resetAlert = window.components(
+            separatedBy: ".alert(RotorFSConfigurationResetState.alertTitle,")
+        let resetButtons = resetAlert.count == 2
+            ? resetAlert[1].components(separatedBy: "}message:")[0] : ""
+        check(resetButtons.contains(
+                #"Button("Cancel",role:.cancel){store.cancelConfigurationReset()}"#) &&
+                resetButtons.contains(
+                    "Button(RotorFSConfigurationResetState.actionTitle,role:.destructive)") &&
+                !resetButtons.contains(".keyboardShortcut("),
+              "the Reset RotorFS alert is the window's, has no default button, and its reset is destructive")
+        // The menu bar's notice says the configuration-problem sentence,
+        // which names Reset RotorFS…, so it carries the button whenever the
+        // reset is offered, and opens the window first.
+        let menu = unspaced(try source("App/UI/RotorFSMenuBarView.swift"))
+        check(menu.contains(
+                "resetStore:store.snapshot.offersConfigurationReset?store:nil,openWindow:{openRotorFS()})") &&
+                menu.contains(
+                    "RotorFSSetupRemedyButton(remedy:.resetConfiguration,store:resetStore,openWindow:openWindow)"),
+              "the menu's notice offers Reset RotorFS… whenever its sentence names it")
+        // The Agent's live provider is the one place the App's reset
+        // reaches the store, and it must ask the store to erase only what
+        // cannot be read, against this Mac's own mount table.
+        let liveProvider = unspaced(
+            try source("Agent/RotorFSAgentInventoryRuntime.swift"))
+        check(liveProvider.contains(
+                "TLProductStore().resetConfiguration(requiringUnreadable:true)") &&
+                !liveProvider.contains("requiringUnreadable:false") &&
+                !liveProvider.contains("mountTable:"),
+              "the App's reset erases only a configuration the store cannot read, and reads the real mount table")
+
+        for path in try appSourcePaths() {
+            let text = unspaced(try source(path))
+            check(!text.contains("activate(ignoringOtherApps"),
+                  "\(path) activates without stealing the front app")
+        }
+        // The App is not an agent-style app: macOS activates it at launch,
+        // which is what puts the Map in front. The Agent stays one.
+        let appInfo = try propertyList("App/Info.plist")
+        let agentInfo = try propertyList("Agent/Info.plist")
+        check(appInfo["LSUIElement"] as? Bool == false &&
+                agentInfo["LSUIElement"] as? Bool == true,
+              "the App launches as an ordinary app; the Agent stays an agent")
+        // About RotorFS shows the license's copyright line under the
+        // version AppKit reads from the bundle.
+        check(appInfo["NSHumanReadableCopyright"] as? String ==
+                "Copyright © 2026 Alessandro Bologna / Dev7A",
+              "About RotorFS carries the copyright line")
+        // The Agent holds the network code, so its purpose string is the
+        // one macOS shows; both say the same thing in plain words.
+        let appPurpose = appInfo["NSLocalNetworkUsageDescription"] as? String
+        let agentPurpose = agentInfo["NSLocalNetworkUsageDescription"] as? String
+        check(appPurpose != nil && appPurpose == agentPurpose &&
+                appPurpose?.contains("peer control") == false &&
+                appPurpose?.contains("trusted Macs can find") == false,
+              "the App and the Agent explain the local network the same way, without internal terms")
+        // An app that names an accent of its own gets it under Multicolor
+        // while Finder's folders stay the system blue, so RotorFS names
+        // none and ships no AccentColor asset.
+        let assets = repository.appendingPathComponent("App/Assets.xcassets")
+        check(appInfo["NSAccentColorName"] == nil &&
+                FileManager.default.fileExists(atPath: assets.path) &&
+                !FileManager.default.fileExists(atPath: assets
+                    .appendingPathComponent("AccentColor.colorset").path),
+              "the app declares no accent of its own, so its tiles wear the colour Finder's folders do")
+
+        // The window's sheets and alerts are the shell's, the destructive
+        // confirmation included, and no page or card carries one. Left on
+        // the Map they would exist only while the Map was the page in
+        // front: a trust request arriving on Network would be raised into
+        // a sheet that is not in the hierarchy.
+        let rows = try source("App/UI/RotorFSRows.swift")
+        let confirmationModifier = declaration(
+            "RotorFSCardConfirmationAlert", in: rows)
+        for path in try appSourcePaths() {
+            let text = unspaced(path == "App/UI/RotorFSRows.swift"
+                ? rows.replacingOccurrences(of: confirmationModifier, with: "")
+                : try source(path))
+            let presentations = [".sheet(", ".alert(", ".confirmationDialog("]
+                .reduce(0) { $0 + text.components(separatedBy: $1).count - 1 }
+            if path == "App/UI/RotorFSWindowView.swift" {
+                check(presentations > 0 && text.contains(
+                    ".modifier(RotorFSCardConfirmationAlert(store:store))"),
+                      "the shell presents the window's sheets and alerts, the destructive confirmation among them")
+            } else {
+                check(presentations == 0 && !text.contains(
+                    ".modifier(RotorFSCardConfirmationAlert("),
+                      "\(path) presents no sheet or alert of its own: they are the shell's")
+            }
+        }
+
+        // Each step listed here, the ones a user's verb can fail at, is one
+        // the store names and has a title in the models, so a failed verb is
+        // never reported as "Complete the operation". The titles themselves
+        // are checked in RotorFSUITests.
+        let storeSteps = stepNames(
+            in: try source("App/UI/RotorFSUIStore.swift"))
+        for step in [
+            "identity_creation", "share_creation", "share_access",
+            "share_start", "share_stop", "share_removal", "peer_trust",
+            "trust_revocation", "connection", "connection_reconnect",
+            "connection_interruption_dismissal",
+            "connection_failure_dismissal", "connection_removal",
+            "configuration_reset",
+        ] {
+            check(storeSteps.contains(step) &&
+                    RotorFSActionErrorPresentation(
+                        code: "service_action_failed", step: step,
+                        message: "m", recovery: "r").stepTitle !=
+                    "Complete the operation",
+                  "the store's step \(step) has a title in the models")
+        }
+    }
+
+    /// Every step name the store gives a failure: after `step:` or
+    /// `failureStep:`, or assigned to a `step`, either arm of a ternary
+    /// included, however the expression is wrapped.
+    private static func stepNames(in source: String) -> Set<String> {
+        let pattern = #"\b(?:failureStep|step)\s*[:=]\s*"# +
+            #"(?:[A-Za-z_.]+\s*(?:==\s*nil\s*)?\?\s*)?"# +
+            #""([a-z_]+)"(?:\s*:\s*"([a-z_]+)")?"#
+        guard let expression = try? NSRegularExpression(pattern: pattern)
+        else { fail("the step pattern compiles") }
+        var names: Set<String> = []
+        let whole = NSRange(source.startIndex..., in: source)
+        for match in expression.matches(in: source, range: whole) {
+            for group in 1..<match.numberOfRanges {
+                guard let range = Range(match.range(at: group), in: source)
+                else { continue }
+                names.insert(String(source[range]))
+            }
+        }
+        return names
+    }
+
+    /// `text` without its whitespace, so a guard reads the same however a
+    /// line is wrapped or indented.
+    private static func unspaced(_ text: String) -> String {
+        text.filter { !$0.isWhitespace }
+    }
+
+    /// The string literals `text` passes to a Thunderbolt check failure —
+    /// a `RotorFSPeerPhysicalProofError` case with a detail — and those
+    /// its `diagnostic(status:detail:)` builds, each read up to the
+    /// parenthesis or brace that closes the call or the body.
+    private static func proofErrorDetailLiterals(in text: String) -> [String] {
+        let pattern =
+            #"\.(invalidReceipt|helperUnavailable|helperFailure|coordinatorUnavailable)\(|static func diagnostic\(status: Int32, detail: String\) -> String \{"#
+        guard let expression = try? NSRegularExpression(pattern: pattern) else {
+            fail("the proof detail pattern compiles")
+        }
+        var literals: [String] = []
+        for match in expression.matches(
+            in: text, range: NSRange(text.startIndex..., in: text)) {
+            guard let opening = Range(match.range, in: text) else { continue }
+            var index = opening.upperBound
+            var depth = 1
+            var inLiteral = false
+            var escaped = false
+            var current = ""
+            while index < text.endIndex, depth > 0 {
+                let character = text[index]
+                if inLiteral {
+                    if escaped {
+                        escaped = false
+                        current.append(character)
+                    } else if character == "\\" {
+                        escaped = true
+                        current.append(character)
+                    } else if character == "\"" {
+                        inLiteral = false
+                        literals.append(current)
+                        current = ""
+                    } else {
+                        current.append(character)
+                    }
+                } else if character == "\"" {
+                    inLiteral = true
+                } else if character == "(" || character == "{" {
+                    depth += 1
+                } else if character == ")" || character == "}" {
+                    depth -= 1
+                }
+                index = text.index(after: index)
+            }
+        }
+        return literals
+    }
+
+    /// The top-level `struct` named `name` in `source`, from its opening
+    /// line to the brace that closes it at the start of a line; empty if
+    /// the file declares no such type, so a guard over a renamed type
+    /// fails rather than passing over nothing.
+    private static func declaration(
+        _ name: String, in source: String
+    ) -> String {
+        let lines = source.components(separatedBy: "\n")
+        guard let start = lines.firstIndex(where: {
+            $0.hasPrefix("struct \(name):") || $0.hasPrefix("struct \(name) ")
+        }), let end = lines[start...].firstIndex(of: "}") else { return "" }
+        return lines[start...end].joined(separator: "\n")
+    }
+
+    private static func propertyList(
+        _ relativePath: String
+    ) throws -> [String: Any] {
+        let data = try Data(
+            contentsOf: repository.appendingPathComponent(relativePath))
+        guard let plist = try PropertyListSerialization.propertyList(
+            from: data, format: nil) as? [String: Any] else {
+            fail("\(relativePath) is a dictionary")
+        }
+        return plist
+    }
+
+    /// Nothing asks macOS about notifications at launch. The Settings
+    /// switch and This Mac's offer both press the store's one method,
+    /// which asks the Agent only while macOS has never been asked, one
+    /// alert at a time, and takes the answer — including Don't Allow — as
+    /// an answer rather than as an outage.
+    private static func testNotificationAuthorizationIsAsked() async throws {
+        let store = RotorFSUIStore()
+        let probe = NotificationAuthorizationProbe()
+        store.requestNotificationAuthorizationCall = { _ in
+            try probe.answer()
+        }
+        let base = try serviceReply(peerState: "active")
+        func reply(
+            authorization: String?, success: Bool = true,
+            message: String? = nil
+        ) -> RotorFSServiceReply {
+            var status = base.status
+            status.notificationAuthorization = authorization
+            return RotorFSServiceReply(
+                success: success, message: message, status: status)
+        }
+        store.apply(reply(authorization: "notDetermined"))
+        check(store.snapshot.offersNotificationAuthorization &&
+                !store.isRequestingNotificationAuthorization,
+              "the fixture starts with macOS unasked, so This Mac offers to turn notifications on")
+
+        // The alert is up: the press reached the Agent, and the offer's
+        // button is disabled while it stands there.
+        probe.answer(
+            with: reply(
+                authorization: "authorized",
+                message: "RotorFS trust notifications are authorized."),
+            holding: true)
+        store.requestNotificationAuthorization()
+        while probe.calls == 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        check(probe.calls == 1 && store.isRequestingNotificationAuthorization,
+              "Turn On… asks the Agent, whose alert waits on the user")
+        store.requestNotificationAuthorization()
+        check(probe.calls == 1,
+              "a second press while the alert is up does not stack a second one behind it")
+        probe.release()
+        guard let asked = store.notificationAuthorizationTask else {
+            fail("the request runs as a task the store can cancel")
+        }
+        await asked.value
+        check(probe.calls == 1 &&
+                store.snapshot.notificationAuthorization == .authorized &&
+                !store.snapshot.offersNotificationAuthorization &&
+                !store.isRequestingNotificationAuthorization,
+              "the answer rides the reply, so the offer withdraws itself without waiting for a poll")
+
+        // Whichever way macOS answered, nothing asks again. This covers
+        // the Settings switch too: it calls the same method whenever it is
+        // turned on.
+        for answered in ["authorized", "denied"] {
+            store.apply(reply(authorization: answered))
+            store.requestNotificationAuthorization()
+            check(probe.calls == 1 && store.notificationAuthorizationTask == nil,
+                  "nothing asks macOS again once it has answered")
+        }
+
+        // Nor before it has answered at all. A status carrying no answer
+        // keeps the last one, so the state where the Agent has said
+        // nothing needs a store that has never been told: the first reply
+        // arrives before the Agent has asked the notification center, and
+        // an App with no answer may not act on one.
+        let unheard = RotorFSUIStore()
+        let unheardProbe = NotificationAuthorizationProbe()
+        unheard.requestNotificationAuthorizationCall = { _ in
+            try unheardProbe.answer()
+        }
+        unheard.apply(reply(authorization: nil))
+        check(unheard.snapshot.notificationAuthorization == nil,
+              "an Agent that has not asked macOS leaves the App with no answer at all")
+        unheard.requestNotificationAuthorization()
+        check(unheardProbe.calls == 0 &&
+                unheard.notificationAuthorizationTask == nil,
+              "nothing asks before an Agent has said what macOS answered")
+
+        // Don't Allow: a refusal is the user's answer, so it stays out of
+        // the service notice, off the menu bar's badge, and off the
+        // checklist's Background sharing item.
+        store.apply(reply(authorization: "notDetermined"))
+        probe.answer(with: reply(
+            authorization: "denied", success: false,
+            message: "RotorFS notification authorization was not granted."))
+        store.requestNotificationAuthorization()
+        guard let refused = store.notificationAuthorizationTask else {
+            fail("the refusal runs the same way the grant does")
+        }
+        await refused.value
+        check(probe.calls == 2 && store.snapshot.serviceTrouble == nil &&
+                store.snapshot.serviceHealth == .ready &&
+                store.snapshot.notice == nil &&
+                store.menuBarBadgeSystemImage == nil &&
+                store.snapshot.serviceAvailable &&
+                store.setupChecklist.items[0].state == .done &&
+                store.snapshot.notificationAuthorization == .denied &&
+                !store.snapshot.offersNotificationAuthorization &&
+                store.activity.first?.message ==
+                    "RotorFS notification authorization was not granted.",
+              "Don't Allow is an answer, not service trouble, and it withdraws the offer too")
+
+        // An alert left standing: the verb waits half an hour before the
+        // client gives up, and giving up is that request's own answer. It
+        // says so on the activity line and changes nothing else — the
+        // service stays available, the menu bar keeps its badge off, and
+        // the offer keeps the button that starts it again.
+        store.apply(reply(authorization: "notDetermined"))
+        store.requestNotificationAuthorizationCall = { _ in
+            throw RotorFSServiceClientError.unavailable(
+                RotorFSServiceClient.notificationAuthorizationTimedOutMessage)
+        }
+        store.requestNotificationAuthorization()
+        guard let unanswered = store.notificationAuthorizationTask else {
+            fail("the unanswered alert runs the same way an answer does")
+        }
+        await unanswered.value
+        check(store.snapshot.serviceAvailable &&
+                store.snapshot.serviceTrouble == nil &&
+                store.snapshot.serviceHealth == .ready &&
+                store.snapshot.notice == nil &&
+                store.menuBarBadgeSystemImage == nil &&
+                store.snapshot.offersNotificationAuthorization &&
+                !store.isRequestingNotificationAuthorization &&
+                store.activity.first?.kind == .warning &&
+                store.activity.first?.message == RotorFSServiceClient
+                    .notificationAuthorizationTimedOutMessage,
+              "an alert nobody answered is a warning on the row that asked, not a service that went away")
+
+        // Any other failure is the service's, and takes the service's path.
+        store.apply(reply(authorization: "notDetermined"))
+        store.requestNotificationAuthorizationCall = { _ in
+            throw RotorFSServiceClientError.unavailable(
+                "The RotorFS service is unavailable.")
+        }
+        store.requestNotificationAuthorization()
+        guard let lost = store.notificationAuthorizationTask else {
+            fail("a lost Agent runs the same way an answer does")
+        }
+        await lost.value
+        check(!store.snapshot.serviceAvailable &&
+                store.snapshot.serviceTrouble ==
+                    "The RotorFS service is unavailable." &&
+                store.activity.first?.kind == .failure,
+              "a genuine XPC failure still reports the service unavailable")
+
+        // Turn On… means notifications on, and macOS's alert is only half
+        // of that: the Agent reads RotorFS's own switch before it
+        // publishes. A press over a switch somebody had turned off in
+        // Settings turns it back on, or Allow would be answered by
+        // silence for as long as the switch stayed off.
+        let suiteName = "com.dev7a.RotorFS.tests.\(UUID().uuidString)"
+        guard let suite = UserDefaults(suiteName: suiteName) else {
+            fail("a temporary preference suite opens")
+        }
+        defer { suite.removePersistentDomain(forName: suiteName) }
+        RotorFSNotificationPreference.setEnabled(false, in: suite)
+        let switchedOff = RotorFSUIStore(appGroupDefaults: suite)
+        let switchProbe = NotificationAuthorizationProbe()
+        switchedOff.requestNotificationAuthorizationCall = { _ in
+            try switchProbe.answer()
+        }
+        switchProbe.answer(with: reply(authorization: "authorized"))
+        switchedOff.apply(reply(authorization: "notDetermined"))
+        check(switchedOff.snapshot.offersNotificationAuthorization &&
+                !RotorFSNotificationPreference.isEnabled(in: suite),
+              "the offer stands over a switch that is off: macOS has still never been asked")
+        switchedOff.requestNotificationAuthorization()
+        check(RotorFSNotificationPreference.isEnabled(in: suite),
+              "the press turns the switch on before the alert is even raised")
+        guard let switchAsked = switchedOff.notificationAuthorizationTask
+        else {
+            fail("the press asks macOS the way it does with the switch on")
+        }
+        await switchAsked.value
+        check(switchProbe.calls == 1 &&
+                switchedOff.snapshot.notificationAuthorization ==
+                    .authorized &&
+                RotorFSNotificationPreference.isEnabled(in: suite),
+              "and Allow leaves both halves on, so what the alert bought is published")
+
+        // The rule that spares macOS a second question does not spare the
+        // switch: an answered system draws neither offer nor footer
+        // button, but wherever the press still arrives it means the same
+        // thing.
+        RotorFSNotificationPreference.setEnabled(false, in: suite)
+        switchedOff.requestNotificationAuthorization()
+        check(switchProbe.calls == 1 &&
+                switchedOff.notificationAuthorizationTask == nil &&
+                RotorFSNotificationPreference.isEnabled(in: suite),
+              "a press macOS has already answered turns the switch on and asks nothing again")
+
+        // A bundle that names no App Group has no switch to write: the
+        // preference reads as on there and the press only asks macOS.
+        let unshared = RotorFSUIStore(appGroupDefaults: nil)
+        unshared.requestNotificationAuthorizationCall = { _ in
+            try switchProbe.answer()
+        }
+        unshared.apply(reply(authorization: "notDetermined"))
+        unshared.requestNotificationAuthorization()
+        guard let unsharedAsked = unshared.notificationAuthorizationTask else {
+            fail("the press without an App Group still asks macOS")
+        }
+        await unsharedAsked.value
+        check(switchProbe.calls == 2 &&
+                unshared.snapshot.notificationAuthorization == .authorized,
+              "without an App Group the press asks macOS and writes no preference at all")
+    }
+
+    /// The injected notification-authorization verb: it counts its calls,
+    /// answers with the reply the test set, and can hold that answer back
+    /// so the test can press Turn On… again while macOS's alert is still
+    /// on screen.
+    private final class NotificationAuthorizationProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private let gate = DispatchSemaphore(value: 0)
+        private var count = 0
+        private var pending: RotorFSServiceReply?
+        private var holds = false
+
+        var calls: Int { lock.withLock { count } }
+
+        func answer(with reply: RotorFSServiceReply, holding: Bool = false) {
+            lock.withLock {
+                pending = reply
+                holds = holding
+            }
+        }
+
+        func release() { gate.signal() }
+
+        func answer() throws -> RotorFSServiceReply {
+            let held = lock.withLock { () -> Bool in
+                count += 1
+                return holds
+            }
+            if held { gate.wait() }
+            guard let reply = lock.withLock({ pending }) else {
+                throw RotorFSCommandError(
+                    code: "no_reply", step: "notification_authorization",
+                    message: "The probe was asked with no reply set.",
+                    recovery: "Set one.")
+            }
+            return reply
+        }
+    }
+
+    private static func serviceReply(
+        peerState: String, sessionFingerprint: String? = nil,
+        remoteAcknowledgedAt: Int? = nil
+    ) throws -> RotorFSServiceReply {
+        let runtimeFingerprint = sessionFingerprint ?? fingerprint("C")
+        let activatedAt = ["active", "revoking", "revoked"]
+            .contains(peerState) ? "1" : "null"
+        let revokedAt = peerState == "revoked" ? "2" : "null"
+        let remoteAcknowledgment = remoteAcknowledgedAt.map(String.init)
+            ?? "null"
+        let json = """
+        {
+          "success": true,
+          "status": {
+            "agentProcessIdentifier": 123,
+            "trustedPeers": [{
+              "id": "\(trustID.uuidString)",
+              "displayName": "Studio Mac",
+              "fingerprint": "\(fingerprint("c"))",
+              "state": "\(peerState)",
+              "createdAt": 0,
+              "activatedAt": \(activatedAt),
+              "revokedAt": \(revokedAt),
+              "remoteRevocationAcknowledgedAt": \(remoteAcknowledgment),
+              "routeHints": []
+            }],
+            "peerControl": {
+              "state": "running",
+              "processIdentifier": 321
+            },
+            "shares": [{
+              "share": {
+                "id": "\(shareID.uuidString)",
+                "name": "Local Engineering",
+                "path": "/Users/test/Engineering",
+                "port": 19820,
+                "access": "read_write",
+                "desiredState": "running"
+              },
+              "state": "running",
+              "processIdentifier": 456,
+              "runtimeSessions": [{
+                "shareID": "\(shareID.uuidString)",
+                "trustID": "\(trustID.uuidString)",
+                "clientFingerprint": "\(runtimeFingerprint)",
+                "access": "read_only",
+                "runtimeTransport": "rdma"
+              }]
+            }],
+            "connections": [{
+              "connection": {
+                "id": "\(connectionID.uuidString)",
+                "peerTrustID": "\(trustID.uuidString)",
+                "remoteShareID": "\(shareID.uuidString)",
+                "cachedPeerName": "Studio Mac",
+                "cachedShareName": "Engineering",
+                "cachedPort": 19821,
+                "mountPath": "/Volumes/Engineering",
+                "mounted": true,
+                "cachedAccess": "read_only",
+                "catalogObservedAt": 3,
+                "trustState": "verified",
+                "runtimeTransport": "authenticated_tcp"
+              },
+              "state": "running",
+              "processIdentifier": 789
+            }]
+          }
+        }
+        """
+        return try JSONDecoder().decode(
+            RotorFSServiceReply.self, from: Data(json.utf8))
+    }
+
+    private static func physicalDiscovery(
+        status: RotorFSPeerDiscoveryStatus = .available,
+        peers: [RotorFSPhysicalPeer], detail: String? = nil
+    ) -> RotorFSPeerDiscoveryResult {
+        RotorFSPeerDiscoveryResult(
+            status: status, peers: peers, detail: detail)
+    }
+
+    private static func physicalPeer(
+        id: UUID, bridgeMember: String = "en5", portLabel: String? = nil,
+        linkCount: Int = 1
+    ) -> RotorFSPhysicalPeer {
+        RotorFSPhysicalPeer(
+            discoveryID: id, displayName: "MacBook",
+            hostName: "macbook.local",
+            address: "fe80::2%\(bridgeMember)",
+            identityFingerprint: fingerprint("e"), controlPort: 19_819,
+            protocolVersion: 2,
+            linkLayerAddress: "36:a0:02:0c:0d:40",
+            bridgeMember: bridgeMember,
+            rdmaDevice: "rdma_\(bridgeMember)", mappingState: .ready,
+            disabledReason: nil,
+            linkCount: linkCount, portLabel: portLabel)
+    }
+
+    /// Checks that `view` resolves to drawing, or skips where the session
+    /// cannot host a window. Positive render checks go through here so none
+    /// can sit outside the graphic-access guard.
+    private static func checkRenders<V: View>(
+        _ view: V, width: CGFloat, height: CGFloat,
+        appearance: NSAppearance.Name? = nil, _ message: String
+    ) {
+        guard sessionHasGraphicAccess else { return }
+        check(render(view, width: width, height: height,
+                     appearance: appearance), message)
+    }
+
+    /// Lays `view` out at `width` and the height it asks for, without a
+    /// window or a drawing, or skips where the session cannot host one.
+    /// Laying out evaluates every body the view holds in its store's
+    /// current state, so a state whose view traps fails here, and one that
+    /// resolves to nothing has no height. What a view draws is proven by
+    /// the captures that compare one state with another, and by one
+    /// capture of each view nothing else draws; this is the cheap pass for
+    /// every other state.
+    private static func checkLaysOut<V: View>(
+        _ view: V, width: CGFloat, _ message: String
+    ) {
+        guard sessionHasGraphicAccess else { return }
+        _ = applicationConfigured
+        let hosting = NSHostingView(rootView: view.frame(width: width))
+        hosting.layoutSubtreeIfNeeded()
+        let size = hosting.fittingSize
+        check(size.width == width && size.height > 0, message)
+    }
+
+    /// A capture holding at least this many distinct sampled colors carries
+    /// real drawing. A blank capture yields exactly one. A view drawn from
+    /// one small symbol — the menu bar item and its 7 pt badge — passes a
+    /// lower floor of its own, since the template glyph under it lives in
+    /// the app's asset catalog and no test bundle has it.
+    private static let renderedColorFloor = 8
+
+    /// `NSWindow` needs a session the graphic subsystem serves. A plain SSH
+    /// session has none, so the rendering checks report a skip there rather
+    /// than failing over something the code under test does not control.
+    private static var sessionHasGraphicAccess: Bool {
+        var identifier = SecuritySessionId()
+        var attributes = SessionAttributeBits()
+        guard SessionGetInfo(
+            callerSecuritySession, &identifier, &attributes)
+            == errSessionSuccess else { return false }
+        return attributes.contains(.sessionHasGraphicAccess)
+    }
+
+    /// The kernel sets kern.hv_vmm_present when macOS runs on a hypervisor.
+    private static let runsInVirtualMachine: Bool = {
+        var present: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        return sysctlbyname("kern.hv_vmm_present", &present, &size, nil, 0) == 0 && present == 1
+    }()
+    private static var textChecksSkipped = false
+
+    /// Windows need an application, and tests do not want a Dock icon.
+    private static let applicationConfigured: Bool = {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        return true
+    }()
+
+    /// Reports whether `view` resolves to structured drawing rather than a
+    /// blank or uniform capture. The view is hosted in an off-screen window
+    /// instead of passed to `ImageRenderer`, because `ImageRenderer` resolves
+    /// these grouped forms and inset lists to a blank bitmap it still reports
+    /// as an image — which let a view that drew nothing pass this check.
+    private static func render<V: View>(
+        _ view: V, width: CGFloat, height: CGFloat,
+        within budget: TimeInterval = 2, appearance: NSAppearance.Name? = nil
+    ) -> Bool {
+        capture(view, width: width, height: height, within: budget,
+                appearance: appearance) != nil
+    }
+
+    /// Captures `view` once it resolves, or nil if it never draws. Two
+    /// captures of the same row differing in one value differ only by what
+    /// that value draws, which is what makes a comparison meaningful.
+    private static func capture<V: View>(
+        _ view: V, width: CGFloat, height: CGFloat,
+        within budget: TimeInterval = 2, appearance: NSAppearance.Name? = nil,
+        colorFloor: Int = renderedColorFloor
+    ) -> NSBitmapImageRep? {
+        guard sessionHasGraphicAccess else { return nil }
+        _ = applicationConfigured
+        let bounds = NSRect(x: 0, y: 0, width: width, height: height)
+        let hosting = NSHostingView(
+            rootView: view.frame(width: width, height: height))
+        hosting.frame = bounds
+        let window = NSWindow(
+            contentRect: bounds, styleMask: [.titled],
+            backing: .buffered, defer: false)
+        // The appearance is the window's, so the view resolves every
+        // semantic colour against it. Without one the window keeps the
+        // session's, which is what the single-appearance captures had.
+        if let appearance {
+            window.appearance = NSAppearance(named: appearance)
+        }
+        window.contentView = hosting
+        window.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+
+        let deadline = Date().addingTimeInterval(budget)
+        repeat {
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            guard let bitmap = hosting.bitmapImageRepForCachingDisplay(
+                in: bounds) else { return nil }
+            hosting.cacheDisplay(in: bounds, to: bitmap)
+            if distinctColorCount(in: bitmap) >= colorFloor {
+                return bitmap
+            }
+        } while Date() < deadline
+        return nil
+    }
+
+    /// Counts the distinct colors of the band `points` points tall at the
+    /// bottom of a capture. The Map's footer sits above that band, so one
+    /// color there is the window's own background and nothing else.
+    private static func distinctColorCount(
+        inBottom points: CGFloat, of rep: NSBitmapImageRep, height: CGFloat
+    ) -> Int {
+        let scale = CGFloat(rep.pixelsHigh) / height
+        let first = max(0, Int((height - points) * scale))
+        var colors = Set<UInt32>()
+        for y in Swift.stride(from: first, to: rep.pixelsHigh, by: 2) {
+            for x in Swift.stride(from: 0, to: rep.pixelsWide, by: 2) {
+                guard let color = rep.colorAt(x: x, y: y)?
+                    .usingColorSpace(.deviceRGB) else { continue }
+                colors.insert(
+                    channel(color.redComponent) << 24 |
+                        channel(color.greenComponent) << 16 |
+                        channel(color.blueComponent) << 8 |
+                        channel(color.alphaComponent))
+            }
+        }
+        return colors.count
+    }
+
+    /// Whether two captures of the same view at the same size draw the
+    /// same thing from `fromX` on. Two segments differ only in what their
+    /// elbow hides, so everything past it has to match pixel for pixel —
+    /// which is the same statement as "the bolts line up", made without
+    /// hunting for the bolt.
+    private static func capturesMatch(
+        _ lhs: NSBitmapImageRep?, _ rhs: NSBitmapImageRep?,
+        fromX: CGFloat, width: CGFloat
+    ) -> Bool {
+        guard let lhs, let rhs, lhs.pixelsWide == rhs.pixelsWide,
+              lhs.pixelsHigh == rhs.pixelsHigh else { return false }
+        let scale = CGFloat(lhs.pixelsWide) / width
+        for y in 0..<lhs.pixelsHigh {
+            for x in Int(fromX * scale)..<lhs.pixelsWide {
+                guard let left = lhs.colorAt(x: x, y: y)?
+                        .usingColorSpace(.deviceRGB),
+                      let right = rhs.colorAt(x: x, y: y)?
+                        .usingColorSpace(.deviceRGB) else { return false }
+                guard channel(left.redComponent) ==
+                        channel(right.redComponent),
+                      channel(left.greenComponent) ==
+                        channel(right.greenComponent),
+                      channel(left.blueComponent) ==
+                        channel(right.blueComponent) else { return false }
+            }
+        }
+        return true
+    }
+
+    /// Whether two captures of the same view at the same size draw the
+    /// same thing in the band `points` tall at the top. Two menus whose
+    /// stores differ in one value differ only by what that value draws,
+    /// so a band that matches is a band where the difference reached
+    /// nothing.
+    private static func capturesMatch(
+        _ lhs: NSBitmapImageRep?, _ rhs: NSBitmapImageRep?,
+        inTop points: CGFloat, height: CGFloat
+    ) -> Bool {
+        guard let lhs, let rhs, lhs.pixelsWide == rhs.pixelsWide,
+              lhs.pixelsHigh == rhs.pixelsHigh else { return false }
+        let scale = CGFloat(lhs.pixelsHigh) / height
+        for y in 0..<min(lhs.pixelsHigh, Int(points * scale)) {
+            for x in 0..<lhs.pixelsWide {
+                guard let left = lhs.colorAt(x: x, y: y)?
+                        .usingColorSpace(.deviceRGB),
+                      let right = rhs.colorAt(x: x, y: y)?
+                        .usingColorSpace(.deviceRGB) else { return false }
+                // Alpha with the colour: a hosted view caches text as
+                // coverage over a ground it does not paint, so two
+                // different words can carry the same three channels and
+                // differ in nothing but how much of each pixel they
+                // cover. `distinctColorCount(in:)` keys on all four for
+                // the same reason.
+                guard channel(left.redComponent) ==
+                        channel(right.redComponent),
+                      channel(left.greenComponent) ==
+                        channel(right.greenComponent),
+                      channel(left.blueComponent) ==
+                        channel(right.blueComponent),
+                      channel(left.alphaComponent) ==
+                        channel(right.alphaComponent) else { return false }
+            }
+        }
+        return true
+    }
+
+    /// The colour at one point of a capture, in points from its top-left
+    /// corner, whatever the backing scale.
+    private static func color(
+        of rep: NSBitmapImageRep, x: CGFloat, y: CGFloat, width: CGFloat
+    ) -> NSColor {
+        let scale = CGFloat(rep.pixelsWide) / width
+        guard let color = rep.colorAt(x: Int(x * scale), y: Int(y * scale))?
+            .usingColorSpace(.deviceRGB) else {
+            fail("a capture can be sampled at \(x), \(y)")
+        }
+        return color
+    }
+
+    /// Perceived brightness, which is what "lighter than" means for a card
+    /// on its ground.
+    private static func luminance(_ color: NSColor) -> CGFloat {
+        0.2126 * color.redComponent + 0.7152 * color.greenComponent +
+            0.0722 * color.blueComponent
+    }
+
+    /// Counts distinct colors across a sampled grid, stopping once the
+    /// capture has proven itself.
+    private static func distinctColorCount(in rep: NSBitmapImageRep) -> Int {
+        var colors = Set<UInt32>()
+        for y in Swift.stride(from: 0, to: rep.pixelsHigh, by: 8) {
+            for x in Swift.stride(from: 0, to: rep.pixelsWide, by: 8) {
+                guard let color = rep.colorAt(x: x, y: y)?
+                    .usingColorSpace(.deviceRGB) else { continue }
+                colors.insert(
+                    channel(color.redComponent) << 24 |
+                        channel(color.greenComponent) << 16 |
+                        channel(color.blueComponent) << 8 |
+                        channel(color.alphaComponent))
+                if colors.count >= renderedColorFloor { return colors.count }
+            }
+        }
+        return colors.count
+    }
+
+    private static func channel(_ value: CGFloat) -> UInt32 {
+        UInt32(max(0, min(1, value)) * 255)
+    }
+
+    /// The checkout this file sits in, whatever directory the binary runs
+    /// from.
+    private static let repository = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent()
+
+    /// Every Swift file under App/, so a guard over the whole shell cannot
+    /// be dodged by a file nobody remembered to list.
+    private static func appSourcePaths() throws -> [String] {
+        let app = repository.appendingPathComponent("App", isDirectory: true)
+        guard let walker = FileManager.default.enumerator(
+            at: app, includingPropertiesForKeys: nil) else {
+            fail("App/ can be walked")
+        }
+        var paths: [String] = []
+        for case let url as URL in walker where url.pathExtension == "swift" {
+            paths.append("App/" + url.path.dropFirst(app.path.count + 1))
+        }
+        check(paths.count >= 21, "App/ holds the shell and its UI files")
+        return paths.sorted()
+    }
+
+    private static func source(_ relativePath: String) throws -> String {
+        try String(
+            contentsOf: repository.appendingPathComponent(relativePath),
+            encoding: .utf8)
+    }
+
+    /// The clock the performance model prunes against.
+    private static func monotonicNanoseconds() -> UInt64 {
+        var value = timespec()
+        guard clock_gettime(CLOCK_MONOTONIC_RAW, &value) == 0 else { return 0 }
+        return UInt64(value.tv_sec) * 1_000_000_000 + UInt64(value.tv_nsec)
+    }
+
+    private static func uuid(_ value: Int) -> UUID {
+        UUID(uuidString: String(
+            format: "00000000-0000-0000-0000-%012d", value))!
+    }
+
+    private static func fingerprint(_ character: Character) -> String {
+        String(repeating: String(character), count: 64)
+    }
+
+    private static func check(
+        _ condition: @autoclosure () -> Bool, _ message: String
+    ) {
+        guard condition() else { fail(message) }
+    }
+
+    private static func fail(_ message: String) -> Never {
+        fputs("FAIL: \(message)\n", stderr)
+        exit(1)
+    }
+}

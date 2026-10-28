@@ -1,0 +1,6 @@
+// Shared by every Xcode target and build configuration.
+// Use MAJOR.MINOR.PATCH for releases. Increment the numeric build before
+// distributing a new artifact; installing that artifact on another Mac
+// keeps the same build number. Source identity is recorded separately.
+MARKETING_VERSION = 0.1.0
+CURRENT_PROJECT_VERSION = 86

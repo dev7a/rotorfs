@@ -1,0 +1,341 @@
+name: Release
+
+# A signed tag is the only thing that can produce a release. preflight checks
+# the repository and proves the tag on Ubuntu; test runs the test gate on
+# GitHub's macOS runner, with no secret; notarize then builds, signs and
+# notarizes on GitHub's macOS runner; both check out the commit that tag
+# names. publish uploads to a draft release and only then makes it visible.
+# Every job runs on a GitHub-hosted runner, never a self-hosted one.
+# script/release/README.md has the event flow.
+#
+# The repository decides what a tag publishes, since dev7a/rotorfs-staging
+# and dev7a/rotorfs hold the same commits and tags: preflight's first step
+# names the two and stops the run in every other repository.
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+# Never cancel a release in flight: a cancelled run can leave a draft with
+# half its assets, and the next attempt has to see that draft whole.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.source.outputs.tag }}
+      sha: ${{ steps.source.outputs.sha }}
+      tag_object: ${{ steps.source.outputs.tag_object }}
+      prerelease: ${{ steps.source.outputs.prerelease }}
+    steps:
+      - id: repository
+        name: Check the repository
+        # A tag publishes only in these two repositories, each matched by its
+        # whole name; any other, a fork included, stops here, before anything
+        # is checked out, built or signed:
+        # - dev7a/rotorfs publishes a vX.Y.Z tag as a release and a
+        #   vX.Y.Z-beta.N tag as a pre-release;
+        # - dev7a/rotorfs-staging, where each version is tested before
+        #   dev7a/rotorfs publishes it, publishes every tag as a pre-release,
+        #   which only its collaborators can download.
+        # The names are compared as pages.yml and staging-ci.yml compare them:
+        # GitHub ignores case when it compares strings, and no two of its
+        # repositories have names that differ only in case.
+        env:
+          STAGING: ${{ github.repository == 'dev7a/rotorfs-staging' }}
+          RELEASES: ${{ github.repository == 'dev7a/rotorfs' }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$STAGING" == true ]]; then
+            every_tag_prerelease=true
+          elif [[ "$RELEASES" == true ]]; then
+            every_tag_prerelease=false
+          else
+            echo "::error::A tag publishes nothing in $REPOSITORY."
+            exit 1
+          fi
+          echo "every_tag_prerelease=$every_tag_prerelease" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: source
+        name: Validate exact tag and source
+        env:
+          TAG: ${{ github.ref_name }}
+          EVENT_SHA: ${{ github.sha }}
+          EVERY_TAG_PRERELEASE: ${{ steps.repository.outputs.every_tag_prerelease }}
+        run: |
+          set -euo pipefail
+          # vX.Y.Z is a release. vX.Y.Z-beta.N is a beta of X.Y.Z, published
+          # as a labeled pre-release (script/release/README.md).
+          [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-beta\.[1-9][0-9]*)?$ ]] || exit 1
+          tag_version="${BASH_REMATCH[1]}"
+          beta="${BASH_REMATCH[2]}"
+          # Approval keys come from main, never from the release tag's contents.
+          git show refs/remotes/origin/main:script/release/trusted-signers.asc > "$RUNNER_TEMP/trusted-signers.asc"
+          bash script/release/verify-tag.sh "$TAG" "$RUNNER_TEMP/trusted-signers.asc"
+          sha="$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+          [[ "$sha" == "$(git rev-parse "$EVENT_SHA^{commit}")" ]] || exit 1
+          git merge-base --is-ancestor "$sha" refs/remotes/origin/main
+          # The marketing version every target builds with, at the tag's commit.
+          version="$(git show "$sha:Version.xcconfig" |
+            sed -n 's/^MARKETING_VERSION = \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p')"
+          [[ "$tag_version" == "$version" ]] || exit 1
+          # A beta tests a version before its release, never after it.
+          if [[ -n "$beta" ]] && git rev-parse -q --verify "refs/tags/v$tag_version" > /dev/null; then
+            exit 1
+          fi
+          # Each tag ships a different app, so its build number must be greater
+          # than the build at every other v* tag.
+          build="$(git show "$sha:Version.xcconfig" |
+            sed -n 's/^CURRENT_PROJECT_VERSION = \([0-9][0-9]*\)$/\1/p')"
+          [[ -n "$build" ]] || exit 1
+          while IFS= read -r other; do
+            [[ "$other" != "$TAG" ]] || continue
+            other_build="$(git show "$other:Version.xcconfig" 2> /dev/null |
+              sed -n 's/^CURRENT_PROJECT_VERSION = \([0-9][0-9]*\)$/\1/p' || true)"
+            [[ -z "$other_build" ]] || (( build > other_build )) || exit 1
+          done < <(git tag --list 'v*')
+          # The release's notes are this version's section of CHANGELOG.md at
+          # the tag's commit (script/release/changelog.py); a beta's are its
+          # Unreleased section. A tag without them stops here, before the
+          # build and notarization, not at publish.
+          section="$version"
+          [[ -z "$beta" ]] || section=Unreleased
+          git show "$sha:CHANGELOG.md" | python3 script/release/changelog.py "$section" > /dev/null
+          # A beta is always a pre-release; in the staging repository every
+          # tag is one.
+          prerelease=false
+          if [[ -n "$beta" || "$EVERY_TAG_PRERELEASE" == true ]]; then
+            prerelease=true
+          fi
+          tag_object="$(git rev-parse "refs/tags/$TAG")"
+          {
+            echo "tag=$TAG"
+            echo "sha=$sha"
+            echo "tag_object=$tag_object"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: preflight
+    # The test gate needs no secret, so it runs in a job of its own, on the
+    # macOS 27 image with Xcode 27 that notarize builds on; see
+    # .github/actionlint.yaml for the preview label. No environment is named
+    # here, so the release secrets never reach it. notarize starts only after
+    # it passes, so a release is never cut from a commit that fails the gate.
+    runs-on: xcode-27
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The commit the verified tag names, not the branch head.
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+      - name: Show and pin the toolchain
+        # The gate runs with the same Xcode and the same Rust that notarize
+        # builds with. macOS runs steps with /bin/bash 3.2, where a failed
+        # [[ ]] does not stop a set -e script, so every [[ ]] check here ends
+        # in || exit 1.
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers
+          xcode_version="$(xcodebuild -version)"
+          printf '%s\n' "$xcode_version"
+          [[ "$xcode_version" == *"Build version 27A266a"* ]] || exit 1
+          # GitHub's image has its own Rust. Install the toolchain
+          # rust-toolchain.toml pins, checked against
+          # script/rust-toolchain.sha256; the gate itself never installs one,
+          # and fails, by name, without it.
+          bash script/release/install-rust-toolchain.sh
+      - name: Run the test gate
+        # The socket tests need far more than macOS's default 256 open files.
+        # Each step starts a new shell, so the soft limit is set here, to
+        # 10240; the job stops if the image's hard limit is lower.
+        run: |
+          set -euo pipefail
+          ulimit -Sn 10240
+          echo "open files: $(ulimit -Sn)"
+          script/test.sh
+
+  notarize:
+    needs: [preflight, test]
+    # macOS 27 with Xcode 27 on GitHub's runner, which the signing secrets stay
+    # on; see .github/actionlint.yaml for the preview label.
+    runs-on: xcode-27
+    timeout-minutes: 150
+    # The environment holds the signing secrets; each repository that
+    # publishes has its own. Its deployment policy admits only `v*` tags, so
+    # no branch or pull request can run a job in it, and where it has a
+    # required reviewer, the job starts only once the reviewer approves it.
+    # A tag push runs the release.yml of the tagged commit, so in a
+    # repository without a reviewer, the tag ruleset that lets only admins
+    # create, move or delete a tag is what keeps the secrets from anyone
+    # else (script/release/README.md).
+    environment: release
+    outputs:
+      artifact_name: ${{ steps.artifact.outputs.name }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The commit the verified tag names, not the branch head.
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+      - name: Show and pin the toolchain
+        # A release is built with the Xcode it was validated with, exactly: an
+        # image refresh that moves the default Xcode stops the release here
+        # rather than shipping a build from a compiler nobody chose. As in the
+        # test job, every [[ ]] check ends in || exit 1 for /bin/bash 3.2.
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers
+          xcode_version="$(xcodebuild -version)"
+          printf '%s\n' "$xcode_version"
+          [[ "$xcode_version" == *"Build version 27A266a"* ]] || exit 1
+          # GitHub's image has its own Rust. Install the toolchain
+          # rust-toolchain.toml pins, checked against
+          # script/rust-toolchain.sha256, before any secret is decoded; the
+          # build that follows never installs anything.
+          bash script/release/install-rust-toolchain.sh
+          export PATH="$HOME/.cargo/bin:$PATH" RUSTUP_AUTO_INSTALL=0
+          # Of the crates CoreRust/Cargo.lock pins, those an arm64 macOS build
+          # of the package compiles are fetched from crates.io before any
+          # secret is decoded too: libc, rustix, bitflags and errno, which the
+          # release build compiles, and the test-only proptest and the crates
+          # it pulls in, which it never compiles. The lockfile also names
+          # crates that only other systems need; naming the target leaves them
+          # out. Cargo checks each crate against the lockfile's SHA-256 and
+          # keeps it in its cache, where the build finds it.
+          cargo fetch --locked --target aarch64-apple-darwin --manifest-path CoreRust/Cargo.toml
+      - name: Import signing credentials into a temporary keychain
+        env:
+          CERTIFICATE_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          PROFILES_BASE64: ${{ secrets.DEVELOPER_ID_PROFILES_BASE64 }}
+          API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          : "${CERTIFICATE_P12_BASE64:?Missing Developer ID certificate secret}"
+          : "${CERTIFICATE_PASSWORD:?Missing certificate password secret}"
+          : "${PROFILES_BASE64:?Missing Developer ID provisioning profiles secret}"
+          : "${API_KEY_BASE64:?Missing App Store Connect API key secret}"
+          # The app is signed by one team; a variable may only agree with it.
+          [[ "$APPLE_TEAM_ID" == BV5XC39R5P ]] || exit 1
+          umask 077
+          keychain="$RUNNER_TEMP/rotorfs-signing.keychain-db"
+          password="$(openssl rand -hex 32)"
+          echo "::add-mask::$password"
+          printf '%s' "$CERTIFICATE_P12_BASE64" | /usr/bin/base64 -D > "$RUNNER_TEMP/certificate.p12"
+          printf '%s' "$API_KEY_BASE64" | /usr/bin/base64 -D > "$RUNNER_TEMP/apple-api-key.p8"
+          # The Agent's and the FSKit module's Developer ID provisioning
+          # profiles, as one tar.gz. They hold no key; script/package_dmg.sh
+          # checks each one's team, application identifier and device scope.
+          profiles="$RUNNER_TEMP/developer-id-profiles"
+          mkdir "$profiles"
+          printf '%s' "$PROFILES_BASE64" | /usr/bin/base64 -D | tar -xzf - -C "$profiles"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$CERTIFICATE_PASSWORD" -k "$keychain" -t cert -f pkcs12 -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$password" "$keychain" > /dev/null
+          # The search list is what `security find-identity` reads, and what
+          # script/package_dmg.sh finds the Developer ID identity in.
+          security list-keychains -d user -s "$keychain"
+          rm "$RUNNER_TEMP/certificate.p12"
+          # Fail here, before the build, if the import did not land. Not
+          # `grep -q`: under pipefail a quitting reader would make the
+          # pipeline fail on SIGPIPE instead of succeeding.
+          identities="$(security find-identity -v -p codesigning)"
+          printf '%s\n' "$identities" |
+            grep -F "\"Developer ID Application:" | grep -F "($APPLE_TEAM_ID)\"" > /dev/null
+      - name: Build, sign, notarize, and staple
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          RELEASE_SHA: ${{ needs.preflight.outputs.sha }}
+          RELEASE_TAG_OBJECT: ${{ needs.preflight.outputs.tag_object }}
+          ROTORFS_DISTRIBUTION_TEAM: ${{ vars.APPLE_TEAM_ID }}
+          # The archive and the export sign with Developer ID and exactly these
+          # profiles: the runner has no development certificate and is not a
+          # registered Mac.
+          ROTORFS_DEVELOPER_ID_PROFILES: ${{ runner.temp }}/developer-id-profiles
+          # These three together switch notarytool from a Keychain profile to
+          # the App Store Connect API key, which only notarizes.
+          APPLE_API_KEY_PATH: ${{ runner.temp }}/apple-api-key.p8
+          # Secrets rather than variables: they are masked from the first step.
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          script/package_dmg.sh
+      - name: Identify release artifact
+        id: artifact
+        run: |
+          set -euo pipefail
+          echo "name=notarized-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          # Named per run and attempt, so publish downloads the assets of the
+          # notarize attempt it follows, never those another attempt left
+          # behind. A rerun of publish alone reuses them while they are kept.
+          name: ${{ steps.artifact.outputs.name }}
+          path: dist/release-assets/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove signing credentials
+        if: always()
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/rotorfs-signing.keychain-db"
+          cleanup_rc=0
+          if [[ -f "$keychain" ]]; then
+            security delete-keychain "$keychain" || cleanup_rc=$?
+          fi
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/apple-api-key.p8"
+          rm -rf "$RUNNER_TEMP/developer-id-profiles"
+          exit "$cleanup_rc"
+
+  publish:
+    needs: [preflight, notarize]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      # The only writable token in this workflow. publish.sh uses it only to
+      # create, upload to and edit this tag's release.
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ needs.notarize.outputs.artifact_name }}
+          path: release-assets
+      - name: Publish complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          RELEASE_SHA: ${{ needs.preflight.outputs.sha }}
+          RELEASE_TAG_OBJECT: ${{ needs.preflight.outputs.tag_object }}
+          # true for a beta, and for every tag in the staging repository.
+          RELEASE_PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          bash script/release/publish.sh

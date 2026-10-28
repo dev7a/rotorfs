@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Troubleshooting RotorFS</title>
+<meta name="description" content="Fixes for common RotorFS problems: a Mac that doesn't appear, Finder integration off after an update, missing files, Stale NFS file handle and slow copies.">
+<!-- build:head -->
+</head>
+<body>
+<!-- build:header -->
+<main id="main" class="wrap doc">
+  <header class="doc-head">
+    <h1>Troubleshooting</h1>
+    <p>Fixes for the problems people run into most. If yours isn’t here, <a href="../support/">ask for help</a>.</p>
+  </header>
+  <nav class="toc" aria-label="On this page">
+    <p class="toc-title">On this page</p>
+<!-- build:toc -->
+  </nav>
+  <article class="doc-body">
+
+<h2 id="other-mac">The other Mac doesn’t appear or can’t be trusted</h2>
+<p>On both Macs, check that:</p>
+<ul>
+  <li>RotorFS shows <strong>Ready</strong> on the <strong>This Mac</strong> card.</li>
+  <li>RDMA over Thunderbolt is on, as in <a href="../get-started/#turn-on-rdma">Get started</a>.</li>
+  <li>RotorFS is allowed under <strong>System Settings → Privacy &amp; Security → Local Network</strong>.</li>
+  <li>Both Macs run the same release of RotorFS.</li>
+  <li>Both Macs have Thunderbolt 5. A Mac with Thunderbolt 4 can’t pair.</li>
+</ul>
+<p>If <strong>Connect…</strong> is dimmed on the other Mac’s card, the reason is shown under it.</p>
+
+<h2 id="finder-integration">Finder integration is off after an update</h2>
+<p>That’s expected: macOS turns it off whenever the app is replaced. Click <strong>Open System Settings…</strong> next to <strong>Finder integration</strong> and turn RotorFS on under <strong>File System Extensions</strong>.</p>
+
+<h2 id="finishing-update">RotorFS says it’s finishing an update</h2>
+<p>The previous version is still serving folders that are open somewhere. Eject this Mac’s RotorFS volumes, and on your other Macs eject this Mac’s folders. The update then finishes on its own.</p>
+<p>If RotorFS keeps saying it’s finishing an update when no volume is mounted here and no other Mac is using this Mac’s folders, turn RotorFS off and on again under <strong>System Settings → General → Login Items &amp; Extensions</strong>, as the app suggests.</p>
+
+<h2 id="reset-offer">RotorFS offers to reset itself</h2>
+<p>RotorFS can’t read its saved configuration on this Mac, either because the file is damaged or because a newer release saved it. If a newer release saved it, install that release to keep your configuration. Otherwise, check what a reset forgets in <a href="../guide/#reset">the guide</a>, then click <strong>Reset RotorFS…</strong> on the <strong>This Mac</strong> card.</p>
+
+<h2 id="interrupted">A folder says its connection was interrupted</h2>
+<p>The route under the folder went away, for example because a cable was unplugged. If RotorFS offers <strong>Reconnect</strong> on the folder’s row, click it to bring the same volume back over a route that still works. Otherwise, eject the volume in Finder and click <strong>Connect</strong>.</p>
+<p>A write in progress when the route went away fails and can be left partly written, and <strong>Reconnect</strong> doesn’t resend it, so check files you were saving at that moment.</p>
+
+<h2 id="volume-vanished">A volume disappeared when a cable was pulled</h2>
+<p>If a Thunderbolt link goes down just as a transfer starts on it, macOS can end the RotorFS process that started the transfer. This is a macOS bug, reported to Apple. If that process held the volume on your Mac, the volume disappears as if you had ejected it: click <strong>Connect</strong> to open the folder again. If it was the background service, macOS restarts it, and the connections it held end.</p>
+
+<h2 id="file-not-found">A file created on another Mac can’t be found</h2>
+<p>When an app looks for a name on a RotorFS volume and finds nothing, macOS remembers that the name is missing. So if an app looked for a file before another Mac created it, macOS can keep reporting <code>No such file or directory</code> for it, even though the folder listing shows it.</p>
+<p>With <strong>Recheck missing items from other Macs</strong> on in Settings, as it is by default from macOS 27.2, the file turns up within seconds, except at the top level of the shared folder. At the top level, before macOS 27.2 or with the switch off, eject the volume and click <strong>Connect</strong>. <strong>Reconnect</strong> doesn’t help, because it resumes the same volume.</p>
+
+<h2 id="stale-handle">A folder shows “Stale NFS file handle”</h2>
+<p>If the sharing Mac deletes a folder at the top level of the shared folder and makes a new one with the same name, apps on your Mac can get <code>Stale NFS file handle</code> for it, because macOS still remembers the old folder. The message mentions NFS, but it’s macOS’s standard text for this error. Eject the volume and click <strong>Connect</strong>.</p>
+<p>Below the top level, with <strong>Recheck missing items from other Macs</strong> on (macOS 27.2 or later), RotorFS tells macOS to forget the old folder, and your Mac finds the new one by itself. Otherwise, or if the error doesn’t clear, eject the volume and click <strong>Connect</strong>.</p>
+
+<h2 id="slow-copies">Copying with cp or rsync is slow</h2>
+<p><code>cp</code> copies a file without the file cache, one 1 MiB piece at a time, each waiting for the last, so on a RotorFS volume it runs at about 0.8 GB/s. The <code>rsync</code> that comes with macOS is slower still. Finder and <code>ditto</code> copied the same files at 3.4 to 5.6 GB/s, so use them for large files:</p>
+<pre><code>ditto /Volumes/hub/large-file.bin ~/Downloads/large-file.bin</code></pre>
+
+<p class="more">The <a href="https://github.com/dev7a/rotorfs/blob/main/docs/USER_GUIDE.md#troubleshooting">user guide on GitHub</a> has more on each of these. Still stuck? See <a href="../support/">Support</a>.</p>
+
+  </article>
+</main>
+<!-- build:footer -->
+</body>
+</html>
