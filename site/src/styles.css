@@ -154,15 +154,20 @@ pre code { padding: 0; background: none; font-size: .86rem; }
 .pause:hover { color: var(--ink); border-color: var(--ink-3); }
 .hero-art.is-paused .lab-art * { animation-play-state: paused !important; }
 @media (prefers-reduced-motion: reduce) { .pause { display: none; } }
-.art-caption { display: none; color: var(--ink-3); font-size: .92rem; padding-bottom: 8px; }
-@media (max-width: 900px) { .art-caption { display: block; } }
+/* Narrow screens show a caption under the drawing, and the Pause button moves below it. */
+.art-caption { display: none; color: var(--ink-3); font-size: .92rem; }
+@media (max-width: 900px) {
+  .art-foot { display: flex; flex-direction: column; align-items: flex-end; gap: 12px; padding-bottom: 16px; }
+  .art-caption { display: block; }
+  .pause { position: static; }
+}
 
 /* The drawing comes from the README's dark version; these rules repaint it for light mode. */
 @media (prefers-color-scheme: light) {
   .lab-art [fill="#04070e"] { fill: #ffffff; }
   .lab-art [stroke="#9eefff"], .lab-art [stroke="#4de3ff"] { stroke: #2f6bdf; }
   .lab-art [stroke="#c6bdff"], .lab-art [stroke="#b9afff"], .lab-art [stroke="#8b7bff"] { stroke: #6d5dfc; }
-  .lab-art [fill="#9eefff"], .lab-art [fill="#4de3ff"] { fill: #2f6bdf; }
+  .lab-art [fill="#4de3ff"] { fill: #2f6bdf; }
   .lab-art [fill="#e2dcff"], .lab-art [fill="#8b7bff"] { fill: #6d5dfc; }
   .lab-art [fill="#bfeeff"] { fill: #1d4fc4; }
   .lab-art [fill="#d6d0ff"], .lab-art [fill="#9d93d9"] { fill: #5b4fc4; }
