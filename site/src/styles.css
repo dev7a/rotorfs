@@ -154,8 +154,13 @@ pre code { padding: 0; background: none; font-size: .86rem; }
 .pause:hover { color: var(--ink); border-color: var(--ink-3); }
 .hero-art.is-paused .lab-art * { animation-play-state: paused !important; }
 @media (prefers-reduced-motion: reduce) { .pause { display: none; } }
-.art-caption { display: none; color: var(--ink-3); font-size: .92rem; padding-bottom: 8px; }
-@media (max-width: 900px) { .art-caption { display: block; } }
+/* Narrow screens show a caption under the drawing, and the Pause button moves below it. */
+.art-caption { display: none; color: var(--ink-3); font-size: .92rem; }
+@media (max-width: 900px) {
+  .art-foot { display: flex; flex-direction: column; align-items: flex-end; gap: 12px; padding-bottom: 16px; }
+  .art-caption { display: block; }
+  .pause { position: static; }
+}
 
 /* The drawing comes from the README's dark version; these rules repaint it for light mode. */
 @media (prefers-color-scheme: light) {
