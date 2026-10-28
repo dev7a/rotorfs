@@ -82,6 +82,8 @@ python3 script/strip_png_metadata.py site/src/assets/icon-*.png
 The last step removes the EXIF and XMP metadata that macOS's image tools
 write into the files, which changes nothing on screen. Then run
 `site/tools/og.sh`, which renders the link preview image with the new icon.
+Run it again whenever `docs/images/lab-dark.svg` changes, since the preview
+shows the same drawing.
 
 ## Writing for the site
 
