@@ -135,6 +135,11 @@ jobs:
     # it passes, so a release is never cut from a commit that fails the gate.
     runs-on: xcode-27
     timeout-minutes: 90
+    # The image carries several Xcodes, and its default moves when GitHub
+    # updates it. Both macOS jobs use Xcode 27.0, the one the release is
+    # validated with, by its own path.
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.app/Contents/Developer
     permissions:
       contents: read
     steps:
@@ -185,6 +190,9 @@ jobs:
     # create, move or delete a tag is what keeps the secrets from anyone
     # else (script/release/README.md).
     environment: release
+    # Xcode 27.0 by its own path, as in the test job.
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.app/Contents/Developer
     outputs:
       artifact_name: ${{ steps.artifact.outputs.name }}
     permissions:
@@ -197,9 +205,9 @@ jobs:
           persist-credentials: false
       - name: Show and pin the toolchain
         # A release is built with the Xcode it was validated with, exactly: an
-        # image refresh that moves the default Xcode stops the release here
-        # rather than shipping a build from a compiler nobody chose. As in the
-        # test job, every [[ ]] check ends in || exit 1 for /bin/bash 3.2.
+        # image without Xcode 27.0 at that path stops the release here rather
+        # than shipping a build from a compiler nobody chose. As in the test
+        # job, every [[ ]] check ends in || exit 1 for /bin/bash 3.2.
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
