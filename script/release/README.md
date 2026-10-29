@@ -89,9 +89,11 @@ settings:
 - **`trusted-signers.asc` on `main`**, holding the public key of everyone who
   may sign a release tag.
 
-The two macOS jobs run on `xcode-27`, GitHub's macOS 27 image with Xcode 27
-(build 27A266a). Both check the Xcode build, so an image update that moves the
-default Xcode stops a release until `release.yml` names the new build.
+The two macOS jobs run on `xcode-27`, GitHub's macOS 27 image, which carries
+several Xcodes. Both select Xcode 27.0 (build 27A266a) by its path,
+`/Applications/Xcode_27.app`, and check its build. An image update that changes
+the default Xcode doesn't change a release, and one that removes Xcode 27.0
+stops a release until `release.yml` names another.
 
 ## Cutting a release
 
