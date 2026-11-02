@@ -979,7 +979,7 @@ chooses **Remove Trust…** for this Mac there.
 
 - Configuration schema 7
 - Service XPC 32
-- Share setup/data 26
+- Share setup/data 27
 - FSKit broker 15
 - Local share control 2
 - Peer control 4
