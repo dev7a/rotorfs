@@ -12,12 +12,17 @@
 //! once it is set. A failed poll, an error completion, a wait that sees the
 //! lane's control end and, on a share server lane, a queue pair whose state
 //! reads ERR set it. A wait loads the fence only at its liveness checks.
-use crate::{fence::Fence, ibv, protocol, queue, resources};
+use crate::{fence::Fence, ibv, pace, protocol, queue, resources};
 use std::{
     ffi::{c_int, c_void},
     mem::{MaybeUninit, offset_of},
+    ops::Range,
     ptr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
 /// One lane's queue pair, slab and control as its posts and polls borrow
 /// them. A client lane's `native` is its RDMA owner's view, or null without
@@ -36,6 +41,56 @@ pub struct Context {
     pub(crate) stop: *const AtomicBool,
     pub(crate) control: *const crate::control::Control,
     pub(crate) fence: *const Fence,
+    /// The lane's post log, live as long as the context, or null for a lane
+    /// that keeps none (a share server lane's).
+    pub(crate) posts: *const Posts,
+}
+/// How many of a lane's latest receive posts it remembers: two groups' worth
+/// when a lane posts its receives one at a time.
+const POSTS: usize = 2 * protocol::TLRangeDepth as usize + 2;
+/// When a lane's latest receives were posted, by request and sequence. No
+/// frame lands before its receive is posted, and a group's frames cross one
+/// after another, so a wait can sleep through their bytes from the moment
+/// its group's first receive was posted (pace.rs), before any of it landed.
+/// The client lane's worker holds it: a successor's first group is posted
+/// in one turn and waited for in the next, through another context.
+#[derive(Default)]
+pub(crate) struct Posts(Mutex<PostLog>);
+#[derive(Default)]
+struct PostLog {
+    next: usize,
+    posts: [Option<Post>; POSTS],
+}
+#[derive(Clone, Copy)]
+struct Post {
+    id: u64,
+    first: u64,
+    end: u64,
+    at: Instant,
+}
+impl Posts {
+    /// Records receives for `count` frames of request `id` from `sequence`,
+    /// posted no earlier than `at`.
+    fn record(&self, id: u64, sequence: u64, count: usize, at: Instant) {
+        let mut log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = log.next % POSTS;
+        log.posts[slot] = Some(Post {
+            id,
+            first: sequence,
+            end: sequence.saturating_add(count as u64),
+            at,
+        });
+        log.next = log.next.wrapping_add(1);
+    }
+    /// When the latest receive for frame `sequence` of request `id` was
+    /// posted, while the log still holds it.
+    fn posted(&self, id: u64, sequence: u64) -> Option<Instant> {
+        let log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        (1..=POSTS)
+            .filter_map(|back| log.posts[log.next.wrapping_sub(back) % POSTS])
+            .find(|post| post.id == id && (post.first..post.end).contains(&sequence))
+            .map(|post| post.at)
+    }
 }
 #[repr(C, align(8))]
 struct Completion {
@@ -417,12 +472,15 @@ impl<B: Backend> Runtime<'_, B> {
         }
     }
 }
+/// Posts receives for frames `sequence..` of request `id` at `lengths`, into
+/// `bank`'s slots from `slot`.
 #[inline]
 pub(crate) unsafe fn post_receives(
     context: *const Context,
     id: u64,
     sequence: u64,
     bank: u32,
+    slot: u32,
     lengths: &[u32],
 ) -> c_int {
     // SAFETY: exclusive receive producer; caller owns native resources through return/DMA.
@@ -430,8 +488,8 @@ pub(crate) unsafe fn post_receives(
     if lengths.is_empty() {
         return 0;
     }
-    if lengths.len() > r.c.depth as usize
-        || lengths.len() > protocol::TLRangeDepth as usize
+    if slot as usize + lengths.len() > r.c.depth as usize
+        || slot as usize + lengths.len() > protocol::TLRangeDepth as usize
         || bank as u64 >= crate::cache::TLRemoteReaderCacheBankCount as u64
         || lengths
             .iter()
@@ -439,9 +497,17 @@ pub(crate) unsafe fn post_receives(
     {
         return libc::EINVAL;
     }
-    let Some(first) = (bank as usize).checked_mul(r.c.depth as usize) else {
+    let Some(first) = (bank as usize)
+        .checked_mul(r.c.depth as usize)
+        .and_then(|first| first.checked_add(slot as usize))
+    else {
         return libc::EINVAL;
     };
+    // Taken before the first post: no frame of these lands before it.
+    // SAFETY: the context's log, or null, lives as long as the context.
+    if let Some(posts) = unsafe { r.c.posts.as_ref() } {
+        posts.record(id, sequence, lengths.len(), Instant::now());
+    }
     for (index, &length) in lengths.iter().enumerate() {
         let Some(slot) = first.checked_add(index).and_then(|n| r.slot(n)) else {
             return libc::EINVAL;
@@ -485,8 +551,56 @@ pub(crate) struct ReceiveProgress {
     pub(crate) seen: [bool; protocol::TLRangeDepth as usize],
     pub(crate) completed: usize,
     deadline: Option<f64>,
+    /// When the latest poll of this group began: a frame of the group a
+    /// later poll sees landed after it.
+    polled: Option<Instant>,
+    /// When the poll before the one that saw the latest frame land began:
+    /// the frames after it, which land in order, start crossing later. A
+    /// following group's frames are after it too.
+    anchor: Option<Instant>,
+    /// When the group's first receive was posted (`Posts`): the group's
+    /// frames start crossing later.
+    posted: Option<Instant>,
 }
 impl ReceiveProgress {
+    /// The progress of the lane's next group, whose frames land after this
+    /// group's: its waits count from this group's latest landing too. The
+    /// latest poll stays behind: it took this group's receives alone, so the
+    /// next group's frames may have landed before it began.
+    pub(crate) fn following(&self) -> Self {
+        Self {
+            anchor: self.anchor,
+            ..Self::default()
+        }
+    }
+    /// Records a poll that began at `polled`, and whether it saw frames land.
+    fn paced(&mut self, polled: Instant, landed: bool) {
+        if landed && self.polled.is_some() {
+            self.anchor = self.polled;
+        }
+        self.polled = Some(polled);
+    }
+    /// The earliest the first `until` frames can all have landed (pace.rs):
+    /// all of them after the group's first receive was posted, and those
+    /// after the last one seen after the poll before the one that saw it.
+    /// Frames land in order, so once one at or past `until - 1` was seen,
+    /// out of order, those before it have landed too.
+    fn crossed(&self, lengths: &[u32], until: usize) -> Option<Instant> {
+        let last = self.seen[..lengths.len()].iter().rposition(|&seen| seen);
+        if last.is_some_and(|last| last + 1 >= until) {
+            return None;
+        }
+        let after = last.map_or(0, |last| last + 1);
+        let bytes =
+            |range: Range<usize>| lengths[range].iter().map(|&length| u64::from(length)).sum();
+        let polled = self
+            .anchor
+            .map(|anchor| pace::crossed(anchor, bytes(after..until)));
+        let posted = self
+            .posted
+            .map(|posted| pace::crossed(posted, bytes(0..until)));
+        polled.max(posted)
+    }
     unsafe fn accept<B: Backend>(
         &mut self,
         r: &Runtime<'_, B>,
@@ -526,30 +640,14 @@ impl ReceiveProgress {
     }
 }
 
-pub(crate) unsafe fn poll_receives(
-    context: *const Context,
-    id: u64,
-    sequence: u64,
-    lengths: &[u32],
-) -> c_int {
-    // SAFETY: sole CQ consumer and stable retained resources throughout poll.
-    unsafe {
-        poll_receive_progress(
-            context,
-            id,
-            sequence,
-            lengths,
-            &mut ReceiveProgress::default(),
-            true,
-            lengths.len(),
-        )
-    }
-}
-
 /// With wait=false this makes at most ONE native CQ poll, even after an empty
 /// or partial result. The caller retains progress until the group fully retires.
 /// A waiting poll returns once the group's first `until` (1..=lengths.len())
-/// receives retired: a caller can act as each frame of a group lands.
+/// receives retired: a caller can act as each frame of a group lands. A poll
+/// takes at most the group's receives still outstanding: the lane may have
+/// later receives posted, whose frames land after the group's. With `slack`
+/// the lane has receives posted behind the awaited frames, so seeing them
+/// late idles no link: the wait dozes (pace.rs) instead of napping.
 /// It also ends with the lane's control: its EOF fails the wait as transport
 /// loss once one more poll leaves those receives incomplete, and unread
 /// control bytes fail it as a protocol error. A fenced lane's wait fails at
@@ -563,6 +661,7 @@ pub(crate) unsafe fn poll_receive_progress(
     progress: &mut ReceiveProgress,
     wait: bool,
     until: usize,
+    slack: bool,
 ) -> c_int {
     // SAFETY: same sole-CQ-owner/retained-resource contract as blocking polling.
     let r = unsafe { Runtime::new(context) };
@@ -599,18 +698,24 @@ pub(crate) unsafe fn poll_receive_progress(
         // The CQ budget begins with the first waiting poll, while the early
         // seen mask and count remain unchanged.
         progress.deadline = Some(r.now() + TIMEOUT);
+        // SAFETY: as in post_receives.
+        progress.posted =
+            unsafe { r.c.posts.as_ref() }.and_then(|posts| posts.posted(id, sequence));
     }
     let mut empty = 0;
     let mut closing = false;
     let mut values: [Completion; MAX] = std::array::from_fn(|_| Completion::empty());
     loop {
-        let Ok(found) = r.poll(r.c.receive, &mut values, protocol::TLRangeDepth as usize) else {
+        let polled = Instant::now();
+        let outstanding = lengths.len() - progress.completed;
+        let Ok(found) = r.poll(r.c.receive, &mut values, outstanding) else {
             return libc::EIO;
         };
         // SAFETY: the native poll initialized precisely these returned WC records.
         if unsafe { progress.accept(&r, &values[..found], id, sequence, lengths) }.is_err() {
             return libc::EIO;
         }
+        progress.paced(polled, found > 0);
         if !wait || landed(progress) {
             return 0;
         }
@@ -619,7 +724,7 @@ pub(crate) unsafe fn poll_receive_progress(
         }
         if found == 0 {
             empty += 1;
-            if empty == CHECK_POLLS {
+            if empty >= CHECK_POLLS {
                 empty = 0;
                 if r.ended(progress.deadline.expect("initialized receive deadline")) {
                     return libc::EIO;
@@ -630,6 +735,16 @@ pub(crate) unsafe fn poll_receive_progress(
                     // The frames of a refusal that ends the lane land before
                     // its EOF: poll once more before giving up.
                     Channel::Closed => closing = true,
+                }
+            }
+            // Nothing can land before the awaited frames' bytes crossed.
+            if !closing && let Some(crossed) = progress.crossed(lengths, until) {
+                if !slack {
+                    pace::nap(crossed);
+                } else if pace::doze(crossed) {
+                    // A doze lasts many polls: the checks still run about
+                    // every 16 dozes.
+                    empty += CHECK_POLLS / 16;
                 }
             }
         } else {

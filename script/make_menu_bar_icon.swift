@@ -2,7 +2,8 @@ import CoreGraphics
 import Foundation
 
 // Draws the RotorFS menu bar glyph — the three rotor arcs and the Thunderbolt
-// bolt of App/AppIcon.icon, without the background, glow or ring — into a
+// bolt of App/AppIcon.icon, without the porthole's glass, view or ring, and
+// with thinner arcs and a larger bolt so both read at menu bar size — into a
 // single-page vector PDF sized for an 18 pt status item. Everything is black;
 // the asset catalog marks the image as a template so AppKit tints it. From
 // the repository root:
@@ -21,7 +22,7 @@ import Foundation
 
 let designPaths: CGMutablePath = {
     // Three arcs on one circle, 70 degrees each with 50-degree gaps, starting
-    // at the top and every 120 degrees after it, as in rotor.svg.
+    // at the top and every 120 degrees after it, as in the icon's rim.svg.
     let arcs = CGMutablePath()
     for start in [-90.0, 30.0, 150.0] {
         let arc = CGMutablePath()

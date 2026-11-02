@@ -35,11 +35,11 @@ private enum RotorFSWireContractTests {
         let modeledIdentity = RotorFSIdentityStatus(
             status: "configured",
             fingerprint: String(repeating: "a", count: 64), detail: nil,
-            hardwareModel: "Mac Studio (2025)")
+            hardwareModel: "Mac15,14")
         try checkRoundTrip(modeledIdentity, "identity with hardware model")
         try check(
             try object(modeledIdentity)["hardwareModel"] as? String ==
-                "Mac Studio (2025)",
+                "Mac15,14",
             "identity carries this Mac's hardware model")
 
         let trustedAt = ISO8601DateFormatter().date(
@@ -57,14 +57,14 @@ private enum RotorFSWireContractTests {
                 host: "peer-a.local", controlPort: 19_819,
                 directAddress: "10.0.20.1", rdmaDevice: "rdma_en2",
                 authenticatedAt: trustedAt, linkClass: .thunderbolt)],
-            hardwareModel: "Mac Studio (2025)",
+            hardwareModel: "Mac15,14",
             catalog: RotorFSPeerCatalogSnapshot(
                 observedAt: trustedAt, shares: [remoteShare]))
         try checkRoundTrip(trustedPeer, "trusted peer with catalog")
         let trustedPeerObject = try object(trustedPeer)
         try check(
             trustedPeerObject["hardwareModel"] as? String ==
-                "Mac Studio (2025)" &&
+                "Mac15,14" &&
                 ((trustedPeerObject["catalog"] as? [String: Any])?[
                     "shares"] as? [[String: Any]])?.first?["name"]
                     as? String == "Studio Files",
@@ -295,6 +295,23 @@ private enum RotorFSWireContractTests {
             try checkRoundTrip(
                 interruption.withResumable(true),
                 "\(outcome.rawValue) resumable interruption")
+            // Whether RotorFS keeps trying on its own rides beside the
+            // resume answer, and never says yes where a resume could not.
+            let trying = interruption.withResumable(
+                true, reconnectsAutomatically: true)
+            try checkRoundTrip(
+                trying, "\(outcome.rawValue) interruption RotorFS keeps trying")
+            try check(
+                trying.reconnectsAutomatically &&
+                    (try object(trying))["reconnectsAutomatically"] as? Bool ==
+                        true &&
+                    (try object(interruption))["reconnectsAutomatically"] as?
+                        Bool == false &&
+                    !interruption.withResumable(
+                        false, reconnectsAutomatically: true)
+                        .reconnectsAutomatically &&
+                    !trying.withResumable(true).reconnectsAutomatically,
+                "\(outcome.rawValue) interruption carries whether RotorFS keeps trying, only beside a resume it could make")
             var wornInterruptionObject = try object(interruption)
             wornInterruptionObject.removeValue(forKey: "resumable")
             let wornInterruptionDecoder = JSONDecoder()

@@ -219,6 +219,31 @@ func checksum(_ bytes: UnsafeRawBufferPointer) -> UInt32 {
     return UInt32(crc32(0, base.assumingMemoryBound(to: Bytef.self), uInt(bytes.count)))
 }
 
+/// A data frame's checksum: the CRC-32 of its header's other fields,
+/// continued over its payload when the header flags it.
+func dataChecksum(_ header: TLShareDataHeader, _ payload: UnsafeRawBufferPointer) -> UInt32 {
+    withUnsafeBytes(of: header) { raw in
+        let bytes = Array(raw)
+        var sum = crc32(0, bytes, 36)
+        sum = crc32(sum, Array(bytes[40...]), uInt(bytes.count - 40))
+        if host32(header.flags) & UInt32(TLShareDataPayloadChecked) != 0, let base = payload.baseAddress {
+            sum = crc32(sum, base.assumingMemoryBound(to: Bytef.self), uInt(payload.count))
+        }
+        return UInt32(sum)
+    }
+}
+
+/// Flags `header` to check `payload` and seals its checksum.
+func sealData(_ header: inout TLShareDataHeader, _ payload: UnsafeRawBufferPointer) {
+    header.flags = wire32(TLShareDataPayloadChecked)
+    header.checksum = dataChecksum(header, payload).bigEndian
+}
+
+/// Whether a data frame's checksum holds for `payload`.
+func dataIntact(_ header: TLShareDataHeader, _ payload: UnsafeRawBufferPointer) -> Bool {
+    dataChecksum(header, payload) == host32(header.checksum)
+}
+
 /// A connected AF_UNIX stream pair whose ends never raise SIGPIPE.
 func socketPair() -> (Int32, Int32) {
     var pair: [Int32] = [-1, -1]
@@ -520,7 +545,7 @@ final class ShareConnection: @unchecked Sendable {
                 let intact = data.withUnsafeMutableBytes { buffer in
                     let payload = UnsafeMutableRawBufferPointer(rebasing: buffer[done..<done + count])
                     return receiveAll(descriptor, payload.baseAddress, count)
-                        && checksum(UnsafeRawBufferPointer(payload)) == host32(frame.checksum)
+                        && dataIntact(frame, UnsafeRawBufferPointer(payload))
                 }
                 check(intact, "the server's read frame is intact")
                 done += count
@@ -553,7 +578,7 @@ final class ShareConnection: @unchecked Sendable {
                     frame.sequence = sequence.bigEndian
                     frame.logicalOffset = (offset + UInt64(done)).bigEndian
                     frame.payloadBytes = wire32(count)
-                    frame.checksum = checksum(payload).bigEndian
+                    sealData(&frame, payload)
                     return sendRecord(descriptor, frame)
                         && sendAll(descriptor, payload.baseAddress, count)
                 }

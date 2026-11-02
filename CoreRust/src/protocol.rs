@@ -18,8 +18,9 @@ header_constants! {
     // operation 16 is Changes, the serving Mac's folder change journal; an
     // RDMA write names its file ranges in a table and sends each message at
     // its own length; a file's creation opens the file and answers its
-    // read-write handle.
-    TLShareProtocolVersion: c_int = 26;
+    // read-write handle; a data header's checksum covers the header on every
+    // message and its payload on the messages it flags.
+    TLShareProtocolVersion: c_int = 27;
     TLShareReadBatchMaximum: c_int = 12;
     TLShareMaximumReadLanes: c_int = 4;
     TLShareReadStripeBytes: c_int = 4 * 1024 * 1024;
@@ -47,6 +48,13 @@ header_constants! {
     TLShareResponseMagic: c_int = 0x544c5359;
     TLShareDirectoryMagic: c_int = 0x544c5345;
     TLShareDataMagic: c_int = 0x544c5344;
+    /// `TLShareDataHeader::flags`: the checksum covers the payload too.
+    TLShareDataPayloadChecked: c_int = 1;
+    /// An RDMA sender checks every payload under TLShareDataSmallPayloadBytes
+    /// and about one in TLShareDataCheckEvery of the rest; a TCP sender
+    /// checks every payload (frame.rs).
+    TLShareDataCheckEvery: c_int = 64;
+    TLShareDataSmallPayloadBytes: c_int = 64 * 1024;
     TLPeerProofMagic: c_int = 0x544c5052;
     TLPeerProofVersion: c_int = 1;
     TLShareRDMARouteListMagic: c_int = 0x544c524c;
@@ -493,7 +501,8 @@ pub struct TLShareDataHeader {
     pub logicalOffset: u64,
     pub payloadBytes: u32,
     pub checksum: u32,
-    pub reserved: [u8; 24],
+    pub flags: u32,
+    pub reserved: [u8; 20],
 }
 
 /// Client to server, on a lane QP of an RDMA session, as one fixed-size SEND
@@ -794,7 +803,8 @@ core_layout! {
         logicalOffset: 24,
         payloadBytes: 32,
         checksum: 36,
-        reserved: 40,
+        flags: 40,
+        reserved: 44,
     }
     TLShareUplinkWire(TLShareUplinkWire): size 376, align 1 {
         magic: 0,

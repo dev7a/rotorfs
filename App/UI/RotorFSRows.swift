@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Colour
 
@@ -306,8 +307,62 @@ struct RotorFSCardRowDetails: View {
     }
 }
 
-/// A Mac's hardware glyph on a rounded tile: 44 pt on a card, larger on a
-/// sheet, smaller in the menu.
+/// A Mac as Finder pictures its model, `size` points square: the picture
+/// of the model its code names, else macOS's picture of a Mac of no
+/// particular model. It stands in the window's content, where nothing
+/// tints it; the menu bar extra's rows keep the family's symbol, as the
+/// system's own menus draw devices. 44 pt on a card, 64 on a sheet, 32 in
+/// a row. macOS draws these icons ahead at 32 pt and 128 pt, among others,
+/// so a 32 pt row and a 64 pt sheet take a drawing pixel for pixel on a
+/// Retina screen; a size a little over, such as 34 pt, takes the 128 pt
+/// one at about half size, which is softer. Where the view fades a Mac
+/// that is away, `isDimmed` draws the picture in grey under that fade, so
+/// a full-color model never reads as a Mac on the link.
+struct RotorFSMacPicture: View {
+    let modelCode: String?
+    var size: CGFloat = 44
+    var isDimmed = false
+
+    var body: some View {
+        Group {
+            if let picture = Self.picture(modelCode, side: size) {
+                Image(nsImage: picture)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .saturation(isDimmed ? 0 : 1)
+            } else {
+                RotorFSDeviceGlyphView(
+                    symbolName: RotorFSMacFamily(modelCode: modelCode)
+                        .symbolName,
+                    size: size)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+
+    @MainActor private static var pictures: [String: NSImage] = [:]
+
+    /// The model's icon sized to where it is drawn, so the best of its
+    /// representations is used; nil only on a macOS that declares no Mac.
+    /// Each is kept once made: NSWorkspace returns a new image each time.
+    @MainActor
+    static func picture(_ modelCode: String?, side: CGFloat) -> NSImage? {
+        guard let type = RotorFSMacFamily.modelType(modelCode)
+                ?? RotorFSMacFamily.macType else { return nil }
+        let key = "\(type.identifier) \(side)"
+        if let picture = pictures[key] { return picture }
+        let picture = NSWorkspace.shared.icon(for: type)
+        picture.size = NSSize(width: side, height: side)
+        pictures[key] = picture
+        return picture
+    }
+}
+
+/// A Mac's family symbol on a rounded tile, where a picture does not fit:
+/// 32 pt in the menu bar extra's rows, the size the window's rows draw a
+/// Mac's picture at.
 struct RotorFSDeviceGlyphView: View {
     let symbolName: String
     var size: CGFloat = 44
@@ -407,6 +462,9 @@ struct RotorFSFolderRowView: View {
     @Bindable var store: RotorFSUIStore
     let connect: () -> Void
     let reconnect: () -> Void
+    /// Use Faster Link, which moves the running folder to the faster link
+    /// its note names without an eject.
+    var upgrade: () -> Void = {}
     /// The menu's `openRotorFS()`, for the one verb whose alert the window
     /// hosts; nil on the card, which is already inside that window.
     var openWindow: (() -> Void)?
@@ -525,7 +583,11 @@ struct RotorFSFolderRowView: View {
         // pending spinner's own rule — nothing on disk yet — cannot draw
         // it, and without this the Reconnect button would stay live under
         // the press the user just made.
-        if row.isReconnecting {
+        if row.isUpgrading {
+            ProgressView()
+                .controlSize(.mini)
+                .accessibilityLabel("Moving \(row.name) to a faster link")
+        } else if row.isReconnecting {
             ProgressView()
                 .controlSize(.mini)
                 .accessibilityLabel("Reconnecting \(row.name)")
@@ -544,6 +606,16 @@ struct RotorFSFolderRowView: View {
                 .rotorFSHelp(connectDisabledReason)
                 .accessibilityLabel("Reconnect \(row.name)")
                 .accessibilityHint("Opens the folder in Finder again.")
+        } else if row.offersUpgrade {
+            // The folder is in Finder and working; the note beside it names
+            // the faster link, and Show in Finder stays in the row's menu.
+            Button("Use Faster Link", action: upgrade)
+                .controlSize(.small)
+                .disabled(connectDisabledReason != nil)
+                .rotorFSHelp(connectDisabledReason)
+                .accessibilityLabel("Use a faster link for \(row.name)")
+                .accessibilityHint(
+                    "Moves the folder to the faster link without ejecting it.")
         } else if row.offersConnect {
             Button("Connect", action: connect)
                 .controlSize(.small)
@@ -593,6 +665,13 @@ struct RotorFSFolderRowView: View {
         }
         Button("Show in Finder") { store.showInFinder(row) }
             .disabled(!row.canReveal)
+        // The row reads as reconnecting while RotorFS's own attempts are
+        // still coming, so the press is here: it tries now rather than at
+        // the next attempt.
+        if row.reconnectsOnItsOwn, row.offersReconnect {
+            Button("Reconnect Now", action: reconnect)
+                .disabled(connectDisabledReason != nil)
+        }
         if row.canDismissInterruption {
             Button("Dismiss Interruption Warning") {
                 Task { await store.dismissInterruption(row) }

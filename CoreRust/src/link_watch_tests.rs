@@ -118,3 +118,37 @@ fn a_peer_ending_as_the_watcher_starts_fences_the_first_lane() {
         "the ended peer is logged with the lane it fenced"
     );
 }
+
+/// A lost link is recorded for its device, whether or not a lane is watched
+/// there, with the time it went: a loss since a time is answered by name,
+/// matched whole, and a later loss of the same device moves its time on.
+#[test]
+fn a_lost_link_is_recorded_for_its_device() {
+    let before = crate::clock::nanoseconds(libc::CLOCK_UPTIME_RAW);
+    assert!(!lost_since(b"rdma_test50", 0));
+    assert_eq!(lost(b"rdma_test50"), 0);
+    assert!(lost_since(b"rdma_test50", before));
+    assert!(!lost_since(b"rdma_test5", 0) && !lost_since(b"rdma_test51", 0));
+    let after = crate::clock::nanoseconds(libc::CLOCK_UPTIME_RAW) + 1;
+    assert!(!lost_since(b"rdma_test50", after));
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    lost(b"rdma_test50");
+    assert!(lost_since(b"rdma_test50", after));
+    // SAFETY: a terminated name, and no name at all.
+    unsafe {
+        assert!(RotorFSLinkLostSince(c"rdma_test50".as_ptr(), before));
+        assert!(!RotorFSLinkLostSince(c"rdma_test52".as_ptr(), 0));
+        assert!(!RotorFSLinkLostSince(ptr::null(), 0));
+    }
+}
+
+/// An ended peer interface records its device's loss as the lanes there
+/// are fenced.
+#[test]
+fn an_ended_peer_records_its_device() {
+    iokit_hooks::interface(b"rdma_test60", 360);
+    let before = crate::clock::nanoseconds(libc::CLOCK_UPTIME_RAW);
+    let _watch = watch(b"rdma_test60", &fence());
+    assert_eq!(iokit_hooks::end(Some(360)), 0);
+    assert!(lost_since(b"rdma_test60", before));
+}

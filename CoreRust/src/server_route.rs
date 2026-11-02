@@ -244,6 +244,7 @@ pub(crate) unsafe fn over(
         stop: ptr::null(),
         control: ptr::null(),
         fence,
+        posts: std::ptr::null(),
     };
     let context = Context {
         native,

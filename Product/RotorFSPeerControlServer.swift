@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import IOKit
 import Network
 import Security
 import Synchronization
@@ -37,33 +36,12 @@ enum RotorFSPeerControlServerError: LocalizedError {
     }
 }
 
-/// The local Mac's hardware family, the one pre-trust disclosure the cards
-/// turn into a glyph. `IODeviceTree:/product` names the marketing model
-/// ("Mac Studio (2025)"); `hw.model` is the fallback and reads only a
-/// model identifier such as "MacNN,N", so it is only kept when the registry
-/// is unreadable.
+/// The local Mac's model code, `hw.model` ("Mac15,14"): the one pre-trust
+/// disclosure the cards turn into the Mac's picture. A model code names
+/// one model and its chip, which every Mac of that model shares; it is no
+/// per-device identifier.
 enum RotorFSHardwareModel {
     static func current() -> String? {
-        registryProductName().flatMap(bounded) ?? sysctlModel().flatMap(bounded)
-    }
-
-    private static func registryProductName() -> String? {
-        let entry = IORegistryEntryFromPath(
-            kIOMainPortDefault, "IODeviceTree:/product")
-        guard entry != MACH_PORT_NULL else { return nil }
-        defer { IOObjectRelease(entry) }
-        guard let property = IORegistryEntryCreateCFProperty(
-            entry, "product-name" as CFString, kCFAllocatorDefault, 0)
-        else { return nil }
-        let value = property.takeRetainedValue()
-        if let data = value as? Data {
-            return String(
-                data: data.prefix { $0 != 0 }, encoding: .utf8)
-        }
-        return value as? String
-    }
-
-    private static func sysctlModel() -> String? {
         var size = 0
         guard sysctlbyname("hw.model", nil, &size, nil, 0) == 0,
               size > 0, size <= 256 else { return nil }
@@ -71,7 +49,7 @@ enum RotorFSHardwareModel {
         guard sysctlbyname("hw.model", &buffer, &size, nil, 0) == 0 else {
             return nil
         }
-        return String(cString: buffer)
+        return bounded(String(cString: buffer))
     }
 
     /// The wire bound, one trimmed line of at most 64 UTF-8 bytes, else
@@ -205,7 +183,7 @@ struct RotorFSPeerControlListenerConfiguration: Equatable, Sendable {
     /// what a Mac that is not trusted yet reads before it pairs, under the
     /// name the scan looks for: `id`, `name` and `fp`, `ll` when the Mac
     /// can read its link's hardware addresses, and `model` when it knows
-    /// its hardware family. The parser accepts at most 16 keys.
+    /// its model code. The parser accepts at most 16 keys.
     init(
         interface: RotorFSPeerControlInterfaceBinding,
         metadata: RotorFSPeerControlServerMetadata,

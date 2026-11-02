@@ -23,7 +23,7 @@ func rotorFSAgentMachServiceName(teamIdentifier: String) -> String {
     "\(teamIdentifier).\(rotorFSApplicationGroupSuffix).\(rotorFSAgentServiceSuffix)"
 }
 
-let rotorFSServiceProtocolVersion = 29
+let rotorFSServiceProtocolVersion = 32
 let rotorFSPerformanceHistorySeconds: UInt64 = 60
 
 struct RotorFSServiceHandshake: Codable, Equatable, Sendable {
@@ -103,7 +103,6 @@ final class RotorFSServiceProtocolGate: @unchecked Sendable {
     }
 }
 
-/// Explicit advanced mode. A missing preference preserves single-link mounts.
 /// "Use multiple Thunderbolt links": one switch for reads and writes, on
 /// unless the user turned it off. The App writes it from Settings and the
 /// Agent reads it when a folder is newly opened, through the App Group suite.
@@ -112,6 +111,40 @@ enum RotorFSMultiLinkPreference {
     static func sessionPolicy(in defaults: UserDefaults? = RotorFSNotificationPreference.sharedDefaults()) -> RotorFSConnectionShardingPolicy {
         isEnabled(in: defaults) ? .multiLink : .singleLink
     }
+    static func isEnabled(in defaults: UserDefaults? = RotorFSNotificationPreference.sharedDefaults()) -> Bool {
+        defaults?.object(forKey: key) as? Bool ?? true
+    }
+    static func setEnabled(_ enabled: Bool, in defaults: UserDefaults? = RotorFSNotificationPreference.sharedDefaults()) {
+        defaults?.set(enabled, forKey: key)
+    }
+}
+
+/// "Reconnect folders automatically": when a connection is interrupted
+/// and its volume stays mounted, the Agent starts the same resume a
+/// Reconnect press starts, on its own schedule, until one takes. On
+/// unless the user turned it off. The App writes it from Settings and the
+/// Agent reads it through the App Group suite each time it would start an
+/// attempt, so turning it off stops the next one.
+enum RotorFSAutoReconnectPreference {
+    static let key = "autoReconnect"
+    static func isEnabled(in defaults: UserDefaults? = RotorFSNotificationPreference.sharedDefaults()) -> Bool {
+        defaults?.object(forKey: key) as? Bool ?? true
+    }
+    static func setEnabled(_ enabled: Bool, in defaults: UserDefaults? = RotorFSNotificationPreference.sharedDefaults()) {
+        defaults?.set(enabled, forKey: key)
+    }
+}
+
+/// "Move folders to faster links automatically": when a network interface
+/// changes and a faster route to a running folder's Mac appears — the
+/// cable while it reads over the network, Ethernet while it reads over
+/// Wi-Fi, or more Thunderbolt links than it reads across — the Agent
+/// starts the same move a Use Faster Link press starts. On unless the user
+/// turned it off. The App writes it from Settings and the Agent reads it
+/// through the App Group suite before each look and each move, so turning
+/// it off stops the next one.
+enum RotorFSAutoFasterLinkPreference {
+    static let key = "autoFasterLink"
     static func isEnabled(in defaults: UserDefaults? = RotorFSNotificationPreference.sharedDefaults()) -> Bool {
         defaults?.object(forKey: key) as? Bool ?? true
     }
@@ -308,17 +341,34 @@ struct RotorFSServiceConnectionStatus: Codable, Equatable, Sendable {
     let processIdentifier: Int32?
     let detail: String?
     let interruption: RotorFSConnectionInterruption?
+    /// Whether the Agent is moving this folder to a faster link right now:
+    /// from the moment a move asks the volume to hand over — a press or
+    /// the Agent's own — until the resume that takes it over is ready or
+    /// has failed. A later attempt on a move whose resume failed is a
+    /// reconnect like any other.
+    let movingToFasterLink: Bool
+    /// Whether the Agent is about to look for a faster route for this
+    /// running folder on its own: an interface change's looks are still to
+    /// come, **Move folders to faster links automatically** is on, and the
+    /// folder could move. The App says the folder is moving, rather than
+    /// offering Use Faster Link, while its own evidence finds the faster
+    /// link too.
+    let awaitsFasterLinkLook: Bool
 
     init(
         connection: RotorFSConnectionRecord, state: RotorFSServiceRuntimeState,
         processIdentifier: Int32?, detail: String?,
-        interruption: RotorFSConnectionInterruption? = nil
+        interruption: RotorFSConnectionInterruption? = nil,
+        movingToFasterLink: Bool = false,
+        awaitsFasterLinkLook: Bool = false
     ) {
         self.connection = connection
         self.state = state
         self.processIdentifier = processIdentifier
         self.detail = detail
         self.interruption = interruption
+        self.movingToFasterLink = movingToFasterLink
+        self.awaitsFasterLinkLook = awaitsFasterLinkLook
     }
 }
 
@@ -595,6 +645,11 @@ struct RotorFSServiceMessage: Codable, Equatable, Sendable {
     /// ready the way a Connect's does.
     func reconnectConnection(
         id: UUID, eventID: UUID, reply: @escaping (Data) -> Void)
+    /// Moves the running connection `id` to the fastest route its Mac has
+    /// now without ejecting its volume. The reply comes once the volume
+    /// answered the handover; the resume that takes it over reaches ready
+    /// the way a Reconnect's does.
+    func upgradeConnection(id: UUID, reply: @escaping (Data) -> Void)
     func stopConnection(id: UUID, reply: @escaping (Data) -> Void)
     func dismissConnectionInterruption(
         connectionID: UUID, eventID: UUID,

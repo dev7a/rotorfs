@@ -151,7 +151,7 @@ impl<'a> Client<'a> {
             // SAFETY: successful read initialized exactly count bytes. No DMA or
             // native callback retains a borrow after the synchronous read returns.
             let payload = unsafe { slice::from_raw_parts(bytes, count) };
-            if crate::crc::checksum(payload) != h.checksum {
+            if !h.intact(payload) {
                 return Err(libc::EBADMSG);
             }
             completed += count;
@@ -174,21 +174,23 @@ impl<'a> Client<'a> {
         while completed < length {
             let count = (length - completed).min(TLSharePayloadBytes as usize);
             let initial = cursor;
-            let mut checksum = 0;
+            // TCP checks every payload (frame.rs).
+            let mut header = DataHeader::new(
+                self.id,
+                sequence,
+                self.offset + completed as u64,
+                count as u32,
+            )
+            .checked();
+            let mut checksum = header.head_sum();
             visit_segments(segments, &mut cursor, count, |bytes| {
                 // Each segment continues the CRC of the ones before it.
                 checksum = crate::crc::continued(checksum, bytes);
                 Ok(())
             })?;
+            header.checksum = checksum;
             let mut wire = [0; size_of::<protocol::TLShareDataHeader>()];
-            DataHeader::new(
-                self.id,
-                sequence,
-                self.offset + completed as u64,
-                count as u32,
-                checksum,
-            )
-            .encode(&mut wire);
+            header.encode(&mut wire);
             self.write(&wire)?;
             let mut send_cursor = initial;
             visit_segments(segments, &mut send_cursor, count, |bytes| self.write(bytes))?;

@@ -146,6 +146,7 @@ fn lane_verbs(
         stop: ptr::null(),
         control: ptr::null(),
         fence: queue.fence,
+        posts: std::ptr::null(),
     }
 }
 fn device() -> Box<Device> {

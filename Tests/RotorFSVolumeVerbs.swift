@@ -85,7 +85,7 @@ func dataHeader(
     header.sequence = sequence.bigEndian
     header.logicalOffset = offset.bigEndian
     header.payloadBytes = wire32(payload.count)
-    header.checksum = checksum(payload).bigEndian
+    sealData(&header, payload)
     return header
 }
 

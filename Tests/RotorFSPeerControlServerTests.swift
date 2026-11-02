@@ -1397,14 +1397,14 @@ struct RotorFSPeerControlServerTests {
                   "a Mac on the bridge and on a standalone port was not one card of two links, one of them a lane")
         let metadata = try RotorFSPeerControlServerMetadata(
             displayName: "Studio", hostName: "peer-a.local", identityFingerprint: fingerprint,
-            hardwareModel: "Mac Studio")
+            hardwareModel: "Mac15,14")
         let configuration = RotorFSPeerControlListenerConfiguration(
             interface: RotorFSPeerControlInterfaceBinding(
                 interfaceName: port.interfaceName, localAddress: port.address,
                 linkLayerAddresses: [port.linkLayerAddress], standaloneInterface: port),
             metadata: metadata, contact: contact)
         try check(configuration.txtRecord["ll"] == port.linkLayerAddress &&
-                  configuration.txtRecord["model"] == "Mac Studio" &&
+                  configuration.txtRecord["model"] == "Mac15,14" &&
                   configuration.requiredLocalEndpoint != nil &&
                   configuration.serviceName.hasSuffix("-en7"),
                   "standalone advertisement did not carry its own physical hints and IPv6 endpoint")
@@ -2064,17 +2064,17 @@ struct RotorFSPeerControlServerTests {
         try check(
             metadata.hardwareModel == nil &&
                 metadata.description.hardwareModel == nil,
-            "a Mac without a readable hardware family described one")
+            "a Mac without a readable model code described one")
         let modeled = try RotorFSPeerControlServerMetadata(
             displayName: "Studio", hostName: "peer-a.local",
             identityFingerprint: fingerprint,
-            hardwareModel: " Mac Studio (2025)\n")
+            hardwareModel: " Mac15,14\n")
         try check(
             modeled.discoveryID == metadata.discoveryID &&
-                modeled.hardwareModel == "Mac Studio (2025)" &&
-                modeled.description.hardwareModel == "Mac Studio (2025)" &&
+                modeled.hardwareModel == "Mac15,14" &&
+                modeled.description.hardwareModel == "Mac15,14" &&
                 modeled.description.discoveryID == metadata.discoveryID,
-            "the hardware family did not reach the describe response")
+            "the model code did not reach the describe response")
 
         // What each listener announces. A pairing listener — the bridge or
         // a verified standalone port — carries the identity a Mac reads
@@ -2123,10 +2123,10 @@ struct RotorFSPeerControlServerTests {
                 ]) { $1 } &&
                 record(bridge, modeled).txtRecord == identity.merging([
                     "ll": bridgeLinks.joined(separator: ","),
-                    "model": "Mac Studio (2025)",
+                    "model": "Mac15,14",
                 ]) { $1 } &&
                 record(port, modeled).txtRecord["model"] ==
-                    "Mac Studio (2025)",
+                    "Mac15,14",
             "a Thunderbolt record does not carry exactly the identity, its hints and the tag")
         try check(
             [ethernet, wifi].allSatisfy { binding in
@@ -2163,6 +2163,14 @@ struct RotorFSPeerControlServerTests {
                 RotorFSHardwareModel.bounded(
                     String(repeating: "界", count: 22)) == nil,
             "the hardware model bound is not 64 UTF-8 bytes")
+        // This Mac advertises its model code, such as "Mac15,14" or a
+        // virtual Mac's "VirtualMac2,1", never the marketing name.
+        try check(
+            RotorFSHardwareModel.current().map {
+                $0.range(of: #"^[A-Za-z]+[0-9]+,[0-9]+$"#,
+                         options: .regularExpression) != nil
+            } == true,
+            "this Mac does not advertise its hw.model code")
         let listener = record(bridge, metadata)
         try check(
             listener.localAddress == "10.0.20.2",
@@ -3288,7 +3296,7 @@ struct RotorFSPeerControlServerTests {
     private static func testListenersFollowTrust() throws {
         let metadata = try RotorFSPeerControlServerMetadata(
             displayName: "Studio", hostName: "peer-a.local",
-            identityFingerprint: fingerprint, hardwareModel: "Mac Studio")
+            identityFingerprint: fingerprint, hardwareModel: "Mac15,14")
         let bridge = RotorFSPeerControlInterfaceBinding(
             interfaceName: "bridge0", localAddress: "10.0.20.2",
             linkLayerAddresses: ["36:a0:01:0a:0b:04"])
@@ -3968,7 +3976,7 @@ struct RotorFSPeerControlServerTests {
                 host: "macbook.local", controlPort: 19_819,
                 directAddress: nil, rdmaDevice: nil,
                 authenticatedAt: createdAt),
-            hardwareModel: "MacBook Pro (2025)")
+            hardwareModel: "Mac17,2")
         _ = try store.recordPeerCatalog(
             id: trustID,
             catalog: (0..<TLProductStore.maximumCatalogShares).map { index in

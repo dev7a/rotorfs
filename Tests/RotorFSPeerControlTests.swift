@@ -1188,7 +1188,7 @@ enum RotorFSPeerControlTests {
                         "v=1",
                         "id=\((isFallback ? fallbackID : namedID).uuidString)",
                         isFallback ? nil : "name=Studio Ω",
-                        isFallback ? nil : "model=Mac Studio (2025)",
+                        isFallback ? nil : "model=Mac15,14",
                         "ll=" + (isFallback
                             ? "36:a0:02:0c:0d:40"
                             : "36:a0:02:0c:0d:41"),
@@ -1218,7 +1218,7 @@ enum RotorFSPeerControlTests {
                 endpoints.map(\.linkLayerAddresses) == [
                     ["36:a0:02:0c:0d:40"], ["36:a0:02:0c:0d:41"],
                 ] &&
-                endpoints.map(\.hardwareModel) == [nil, "Mac Studio (2025)"],
+                endpoints.map(\.hardwareModel) == [nil, "Mac15,14"],
             "fair resolution keeps both valid peers and the exact service name")
         try check(
             clock == deadline,
@@ -1405,7 +1405,7 @@ enum RotorFSPeerControlTests {
         let messages: [RotorFSPeerControlMessage] = [
             .describeRequest,
             .describeResponse(description()),
-            .describeResponse(description(hardwareModel: "Mac Studio (2025)")),
+            .describeResponse(description(hardwareModel: "Mac15,14")),
             .catalogRequest(RotorFSPeerControlCatalogRequest(trustID: nil)),
             .catalogResponse(catalog()),
             .prepareRequest(RotorFSPeerControlPrepareRequest(
@@ -1725,7 +1725,7 @@ enum RotorFSPeerControlTests {
             endpoint(
                 id: discoveryID, name: "Studio", address: "10.0.20.1",
                 linkLayerAddresses: ["36:a0:02:0c:0d:40"],
-                hardwareModel: "Mac Studio (2025)"),
+                hardwareModel: "Mac15,14"),
             endpoint(
                 id: secondID, name: "Lab", address: "10.0.20.5",
                 fingerprint: String(repeating: "b", count: 64),
@@ -1775,7 +1775,7 @@ enum RotorFSPeerControlTests {
         try check(peers.count == 2, "discovery keeps multiple physical peers")
         try check(
             peers.first { $0.discoveryID == discoveryID }?.hardwareModel ==
-                "Mac Studio (2025)" &&
+                "Mac15,14" &&
                 peers.first { $0.discoveryID == secondID }?.hardwareModel == nil,
             "the advertised hardware model rides the mapped physical peer")
         try check(

@@ -33,6 +33,14 @@
 <h2 id="finder-integration">Finder integration is off after an update</h2>
 <p>That’s expected: macOS turns it off whenever the app is replaced. Click <strong>Open System Settings…</strong> next to <strong>Finder integration</strong> and turn RotorFS on under <strong>File System Extensions</strong>.</p>
 
+<h2 id="different-copy">Finder integration says macOS registered a different copy</h2>
+<p>macOS is using the Finder integration of another copy of RotorFS, not the one in Applications. Remove the other copies:</p>
+<ul>
+  <li>If the RotorFS disk image is still mounted, eject it.</li>
+  <li>If another copy is somewhere else, such as Downloads, move it to the Trash.</li>
+</ul>
+<p>RotorFS checks again every two seconds while it’s open, so the message clears once macOS stops listing the other copy. If Finder integration then needs approval, turn it back on as in <a href="#finder-integration">Finder integration is off after an update</a>.</p>
+
 <h2 id="finishing-update">RotorFS says it’s finishing an update</h2>
 <p>The previous version is still serving folders that are open somewhere. Eject this Mac’s RotorFS volumes, and on your other Macs eject this Mac’s folders. The update then finishes on its own.</p>
 <p>If RotorFS keeps saying it’s finishing an update when no volume is mounted here and no other Mac is using this Mac’s folders, turn RotorFS off and on again under <strong>System Settings → General → Login Items &amp; Extensions</strong>, as the app suggests.</p>
@@ -41,8 +49,9 @@
 <p>RotorFS can’t read its saved configuration on this Mac, either because the file is damaged or because a newer release saved it. If a newer release saved it, install that release to keep your configuration. Otherwise, check what a reset forgets in <a href="../guide/#reset">the guide</a>, then click <strong>Reset RotorFS…</strong> on the <strong>This Mac</strong> card.</p>
 
 <h2 id="interrupted">A folder says its connection was interrupted</h2>
-<p>The route under the folder went away, for example because a cable was unplugged. If RotorFS offers <strong>Reconnect</strong> on the folder’s row, click it to bring the same volume back over a route that still works. Otherwise, eject the volume in Finder and click <strong>Connect</strong>.</p>
-<p>A write in progress when the route went away fails and can be left partly written, and <strong>Reconnect</strong> doesn’t resend it, so check files you were saving at that moment.</p>
+<p>The route under the folder went away, for example because a cable was unplugged. While the volume is still in Finder, RotorFS can bring it back over a route that still works. With <strong>Reconnect folders automatically</strong> on in <strong>Settings → General</strong>, as it is by default, it does this by itself: the folder’s row says <strong>Reconnecting…</strong>, and RotorFS tries within seconds, then less often for an hour, and again whenever a cable or network comes back. To try right away, click the <strong>…</strong> button next to the folder and choose <strong>Reconnect Now</strong>. After the hour, or with the switch off, click <strong>Reconnect</strong> on the folder’s row.</p>
+<p>When RotorFS doesn’t offer <strong>Reconnect</strong>, for example because its background service restarted, or because the sharing Mac changed the folder to <strong>Read Only</strong> while you had it open read and write, eject the volume if it’s still in Finder, then click <strong>Connect</strong>.</p>
+<p>A write in progress when the route went away fails and can be left partly written, and reconnecting doesn’t resend it, whether RotorFS reconnects by itself or you click <strong>Reconnect</strong>, so check files you were saving at that moment.</p>
 
 <h2 id="volume-vanished">A volume disappeared when a cable was pulled</h2>
 <p>If a Thunderbolt link goes down just as a transfer starts on it, macOS can end the RotorFS process that started the transfer. This is a macOS bug, reported to Apple. If that process held the volume on your Mac, the volume disappears as if you had ejected it: click <strong>Connect</strong> to open the folder again. If it was the background service, macOS restarts it, and the connections it held end.</p>

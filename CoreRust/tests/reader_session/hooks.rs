@@ -212,6 +212,14 @@ pub(crate) static POLL_MILLISECONDS: AtomicU64 = AtomicU64::new(20);
 /// The resume polls scheduled on each resume queue since it was created,
 /// by the queue's address.
 static POLLS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// How long the latest resume poll scheduled asked to wait, in
+/// milliseconds: the reader's own pace, which the hook replaces. A case
+/// clears it to see the next poll's.
+pub(crate) static POLL_PACE: AtomicU64 = AtomicU64::new(0);
+/// The pace the latest resume poll asked for, in milliseconds.
+pub(crate) fn poll_pace() -> u64 {
+    POLL_PACE.load(Ordering::SeqCst)
+}
 /// How many resume polls have been scheduled on `queue`.
 pub(crate) fn polls_scheduled(queue: &Queue) -> usize {
     POLLS
@@ -238,6 +246,14 @@ unsafe extern "C" fn dispatch_after_f(
     let real: unsafe extern "C" fn(u64, *mut c_void, *mut c_void, Function) =
         unsafe { std::mem::transmute(system(&REAL, c"dispatch_after_f")) };
     let when = if label(queue) == RESUME_QUEUE {
+        // SAFETY: relative times from now, in the clock's own units, which
+        // a millisecond's gives the measure of.
+        let (now, millisecond) = unsafe { (dispatch_time(0, 0), dispatch_time(0, 1_000_000)) };
+        let unit = millisecond.saturating_sub(now).max(1);
+        POLL_PACE.store(
+            (when.saturating_sub(now) + unit / 2) / unit,
+            Ordering::SeqCst,
+        );
         let mut polls = POLLS.lock().unwrap();
         match polls.iter_mut().find(|(polled, _)| *polled == queue.addr()) {
             Some((_, count)) => *count += 1,

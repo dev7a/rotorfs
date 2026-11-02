@@ -100,6 +100,9 @@ func resumeReports(_ outcome: Int) -> Int {
 }
 
 private let currentSpy = Mutex<BrokerSpy?>(nil)
+/// The handover requests the volumes made, by broker socket: the newest one
+/// each, kept open as the Agent's broker keeps it, for a test to answer.
+private let handoverNotices = Mutex<[String: Int32]>([:])
 private let container = Mutex<String?>(nil)
 private let brokerSockets = Mutex<[String: String]>([:])
 
@@ -297,6 +300,17 @@ private func handle(_ client: Int32, socket: String) {
     if let expected = spy?.connection {
         check(connection == expected, "the broker request names the reader's connection")
     }
+    if magic == UInt32(TLConnectionBrokerHandoverNoticeMagic) {
+        // Kept, as the Agent's broker keeps it, and answered only by a
+        // test's handover.
+        let previous = handoverNotices.withLock { notices in
+            defer { notices[socket] = client }
+            return notices[socket]
+        }
+        if let previous { _ = Darwin.close(previous) }
+        brokerHandled.signal()
+        return
+    }
     if magic == UInt32(TLConnectionBrokerResumeReportMagic) {
         let outcomeReceived = withUnsafeMutableBytes(of: &request) {
             receiveAll(client, $0.baseAddress! + requestBytes, MemoryLayout<UInt32>.size)
@@ -336,6 +350,32 @@ private func handle(_ client: Int32, socket: String) {
     }
     _ = Darwin.close(client)
     brokerHandled.signal()
+}
+
+/// Waits up to five seconds for a volume's handover request on `socket`,
+/// and takes it.
+func takeHandoverNotice(socket: String = brokerSocketPath()) -> Int32? {
+    for _ in 0..<500 {
+        if let notice = handoverNotices.withLock({ $0.removeValue(forKey: socket) }) {
+            return notice
+        }
+        usleep(10_000)
+    }
+    return nil
+}
+
+/// Sends the handover notice on the request `notice`, which this takes, and
+/// returns the volume's answer, or nil for none within ten seconds.
+func handOver(_ notice: Int32) -> UInt32? {
+    defer { _ = Darwin.close(notice) }
+    var timeout = timeval(tv_sec: 10, tv_usec: 0)
+    _ = setsockopt(
+        notice, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    var word = wire32(TLConnectionBrokerHandoverNotice)
+    guard sendAll(notice, &word, MemoryLayout<UInt32>.size) else { return nil }
+    var answer: UInt32 = 0
+    guard receiveAll(notice, &answer, MemoryLayout<UInt32>.size) else { return nil }
+    return host32(answer)
 }
 
 /// The broker socket named `name`, six letters or digits, bound and served

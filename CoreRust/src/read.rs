@@ -14,6 +14,7 @@
 //! registered storage alive until DMA retirement, including after failure.
 use crate::{
     frame::DataHeader,
+    pace,
     protocol::{
         self, TLShareDataMagic, TLShareDepth, TLShareMaximumReadLanes, TLShareMaximumRetries,
         TLSharePayloadBytes, TLShareProtocolVersion, TLShareReadBatchMaximum,
@@ -161,18 +162,53 @@ struct Sends {
     first: u64,
     posted: u32,
     seen: u32,
+    /// Each posted SEND's bytes on the wire.
+    bytes: [u32; DEPTH],
+    /// The earliest every posted SEND can have crossed the link (pace.rs).
+    crossed: Option<Instant>,
+    /// When the latest poll began, or the first post before any poll: no
+    /// completion a later poll sees came before it.
+    polled: Option<Instant>,
 }
 impl Sends {
     fn outstanding(&self) -> bool {
         self.seen != mask(self.posted)
     }
-    /// One poll of the send CQ, never waiting.
+    /// Records `lengths`, the SENDs posted at `now` after the posted ones:
+    /// `now` is taken before the post, so none started crossing earlier.
+    /// They cross after those that are still outstanding.
+    fn sent(&mut self, now: Instant, lengths: &[u32]) {
+        let start = match self.crossed {
+            Some(crossed) if self.outstanding() => crossed.max(now),
+            _ => now,
+        };
+        let total = lengths.iter().map(|&length| u64::from(length)).sum();
+        self.crossed = Some(pace::crossed(start, total));
+        self.polled.get_or_insert(now);
+        self.bytes[self.posted as usize..][..lengths.len()].copy_from_slice(lengths);
+        self.posted += lengths.len() as u32;
+    }
+    /// One poll of the send CQ, never waiting. A completion it sees came
+    /// after the previous poll began, so the SENDs still outstanding cross
+    /// no sooner than their bytes after that.
     fn poll(&mut self, queue: &Queue, phases: &mut ServerReadPhases) -> Result<(), c_int> {
         let started = Instant::now();
+        let seen = self.seen;
         // SAFETY: the lane thread is its send CQ's only consumer.
         let error = unsafe { queue.poll_sends(self.first, self.posted, &mut self.seen) };
         phases.send_poll_ns += read_profile::elapsed_ns(started);
         phases.send_polls += 1;
+        if self.seen != seen
+            && let Some(anchor) = self.polled
+        {
+            let outstanding = (0..self.posted as usize)
+                .filter(|&index| self.seen & 1 << index == 0)
+                .map(|index| u64::from(self.bytes[index]))
+                .sum();
+            let crossed = pace::crossed(anchor, outstanding);
+            self.crossed = Some(self.crossed.map_or(crossed, |old| old.max(crossed)));
+        }
+        self.polled = Some(started);
         if error == 0 { Ok(()) } else { Err(error) }
     }
     /// Polls until every posted SEND completed. Liveness and the deadline are
@@ -688,14 +724,9 @@ impl<'a> Transfer<'a> {
         slot[size_of::<protocol::TLShareDataHeader>()
             ..size_of::<protocol::TLShareDataHeader>() + part.length]
             .copy_from_slice(scratch);
-        DataHeader::new(
-            self.tx.id,
-            part.sequence,
-            part.offset,
-            part.length as u32,
-            crate::crc::checksum(scratch),
-        )
-        .encode(slot);
+        DataHeader::new(self.tx.id, part.sequence, part.offset, part.length as u32)
+            .sealed(scratch)
+            .encode(slot);
         Ok(())
     }
 }
@@ -1275,7 +1306,19 @@ impl<'c, 'a> Pipeline<'c, 'a> {
         // An iteration is idle while the wire group's SENDs are outstanding,
         // helpers prepare the parts the lane waits for, or the pass's ACK has
         // not arrived. The SENDs and the ACK have deadlines; preparing a part
-        // has none, as when the lane thread prepares it itself.
+        // has none, as when the lane thread prepares it itself. Once every
+        // part of the wire group is posted, the lane has nothing to do until
+        // its SENDs crossed the link, and sleeps through that (pace.rs),
+        // except while a batch's successor may still arrive: its first group
+        // must be prepared by the time this pass's final group crossed.
+        if let Some(group) = self.wire.as_ref()
+            && !(self.cur.batch() && self.next.is_none())
+            && group.sends.posted == group.count
+            && group.sends.outstanding()
+            && let Some(crossed) = group.sends.crossed
+        {
+            pace::nap(crossed);
+        }
         self.idle += 1;
         if self.idle == CHECK_POLLS {
             self.idle = 0;
@@ -1314,6 +1357,7 @@ fn post(
 ) -> Result<(), c_int> {
     let posted = group.sends.posted;
     let started = Instant::now();
+    let mut lengths = [0; DEPTH];
     // SAFETY: these slots hold prepared frames, visible here (Fill's
     // ordering), and no live Rust slice, and no SEND of another group is
     // outstanding; the device reads them until their completions or
@@ -1324,6 +1368,7 @@ fn post(
             group.sends.first + posted as u64,
             count,
             group.bank * TLShareDepth as u32 + posted,
+            &mut lengths,
         )
     };
     phases.post_ns += read_profile::elapsed_ns(started);
@@ -1334,7 +1379,7 @@ fn post(
     if !group.sends.outstanding() {
         group.since = control.clock();
     }
-    group.sends.posted += count;
+    group.sends.sent(started, &lengths[..count as usize]);
     Ok(())
 }
 
@@ -1343,14 +1388,20 @@ fn post(
 /// payload, never the unsent rest of its registered slot. EINVAL for slots
 /// outside the data banks, and EPROTO for a slot that does not hold the data
 /// or refusal frame of its message, both before anything is posted; then
-/// librdma's errno, or EIO.
+/// librdma's errno, or EIO. `lengths` receives each SEND's length.
 ///
 /// # Safety
 /// The lane's queue pair and slab are live, and the slots hold complete
 /// frames, visible to this thread, that nothing writes until their SENDs
 /// complete.
 #[inline]
-unsafe fn post_sends(c: &ReadContext, sequence: u64, count: u32, slot: u32) -> c_int {
+unsafe fn post_sends(
+    c: &ReadContext,
+    sequence: u64,
+    count: u32,
+    slot: u32,
+    lengths: &mut [u32; DEPTH],
+) -> c_int {
     let q = &c.queue;
     let data = if q.data_bytes == 0 {
         q.slab_bytes
@@ -1369,7 +1420,6 @@ unsafe fn post_sends(c: &ReadContext, sequence: u64, count: u32, slot: u32) -> c
     {
         return libc::EINVAL;
     }
-    let mut lengths = [0; DEPTH];
     for (index, length) in lengths[..count as usize].iter_mut().enumerate() {
         // Data frames and refusal frames share their leading fields.
         // SAFETY: a checked slot of the data banks holding a prepared frame
@@ -1592,14 +1642,13 @@ pub(crate) unsafe fn refuse(
     let count = frames.len() as u32;
     // SAFETY: the prepared idle slots hold no live Rust slice; the device
     // reads them until completion or quiescence.
-    let error = unsafe { post_sends(c, 0, count, 0) };
+    let error = unsafe { post_sends(c, 0, count, 0, &mut [0; DEPTH]) };
     if error != 0 {
         return Err((error, c"read_refusal_post"));
     }
     let mut sends = Sends {
-        first: 0,
         posted: count,
-        seen: 0,
+        ..Sends::default()
     };
     let deadline = control.clock() + control.timeout();
     sends

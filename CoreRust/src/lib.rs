@@ -39,6 +39,7 @@ mod mount;
 mod namespace;
 mod native;
 mod oslog;
+mod pace;
 mod parallel;
 mod pattern;
 mod peer_proof;

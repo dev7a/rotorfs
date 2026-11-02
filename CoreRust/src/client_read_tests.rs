@@ -6,7 +6,7 @@ use crate::{
     control::Control,
     control_hooks::{self, Peer},
 };
-use std::{cell::UnsafeCell, ffi::c_void, ptr, sync::LazyLock};
+use std::{cell::UnsafeCell, collections::VecDeque, ptr, sync::LazyLock};
 const BANKS: usize = 8;
 const ORDER: [u32; BANKS] = [7, 3, 1, 5, 0, 6, 2, 4];
 fn pattern(position: u64) -> u8 {
@@ -34,10 +34,19 @@ struct Fixture {
     copied_bytes: usize,
     id: u64,
     offset: u64,
-    posted_sequence: u64,
+    // Posted receives in queue order, (sequence, bank, slot, length): a SEND
+    // lands in the head one. The most messages ever posted at once.
+    rq: VecDeque<(u64, u32, u32, u32)>,
+    most_posted: usize,
+    // The current window pass's end: frames before it are awaited with
+    // slack, its last without.
+    window_end: u64,
+    // A refusal frame landed: the rest of its group retires without slack.
+    refused: bool,
+    // A poll lands every posted frame of the group it waits for, not just
+    // the awaited ones.
+    burst: bool,
     corrupt_sequence: u64,
-    posted_bank: u32,
-    posted_count: u32,
     corrupt_remaining: u32,
     fault: u32,
     posts: u32,
@@ -48,7 +57,6 @@ struct Fixture {
     writes: u32,
     // Uplink frames, in order.
     frames: Vec<Uplink>,
-    posted: bool,
     started: bool,
     // The server refuses the READ: its first group gets refusal frames, and
     // `refusal_fault` damages frame zero's header.
@@ -117,12 +125,12 @@ impl Fixture {
         assert_eq!(id, self.id);
         let messages = (self.length as u64).div_ceil(TLRangePayloadBytes as u64);
         assert!(next <= messages);
-        if next < messages {
-            assert!(self.posted);
-            assert_eq!(self.posted_sequence, next);
-        } else {
-            assert!(!self.posted);
-        }
+        // Every receive of the pass retired; the next window's first group
+        // is posted before its ACK.
+        let posted: Vec<u64> = self.rq.iter().map(|&(sequence, ..)| sequence).collect();
+        let first: Vec<u64> = (next..messages.min(next + TLRangeDepth as u64)).collect();
+        assert_eq!(posted, first);
+        self.window_end = messages.min(next + TLRangeWindowMessages as u64);
         if status != 0 {
             assert_eq!(status, libc::EBADMSG as u32);
             assert_eq!(
@@ -144,8 +152,14 @@ impl Fixture {
         self.frames.push(*frame);
         if frame.kind as u64 == TLShareUplinkRead as u64 {
             // The READ follows its first group, which the server fills.
-            assert!(starts && !self.started && self.posted);
-            assert_eq!(self.posted_sequence, 0);
+            assert!(starts && !self.started);
+            let messages = (self.length as u64).div_ceil(TLRangePayloadBytes as u64);
+            let posted: Vec<u64> = self.rq.iter().map(|&(sequence, ..)| sequence).collect();
+            assert_eq!(
+                posted,
+                (0..messages.min(TLRangeDepth as u64)).collect::<Vec<_>>()
+            );
+            self.window_end = messages.min(TLRangeWindowMessages as u64);
             assert_eq!(
                 (frame.request, frame.handle, frame.offset, frame.length),
                 (self.id, 17, self.offset, self.length as u64)
@@ -164,91 +178,87 @@ impl Fixture {
         self.acknowledged(frame.ack_request, frame.ack_next, frame.ack_status)
     }
 }
-unsafe fn harness<'a>(context: *mut c_void) -> &'a Harness {
-    // SAFETY: each synchronous callback receives the live run's stable harness.
-    unsafe { &*context.cast::<Harness>() }
-}
-unsafe extern "C" fn post(
-    context: *mut c_void,
-    count: u32,
-    id: u64,
-    sequence: u64,
-    bank: u32,
-) -> c_int {
-    // SAFETY: retained synchronous callback context, no state borrow survives it.
-    unsafe { harness(context) }.state(|f| {
-        assert!(!f.posted && count > 0 && count as u64 <= TLRangeDepth as u64 && id == f.id);
+impl Fixture {
+    fn post(&mut self, id: u64, sequence: u64, bank: u32, slot: u32, lengths: &[u32]) -> c_int {
+        assert!(!lengths.is_empty() && slot as usize + lengths.len() <= TLRangeDepth as usize);
+        assert_eq!((id, slot as u64), (self.id, sequence % TLRangeDepth as u64));
         assert!(
-            (bank as usize) < BANKS && f.reserved[bank as usize] && !f.published[bank as usize]
+            (bank as usize) < BANKS
+                && self.reserved[bank as usize]
+                && !self.published[bank as usize]
         );
-        f.posts += 1;
-        if f.fail_post {
+        // Receives queue in wire order.
+        if let Some(&(last, ..)) = self.rq.back() {
+            assert_eq!(sequence, last + 1);
+        }
+        self.posts += 1;
+        if self.fail_post {
             return libc::EIO;
         }
-        f.posted = true;
-        f.posted_count = count;
-        f.posted_sequence = sequence;
-        f.posted_bank = bank;
-        0
-    })
-}
-unsafe extern "C" fn poll(context: *mut c_void, count: u32) -> c_int {
-    // SAFETY: prior Rust verification borrow ended before this callback.
-    unsafe { harness(context) }.state(|f| {
-        assert!(f.posted && count == f.posted_count && f.started);
-        f.polls += 1;
-        if f.fail_poll {
-            return libc::EIO;
-        }
-        for i in 0..count {
-            let sequence = f.posted_sequence + i as u64;
-            let relative = sequence * TLRangePayloadBytes as u64;
-            assert!(relative < f.length as u64);
-            let length = (f.length as u64 - relative).min(TLRangePayloadBytes as u64) as usize;
-            let at = f.slot(f.posted_bank, i);
-            let storage = &mut f.slab[at..at + TLRangeSlotBytes as usize];
-            storage.fill(0);
-            if f.refusal != 0 {
-                // Exactly the first group, at its exact lengths.
-                assert!(sequence < TLRangeDepth as u64);
-                let (mut id, mut offset, mut bytes) = (f.id, f.offset + relative, length as u32);
-                match f.refusal_fault {
-                    1 => id += 1,
-                    2 => offset += 1,
-                    3 => bytes -= 1,
-                    _ => (),
-                }
-                let status = if f.refusal_fault == 4 { 0 } else { f.refusal };
-                crate::protocol::encode_refusal(storage, id, sequence, offset, bytes, status, crc);
-                continue;
-            }
-            let payload = &mut storage[size_of::<protocol::TLShareDataHeader>()
-                ..size_of::<protocol::TLShareDataHeader>() + length];
-            payload.copy_from_slice(patterned(f.offset + relative, length));
-            let mut header = DataHeader::new(
-                f.id,
-                sequence,
-                f.offset + relative,
-                length as u32,
-                crc(payload),
+        for (index, &length) in lengths.iter().enumerate() {
+            let sequence = sequence + index as u64;
+            let payload = (self.length as u64 - sequence * TLRangePayloadBytes as u64)
+                .min(TLRangePayloadBytes as u64);
+            assert_eq!(
+                length as u64,
+                size_of::<protocol::TLShareDataHeader>() as u64 + payload
             );
-            if sequence == f.corrupt_sequence && f.corrupt_remaining != 0 {
-                f.corrupt_remaining -= 1;
-                match f.fault {
-                    10 => header.magic = 0,
-                    11 => header.version = 0,
-                    12 => header.request_id = 0,
-                    13 => header.sequence = u64::MAX,
-                    14 => header.offset = u64::MAX,
-                    15 => header.length = u32::MAX,
-                    _ => payload[length / 2] ^= 0x80,
-                }
-            }
-            header.encode(storage);
+            self.rq
+                .push_back((sequence, bank, slot + index as u32, length));
         }
-        f.posted = false;
+        // No more than a group of messages is ever posted: the provider's cap.
+        assert!(self.rq.len() <= TLRangeDepth as usize);
+        self.most_posted = self.most_posted.max(self.rq.len());
         0
-    })
+    }
+    /// The server's next frame lands in the head receive.
+    fn land(&mut self) {
+        let (sequence, bank, slot, _) = self.rq.pop_front().expect("a frame lands in a receive");
+        let relative = sequence * TLRangePayloadBytes as u64;
+        assert!(relative < self.length as u64);
+        let length = (self.length as u64 - relative).min(TLRangePayloadBytes as u64) as usize;
+        let at = self.slot(bank, slot);
+        let storage = &mut self.slab[at..at + TLRangeSlotBytes as usize];
+        storage.fill(0);
+        if self.refusal != 0 {
+            // Exactly the first group, at its exact lengths.
+            assert!(sequence < TLRangeDepth as u64);
+            let (mut id, mut offset, mut bytes) = (self.id, self.offset + relative, length as u32);
+            match self.refusal_fault {
+                1 => id += 1,
+                2 => offset += 1,
+                3 => bytes -= 1,
+                _ => (),
+            }
+            let status = if self.refusal_fault == 4 {
+                0
+            } else {
+                self.refusal
+            };
+            crate::protocol::encode_refusal(storage, id, sequence, offset, bytes, status, crc);
+            self.refused = true;
+            return;
+        }
+        let payload = &mut storage[size_of::<protocol::TLShareDataHeader>()
+            ..size_of::<protocol::TLShareDataHeader>() + length];
+        payload.copy_from_slice(patterned(self.offset + relative, length));
+        let mut header = DataHeader::new(self.id, sequence, self.offset + relative, length as u32)
+            .checked()
+            .sealed(payload);
+        if sequence == self.corrupt_sequence && self.corrupt_remaining != 0 {
+            self.corrupt_remaining -= 1;
+            match self.fault {
+                10 => header.magic = 0,
+                11 => header.version = 0,
+                12 => header.request_id = 0,
+                13 => header.sequence = u64::MAX,
+                14 => header.offset = u64::MAX,
+                15 => header.length = u32::MAX,
+                _ => payload[length / 2] ^= 0x80,
+            }
+        }
+        header.encode(storage);
+    }
 }
 impl ReadState for Harness {
     fn ready(&self) -> c_int {
@@ -258,58 +268,58 @@ impl ReadState for Harness {
             f.fail_check
         })
     }
-    fn post(&self, id: u64, sequence: u64, bank: u32, lengths: &[u32]) -> c_int {
-        self.state(|f| {
-            for (index, &bytes) in lengths.iter().enumerate() {
-                let payload = (f.length as u64
-                    - (sequence + index as u64) * TLRangePayloadBytes as u64)
-                    .min(TLRangePayloadBytes as u64);
-                assert_eq!(
-                    bytes as u64,
-                    size_of::<protocol::TLShareDataHeader>() as u64 + payload
-                );
-            }
-        });
-        // SAFETY: same synchronous fixture borrows, no state reference survives.
-        unsafe {
-            post(
-                ptr::from_ref(self).cast_mut().cast(),
-                lengths.len() as u32,
-                id,
-                sequence,
-                bank,
-            )
-        }
-    }
-    fn poll(&self, id: u64, sequence: u64, lengths: &[u32]) -> c_int {
-        self.state(|f| {
-            assert_eq!(
-                (id, sequence, lengths.len()),
-                (f.id, f.posted_sequence, f.posted_count as usize)
-            );
-            for (index, &bytes) in lengths.iter().enumerate() {
-                let payload = (f.length as u64
-                    - (sequence + index as u64) * TLRangePayloadBytes as u64)
-                    .min(TLRangePayloadBytes as u64);
-                assert_eq!(
-                    bytes as u64,
-                    size_of::<protocol::TLShareDataHeader>() as u64 + payload
-                );
-            }
-        });
-        // SAFETY: simulated arrival initializes exactly the posted slots.
-        unsafe { poll(ptr::from_ref(self).cast_mut().cast(), lengths.len() as u32) }
+    fn post(&self, id: u64, sequence: u64, bank: u32, slot: u32, lengths: &[u32]) -> c_int {
+        self.state(|f| f.post(id, sequence, bank, slot, lengths))
     }
     fn poll_progress(
         &self,
-        _: u64,
-        _: u64,
-        _: &[u32],
-        _: &mut crate::verbs::ReceiveProgress,
-        _: bool,
-        _: usize,
+        id: u64,
+        sequence: u64,
+        lengths: &[u32],
+        progress: &mut crate::verbs::ReceiveProgress,
+        wait: bool,
+        until: usize,
+        slack: bool,
     ) -> c_int {
-        panic!("ordinary ranges never use early batch progress")
+        self.state(|f| {
+            assert!(wait && f.started && id == f.id);
+            assert!((1..=lengths.len()).contains(&until));
+            // Every awaited frame but the window's last has slack; the rest
+            // of a refused group retires without.
+            let frame = sequence + until as u64 - 1;
+            let expected = frame + 1 < f.window_end && !f.refused;
+            assert_eq!(slack, expected, "frame {frame}");
+            f.polls += 1;
+            if f.fail_poll {
+                return libc::EIO;
+            }
+            let land = if f.burst { lengths.len() } else { until };
+            while progress.completed < land {
+                // The group's frames land in order, in its posted receives.
+                let index = progress.completed;
+                let &(head, ..) = f.rq.front().expect("an awaited frame has a receive");
+                assert_eq!(head, sequence + index as u64);
+                // Each frame lands with a group of receives posted from it:
+                // every frame a group ahead of it posted its refill.
+                if !f.burst && f.refusal == 0 {
+                    assert_eq!(
+                        f.rq.len() as u64,
+                        (f.window_end - head).min(3),
+                        "frame {head}"
+                    );
+                }
+                let payload = (f.length as u64 - head * TLRangePayloadBytes as u64)
+                    .min(TLRangePayloadBytes as u64);
+                assert_eq!(
+                    lengths[index] as u64,
+                    size_of::<protocol::TLShareDataHeader>() as u64 + payload
+                );
+                f.land();
+                progress.seen[index] = true;
+                progress.completed += 1;
+            }
+            0
+        })
     }
     fn uplink(&self, frame: &mut Uplink, starts: bool) -> c_int {
         self.state(|f| f.uplink(frame, starts))
@@ -401,18 +411,43 @@ const PEER: Peer = Peer {
 #[test]
 fn rdma_read_protocol_failures_and_retry_ordering() {
     let payload = TLRangePayloadBytes as usize;
-    for length in [1, 4096, 16384, payload, 3 * payload + 17, 24 * payload] {
+    for (length, burst) in [
+        (1, false),
+        (4096, false),
+        (16384, false),
+        (payload, false),
+        (2 * payload, false),
+        (3 * payload + 17, false),
+        (13 * payload, false),
+        (14 * payload + 5, false),
+        (24 * payload, false),
+        (14 * payload + 5, true),
+        (24 * payload, true),
+    ] {
         let h = Harness::new(length);
+        h.state(|f| f.burst = burst);
         assert_eq!(h.run(), 0);
         h.state(|f| {
             assert_eq!(f.published_bytes, length);
-            assert!(!f.posted);
+            assert!(f.rq.is_empty());
             assert_eq!(f.retry_acks, 0);
             // One ACK per twelve-message window; the request and ACKs are
             // uplink frames, with no response or Ready.
             let windows = (length as u64).div_ceil(12 * TLRangePayloadBytes as u64) as u32;
             assert_eq!(f.acks, windows);
             assert_eq!((f.writes, f.frames.len()), (1, 1 + windows as usize));
+            // Each window posts its first group, then one message's receive
+            // as each frame a group ahead of it lands: a group stays posted.
+            let messages = (length as u64).div_ceil(TLRangePayloadBytes as u64);
+            let refills: u64 = (0..windows as u64)
+                .map(|window| {
+                    let start = window * TLRangeWindowMessages as u64;
+                    let end = messages.min(start + TLRangeWindowMessages as u64);
+                    (end - start).saturating_sub(TLRangeDepth as u64)
+                })
+                .sum();
+            assert_eq!(f.posts as u64, windows as u64 + refills);
+            assert_eq!(f.most_posted as u64, messages.min(TLRangeDepth as u64));
         });
     }
     for sequence in [0, 4, 9, 12, 23] {
@@ -468,7 +503,8 @@ fn rdma_read_protocol_failures_and_retry_ordering() {
                 "length {length} fault {fault}"
             );
             h.state(|f| {
-                assert_eq!((f.posts, f.polls, f.frames.len()), (1, 1, 1));
+                assert_eq!((f.posts, f.frames.len()), (1, 1));
+                assert!(f.rq.is_empty());
                 assert_eq!((f.published_bytes, f.acks), (0, 0));
             });
         }

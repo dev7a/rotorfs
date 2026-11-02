@@ -140,7 +140,9 @@ extension RotorFSReportCode {
         trustRemoved: Bool, mac: String
     ) -> String {
         if interruption.mountOutcome == .exactPresent && interruption.resumable {
-            return "Disconnected unexpectedly. Reconnect to use it again."
+            return interruption.reconnectsAutomatically
+                ? "Disconnected unexpectedly. RotorFS keeps trying to reconnect it."
+                : "Disconnected unexpectedly. Reconnect to use it again."
         }
         // A restart is not an unexpected disconnect: it is RotorFS's own,
         // and the volume it left is the user's to eject. A trust that is

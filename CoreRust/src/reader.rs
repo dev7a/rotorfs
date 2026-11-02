@@ -307,13 +307,17 @@ struct Identity {
     tcp: bool,
 }
 /// The names a session publishes: the share's, as its server spelled it, the
-/// transport's (an RDMA device, or authenticated TCP), and the lanes' sockets
-/// last requested. A leaf lock: its holder calls nothing.
+/// transport's (an RDMA device, or authenticated TCP), the lanes' sockets
+/// last requested, and the RDMA devices of the family last admitted with
+/// the CLOCK_UPTIME_RAW time it was. A leaf lock: its holder calls nothing
+/// but the link watcher's own leaf lock.
 #[derive(Default)]
 struct Names {
     share: Vec<u8>,
     device: Vec<u8>,
     lanes: Vec<Vec<u8>>,
+    links: Vec<Vec<u8>>,
+    links_since: u64,
 }
 /// The volume that coordinates this reader's resumes: its native owner,
 /// loaded weakly, and its core, which lives as long as that owner.
@@ -455,6 +459,12 @@ impl Reader {
         let old = std::mem::replace(&mut *self.children.lock().unwrap(), replacement);
         drop(old);
     }
+    /// Whether `family` is this primary's current one: the same membership,
+    /// which every cleanup and admission replaces.
+    pub(crate) fn is_current(&self, family: &Family) -> bool {
+        ptr::eq(family.primary, self)
+            && Arc::ptr_eq(&family.children, &self.children.lock().unwrap())
+    }
     pub(crate) unsafe fn family(&self) -> Family {
         Family {
             primary: ptr::from_ref(self).cast_mut(),
@@ -504,6 +514,8 @@ impl Reader {
             control: unsafe { self.client() }.control,
             // SAFETY: the worker's fence lives as long as the reader.
             fence: unsafe { crate::worker::fence(Arc::as_ptr(&self.worker)) },
+            // SAFETY: the worker's log lives as long as the reader.
+            posts: unsafe { crate::worker::posts(Arc::as_ptr(&self.worker)) },
         }
     }
 
@@ -556,6 +568,33 @@ impl Reader {
     }
     pub(crate) fn set_device_name(&self, name: &[u8]) {
         name.clone_into(&mut self.names.lock().unwrap().device);
+    }
+    pub(crate) fn device_name(&self) -> Vec<u8> {
+        self.names.lock().unwrap().device.clone()
+    }
+    /// Records the RDMA devices a family just admitted runs over, this
+    /// reader's first: the links a later loss is read against (lane_lost).
+    pub(crate) fn record_links(&self, links: Vec<Vec<u8>>) {
+        let mut names = self.names.lock().unwrap();
+        names.links = links;
+        names.links_since = crate::clock::nanoseconds(libc::CLOCK_UPTIME_RAW);
+    }
+    /// How many links the family last admitted runs over.
+    pub(crate) fn link_count(&self) -> usize {
+        self.names.lock().unwrap().links.len()
+    }
+    /// Whether one of the links the family last admitted lost its peer since
+    /// then while another did not: a pulled cable, with a cable left to
+    /// carry the folder. The record outlives the family's cleanup, which
+    /// ends the lanes' link watches.
+    pub(crate) fn lane_lost(&self) -> bool {
+        let names = self.names.lock().unwrap();
+        let lost = names
+            .links
+            .iter()
+            .filter(|device| crate::link_watch::lost_since(device, names.links_since))
+            .count();
+        lost != 0 && lost < names.links.len()
     }
     /// Has the link watcher fence this lane once RDMA device `device`
     /// loses its peer, in place of any earlier watch.

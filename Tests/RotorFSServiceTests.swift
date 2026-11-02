@@ -351,6 +351,14 @@ private final class RotorFSTestHostedConnectionHandle:
         }
     }
 
+    /// A handover request is a SIGUSR2, which the mock answers as the
+    /// test's environment says.
+    func requestHandover() {
+        if process.isRunning {
+            _ = Darwin.kill(process.processIdentifier, SIGUSR2)
+        }
+    }
+
     func waitForExit(until deadline: DispatchTime) -> Bool {
         condition.lock()
         defer { condition.unlock() }
@@ -1411,6 +1419,171 @@ private final class RotorFSTestRestartCollector: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return batches
+    }
+}
+
+/// A reply a verb returned on another thread.
+private final class RotorFSTestReplyBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: RotorFSServiceReply?
+
+    var value: RotorFSServiceReply? { lock.withLock { stored } }
+
+    func set(_ reply: RotorFSServiceReply) { lock.withLock { stored = reply } }
+}
+
+/// "Reconnect folders automatically" and the interface watcher, as a test
+/// drives them: the switch it flips, and the link it brings up.
+private final class RotorFSTestAutomaticReconnectFixture:
+    @unchecked Sendable
+{
+    private final class Watcher: RotorFSInterfaceChangeWatching {
+        func cancel() {}
+    }
+
+    private let lock = NSLock()
+    private var enabled = true
+    private var changed: (@Sendable () -> Void)?
+
+    var isEnabled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return enabled
+    }
+
+    func setEnabled(_ value: Bool) {
+        lock.lock()
+        enabled = value
+        lock.unlock()
+    }
+
+    /// What the supervisor starts its watcher through.
+    var factory: RotorFSInterfaceChangeWatcherFactory {
+        { [self] callback in
+            lock.lock()
+            changed = callback
+            lock.unlock()
+            return Watcher()
+        }
+    }
+
+    /// Reports an interface change, as a link coming up does. False while
+    /// the supervisor has started no watcher to hear it.
+    func interfaceChanged() -> Bool {
+        lock.lock()
+        let changed = changed
+        lock.unlock()
+        guard let changed else { return false }
+        changed()
+        return true
+    }
+}
+
+/// "Move folders to faster links automatically" and what the Agent looks
+/// through, as a test drives them: the switch, which counts its reads so a
+/// test knows a look has run even where it found nothing to do; the
+/// Thunderbolt scan's answer; and the link a browse of the trust records
+/// as its newest route hint, written where the inventory reads the trust.
+private final class RotorFSTestFasterLinkFixture:
+    RotorFSAgentPeerCatalogProviding, @unchecked Sendable
+{
+    private let lock = NSLock()
+    private let trust: RotorFSTrustedPeer
+    private let peersURL: URL
+    private var enabled = true
+    private var reads = 0
+    private var standaloneLinks: Int?
+    private var scans = 0
+    private var scansHeld = false
+    private var browses = 0
+    private var browsedLink: RotorFSLinkClass?
+
+    init(trust: RotorFSTrustedPeer, peersURL: URL) {
+        self.trust = trust
+        self.peersURL = peersURL
+    }
+
+    var isEnabled: Bool {
+        lock.withLock {
+            reads += 1
+            return enabled
+        }
+    }
+    var switchReads: Int { lock.withLock { reads } }
+    var scanCount: Int { lock.withLock { scans } }
+    var browseCount: Int { lock.withLock { browses } }
+
+    func setEnabled(_ value: Bool) { lock.withLock { enabled = value } }
+
+    /// The trust's Mac on the cable with this many standalone links, or
+    /// nil for a scan that finds no Mac.
+    func setStandaloneLinks(_ value: Int?) {
+        lock.withLock { standaloneLinks = value }
+    }
+
+    func setBrowsedLink(_ value: RotorFSLinkClass?) {
+        lock.withLock { browsedLink = value }
+    }
+
+    /// Holds every scan, once counted, until released: a look is then
+    /// certainly still to finish.
+    func holdScans(_ value: Bool) { lock.withLock { scansHeld = value } }
+
+    func discover(
+        stopRequested: @escaping @Sendable () -> Bool
+    ) throws -> RotorFSPeerDiscoveryResult {
+        let links = lock.withLock { () -> Int? in
+            scans += 1
+            return standaloneLinks
+        }
+        while lock.withLock({ scansHeld }) { usleep(10_000) }
+        return RotorFSPeerDiscoveryResult(
+            status: .available,
+            peers: links.map {
+                [RotorFSPhysicalPeer(
+                    discoveryID: UUID(), displayName: trust.displayName,
+                    hostName: "macbook.local", address: "169.254.20.2",
+                    identityFingerprint: trust.fingerprint,
+                    controlPort: 19_819, protocolVersion: 2,
+                    bridgeMember: nil, rdmaDevice: "rdma_en3",
+                    mappingState: .ready, disabledReason: nil,
+                    linkCount: $0, standaloneLinkCount: $0)]
+            } ?? [],
+            detail: nil)
+    }
+
+    func catalog(
+        discoveryID: UUID, stopRequested: @escaping @Sendable () -> Bool
+    ) throws -> [RotorFSRemoteShare] {
+        throw TLProductError.notFound(discoveryID.uuidString.lowercased())
+    }
+
+    func browse(
+        trustID: UUID, stopRequested: @escaping @Sendable () -> Bool
+    ) throws -> [RotorFSRemoteShare] {
+        let link = lock.withLock { () -> RotorFSLinkClass? in
+            browses += 1
+            return browsedLink
+        }
+        guard trustID == trust.id, let link else {
+            throw TLProductError.notFound(trustID.uuidString.lowercased())
+        }
+        let browsed = RotorFSTrustedPeer(
+            id: trust.id, displayName: trust.displayName,
+            fingerprint: trust.fingerprint, state: trust.state,
+            createdAt: trust.createdAt, activatedAt: trust.activatedAt,
+            revokedAt: trust.revokedAt,
+            remoteRevocationAcknowledgedAt:
+                trust.remoteRevocationAcknowledgedAt,
+            routeHints: trust.routeHints + [RotorFSPeerRouteHint(
+                host: "macbook.local", controlPort: 19_819,
+                directAddress: nil, rdmaDevice: nil,
+                authenticatedAt: Date(), linkClass: link)],
+            hardwareModel: trust.hardwareModel, catalog: trust.catalog)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([browsed]).write(to: peersURL, options: .atomic)
+        return []
     }
 }
 
@@ -2606,7 +2779,7 @@ private enum RotorFSServiceTests {
                     directAddress: nil, rdmaDevice: nil,
                     authenticatedAt: trustCreatedAt.addingTimeInterval(60)),
             ],
-            hardwareModel: "MacBook Pro (2025)",
+            hardwareModel: "Mac17,2",
             catalog: RotorFSPeerCatalogSnapshot(
                 observedAt: trustCreatedAt.addingTimeInterval(120),
                 shares: [RotorFSRemoteShare(
@@ -2633,7 +2806,7 @@ private enum RotorFSServiceTests {
         try write([connection], to: connectionsURL)
         try write(RotorFSIdentityStatus(
             status: "configured", fingerprint: fingerprint, detail: nil,
-            hardwareModel: "Mac Studio (2025)"),
+            hardwareModel: "Mac15,14"),
             to: identityURL)
         try write([peer, secondPeer], to: peersURL)
         try write(RotorFSReadiness(
@@ -3444,7 +3617,7 @@ private enum RotorFSServiceTests {
         try check(reply.status.connections.count == 1, "connection inventory")
         try check(
             reply.status.identity?.status == "configured" &&
-                reply.status.identity?.hardwareModel == "Mac Studio (2025)",
+                reply.status.identity?.hardwareModel == "Mac15,14",
             "identity presentation inventory carries this Mac's hardware model")
         try check(
             reply.status.discoveryAvailable == true,
@@ -3454,7 +3627,7 @@ private enum RotorFSServiceTests {
             "trusted-peer presentation inventory")
         try check(
             reply.status.trustedPeers?[0].hardwareModel ==
-                "MacBook Pro (2025)" &&
+                "Mac17,2" &&
                 reply.status.trustedPeers?[0].catalog?.shares.map(\.id) ==
                     [sharedID] &&
                 reply.status.trustedPeers?[1].hardwareModel == nil &&
@@ -5232,7 +5405,7 @@ private enum RotorFSServiceTests {
         try check(
             decoded.status.identity?.fingerprint == fingerprint &&
                 decoded.status.identity?.hardwareModel ==
-                    "Mac Studio (2025)" &&
+                    "Mac15,14" &&
                 decoded.status.trustedPeers == [peer, secondPeer, thirdPeer] &&
                 decoded.status.trustedPeers?[0].catalog?.shares.map(\.id) ==
                     [sharedID] &&
@@ -5619,6 +5792,24 @@ private enum RotorFSServiceTests {
                       "the extension's volumes see the switch the App wrote")
         }
         try verifyReconnectResumesTheInterruptedConnection(
+            mockURL: bundledMockURL, connection: connection,
+            connectionsURL: connectionsURL, logURL: logURL,
+            peer: peer, peersURL: peersURL)
+
+        try verifyAutomaticReconnectResumesTheInterruptedConnection(
+            mockURL: bundledMockURL, connection: connection,
+            connectionsURL: connectionsURL, logURL: logURL)
+
+        try verifyAutomaticReconnectNamesThePressPastItsWindow(
+            mockURL: bundledMockURL, connection: connection,
+            connectionsURL: connectionsURL, logURL: logURL)
+        try verifyConnectionUpgradeMovesTheRunningVolume(
+            mockURL: bundledMockURL, connection: connection,
+            connectionsURL: connectionsURL, logURL: logURL)
+        try verifyLostLinkResumesAtOnce(
+            mockURL: bundledMockURL, connection: connection,
+            connectionsURL: connectionsURL, logURL: logURL)
+        try verifyAutomaticFasterLinkMovesTheRunningVolume(
             mockURL: bundledMockURL, connection: connection,
             connectionsURL: connectionsURL, logURL: logURL,
             peer: peer, peersURL: peersURL)
@@ -8999,7 +9190,7 @@ private enum RotorFSServiceTests {
             id: connection.id, eventID: interruption.eventID)
         try check(
             !refused.success && refused.message ==
-                "\u{201C}Studio Files\u{201D} is no longer mounted, so there is nothing to reconnect. Click Connect to open it again.",
+                "\u{201C}Studio Files\u{201D} is not mounted, so there is nothing to reconnect. Click Connect to open it again.",
             "a volume ejected meanwhile refuses the resume and says to connect")
         try check(supervisor.status().status.connections[0].interruption?.diagnosticReason ==
                   .extensionTerminalReport,
@@ -9078,11 +9269,14 @@ private enum RotorFSServiceTests {
             "a failed resume mounted nothing")
 
         // The other way a resume fails: the module took the credential,
-        // rebound on it, and the peer refused. Ready waits for that
+        // rebound on it, and the rebind failed. Ready waits for that
         // answer, so the refusal reaches the row as the module's own
-        // sentence and the interruption the person pressed on stays.
+        // sentence and the interruption the person pressed on stays. A
+        // transport failure is the refusal a later press can still get
+        // past; the ones that hold for good are proved with the
+        // automatic reconnect.
         guard let refusal = TLCredentialBrokerResumeOutcome
-            .readOnlyDowngrade.refusalDetail else {
+            .transportFailure.refusalDetail else {
             throw TestFailure(
                 description: "a refused resume outcome carries a sentence")
         }
@@ -9288,6 +9482,1134 @@ private enum RotorFSServiceTests {
         }
         unsetenv(
             "ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_MOUNT_OUTCOME")
+        try write([connection], to: connectionsURL)
+        try Data().write(to: logURL)
+    }
+
+    /// Automatic reconnect: the resume a press starts, started by the
+    /// Agent on its own ladder while "Reconnect folders automatically" is
+    /// on. The banner waits for the first attempt; a failed attempt posts
+    /// it and the ladder goes on; a link coming up starts the ladder
+    /// again; an attempt that takes leaves the same volume running and no
+    /// banner behind; a session that ends without a report holds its
+    /// banner the same way; a disconnect of the Mac withdraws the attempts
+    /// even from an interruption its stopping session reports after it; the
+    /// switch off leaves the press as the only way back; and a resume the
+    /// module refused for good is never tried again, by the Agent or by a
+    /// press. The launch log proves no attempt
+    /// ever mounts.
+    private static func verifyAutomaticReconnectResumesTheInterruptedConnection(
+        mockURL: URL, connection: RotorFSConnectionRecord,
+        connectionsURL: URL, logURL: URL
+    ) throws {
+        try write([connection], to: connectionsURL)
+        try Data().write(to: logURL)
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_FAIL")
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_REFUSAL")
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_REFUSAL_FINAL")
+        defer {
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_HOLD")
+            unsetenv(
+                "ROTORFS_TEST_SERVICE_CONNECTION_MOUNT_TABLE_UNREADABLE")
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_FAIL")
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_REFUSAL")
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_REFUSAL_FINAL")
+            unsetenv(
+                "ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_MOUNT_OUTCOME")
+        }
+        setenv(
+            "ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_MOUNT_OUTCOME",
+            "exact_present", 1)
+        // The kept broker session directory, as the press's test stands
+        // in for it: the mock names one directory for every session.
+        let container = connectionsURL.deletingLastPathComponent()
+            .appendingPathComponent("broker-container", isDirectory: true)
+        let keptDirectory = container
+            .appendingPathComponent("b", isDirectory: true)
+            .appendingPathComponent("mockbr", isDirectory: true)
+        try? FileManager.default.removeItem(at: container)
+        func standInForTheKeptDirectory() throws {
+            try FileManager.default.createDirectory(
+                at: keptDirectory, withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700])
+            try check(
+                FileManager.default.createFile(
+                    atPath: keptDirectory.appendingPathComponent("s").path,
+                    contents: Data(),
+                    attributes: [.posixPermissions: 0o600]),
+                "stand in for the kept broker socket")
+        }
+        let savedContainer = ProcessInfo.processInfo
+            .environment["ROTORFS_GROUP_CONTAINER"]
+        setenv("ROTORFS_GROUP_CONTAINER", container.path, 1)
+        defer {
+            if let savedContainer {
+                setenv("ROTORFS_GROUP_CONTAINER", savedContainer, 1)
+            } else {
+                unsetenv("ROTORFS_GROUP_CONTAINER")
+            }
+        }
+        let interruptions = RotorFSTestInterruptionCollector()
+        let inspection = RotorFSTestExactMountInspectionFixture(
+            .present("/Volumes/Test"))
+        let automatic = RotorFSTestAutomaticReconnectFixture()
+        let connectionLauncher = RotorFSTestHostedConnectionLauncher(
+            mockURL: mockURL)
+        // The first two rungs leave the test time to set up what the
+        // attempt will meet; the third is long enough that only an
+        // interface change can start the attempt after it.
+        let supervisor = RotorFSShareSupervisor(
+            hostedShareLauncher: RotorFSTestHostedShareLauncher(
+                mockURL: mockURL),
+            hostedConnectionLauncher: connectionLauncher,
+            hostedPeerControlLauncher: RotorFSTestHostedPeerControlLauncher(),
+            inventoryProvider: RotorFSTestInventoryProvider(),
+            connectionInterruptionPublisher: {
+                interruption, _, trust, subject in
+                interruptions.append(
+                    interruption, trust: trust, subject: subject)
+            },
+            connectionExactMountInspector: { _ in inspection.current },
+            automaticReconnectEnabled: { automatic.isEnabled },
+            automaticReconnectSchedule: RotorFSAutomaticReconnectSchedule(
+                delays: [1, 1.5, 600], windowSeconds: 3_600,
+                settleSeconds: 0.1, notificationHoldSeconds: 30,
+                flapWindowSeconds: 600),
+            interfaceChangeWatcherFactory: automatic.factory)
+        defer { supervisor.shutdown() }
+        try check(supervisor.activate().success,
+                  "activate the automatic reconnect fixture")
+        let itemID = connection.id.uuidString.lowercased()
+        func launches(_ word: String) throws -> Int {
+            try commands(at: logURL).filter { $0 == "\(word)|\(itemID)" }
+                .count
+        }
+        func interrupt(_ label: String) throws -> RotorFSConnectionInterruption {
+            try standInForTheKeptDirectory()
+            inspection.set(.present("/Volumes/Test"))
+            setenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL", "true", 1)
+            try check(
+                supervisor.startConnection(id: connection.id).success,
+                "connect the volume \(label)")
+            try waitUntil("the interruption \(label) leaves the volume mounted") {
+                let status = supervisor.status().status.connections[0]
+                return status.state == .failed &&
+                    status.connection.mounted &&
+                    status.interruption?.mountOutcome == .exactPresent
+            }
+            // Before the first rung runs out: the attempt must not meet a
+            // session that interrupts itself again.
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
+            guard let interruption = supervisor.status().status
+                .connections[0].interruption else {
+                throw TestFailure(
+                    description: "the interruption \(label) exposes its event")
+            }
+            return interruption
+        }
+        func ejectTheRunningVolume(_ label: String) throws {
+            try check(connectionLauncher.ejectSession(for: connection.id),
+                      "eject the volume \(label)")
+            inspection.set(.absent)
+            try waitUntil("the volume \(label) settles ejected") {
+                let status = supervisor.status().status.connections[0]
+                return status.state == .stopped &&
+                    !status.connection.mounted &&
+                    status.processIdentifier == nil
+            }
+        }
+
+        func waitForTheSessionToEnd(_ label: String) throws {
+            try waitUntil("the session \(label) has ended") {
+                supervisor.status().status.connections[0]
+                    .processIdentifier == nil
+            }
+        }
+
+        // Attempts that fail: the banner the interruption held goes out
+        // with the first, and the ladder goes on to the next rung.
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_FAIL", "true", 1)
+        let failing = try interrupt("whose attempts fail")
+        try check(
+            interruptions.snapshot.isEmpty,
+            "the interruption's banner waits for the first automatic attempt")
+        try waitUntil("the first automatic attempt fails and posts the banner") {
+            (try? launches("reconnect")) == 1 &&
+                interruptions.snapshot.count == 1
+        }
+        try check(
+            interruptions.snapshot.first?.eventID == failing.eventID &&
+                interruptions.snapshot.first?.resumable == true &&
+                interruptions.snapshot.first?.reconnectsAutomatically == true,
+            "the held banner is the interruption's own and says RotorFS keeps trying")
+        try waitUntil("the ladder starts its second attempt") {
+            (try? launches("reconnect")) == 2 &&
+                supervisor.status().status.connections[0]
+                    .processIdentifier == nil
+        }
+        let between = supervisor.status().status.connections[0].interruption
+        try check(
+            between?.eventID == failing.eventID &&
+                between?.resumable == true &&
+                between?.reconnectsAutomatically == true &&
+                interruptions.snapshot.count == 1,
+            "a second failed attempt keeps the interruption, still says RotorFS keeps trying, and posts no second banner")
+
+        // The third rung is ten minutes away. A link coming up starts the
+        // ladder again after the settle wait, and this attempt takes.
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_FAIL")
+        try check(automatic.interfaceChanged(),
+                  "the ladder started an interface watcher")
+        try waitUntil("the interface change brings the volume back") {
+            let status = supervisor.status().status.connections[0]
+            return status.state == .running &&
+                status.connection.mounted && status.interruption == nil
+        }
+        try check(
+            try launches("connection") == 1 &&
+                (try launches("reconnect")) == 3 &&
+                interruptions.snapshot.count == 1,
+            "the attempt resumed the same volume and mounted nothing")
+        try ejectTheRunningVolume("resumed after the interface change")
+
+        // An attempt that takes at once: no banner at all.
+        _ = try interrupt("that comes back at once")
+        try waitUntil("the first automatic attempt brings the volume back") {
+            let status = supervisor.status().status.connections[0]
+            return status.state == .running &&
+                status.connection.mounted && status.interruption == nil
+        }
+        try check(
+            interruptions.snapshot.count == 1 &&
+                (try launches("connection")) == 2 &&
+                (try launches("reconnect")) == 4,
+            "a volume that comes back on the first attempt posts no banner")
+        try ejectTheRunningVolume("that came back at once")
+
+        // A link that keeps dropping: the resume takes and the volume
+        // drops again at once. That second interruption is news, so its
+        // banner goes out without waiting; its attempts come as any
+        // ladder's do, from the bottom rung.
+        let flapping = try interrupt("that drops again")
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL", "true", 1)
+        try waitUntil("the resumed volume drops again and its banner goes out at once") {
+            let status = supervisor.status().status.connections[0]
+            return status.interruption.map {
+                $0.eventID != flapping.eventID
+            } == true && interruptions.snapshot.count == 2
+        }
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
+        guard let dropped = supervisor.status().status.connections[0]
+            .interruption else {
+            throw TestFailure(
+                description: "the second drop exposes its event")
+        }
+        try check(
+            interruptions.snapshot.last?.eventID == dropped.eventID &&
+                interruptions.snapshot.last?.reconnectsAutomatically == true &&
+                (try launches("reconnect")) == 5,
+            "the banner is the second drop's, says RotorFS keeps trying, and the first drop's was never posted")
+        try waitUntil("the second drop's ladder starts its attempt") {
+            (try? launches("reconnect")) == 6
+        }
+        try waitUntil("the second drop's ladder brings the volume back") {
+            let status = supervisor.status().status.connections[0]
+            return status.state == .running &&
+                status.connection.mounted && status.interruption == nil
+        }
+        try check(
+            interruptions.snapshot.count == 2 &&
+                (try launches("connection")) == 3 &&
+                (try launches("reconnect")) == 6,
+            "the flapping volume came back on its own volume with one banner")
+        try ejectTheRunningVolume("that dropped again")
+
+        // A refusal that clears on its own: a mount table that could not
+        // be read refuses the attempt before any session starts, posts
+        // the banner, and leaves the ladder its next rung, on which the
+        // table reads again and the attempt takes.
+        let unreadable = try interrupt("under an unreadable mount table")
+        inspection.set(.unavailable("The mount table could not be read."))
+        try waitUntil("the attempt under an unreadable table is refused and posts the banner") {
+            interruptions.snapshot.count == 3
+        }
+        try check(
+            interruptions.snapshot.last?.eventID == unreadable.eventID &&
+                (try launches("reconnect")) == 6,
+            "the refused attempt started no session")
+        inspection.set(.present("/Volumes/Test"))
+        try waitUntil("the next rung brings the volume back") {
+            let status = supervisor.status().status.connections[0]
+            return status.state == .running &&
+                status.connection.mounted && status.interruption == nil
+        }
+        try check(
+            try launches("connection") == 4 &&
+                (try launches("reconnect")) == 7,
+            "the ladder outlived a refusal that cleared on its own")
+        try ejectTheRunningVolume("resumed after the table read again")
+
+        // A disconnect of the Mac that lands before the stopping session
+        // reports its interruption: the session saw its transport go just
+        // before the stop, so the event arrives after the disconnect has
+        // run. Nothing reconnects that volume on its own, and with nothing
+        // to try its banner goes out at once.
+        let hold = container.appendingPathComponent("interruption-hold")
+        try? FileManager.default.removeItem(at: hold)
+        try? FileManager.default.removeItem(
+            atPath: hold.path + ".held")
+        try standInForTheKeptDirectory()
+        inspection.set(.present("/Volumes/Test"))
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL", "true", 1)
+        setenv(
+            "ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_HOLD", hold.path, 1)
+        try check(supervisor.startConnection(id: connection.id).success,
+                  "connect the volume whose Mac is disconnected")
+        try waitUntil("the session holds its interruption report") {
+            FileManager.default.fileExists(atPath: hold.path + ".held")
+        }
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_HOLD")
+        let disconnected = DispatchSemaphore(value: 0)
+        let disconnectReply = RotorFSTestReplyBox()
+        DispatchQueue(label: "test.disconnect").async {
+            disconnectReply.set(
+                supervisor.disconnectPeer(trustID: connection.peerTrustID))
+            disconnected.signal()
+        }
+        try waitUntil("the disconnect asks the session to stop") {
+            supervisor.status().status.connections[0].state == .stopping ||
+                disconnectReply.value != nil
+        }
+        if let early = disconnectReply.value {
+            throw TestFailure(
+                description: "the disconnect returned before the session ended: \(early.success) \(early.message ?? "")")
+        }
+        try check(
+            FileManager.default.createFile(atPath: hold.path, contents: Data()),
+            "release the held interruption report")
+        try check(
+            disconnected.wait(timeout: .now() + 30) == .success &&
+                disconnectReply.value?.success == true,
+            "the disconnect returns once the session has ended")
+        try waitUntil("the late interruption is recorded and posted") {
+            let status = supervisor.status().status.connections[0]
+            return status.processIdentifier == nil &&
+                status.connection.mounted &&
+                status.interruption?.mountOutcome == .exactPresent &&
+                interruptions.snapshot.count == 4
+        }
+        // Past the first two rungs and a link coming up.
+        try check(automatic.interfaceChanged(),
+                  "report a link coming up after the disconnect")
+        usleep(3_000_000)
+        try check(
+            try launches("reconnect") == 7 &&
+                (try launches("connection")) == 5,
+            "nothing reconnects a volume whose Mac the person disconnected")
+        inspection.set(.absent)
+        try check(supervisor.reload().success,
+                  "settle the disconnected volume as ejected")
+        try waitUntil("the disconnected volume settles ejected") {
+            let status = supervisor.status().status.connections[0]
+            return !status.connection.mounted &&
+                status.processIdentifier == nil
+        }
+
+        // With the switch off the banner goes out at once and nothing
+        // reconnects on its own: not the ladder's first two rungs, and not
+        // a link coming up.
+        automatic.setEnabled(false)
+        let manual = try interrupt("with the switch off")
+        try waitUntil("the banner goes out at once with the switch off") {
+            interruptions.snapshot.count == 5
+        }
+        try waitForTheSessionToEnd("interrupted with the switch off")
+        let offStatus = supervisor.status().status.connections[0].interruption
+        try check(
+            interruptions.snapshot.last?.reconnectsAutomatically == false &&
+                offStatus?.resumable == true &&
+                offStatus?.reconnectsAutomatically == false,
+            "with the switch off the banner and the row name the press")
+        usleep(3_000_000)
+        try check(automatic.interfaceChanged(),
+                  "the watcher runs with the switch off")
+        // The settle wait and the next 1.5 s rung both pass with the switch
+        // off, which leaves the ladder on its ten-minute rung.
+        usleep(2_500_000)
+        try check(
+            try launches("reconnect") == 7 &&
+                supervisor.status().status.connections[0].interruption?
+                    .eventID == manual.eventID,
+            "with the switch off nothing reconnects on its own")
+
+        // Turned on again, nothing is due until the ten-minute rung, so the
+        // attempt below is the link's. The module refuses it for good: no
+        // later attempt runs, the press is refused with the eject, and the
+        // row stops offering it.
+        guard let refusal = TLCredentialBrokerResumeOutcome
+            .identityMismatch.refusalDetail else {
+            throw TestFailure(
+                description: "a refused resume outcome carries a sentence")
+        }
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_REFUSAL", refusal, 1)
+        setenv(
+            "ROTORFS_TEST_SERVICE_CONNECTION_RESUME_REFUSAL_FINAL", "true", 1)
+        automatic.setEnabled(true)
+        usleep(500_000)
+        try check(try launches("reconnect") == 7,
+                  "the switch alone starts nothing before the ladder's next rung")
+        try check(automatic.interfaceChanged(),
+                  "the watcher still runs with the switch back on")
+        try waitUntil("the module refuses the attempt for good") {
+            let status = supervisor.status().status.connections[0]
+            return (try? launches("reconnect")) == 8 &&
+                status.processIdentifier == nil &&
+                status.interruption?.resumable == false
+        }
+        let status = supervisor.status().status.connections[0]
+        try check(
+            connectionLauncher.exitStatuses.last ==
+                RotorFSSessionExitStatus.resumeRefused &&
+                status.connection.mounted &&
+                status.interruption?.eventID == manual.eventID &&
+                status.detail == refusal,
+            "a refusal for good keeps the interruption and says why")
+        let pressed = supervisor.reconnectConnection(
+            id: connection.id, eventID: manual.eventID)
+        try check(
+            !pressed.success && pressed.message ==
+                "RotorFS cannot resume \u{201C}Studio Files\u{201D} on the volume it left mounted. Eject it in Finder, then connect again.",
+            "a press after the refusal is refused with the eject")
+        try check(automatic.interfaceChanged(),
+                  "report a link coming up after the refusal")
+        usleep(1_500_000)
+        try check(
+            try launches("reconnect") == 8 &&
+                (try launches("connection")) == 6,
+            "nothing resumes a volume the module refused for good")
+        inspection.set(.absent)
+        try check(supervisor.reload().success,
+                  "settle the refused volume as ejected")
+        try waitUntil("the refused volume settles ejected") {
+            let status = supervisor.status().status.connections[0]
+            return !status.connection.mounted &&
+                status.processIdentifier == nil
+        }
+
+        // A session that ends without a report leaves the Agent to read
+        // the mount table itself. A volume a resume can still reach holds
+        // its banner for the first attempt there too, and an attempt that
+        // takes leaves no banner at all.
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_REFUSAL")
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_REFUSAL_FINAL")
+        let bannersBeforeUnreported = interruptions.snapshot.count
+        let resumesBeforeUnreported = try launches("reconnect")
+        try standInForTheKeptDirectory()
+        inspection.set(.present("/Volumes/Test"))
+        setenv(
+            "ROTORFS_TEST_SERVICE_CONNECTION_MOUNT_TABLE_UNREADABLE",
+            "true", 1)
+        try check(supervisor.startConnection(id: connection.id).success,
+                  "connect the volume whose session ends without a report")
+        try waitUntil("the session ends without a report and leaves the volume mounted") {
+            let status = supervisor.status().status.connections[0]
+            return status.processIdentifier == nil &&
+                status.connection.mounted &&
+                status.interruption?.diagnosticReason ==
+                    .sessionEndedWithoutReport
+        }
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_MOUNT_TABLE_UNREADABLE")
+        try check(
+            interruptions.snapshot.count == bannersBeforeUnreported,
+            "the Agent's own reading holds the banner for the first attempt")
+        try waitUntil("the first attempt brings the unreported volume back") {
+            let status = supervisor.status().status.connections[0]
+            return status.state == .running &&
+                status.connection.mounted && status.interruption == nil
+        }
+        try check(
+            interruptions.snapshot.count == bannersBeforeUnreported &&
+                (try launches("reconnect")) == resumesBeforeUnreported + 1,
+            "a volume whose session ended without a report comes back with no banner")
+        try ejectTheRunningVolume("that came back after an unreported end")
+        try write([connection], to: connectionsURL)
+        try Data().write(to: logURL)
+    }
+
+    /// Upgrade moves a running connection's mounted volume to the route a
+    /// resume chooses now, without an eject. The session hands the volume
+    /// over and the resume starts the moment it has ended, with automatic
+    /// reconnect off as well as on, and no banner goes out: nothing failed.
+    /// A volume that keeps its session answers the press with the refusal
+    /// and the connection runs on as it was; a press with nothing running
+    /// to move, or a session that claims a handover nobody asked for, is
+    /// refused.
+    private static func verifyConnectionUpgradeMovesTheRunningVolume(
+        mockURL: URL, connection: RotorFSConnectionRecord,
+        connectionsURL: URL, logURL: URL
+    ) throws {
+        try write([connection], to: connectionsURL)
+        try Data().write(to: logURL)
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_FAIL")
+        let refuseHandover = connectionsURL.deletingLastPathComponent()
+            .appendingPathComponent("handover-refuse")
+        try? FileManager.default.removeItem(at: refuseHandover)
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_HANDOVER_REFUSE",
+               refuseHandover.path, 1)
+        defer {
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_HANDOVER_REFUSE")
+            try? FileManager.default.removeItem(at: refuseHandover)
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_SHARDING_POLICY")
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_FAIL")
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_CAUSE")
+            unsetenv(
+                "ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_MOUNT_OUTCOME")
+        }
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_SHARDING_POLICY",
+               "multi_link", 1)
+        let container = connectionsURL.deletingLastPathComponent()
+            .appendingPathComponent("broker-container", isDirectory: true)
+        let keptDirectory = container
+            .appendingPathComponent("b", isDirectory: true)
+            .appendingPathComponent("mockbr", isDirectory: true)
+        try? FileManager.default.removeItem(at: container)
+        try FileManager.default.createDirectory(
+            at: keptDirectory, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        try check(
+            FileManager.default.createFile(
+                atPath: keptDirectory.appendingPathComponent("s").path,
+                contents: Data(), attributes: [.posixPermissions: 0o600]),
+            "stand in for the kept broker socket")
+        let savedContainer = ProcessInfo.processInfo
+            .environment["ROTORFS_GROUP_CONTAINER"]
+        setenv("ROTORFS_GROUP_CONTAINER", container.path, 1)
+        defer {
+            if let savedContainer {
+                setenv("ROTORFS_GROUP_CONTAINER", savedContainer, 1)
+            } else {
+                unsetenv("ROTORFS_GROUP_CONTAINER")
+            }
+        }
+        let interruptions = RotorFSTestInterruptionCollector()
+        let inspection = RotorFSTestExactMountInspectionFixture(
+            .present("/Volumes/Test"))
+        let automatic = RotorFSTestAutomaticReconnectFixture()
+        // Off: the handover's resume is the press's, not the switch's.
+        automatic.setEnabled(false)
+        let connectionLauncher = RotorFSTestHostedConnectionLauncher(
+            mockURL: mockURL)
+        let supervisor = RotorFSShareSupervisor(
+            hostedShareLauncher: RotorFSTestHostedShareLauncher(
+                mockURL: mockURL),
+            hostedConnectionLauncher: connectionLauncher,
+            hostedPeerControlLauncher: RotorFSTestHostedPeerControlLauncher(),
+            inventoryProvider: RotorFSTestInventoryProvider(),
+            connectionInterruptionPublisher: {
+                interruption, _, trust, subject in
+                interruptions.append(
+                    interruption, trust: trust, subject: subject)
+            },
+            connectionExactMountInspector: { _ in inspection.current },
+            automaticReconnectEnabled: { automatic.isEnabled },
+            automaticReconnectSchedule: RotorFSAutomaticReconnectSchedule(
+                delays: [600], windowSeconds: 3_600,
+                settleSeconds: 0.1, notificationHoldSeconds: 30,
+                flapWindowSeconds: 600),
+            interfaceChangeWatcherFactory: automatic.factory)
+        defer { supervisor.shutdown() }
+        try check(supervisor.activate().success,
+                  "activate the upgrade fixture")
+        let itemID = connection.id.uuidString.lowercased()
+        func launches(_ word: String) throws -> Int {
+            try commands(at: logURL).filter { $0 == "\(word)|\(itemID)" }
+                .count
+        }
+        func current() -> RotorFSServiceConnectionStatus {
+            supervisor.status().status.connections[0]
+        }
+
+        // Nothing running, nothing to move.
+        let idle = supervisor.upgradeConnection(id: connection.id)
+        try check(
+            !idle.success && idle.message.flatMap(
+                RotorFSReportCode.matching)?.code == "RFS-428",
+            "a press with no running session is refused: \(idle.message ?? "nil")")
+
+        try check(supervisor.startConnection(id: connection.id).success,
+                  "connect the volume to move")
+        try waitUntil("the volume is connected over the cable") {
+            let status = current()
+            return status.state == .running && status.connection.mounted &&
+                status.connection.runtimeTransport == "rdma"
+        }
+        try check(
+            current().connection.multiLink == true,
+            "the status says the volume reads across several links")
+
+        // A volume that keeps its session: the press hears why, and the
+        // connection runs on, the same session over the same route.
+        try check(
+            FileManager.default.createFile(
+                atPath: refuseHandover.path, contents: Data()),
+            "have the volume refuse the handover")
+        let refused = supervisor.upgradeConnection(id: connection.id)
+        try check(
+            !refused.success && refused.message.flatMap(
+                RotorFSReportCode.matching)?.code == "RFS-427",
+            "a refused handover answers the press: \(refused.message ?? "nil")")
+        try check(
+            current().state == .running &&
+                current().connection.runtimeTransport == "rdma" &&
+                current().interruption == nil &&
+                (try launches("connection")) == 1 &&
+                (try launches("reconnect")) == 0,
+            "the refused handover leaves the connection as it was")
+        try FileManager.default.removeItem(at: refuseHandover)
+
+        // Handed over: the resume starts as soon as the session ended, and
+        // the volume comes back over the route it chose, with no banner.
+        let moved = supervisor.upgradeConnection(id: connection.id)
+        try check(moved.success,
+                  "the handover answers the press: \(moved.message ?? "nil")")
+        try waitUntil("the resume takes the handed-over volume") {
+            let status = current()
+            return (try? launches("reconnect")) == 1 &&
+                status.state == .running && status.interruption == nil &&
+                status.connection.mounted &&
+                status.connection.runtimeTransport == "authenticated_tcp"
+        }
+        try check(
+            interruptions.snapshot.isEmpty,
+            "a handover posts no banner")
+        try check(
+            current().connection.multiLink == true,
+            "the resumed volume keeps the policy it was mounted with")
+
+        // A session claiming a handover nobody asked for is not believed.
+        setenv(
+            "ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_MOUNT_OUTCOME",
+            "exact_present", 1)
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_CAUSE",
+               "handover", 1)
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL", "true", 1)
+        try check(connectionLauncher.ejectSession(for: connection.id),
+                  "eject the moved volume")
+        inspection.set(.absent)
+        try waitUntil("the moved volume settles ejected") {
+            let status = current()
+            return status.state == .stopped && !status.connection.mounted &&
+                status.processIdentifier == nil
+        }
+        inspection.set(.present("/Volumes/Test"))
+        try check(supervisor.startConnection(id: connection.id).success,
+                  "connect a session that claims a handover")
+        try waitUntil("the session that claims an unasked handover ends") {
+            (try? launches("connection")) == 2 &&
+                current().processIdentifier == nil
+        }
+        try check(
+            current().interruption?.cause != .handover &&
+                (try launches("reconnect")) == 1,
+            "an unasked handover is not believed and starts no resume")
+    }
+
+    /// A lost link's interruption — one of a multi-link session's
+    /// Thunderbolt links went down while another stayed up, and the volume
+    /// holds what apps ask of it — is resumed the moment the session has
+    /// ended, with "Reconnect folders automatically" off as well as on and
+    /// a ladder whose first rung is ten minutes away, and posts no banner.
+    /// The status then carries the lane count the resumed session reads
+    /// over, which is what a later move to more links reads.
+    private static func verifyLostLinkResumesAtOnce(
+        mockURL: URL, connection: RotorFSConnectionRecord,
+        connectionsURL: URL, logURL: URL
+    ) throws {
+        try write([connection], to: connectionsURL)
+        try Data().write(to: logURL)
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_FAIL")
+        let hold = connectionsURL.deletingLastPathComponent()
+            .appendingPathComponent("lost-link-hold")
+        let held = URL(fileURLWithPath: hold.path + ".held")
+        try? FileManager.default.removeItem(at: hold)
+        try? FileManager.default.removeItem(at: held)
+        defer {
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_HOLD")
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_CAUSE")
+            unsetenv(
+                "ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_MOUNT_OUTCOME")
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_SHARDING_POLICY")
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_READ_LANES")
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_TRANSPORT")
+            try? FileManager.default.removeItem(at: hold)
+            try? FileManager.default.removeItem(at: held)
+        }
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_SHARDING_POLICY",
+               "multi_link", 1)
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_READ_LANES", "2", 1)
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL", "true", 1)
+        setenv(
+            "ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_MOUNT_OUTCOME",
+            "exact_present", 1)
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_CAUSE",
+               "lane_lost", 1)
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_HOLD",
+               hold.path, 1)
+        let container = connectionsURL.deletingLastPathComponent()
+            .appendingPathComponent("broker-container", isDirectory: true)
+        let keptDirectory = container
+            .appendingPathComponent("b", isDirectory: true)
+            .appendingPathComponent("mockbr", isDirectory: true)
+        try? FileManager.default.removeItem(at: container)
+        try FileManager.default.createDirectory(
+            at: keptDirectory, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        try check(
+            FileManager.default.createFile(
+                atPath: keptDirectory.appendingPathComponent("s").path,
+                contents: Data(), attributes: [.posixPermissions: 0o600]),
+            "stand in for the kept broker socket")
+        let savedContainer = ProcessInfo.processInfo
+            .environment["ROTORFS_GROUP_CONTAINER"]
+        setenv("ROTORFS_GROUP_CONTAINER", container.path, 1)
+        defer {
+            if let savedContainer {
+                setenv("ROTORFS_GROUP_CONTAINER", savedContainer, 1)
+            } else {
+                unsetenv("ROTORFS_GROUP_CONTAINER")
+            }
+        }
+        let interruptions = RotorFSTestInterruptionCollector()
+        let inspection = RotorFSTestExactMountInspectionFixture(
+            .present("/Volumes/Test"))
+        let automatic = RotorFSTestAutomaticReconnectFixture()
+        // Off: a link is still up to carry the folder, so the resume is
+        // not the switch's to start.
+        automatic.setEnabled(false)
+        let supervisor = RotorFSShareSupervisor(
+            hostedShareLauncher: RotorFSTestHostedShareLauncher(
+                mockURL: mockURL),
+            hostedConnectionLauncher: RotorFSTestHostedConnectionLauncher(
+                mockURL: mockURL),
+            hostedPeerControlLauncher: RotorFSTestHostedPeerControlLauncher(),
+            inventoryProvider: RotorFSTestInventoryProvider(),
+            connectionInterruptionPublisher: {
+                interruption, _, trust, subject in
+                interruptions.append(
+                    interruption, trust: trust, subject: subject)
+            },
+            connectionExactMountInspector: { _ in inspection.current },
+            automaticReconnectEnabled: { automatic.isEnabled },
+            automaticReconnectSchedule: RotorFSAutomaticReconnectSchedule(
+                delays: [600], windowSeconds: 3_600,
+                settleSeconds: 0.1, notificationHoldSeconds: 30,
+                flapWindowSeconds: 600),
+            interfaceChangeWatcherFactory: automatic.factory)
+        defer { supervisor.shutdown() }
+        try check(supervisor.activate().success,
+                  "activate the lost-link fixture")
+        let itemID = connection.id.uuidString.lowercased()
+        func launches(_ word: String) throws -> Int {
+            try commands(at: logURL).filter { $0 == "\(word)|\(itemID)" }
+                .count
+        }
+        func current() -> RotorFSServiceConnectionStatus {
+            supervisor.status().status.connections[0]
+        }
+        try check(supervisor.startConnection(id: connection.id).success,
+                  "connect the multi-link volume")
+        try waitUntil("the session is about to report its lost link") {
+            FileManager.default.fileExists(atPath: held.path)
+        }
+        try check(
+            current().connection.readLanes == 2,
+            "the status says the volume reads over two links")
+        // The resume that takes the volume runs on one link and stays up.
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_HOLD")
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_READ_LANES", "1", 1)
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_TRANSPORT", "rdma", 1)
+        try check(
+            FileManager.default.createFile(atPath: hold.path, contents: Data()),
+            "let the session report its lost link")
+        try waitUntil("the resume takes the volume over the link still up") {
+            let status = current()
+            return (try? launches("reconnect")) == 1 &&
+                status.state == .running && status.interruption == nil &&
+                status.connection.mounted &&
+                status.connection.runtimeTransport == "rdma"
+        }
+        try check(
+            interruptions.snapshot.isEmpty,
+            "a lost link with a link still up posts no banner")
+        try check(
+            current().connection.readLanes == 1,
+            "the status carries the lane count the resumed session reads over")
+        try check(
+            current().movingToFasterLink == false,
+            "the folder is not moving to a faster link")
+    }
+
+    /// With "Move folders to faster links automatically" on, an interface
+    /// change makes the Agent look for a faster route once the interfaces
+    /// are quiet, and move each running folder it finds one for with the
+    /// handover a press starts: more standalone links than a multi-link
+    /// folder reads across, the cable for a folder over the network, and
+    /// Ethernet for one over Wi-Fi, which a browse proves. The status says
+    /// the folder is moving while the volume hands over, and no banner goes
+    /// out. A folder is moved on its own once per interface change, a move
+    /// that landed where it began is not started again on the same
+    /// evidence, a scan or browse that finds nothing faster moves nothing,
+    /// and with the switch off the Agent neither scans nor moves.
+    private static func verifyAutomaticFasterLinkMovesTheRunningVolume(
+        mockURL: URL, connection: RotorFSConnectionRecord,
+        connectionsURL: URL, logURL: URL,
+        peer: RotorFSTrustedPeer, peersURL: URL
+    ) throws {
+        try write([connection], to: connectionsURL)
+        let savedPeers = try Data(contentsOf: peersURL)
+        defer { try? savedPeers.write(to: peersURL, options: .atomic) }
+        try write([peer], to: peersURL)
+        try Data().write(to: logURL)
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_FAIL")
+        let handoverHold = connectionsURL.deletingLastPathComponent()
+            .appendingPathComponent("handover-hold")
+        let handoverHeld = URL(fileURLWithPath: handoverHold.path + ".held")
+        try? FileManager.default.removeItem(at: handoverHold)
+        try? FileManager.default.removeItem(at: handoverHeld)
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_HANDOVER_HOLD",
+               handoverHold.path, 1)
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_SHARDING_POLICY",
+               "multi_link", 1)
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_READ_LANES", "1", 1)
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_ROUTE_CLASS", "wifi", 1)
+        defer {
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_HANDOVER_HOLD")
+            try? FileManager.default.removeItem(at: handoverHold)
+            try? FileManager.default.removeItem(at: handoverHeld)
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_SHARDING_POLICY")
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_READ_LANES")
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_ROUTE_CLASS")
+        }
+        let container = connectionsURL.deletingLastPathComponent()
+            .appendingPathComponent("broker-container", isDirectory: true)
+        let keptDirectory = container
+            .appendingPathComponent("b", isDirectory: true)
+            .appendingPathComponent("mockbr", isDirectory: true)
+        try? FileManager.default.removeItem(at: container)
+        try FileManager.default.createDirectory(
+            at: keptDirectory, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        try check(
+            FileManager.default.createFile(
+                atPath: keptDirectory.appendingPathComponent("s").path,
+                contents: Data(), attributes: [.posixPermissions: 0o600]),
+            "stand in for the kept broker socket")
+        let savedContainer = ProcessInfo.processInfo
+            .environment["ROTORFS_GROUP_CONTAINER"]
+        setenv("ROTORFS_GROUP_CONTAINER", container.path, 1)
+        defer {
+            if let savedContainer {
+                setenv("ROTORFS_GROUP_CONTAINER", savedContainer, 1)
+            } else {
+                unsetenv("ROTORFS_GROUP_CONTAINER")
+            }
+        }
+        let interruptions = RotorFSTestInterruptionCollector()
+        let inspection = RotorFSTestExactMountInspectionFixture(
+            .present("/Volumes/Test"))
+        let automatic = RotorFSTestAutomaticReconnectFixture()
+        // Off: a move's resume is the move's own, not the ladder's.
+        automatic.setEnabled(false)
+        let links = RotorFSTestFasterLinkFixture(
+            trust: peer, peersURL: peersURL)
+        let supervisor = RotorFSShareSupervisor(
+            hostedShareLauncher: RotorFSTestHostedShareLauncher(
+                mockURL: mockURL),
+            hostedConnectionLauncher: RotorFSTestHostedConnectionLauncher(
+                mockURL: mockURL),
+            hostedPeerControlLauncher: RotorFSTestHostedPeerControlLauncher(),
+            inventoryProvider: RotorFSTestInventoryProvider(),
+            peerCatalogProvider: links,
+            connectionInterruptionPublisher: {
+                interruption, _, trust, subject in
+                interruptions.append(
+                    interruption, trust: trust, subject: subject)
+            },
+            connectionExactMountInspector: { _ in inspection.current },
+            automaticReconnectEnabled: { automatic.isEnabled },
+            automaticReconnectSchedule: RotorFSAutomaticReconnectSchedule(
+                delays: [600], windowSeconds: 3_600,
+                settleSeconds: 0.1, notificationHoldSeconds: 30,
+                flapWindowSeconds: 600),
+            interfaceChangeWatcherFactory: automatic.factory,
+            automaticFasterLinkEnabled: { links.isEnabled },
+            automaticFasterLinkSchedule: RotorFSAutomaticFasterLinkSchedule(
+                lookDelays: [0.05, 0.6]))
+        defer { supervisor.shutdown() }
+        try check(supervisor.activate().success,
+                  "activate the faster-link fixture")
+        let itemID = connection.id.uuidString.lowercased()
+        func moves() throws -> Int {
+            try commands(at: logURL).filter { $0 == "reconnect|\(itemID)" }
+                .count
+        }
+        func current() -> RotorFSServiceConnectionStatus {
+            supervisor.status().status.connections[0]
+        }
+        func settled(_ moved: Int, transport: String) -> Bool {
+            let status = current()
+            return (try? moves()) == moved && status.state == .running &&
+                status.interruption == nil && status.connection.mounted &&
+                !status.movingToFasterLink &&
+                status.connection.runtimeTransport == transport
+        }
+        // Changes an interface and waits until the change and the looks it
+        // schedules have read the switch `reads` times between them: the
+        // change reads it once, a look reads it before it scans, and the
+        // move that follows the scan reads it again. A move a look started
+        // has asked for its handover by the
+        // time its read is counted and the status after it is taken, so a
+        // look that wrongly moved shows as moving.
+        func changeInterface(_ label: String, reads: Int) throws {
+            let before = links.switchReads
+            try check(automatic.interfaceChanged(),
+                      "the running folder started the interface watcher")
+            try waitUntil(label) { links.switchReads >= before + reads }
+            _ = supervisor.status()
+        }
+
+        try check(supervisor.startConnection(id: connection.id).success,
+                  "connect the volume to move")
+        try waitUntil("the volume is connected over one cable") {
+            let status = current()
+            return status.state == .running && status.connection.mounted &&
+                status.connection.runtimeTransport == "rdma" &&
+                status.connection.readLanes == 1
+        }
+
+        // The cable reaches the Mac over the one link the folder reads
+        // across: nothing is faster, so both looks scan and move nothing.
+        // While they are still to come the status says the folder is about
+        // to be looked at, and once they are done it stops saying so.
+        links.setStandaloneLinks(1)
+        links.holdScans(true)
+        let readsBeforeLooks = links.switchReads
+        try check(automatic.interfaceChanged(),
+                  "the running folder started the interface watcher")
+        try waitUntil("the first look scans") { links.scanCount == 1 }
+        try check(
+            current().awaitsFasterLinkLook && !current().movingToFasterLink,
+            "while the change's looks are still to come, the status says the folder is about to be looked at")
+        links.holdScans(false)
+        try waitUntil("the looks find no faster link") {
+            links.switchReads >= readsBeforeLooks + 5
+        }
+        try check(
+            links.scanCount == 2 && (try moves()) == 0 &&
+                !current().movingToFasterLink &&
+                !current().awaitsFasterLinkLook &&
+                current().connection.runtimeTransport == "rdma",
+            "a scan with no more links moves nothing, and the status stops saying a look is coming")
+
+        // A second cable: the folder moves with no press, and says so while
+        // the volume hands over.
+        links.setStandaloneLinks(2)
+        try check(automatic.interfaceChanged(),
+                  "report the second cable")
+        try waitUntil("the move asks the volume to hand over") {
+            FileManager.default.fileExists(atPath: handoverHeld.path)
+        }
+        try check(
+            current().movingToFasterLink && current().state == .running,
+            "the status says the folder is moving while the volume hands over")
+        try check(
+            FileManager.default.createFile(
+                atPath: handoverHold.path, contents: Data()),
+            "let the volume hand over")
+        try waitUntil("the folder is moved over the new links") {
+            settled(1, transport: "authenticated_tcp")
+        }
+        // The look after the move belongs to the same change: the folder
+        // is not moved again on its own until another one.
+        try waitUntil("the second look of the change runs") {
+            links.scanCount >= 3 && links.switchReads >= 9
+        }
+        try check((try moves()) == 1 && !current().movingToFasterLink,
+                  "a folder is moved once per interface change")
+
+        // Now over Wi-Fi with the cable there: the cable wins, and needs
+        // no browse.
+        try changeInterface("the looks find the cable", reads: 4)
+        try waitUntil("the folder is moved to the cable") {
+            settled(2, transport: "authenticated_tcp")
+        }
+        try check(links.browseCount == 0,
+                  "a Mac the scan has on the cable is not browsed")
+
+        // No cable, and the browse authenticates Ethernet: the folder over
+        // Wi-Fi moves.
+        links.setStandaloneLinks(nil)
+        links.setBrowsedLink(.ethernet)
+        try changeInterface("the looks find Ethernet", reads: 4)
+        try waitUntil("the folder is moved to Ethernet") {
+            settled(3, transport: "authenticated_tcp")
+        }
+        try check(links.browseCount >= 1,
+                  "the folder over Wi-Fi had its Mac browsed")
+
+        // The move landed on Wi-Fi again: on the same evidence from the
+        // same route, the next change does not start it again.
+        try changeInterface("the looks find Ethernet again", reads: 5)
+        try check((try moves()) == 3 && !current().movingToFasterLink,
+                  "a move that landed where it began is not repeated")
+
+        // A browse that answers over Wi-Fi proves nothing faster.
+        links.setBrowsedLink(.wifi)
+        try changeInterface("the looks find only Wi-Fi", reads: 5)
+        try check((try moves()) == 3 && !current().movingToFasterLink,
+                  "a browse over Wi-Fi moves nothing")
+
+        // With the switch off a look neither scans nor moves.
+        links.setEnabled(false)
+        links.setStandaloneLinks(2)
+        let scans = links.scanCount
+        try changeInterface("the looks read the switch off", reads: 3)
+        try check(
+            links.scanCount == scans && (try moves()) == 3 &&
+                !current().movingToFasterLink &&
+                !current().awaitsFasterLinkLook,
+            "with the switch off the Agent neither scans nor moves")
+        try check(interruptions.snapshot.isEmpty,
+                  "a move posts no banner")
+    }
+
+    /// Past its window a ladder starts an attempt only when a link comes
+    /// up, which RotorFS cannot promise, so the row and the held banner
+    /// name the press again; a link that does come up starts the ladder
+    /// over. A window of no length closes the ladder at its first rung.
+    private static func verifyAutomaticReconnectNamesThePressPastItsWindow(
+        mockURL: URL, connection: RotorFSConnectionRecord,
+        connectionsURL: URL, logURL: URL
+    ) throws {
+        try write([connection], to: connectionsURL)
+        try Data().write(to: logURL)
+        setenv(
+            "ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_MOUNT_OUTCOME",
+            "exact_present", 1)
+        defer {
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
+            unsetenv(
+                "ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_MOUNT_OUTCOME")
+        }
+        let container = connectionsURL.deletingLastPathComponent()
+            .appendingPathComponent("broker-container", isDirectory: true)
+        let keptDirectory = container
+            .appendingPathComponent("b", isDirectory: true)
+            .appendingPathComponent("mockbr", isDirectory: true)
+        try? FileManager.default.removeItem(at: container)
+        try FileManager.default.createDirectory(
+            at: keptDirectory, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        try check(
+            FileManager.default.createFile(
+                atPath: keptDirectory.appendingPathComponent("s").path,
+                contents: Data(), attributes: [.posixPermissions: 0o600]),
+            "stand in for the kept broker socket")
+        let savedContainer = ProcessInfo.processInfo
+            .environment["ROTORFS_GROUP_CONTAINER"]
+        setenv("ROTORFS_GROUP_CONTAINER", container.path, 1)
+        defer {
+            if let savedContainer {
+                setenv("ROTORFS_GROUP_CONTAINER", savedContainer, 1)
+            } else {
+                unsetenv("ROTORFS_GROUP_CONTAINER")
+            }
+        }
+        let interruptions = RotorFSTestInterruptionCollector()
+        let inspection = RotorFSTestExactMountInspectionFixture(
+            .present("/Volumes/Test"))
+        let automatic = RotorFSTestAutomaticReconnectFixture()
+        let connectionLauncher = RotorFSTestHostedConnectionLauncher(
+            mockURL: mockURL)
+        let supervisor = RotorFSShareSupervisor(
+            hostedShareLauncher: RotorFSTestHostedShareLauncher(
+                mockURL: mockURL),
+            hostedConnectionLauncher: connectionLauncher,
+            hostedPeerControlLauncher: RotorFSTestHostedPeerControlLauncher(),
+            inventoryProvider: RotorFSTestInventoryProvider(),
+            connectionInterruptionPublisher: {
+                interruption, _, trust, subject in
+                interruptions.append(
+                    interruption, trust: trust, subject: subject)
+            },
+            connectionExactMountInspector: { _ in inspection.current },
+            automaticReconnectEnabled: { automatic.isEnabled },
+            automaticReconnectSchedule: RotorFSAutomaticReconnectSchedule(
+                delays: [1], windowSeconds: 0, settleSeconds: 0.1,
+                notificationHoldSeconds: 3, flapWindowSeconds: 600),
+            interfaceChangeWatcherFactory: automatic.factory)
+        defer { supervisor.shutdown() }
+        try check(supervisor.activate().success,
+                  "activate the closed-window fixture")
+        let itemID = connection.id.uuidString.lowercased()
+        func launches(_ word: String) throws -> Int {
+            try commands(at: logURL).filter { $0 == "\(word)|\(itemID)" }
+                .count
+        }
+
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL", "true", 1)
+        try check(supervisor.startConnection(id: connection.id).success,
+                  "connect the closed-window volume")
+        try waitUntil("the closed-window interruption can be resumed") {
+            let status = supervisor.status().status.connections[0]
+            return status.state == .failed && status.connection.mounted &&
+                status.processIdentifier == nil &&
+                status.interruption?.resumable == true
+        }
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
+        // The session has ended, so the ladder has met its closed window,
+        // and the banner is still held for its deadline.
+        try check(
+            interruptions.snapshot.isEmpty &&
+                supervisor.status().status.connections[0].interruption?
+                    .reconnectsAutomatically == false,
+            "past the window the row names the press while the banner waits")
+        try waitUntil("the held banner goes out at its deadline") {
+            interruptions.snapshot.count == 1
+        }
+        try check(
+            interruptions.snapshot.first?.reconnectsAutomatically == false &&
+                (try launches("reconnect")) == 0,
+            "past the window the banner names the press, and nothing was tried")
+        try check(automatic.interfaceChanged(),
+                  "the closed ladder still watches the interfaces")
+        try waitUntil("a link coming up brings the volume back") {
+            let status = supervisor.status().status.connections[0]
+            return status.state == .running &&
+                status.connection.mounted && status.interruption == nil
+        }
+        try check(
+            try launches("reconnect") == 1 &&
+                (try launches("connection")) == 1 &&
+                interruptions.snapshot.count == 1,
+            "the link's attempt resumed the same volume")
+        try check(connectionLauncher.ejectSession(for: connection.id),
+                  "eject the closed-window volume")
+        inspection.set(.absent)
+        try waitUntil("the closed-window volume settles ejected") {
+            let status = supervisor.status().status.connections[0]
+            return status.state == .stopped &&
+                !status.connection.mounted &&
+                status.processIdentifier == nil
+        }
         try write([connection], to: connectionsURL)
         try Data().write(to: logURL)
     }
@@ -9582,6 +10904,43 @@ private enum RotorFSServiceTests {
                 subject: interruptions.subjectSnapshot[0]).body ==
                 "The connection ended and the volume is still mounted. Open RotorFS to reconnect it.",
             "the banner names the press instead of the eject")
+        // While attempts are still coming on their own the banner says so
+        // and asks for nothing; the answer never outlives `resumable`.
+        let trying = RotorFSTrustNotificationPublisher.descriptor(
+            for: interruptions.snapshot[0].withResumable(
+                true, reconnectsAutomatically: true),
+            access: .readOnly, trust: .standing,
+            subject: interruptions.subjectSnapshot[0])
+        try check(
+            trying.title == "Connection Interrupted" &&
+                trying.body ==
+                "The connection ended and the volume is still mounted. RotorFS keeps trying to reconnect it." &&
+                RotorFSReportCode.catalog.first {
+                    $0.message == trying.body
+                }?.code == "RFS-377" &&
+                !interruptions.snapshot[0].withResumable(
+                    false, reconnectsAutomatically: true)
+                    .reconnectsAutomatically,
+            "the banner of a volume RotorFS keeps trying says so, under its own code")
+        let source = interruptions.snapshot[0]
+        let endedByMac = RotorFSTrustNotificationPublisher.descriptor(
+            for: RotorFSConnectionInterruption(
+                eventID: source.eventID, connectionID: source.connectionID,
+                occurredAt: source.occurredAt,
+                previousTransport: source.previousTransport,
+                cause: .serverEnded, mountOutcome: source.mountOutcome,
+                detail: source.detail, resumable: true,
+                sessionAccess: source.sessionAccess,
+                diagnosticReason: source.diagnosticReason,
+                reconnectsAutomatically: true),
+            access: .readOnly, trust: .standing,
+            subject: interruptions.subjectSnapshot[0])
+        try check(
+            endedByMac.body ==
+                "\(interruptions.subjectSnapshot[0].macName) ended the connection and the volume is still mounted. RotorFS keeps trying to reconnect it." &&
+                RotorFSReportCode.matching(endedByMac.body)?.code ==
+                "RFS-378",
+            "a Mac that ended the connection is named, under its own code, while RotorFS keeps trying")
         try check(
             supervisor.reconnectConnection(
                 id: connection.id, eventID: interruption.eventID).success,

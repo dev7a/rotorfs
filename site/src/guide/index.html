@@ -22,7 +22,7 @@
 <h2 id="window">The window and the menu bar</h2>
 <p>The window’s sidebar has three pages, which the <strong>View</strong> menu also lists:</p>
 <ul>
-  <li><strong>Map</strong> (⌘1) shows this Mac on the left and your other Macs on the right, with the link between them. This Mac’s card holds the folders it shares and <strong>Share Folder…</strong>. A trusted Mac’s card lists the folders it shares.</li>
+  <li><strong>Map</strong> (⌘1) shows this Mac on the left and your other Macs on the right, with the link between them. Each Mac appears as its model, in the picture Finder uses for it; a model this Mac’s macOS doesn’t know yet appears as a generic Mac. This Mac’s card holds the folders it shares and <strong>Share Folder…</strong>. A trusted Mac’s card lists the folders it shares.</li>
   <li><strong>Network</strong> (⌘2) lists the Macs you trust, grouped by the link this Mac reaches them over, with their live read and write rates.</li>
   <li><strong>Monitoring</strong> (⌘3) shows reads and writes over a time range from one minute to an hour, and which Macs have this Mac’s folders open right now.</li>
 </ul>
@@ -31,9 +31,9 @@
 <figure class="shot">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="../assets/shots/map-light.png">
-    <img src="../assets/shots/map-dark.png" width="1640" height="1086" loading="lazy" alt="The RotorFS window on the Map page. The Mac Studio shares the folder hub; the MacBook Pro shares Downloads, which is open on the Mac Studio. The Thunderbolt connection between them uses two links.">
+    <img src="../assets/shots/map-dark.png" width="1640" height="1139" loading="lazy" alt="The RotorFS window on the Map page, with each Mac drawn as its model. The Mac Studio shares its Downloads folder, read and write, and hub, read only; the MacBook Pro shares its own Downloads, which is open on the Mac Studio. The Thunderbolt connection between them uses two links.">
   </picture>
-  <figcaption>The Map on a Mac Studio that shares <code>hub</code> and has the MacBook Pro’s <code>Downloads</code> open.</figcaption>
+  <figcaption>The Map on a Mac Studio that shares its own <code>Downloads</code> and <code>hub</code> folders and has the MacBook Pro’s <code>Downloads</code> open.</figcaption>
 </figure>
 
 <h2 id="share">Share a folder</h2>
@@ -58,19 +58,21 @@
 
 <h2 id="open">Open a folder from another Mac</h2>
 <p>Click <strong>Connect</strong> next to a folder on the sharing Mac’s card. RotorFS mounts it, opens it in Finder and saves the connection, so the folder stays on the card for next time.</p>
-<p>RotorFS first tries RDMA over each Thunderbolt cable. If none answers, it uses TCP, preferring the cable, then wired Ethernet, then Wi-Fi. If a faster route becomes available while a folder is open, for example because you plugged the cable back in, RotorFS says so on the folder’s row; eject the folder and click <strong>Connect</strong> to switch.</p>
-<p>With two to four cables on standalone ports and <strong>Use multiple Thunderbolt links</strong> on, RotorFS uses every cable whose RDMA route answers.</p>
+<p>RotorFS first tries RDMA over each Thunderbolt cable. If none answers, it uses TCP, preferring the cable, then wired Ethernet, then Wi-Fi. If a faster route becomes available while a folder is open, for example because you plugged the cable back in or connected Ethernet while the folder uses Wi-Fi, RotorFS moves the folder to the fastest route that works now a few seconds later, without ejecting it. The folder’s row says <strong>Moving to a faster link…</strong> from the moment the new link comes up, and apps using the folder wait a few seconds while it moves rather than getting an error. If RotorFS doesn’t move it, or you turned off <strong>Move folders to faster links automatically</strong> in <strong>Settings → General</strong>, the row says the faster link is available: click <strong>Use Faster Link</strong> to move the folder right away.</p>
+<p>With two to four cables on standalone ports and <strong>Use multiple Thunderbolt links</strong> on, RotorFS uses every cable whose RDMA route answers. Cables you plug in after a folder opened join it the same way, if the switch was on when the folder opened and still is. If the folder opened with it off and it’s on now, eject the folder in Finder and click <strong>Connect</strong> to use them.</p>
 
 <h2 id="disconnect">Disconnect and reconnect</h2>
 <p>To disconnect, eject the volume in Finder, before you unplug a cable or shut down either Mac. If Finder can’t eject it, it names the app that still has a file open. Click <strong>Connect</strong> to open the folder again later.</p>
 <h3 id="interrupted">When a connection is interrupted</h3>
 <p>If a folder loses its route, for example because the cable was unplugged, its volume stays in Finder and RotorFS says on the folder’s row what happened. For a read-and-write folder, it also warns that changes in progress might not have been saved.</p>
-<p>If RotorFS offers <strong>Reconnect</strong>, click it to bring the same volume back over whichever route works now, such as Wi-Fi once the cable is out. The volume keeps its place in Finder, its name and its files. RotorFS offers it while the volume is still mounted, its background service is still running and the two Macs still trust each other. Otherwise, eject the volume and click <strong>Connect</strong>.</p>
+<p>RotorFS can bring the same volume back over whichever route works now, such as Wi-Fi once the cable is out. The volume keeps its place in Finder, its name and its files. It can do this while the volume is still mounted, its background service is still running and the two Macs still trust each other.</p>
+<p>With <strong>Reconnect folders automatically</strong> on in <strong>Settings → General</strong>, as it is by default, RotorFS does this by itself. It tries within seconds, then less often, up to every five minutes, for an hour, and again whenever a cable or network comes back. Meanwhile the folder’s row says <strong>Reconnecting…</strong>. To try right away, click the <strong>…</strong> button next to the folder and choose <strong>Reconnect Now</strong>. The notification waits for the first attempt, so a connection that comes back within seconds doesn’t show one; a connection that drops again within ten minutes of coming back notifies you at once. After the hour, or with the switch off, click <strong>Reconnect</strong> on the folder’s row.</p>
+<p>When RotorFS doesn’t offer <strong>Reconnect</strong>, for example because its background service restarted, eject the volume if it’s still in Finder, then click <strong>Connect</strong>. RotorFS also asks you to do this when the sharing Mac can’t give the folder back the way it was opened, for example read-only where it was read and write.</p>
 <h3 id="forget">Forget a saved connection</h3>
 <p>Eject the folder in Finder, then click <strong>…</strong> next to it on the sharing Mac’s card and choose <strong>Forget Connection…</strong>. Only the saved connection goes; the Macs still trust each other.</p>
 
 <h2 id="settings">Settings</h2>
-<p>Open Settings with ⌘,. The <strong>General</strong> tab has these switches; the <strong>Status</strong> tab shows the setup checklist and the build that’s running.</p>
+<p>Open Settings with ⌘,. The <strong>General</strong> tab has these switches, the last four under <strong>Advanced</strong>; the <strong>Status</strong> tab shows the setup checklist and the build that’s running.</p>
 <div class="table-scroll" role="region" tabindex="0" aria-labelledby="table-switches-on-the-general-tab">
 <table class="data data-text">
   <caption id="table-switches-on-the-general-tab">Switches on the General tab</caption>
@@ -79,7 +81,9 @@
     <tr><th scope="row">Open at login</th><td>Off</td><td>Opens RotorFS in the menu bar when you log in. Sharing doesn’t need it: the background service starts at login by itself.</td></tr>
     <tr><th scope="row">Show in menu bar</th><td>On</td><td>Shows the menu bar item. With it off, RotorFS keeps its Dock icon.</td></tr>
     <tr><th scope="row">Show notifications</th><td>On</td><td>Notifies you when a Mac asks to trust this one or a connection is interrupted. macOS has to allow them too.</td></tr>
-    <tr><th scope="row">Use multiple Thunderbolt links</th><td>On</td><td>On your Mac: reads and writes over two to four cables on standalone ports at once. Applies the next time you connect.</td></tr>
+    <tr><th scope="row">Reconnect folders automatically</th><td>On</td><td>On your Mac: when a connection ends and its volume is still in Finder, RotorFS tries to reconnect it by itself. With it off, a folder waits for you to click <strong>Reconnect</strong>. See <a href="#interrupted">When a connection is interrupted</a>.</td></tr>
+    <tr><th scope="row">Move folders to faster links automatically</th><td>On</td><td>On your Mac: when a faster route to a folder’s Mac comes up, such as the cable while the folder uses the network, another cable, or Ethernet while it uses Wi-Fi, RotorFS moves the folder to it without ejecting it. Apps using the folder wait a few seconds while it moves. With it off, click <strong>Use Faster Link</strong> on the folder’s row. See <a href="#open">Open a folder from another Mac</a>.</td></tr>
+    <tr><th scope="row">Use multiple Thunderbolt links</th><td>On</td><td>On your Mac: reads and writes over two to four cables on standalone ports at once. Applies after you eject the folder in Finder and connect again: a folder that RotorFS reconnects or moves to a faster link keeps the setting it opened with, except that while the switch is off, cables you plug in don’t join a folder that’s open.</td></tr>
     <tr><th scope="row">Use extra processor cores for shared folders</th><td>On</td><td>On the sharing Mac: uses up to two more cores per Thunderbolt link to speed up other Macs’ reads, only while they read.</td></tr>
     <tr><th scope="row">Use an extra processor core for small reads</th><td>On</td><td>On your Mac: speeds up apps that read many small pieces of a file, by about 10%, with one more core while those reads come in.</td></tr>
     <tr><th scope="row">Recheck missing items from other Macs</th><td>On from macOS 27.2</td><td>On your Mac: lets an app find a file or folder within seconds when another Mac created it after the app first looked for it, except at the top level of the shared folder. See <a href="../troubleshooting/#file-not-found">Troubleshooting</a>.</td></tr>

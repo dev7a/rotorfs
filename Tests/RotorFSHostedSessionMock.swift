@@ -337,7 +337,11 @@ private enum RotorFSHostedSessionMock {
                 "ROTORFS_TEST_SERVICE_CONNECTION_RESUME_REFUSAL"],
            !refusal.isEmpty {
             FileHandle.standardError.write(Data((refusal + "\n").utf8))
-            exit(44)
+            // A refusal no later resume can change ends with the status
+            // that tells the Agent so; any other ends as a failure.
+            exit(environment[
+                "ROTORFS_TEST_SERVICE_CONNECTION_RESUME_REFUSAL_FINAL"] ==
+                    "true" ? RotorFSSessionExitStatus.resumeRefused : 44)
         }
         if environment["ROTORFS_TEST_SERVICE_CONNECTION_START_FAIL"] ==
             "true" {
@@ -485,9 +489,12 @@ private enum RotorFSHostedSessionMock {
             if busy == "after_mount" { endBusy() }
         }
         // A resume selects its route from the network as it is now, so
-        // the volume that was reached over the cable comes back over TCP.
+        // the volume that was reached over the cable comes back over TCP,
+        // unless the test leaves a cable up for it.
         let readyTransport = resumingSessionDirectory == nil
-            ? "rdma" : "authenticated_tcp"
+            ? "rdma"
+            : environment["ROTORFS_TEST_SERVICE_CONNECTION_RESUME_TRANSPORT"]
+                ?? "authenticated_tcp"
         // The cable names its own link; a route over the network names
         // the one the test asked for, and none where the test asked for
         // no link at all, which is what a route nothing could classify
@@ -530,13 +537,28 @@ private enum RotorFSHostedSessionMock {
             ) ?? .serverEnded
             let interruption = RotorFSConnectionInterruption(
                 eventID: UUID(), connectionID: connectionID,
-                occurredAt: Date(), previousTransport: "rdma",
+                // A resumed session drops from the route it came back
+                // over, the network.
+                occurredAt: Date(), previousTransport: readyTransport,
                 cause: cause,
                 mountOutcome: mountOutcome,
                 detail: "The authenticated server ended the test share session.",
                 // The session never decides this; the Agent stamps its
                 // own answer onto every status it publishes.
                 resumable: false, diagnosticReason: .extensionTerminalReport)
+            // A test may hold the report until the Agent has asked the
+            // session to stop, as a session that saw its transport go just
+            // before the stop does: the interruption is its one terminal
+            // event, so the stop that follows reports nothing.
+            if let holdPath = environment[
+                    "ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_HOLD"] {
+                _ = terminalOnce.claim()
+                FileManager.default.createFile(
+                    atPath: holdPath + ".held", contents: Data())
+                while Darwin.access(holdPath, F_OK) != 0 {
+                    usleep(10_000)
+                }
+            }
             try emitDocument(connectionEvent(
                 event: "connection_interrupted",
                 trustState: "pinned_unverified",
@@ -566,18 +588,72 @@ private enum RotorFSHostedSessionMock {
             exit(0)
         }
 
+        // SIGUSR2 stands in for the Agent asking the session to hand its
+        // volume over for a faster route. The volume answers drained
+        // unless the test has it refuse — while the file the environment
+        // names exists, read when the signal comes, since a test decides
+        // after the session started — and the session then ends as an
+        // interrupted one does, naming the directory its mount names.
+        signal(SIGUSR2, SIG_IGN)
+        let handoverSource = DispatchSource.makeSignalSource(
+            signal: SIGUSR2, queue: .global())
+        handoverSource.setEventHandler {
+            if let refusePath = environment[
+                    "ROTORFS_TEST_SERVICE_CONNECTION_HANDOVER_REFUSE"],
+               Darwin.access(refusePath, F_OK) == 0 {
+                try? emitDocument(connectionEvent(
+                    event: "connection_handover_refused",
+                    trustState: "pinned_unverified",
+                    runtimeTransport: readyTransport,
+                    routeClass: readyRouteClass, mounted: true,
+                    environment: environment), to: descriptor)
+                return
+            }
+            // A test may hold the drained answer to look at the folder
+            // while it is moving: the marker says the hold began, and the
+            // file the environment names ends it.
+            if let holdPath = environment[
+                    "ROTORFS_TEST_SERVICE_CONNECTION_HANDOVER_HOLD"] {
+                FileManager.default.createFile(
+                    atPath: holdPath + ".held", contents: Data())
+                while Darwin.access(holdPath, F_OK) != 0 {
+                    usleep(10_000)
+                }
+            }
+            guard terminalOnce.claim() else { return }
+            let interruption = RotorFSConnectionInterruption(
+                eventID: UUID(), connectionID: connectionID,
+                occurredAt: Date(), previousTransport: readyTransport,
+                cause: .handover, mountOutcome: .exactPresent,
+                detail: "RotorFS is moving the connection to a faster link. The volume is still mounted.",
+                resumable: false, diagnosticReason: .handover)
+            try? emitDocument(connectionEvent(
+                event: "connection_interrupted",
+                trustState: "pinned_unverified",
+                runtimeTransport: readyTransport,
+                routeClass: readyRouteClass, mounted: true,
+                environment: environment,
+                sessionDirectory: Self.mockSessionDirectory,
+                stopReason: .interrupted,
+                interruption: interruption), to: descriptor)
+            exit(0)
+        }
+        handoverSource.resume()
+
         // Nothing else arrives on this channel: the Agent has no control
         // command for a connection session. A session ends by signal —
         // SIGTERM for an administrative stop, SIGUSR1 for the user's
         // eject — so park on the descriptor to stay alive to be
         // signalled, and end if the Agent closes its end.
         var discarded: UInt8 = 0
-        while true {
-            let count = withUnsafeMutableBytes(of: &discarded) {
-                Darwin.read(descriptor, $0.baseAddress, 1)
+        withExtendedLifetime(handoverSource) {
+            while true {
+                let count = withUnsafeMutableBytes(of: &discarded) {
+                    Darwin.read(descriptor, $0.baseAddress, 1)
+                }
+                if count < 0, errno == EINTR { continue }
+                if count <= 0 { exit(0) }
             }
-            if count < 0, errno == EINTR { continue }
-            if count <= 0 { exit(0) }
         }
     }
 
@@ -650,6 +726,13 @@ private enum RotorFSHostedSessionMock {
         if event == "connection_mounted" {
             object["shardingPolicy"] = environment["ROTORFS_TEST_SERVICE_CONNECTION_SHARDING_POLICY"] ?? "single_link"
         }
+        // The lanes a session over the cable reads across, where the test
+        // names them; a route over the network reads over none.
+        if event == "connection_ready", runtimeTransport == "rdma",
+           let lanes = environment[
+                "ROTORFS_TEST_SERVICE_CONNECTION_READ_LANES"].flatMap(Int.init) {
+            object["readLanes"] = lanes
+        }
         // Omit access on interruption to exercise retention from the ready event.
         if ["connection_mounted", "connection_ready"].contains(event), let access = environment[
             "ROTORFS_TEST_SERVICE_CONNECTION_RUNTIME_ACCESS"] {
@@ -670,6 +753,8 @@ private enum RotorFSHostedSessionMock {
                 "detail": interruption.detail,
                 "resumable": interruption.resumable,
                 "diagnosticReason": interruption.diagnosticReason.rawValue,
+                "reconnectsAutomatically":
+                    interruption.reconnectsAutomatically,
             ]
             object["interruption"] = interruptionObject
         }

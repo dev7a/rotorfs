@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="rim" x1="230" y1="200" x2="800" y2="830" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#c9f7ff"/><stop offset="0.35" stop-color="#4de3ff"/><stop offset="0.65" stop-color="#6fa8ff"/><stop offset="1" stop-color="#9b84ff"/></linearGradient>
+    <radialGradient id="tube" cx="512" cy="512" r="347" gradientUnits="userSpaceOnUse"><stop offset="0.8329" stop-color="#ffffff" stop-opacity="0.5"/><stop offset="0.8746" stop-color="#ffffff" stop-opacity="0"/><stop offset="0.9443" stop-color="#03081c" stop-opacity="0"/><stop offset="1" stop-color="#03081c" stop-opacity="0.4"/></radialGradient>
+  </defs>
+  <g fill="none" stroke-width="58" stroke-linecap="round">
+    <path d="M512 194A318 318 0 0 1 810.8 403.2M787.4 671A318 318 0 0 1 456.8 825.2M236.6 671A318 318 0 0 1 268.4 307.6" stroke="url(#rim)"/>
+    <path d="M512 194A318 318 0 0 1 810.8 403.2M787.4 671A318 318 0 0 1 456.8 825.2M236.6 671A318 318 0 0 1 268.4 307.6" stroke="url(#tube)"/>
+  </g>
+</svg>

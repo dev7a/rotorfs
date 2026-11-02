@@ -7,9 +7,9 @@ use crate::{
     big_endian::{put_u32, put_u64, u64_at},
     broker::{Spy, install},
     core::Options,
-    hooks::POLL_MILLISECONDS,
+    hooks::{POLL_MILLISECONDS, POLL_PACE, poll_pace},
     lifetime::Family,
-    peer::{File, page, remove_scratch, scratch},
+    peer::{File, eventually, page, remove_scratch, scratch},
     tcp::pattern,
 };
 use rotorfs_core::protocol;
@@ -424,4 +424,56 @@ pub(crate) fn stripe_assembly_and_failure() {
     }
     remove_scratch(&directory);
     POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+}
+
+/// A family that loses one lane's link while another stays up fails as a
+/// lost connection, with no terminal report, and asks for its resume at the
+/// handover's pace (0.1 s), past the settle as well, since the Agent moves
+/// it to the links still up at once. A family whose lane fails with no link
+/// gone asks at that pace only while the link watcher may still speak, one
+/// second, and at the ordinary pace (2 s) after.
+pub(crate) fn lost_lane_link_polls_at_the_handover_pace() {
+    crate::iokit_hooks::interface(b"rdma_en8", 8);
+    for link in [true, false] {
+        let options = Options::rdma(false);
+        let family = Family::new(options, 2, file(4 * STRIPE));
+        let endpoints = family.endpoints();
+        for (lane, endpoint) in endpoints.iter().enumerate() {
+            endpoint.serve_pattern(2, lane as u32);
+        }
+        let reader = &family.primary;
+        assert_eq!(reader.open(b"/file", false).handle, 123);
+        let spy = install(Spy::new(options.connection));
+        POLL_PACE.store(0, Ordering::SeqCst);
+        if link {
+            assert_eq!(crate::iokit_hooks::end(Some(8)), 0);
+        } else {
+            endpoints[1].fail_post();
+        }
+        // Lane one's stripe.
+        let mut byte = [0xa5u8];
+        let failed = reader.read_into(123, STRIPE, &mut byte).err();
+        assert_eq!(code(failed), Some(libc::EIO));
+        assert!(reader.failed());
+        if link {
+            assert_eq!(spy.terminal(), 0, "a lost link is no terminal end");
+        }
+        assert!(
+            eventually(2.0, || poll_pace() == 100),
+            "the handover's pace"
+        );
+        if link {
+            // Past the settle: the lost link keeps the pace.
+            std::thread::sleep(Duration::from_millis(1200));
+            POLL_PACE.store(0, Ordering::SeqCst);
+            assert!(
+                eventually(1.0, || poll_pace() == 100),
+                "the lost link's pace"
+            );
+        } else {
+            assert!(eventually(3.0, || poll_pace() == 2000), "the ordinary pace");
+        }
+        reader.invalidate();
+        family.control.assert_closed();
+    }
 }

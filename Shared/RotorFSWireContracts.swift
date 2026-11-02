@@ -92,6 +92,11 @@ enum RotorFSSessionExitStatus {
     /// again (EX_TEMPFAIL). The lease is the first thing a connect session
     /// takes, so a session that ends this way has mounted nothing.
     static let busy: Int32 = EX_TEMPFAIL
+    /// A resume the mounted folder's module refused for a reason no later
+    /// attempt changes (EX_NOPERM): the peer serves the share under
+    /// another identity, or has withdrawn the write access the volume
+    /// was mounted with. The answer is the eject and a new Connect.
+    static let resumeRefused: Int32 = EX_NOPERM
 }
 
 enum RotorFSConnectionStopReason: String, Codable, Equatable, Sendable {
@@ -115,6 +120,13 @@ enum RotorFSConnectionInterruptionCause:
     /// A replacement Agent found the volume still mounted from the Agent
     /// before it: a crash or a restart, which nothing can tell apart.
     case agentRestarted = "agent_restarted"
+    /// The session handed its volume over so that a resume can move it to
+    /// a faster route: nothing failed, and the resume follows at once.
+    case handover
+    /// One of the session's Thunderbolt links went down while another stayed
+    /// up: the volume holds what apps ask of it, and a resume moves it to
+    /// the links still up at once.
+    case laneLost = "lane_lost"
 }
 
 enum TLCredentialBrokerDrainLimits {
@@ -383,6 +395,12 @@ enum TLConnectionRelayInterruptionPolicy {
             TLCredentialBrokerDrainLimits.maximumPassSeconds
     }
 
+    /// Whether `lost` of a session's `links` Thunderbolt links going down is
+    /// a lost lane: at least one went and at least one did not.
+    static func laneLost(links: Int, lost: Int) -> Bool {
+        links > 1 && lost > 0 && lost < links
+    }
+
     static func cause(
         terminalReportReceived: Bool, transportIsDead: Bool,
         brokerDrainState: TLCredentialBrokerDrainState,
@@ -642,6 +660,7 @@ enum RotorFSConnectionInterruptionDiagnosticReason: String, Codable, CaseIterabl
     case agentControlChannelEnded = "agent_control_channel_ended"
     case sessionEndedWithoutReport = "session_ended_without_report"
     case mountAdoptedAtAgentStart = "mount_adopted_at_agent_start"
+    case handover
 }
 
 struct RotorFSConnectionInterruption: Codable, Equatable, Sendable {
@@ -673,15 +692,24 @@ struct RotorFSConnectionInterruption: Codable, Equatable, Sendable {
     var sessionAccess: RotorFSWireAccess? = nil
     /// Every runtime event identifies the observation that selected it.
     let diagnosticReason: RotorFSConnectionInterruptionDiagnosticReason
+    /// Whether the Agent is trying to resume this interruption on its own
+    /// right now: **Reconnect folders automatically** is on, and the
+    /// interruption's attempts are still running within their window. Like
+    /// `resumable`, it is the Agent's answer, stamped on every status and
+    /// on the banner, and never true where `resumable` is false.
+    var reconnectsAutomatically = false
 
-    /// The same event carrying the Agent's answer as of this status.
-    func withResumable(_ resumable: Bool) -> Self {
+    /// The same event carrying the Agent's answers as of this status.
+    func withResumable(
+        _ resumable: Bool, reconnectsAutomatically: Bool = false
+    ) -> Self {
         Self(
             eventID: eventID, connectionID: connectionID,
             occurredAt: occurredAt, previousTransport: previousTransport,
             cause: cause, mountOutcome: mountOutcome, detail: detail,
             resumable: resumable, sessionAccess: sessionAccess,
-            diagnosticReason: diagnosticReason)
+            diagnosticReason: diagnosticReason,
+            reconnectsAutomatically: resumable && reconnectsAutomatically)
     }
 }
 
@@ -704,8 +732,7 @@ struct RotorFSIdentityStatus: Codable, Equatable, Sendable {
     let status: String
     let fingerprint: String?
     let detail: String?
-    /// This Mac's hardware family ("Mac Studio (2025)"); nil when it could
-    /// not be read.
+    /// This Mac's model code ("Mac15,14"); nil when it could not be read.
     let hardwareModel: String?
 
     init(
@@ -805,12 +832,17 @@ struct RotorFSConnectionRecord: Codable, Equatable, Sendable {
     /// last ready event reported; nil while it runs over TCP or is not
     /// mounted.
     var readLanes: Int? = nil
+    /// Whether the mounted volume reads across more than one Thunderbolt
+    /// link — "Use multiple Thunderbolt links" as it was when the volume
+    /// mounted, which every resume of it keeps — so whether moving it to a
+    /// faster link can add links; nil while nothing is mounted.
+    var multiLink: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {
         case id, peerTrustID, remoteShareID
         case cachedPeerName, cachedShareName, cachedPort, cachedAccess
         case catalogObservedAt, mountPath, mounted, trustState, runtimeTransport, runtimeAccess
-        case routeClass, readLanes
+        case routeClass, readLanes, multiLink
     }
 
     func encode(to encoder: Encoder) throws {
@@ -830,6 +862,7 @@ struct RotorFSConnectionRecord: Codable, Equatable, Sendable {
         try values.encodeNullable(routeClass, forKey: .routeClass)
         try values.encodeNullable(runtimeAccess, forKey: .runtimeAccess)
         try values.encodeNullable(readLanes, forKey: .readLanes)
+        try values.encodeNullable(multiLink, forKey: .multiLink)
     }
 }
 

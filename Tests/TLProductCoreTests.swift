@@ -1460,6 +1460,13 @@ private func checkConnectionLifecyclePolicies(in temporary: URL) throws {
             relayLossGraceExpired: false,
             brokerDrainCompletedAfterLoss: false) == .serverEnded,
         "a terminal report before relay EOF names the server's end")
+    check(
+        TLConnectionRelayInterruptionPolicy.laneLost(links: 2, lost: 1) &&
+            TLConnectionRelayInterruptionPolicy.laneLost(links: 4, lost: 3) &&
+            !TLConnectionRelayInterruptionPolicy.laneLost(links: 2, lost: 0) &&
+            !TLConnectionRelayInterruptionPolicy.laneLost(links: 2, lost: 2) &&
+            !TLConnectionRelayInterruptionPolicy.laneLost(links: 1, lost: 1),
+        "a lost lane is one link or more gone while another stays up")
     let monotonicStart: UInt64 = 10_000_000_000
     let oneSecond = TLMonotonicTimePolicy.nanoseconds(for: 1)
     check(
@@ -7920,8 +7927,8 @@ struct TLProductCoreTests {
             "a trust starts without a hardware model")
         let modeledTrust = try lifecycleStore.recordAuthenticatedPeerContact(
             id: lifecycleTrustID, displayName: "Peer Renamed",
-            routeHint: renamedRoute, hardwareModel: " Mac Studio (2025)\n")
-        check(modeledTrust.hardwareModel == "Mac Studio (2025)",
+            routeHint: renamedRoute, hardwareModel: " Mac15,14\n")
+        check(modeledTrust.hardwareModel == "Mac15,14",
               "authenticated contact records the trimmed hardware model")
         let unmodeledTrust = try lifecycleStore.recordAuthenticatedPeerContact(
             id: lifecycleTrustID, displayName: "Peer Renamed",
@@ -7930,13 +7937,13 @@ struct TLProductCoreTests {
             id: lifecycleTrustID, displayName: "Peer Renamed",
             routeHint: renamedRoute,
             hardwareModel: String(repeating: "M", count: 65))
-        check(unmodeledTrust.hardwareModel == "Mac Studio (2025)" &&
-                  unboundedTrust.hardwareModel == "Mac Studio (2025)",
+        check(unmodeledTrust.hardwareModel == "Mac15,14" &&
+                  unboundedTrust.hardwareModel == "Mac15,14",
               "a missing or unbounded hardware model keeps the last good one")
         let remodeledTrust = try lifecycleStore.recordAuthenticatedPeerContact(
             id: lifecycleTrustID, displayName: "Peer Renamed",
-            routeHint: renamedRoute, hardwareModel: "MacBook Pro (2024)")
-        check(remodeledTrust.hardwareModel == "MacBook Pro (2024)",
+            routeHint: renamedRoute, hardwareModel: "Mac16,7")
+        check(remodeledTrust.hardwareModel == "Mac16,7",
               "authenticated contact refreshes the hardware model")
 
         try check(
@@ -7958,7 +7965,7 @@ struct TLProductCoreTests {
             cataloguedTrust.lastCatalog == TLPeerCatalogSnapshot(
                 observedAt: catalogObservedAt,
                 shares: [catalogShare, stoppedCatalogShare]) &&
-                cataloguedTrust.hardwareModel == "MacBook Pro (2024)",
+                cataloguedTrust.hardwareModel == "Mac16,7",
             "an active trust records the served catalog beside its model")
         try check(
             try lifecycleStore.peerTrust(id: lifecycleTrustID) == cataloguedTrust,
@@ -8052,7 +8059,7 @@ struct TLProductCoreTests {
         check(repeatedLifecycleRevoking == lifecycleRevoking,
               "active-to-revoking retry was not exact and idempotent")
         check(lifecycleRevoking.lastCatalog == nil &&
-                  lifecycleRevoking.hardwareModel == "MacBook Pro (2024)",
+                  lifecycleRevoking.hardwareModel == "Mac16,7",
               "beginning revocation clears the persisted catalog")
         do {
             _ = try lifecycleStore.recordPeerCatalog(

@@ -1587,6 +1587,106 @@ private func failedReadAheadFailsTheNextRead() {
     f.retire()
 }
 
+/// A two-lane session that fails holds the volume while the link watcher
+/// may still say one of its links went down (lane_loss in
+/// CoreRust/src/session.rs): the read that met the failure, and a read asked
+/// for meanwhile, wait rather than failing. Here no link went down, so the
+/// hold ends with its settle, whose job the case keeps behind the held
+/// executor until it has looked: with the session still failed both reads
+/// meet it, and with a session the primary rebound to by then both are
+/// answered from it, the one that met the failure read again.
+private func laneLossHold(resume: Bool) {
+    let f = ConcurrentFixture()
+    let reader = f.lanes[0]
+    f.lanes[1].failCompletion = true
+    let outcomes = Mutex<[Int: Int]>([:])
+    let first = output(4096)
+    let firstAnswered = DispatchSemaphore(value: 0)
+    concurrentRead(f, stripeBytes, first) { result, error in
+        outcomes.withLock { $0[0] = result == nil ? code(error) : 0 }
+        firstAnswered.signal()
+    }
+    f.gate.waitForArrivals(1, lane: 1)
+    let executor = f.holdExecutor()
+    f.gate.releaseLane(1)
+    for _ in 0..<200 where !reader.sessionFailed { usleep(5000) }
+    check(reader.sessionFailed, "the family failed")
+    check(
+        firstAnswered.wait(timeout: .now() + 0.3) == .timedOut,
+        "the read that met the failure waits")
+    let second = output(4096)
+    let secondAnswered = DispatchSemaphore(value: 0)
+    // Admission holds its caller, as it holds FSKit's thread.
+    DispatchQueue.global().async {
+        concurrentRead(f, 0, second) { result, error in
+            outcomes.withLock { $0[1] = result == nil ? code(error) : 0 }
+            secondAnswered.signal()
+        }
+    }
+    check(
+        secondAnswered.wait(timeout: .now() + 0.3) == .timedOut,
+        "a read asked for during the hold waits")
+    guard resume else {
+        executor.signal()
+        awaitSignal(firstAnswered, "the settle ends the hold")
+        awaitSignal(secondAnswered, "the settle ends the hold")
+        check(
+            outcomes.withLock { $0 == [0: Int(EIO), 1: Int(EIO)] },
+            "with the session still failed both reads meet it")
+        f.retire()
+        return
+    }
+    let caseFormat = reader.fileSystemCaseFormat
+    let (descriptor, peer, configured) = credentialChannel(
+        expectedFlags: UInt32(TLShareFlagBulkTCP | TLShareFlagReadWrite), trust: f.trust,
+        share: f.share, config: shareConfig(trust: f.trust, share: f.share))
+    borrowedControls[0].arm(descriptor)
+    let ready = DispatchSemaphore(value: 0)
+    let peerDone = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInitiated).async {
+        awaitSignal(configured)
+        if caseFormat != 0 {
+            let request = readRequest(peer, TLShareOperationStatFS)
+            var answer = response(for: request)
+            answer.mode = caseFormat.bigEndian
+            check(sendRecord(peer, answer), "the StatFS reply")
+        }
+        ready.signal()
+        // The resumed reads leave on lane zero's uplink.
+        check(nextRequest(peer) == nil, "no request on the new control")
+        peerDone.signal()
+    }
+    check(
+        reader.rebind(
+            makeCredential(
+                trust: f.trust, share: f.share, name: "Test", descriptor: descriptor,
+                initialTCP: true))
+            == nil, "the primary rebinds")
+    awaitSignal(ready)
+    f.expectedControlRetirements += 1
+    cacheTransport(reader)
+    reader.stripeCount = 1
+    reader.stripeIndex = 0
+    executor.signal()
+    f.gate.waitForArrivals(1, lane: 0)
+    f.gate.releaseLane(0)
+    awaitSignal(firstAnswered, "the hold's end runs the kept read again")
+    awaitSignal(secondAnswered, "the hold's end admits the waiting read")
+    check(
+        outcomes.withLock { $0 == [0: 0, 1: 0] },
+        "both reads are answered from the session that resumed the volume")
+    first.verify(f.source, offset: stripeBytes)
+    second.verify(f.source, offset: 0)
+    let watch = DispatchSemaphore(value: 0)
+    reader.failedWatch = watch
+    check(shutdown(peer, SHUT_RDWR) == 0, "the new control ends")
+    awaitSignal(watch)
+    reader.failedWatch = nil
+    awaitSignal(peerDone)
+    _ = Darwin.close(peer)
+    f.retire()
+}
+
 /// The concurrent-volume mode's cases, in the order it runs them.
 func concurrentReadCases() -> [(String, () -> Void)] {
     [
@@ -1645,5 +1745,12 @@ func concurrentReadCases() -> [(String, () -> Void)] {
         ("metadataExcludesSpeculation", metadataExcludesSpeculation),
         ("cachedCohortRefetchesRecycledEntry", cachedCohortRefetchesRecycledEntry),
         ("failedReadAheadFailsTheNextRead", failedReadAheadFailsTheNextRead),
+        (
+            "laneLossHold",
+            {
+                laneLossHold(resume: false)
+                laneLossHold(resume: true)
+            }
+        ),
     ]
 }

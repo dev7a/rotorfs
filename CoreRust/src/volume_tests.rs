@@ -21,13 +21,17 @@ fn unknown_barrier_scopes_wait_for_every_read() {
 #[test]
 fn admission_refuses_a_stopping_or_full_volume() {
     let limit = crate::volume::RotorFSVolumeOperationLimit as u64;
-    assert_eq!(admission(false, 0), 0);
-    assert_eq!(admission(false, limit - 1), 0);
-    assert_eq!(admission(false, limit), libc::EAGAIN);
-    assert_eq!(admission(false, u64::MAX), libc::EAGAIN);
-    // A stopping volume refuses at once, full or not, so no waiter stays.
-    assert_eq!(admission(true, 0), libc::ENXIO);
-    assert_eq!(admission(true, limit), libc::ENXIO);
+    assert_eq!(admission(false, 0, false), 0);
+    assert_eq!(admission(false, limit - 1, false), 0);
+    assert_eq!(admission(false, limit, false), libc::EAGAIN);
+    assert_eq!(admission(false, u64::MAX, false), libc::EAGAIN);
+    // A handover holds every operation back until it resumes the volume.
+    assert_eq!(admission(false, 0, true), libc::EAGAIN);
+    // A stopping volume refuses at once, full, held or not, so no waiter
+    // stays.
+    assert_eq!(admission(true, 0, false), libc::ENXIO);
+    assert_eq!(admission(true, limit, false), libc::ENXIO);
+    assert_eq!(admission(true, 0, true), libc::ENXIO);
 }
 
 #[test]

@@ -41,6 +41,29 @@ const WIRE_MASK: u64 = EPOCH_STEP - 1;
 /// presses Reconnect, so it costs nothing to keep asking, and two seconds
 /// is short enough that the press feels like the cause of the resume.
 const RESUME_POLL_SECONDS: f64 = 2.0;
+/// How often a session the volume handed over asks for the credential of
+/// the session that takes it over: that session is about to bind, and every
+/// operation the volume holds back meanwhile is waiting on this poll.
+const HANDOVER_POLL_SECONDS: f64 = 0.1;
+/// How long a handover may hold the volume's operations back before they
+/// meet the failed session as they would at any interruption: a resume that
+/// has not reached the volume by then is not one a held operation should
+/// wait for. The faster poll lasts as long.
+pub(crate) const HANDOVER_HOLD_SECONDS: f64 = 15.0;
+/// How long a volume may take to drain for a handover before it gives the
+/// handover up and keeps its session: shorter than the Agent's own wait for
+/// the answer (RotorFSConnectionSession.handoverAnswerSeconds, 15 seconds), so
+/// the volume never lets go of a session the Agent has stopped waiting to
+/// hand over.
+pub(crate) const HANDOVER_DRAIN_SECONDS: f64 = 10.0;
+/// How long a multi-link session that failed waits to learn whether one of
+/// its links went down: a lane with work posted sees the error the driver
+/// marks on its queue pair up to about 200 ms before IOKit tells the link
+/// watcher (fence.rs), and its failure can come first. Until then the
+/// volume holds its operations as for a lost link, and lets them go if the
+/// watcher said nothing.
+pub(crate) const LANE_LOSS_SETTLE_SECONDS: f64 =
+    crate::volume::RotorFSLaneLossSettleMilliseconds as f64 / 1000.0;
 
 /// The reader's operation monitor. One thread holds it at a time, for a whole
 /// operation, and never enters it again while it holds it: a second entry is
@@ -118,6 +141,13 @@ pub struct Session {
     epoch: AtomicU64,
     stopped: AtomicBool,
     validating: AtomicBool,
+    /// Until when, on the raw monotonic clock in nanoseconds, the resume
+    /// poll runs at the handover's pace; zero outside a handover.
+    handover_until: AtomicU64,
+    /// When the session first failed outside a handover since the last
+    /// rebind, on the raw monotonic clock in nanoseconds; zero for none
+    /// (lane_loss()).
+    failed_at: AtomicU64,
 }
 impl Session {
     /// A session of the lane whose worker holds `fence`.
@@ -134,6 +164,8 @@ impl Session {
             epoch: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             validating: AtomicBool::new(false),
+            handover_until: AtomicU64::new(0),
+            failed_at: AtomicU64::new(0),
         }
     }
     pub(crate) fn bind(&self, reader: *mut Reader) {
@@ -198,10 +230,51 @@ impl Session {
         // latched before failed; cause selection is not a first-writer promise.
         // terminal_locked() preserves transport-loss precedence across the family.
         if !self.failed.load(Ordering::SeqCst) {
+            self.note_failure();
             self.lost.store(!report, Ordering::SeqCst);
             self.deferred_failure.store(true, Ordering::SeqCst);
             self.failed.store(true, Ordering::SeqCst);
         }
+    }
+    /// Notes the moment the session fails, unless a handover let it go:
+    /// the first such moment since the last rebind. The failure's own
+    /// classification does not matter to lane_loss(), since a lane's error
+    /// completion can fail the family before the link watcher marks the
+    /// lane lost.
+    fn note_failure(&self) {
+        let now = crate::clock::nanoseconds(libc::CLOCK_MONOTONIC_RAW);
+        if now >= self.handover_until.load(Ordering::Relaxed) {
+            let _ = self.failed_at.compare_exchange(
+                0,
+                now.max(1),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+    /// Notes that a lane of this primary's current family failed, which
+    /// fails this session once the family's last read has retired: until
+    /// then the family's reads meet the failure first.
+    pub(crate) fn note_family_failure(&self) {
+        self.note_failure();
+    }
+    /// When this failed session over more than one link failed, while its
+    /// volume holds what apps ask for the resume that moves it to the links
+    /// still up: for `LANE_LOSS_SETTLE_SECONDS` while the link watcher may
+    /// not have spoken yet, and to `HANDOVER_HOLD_SECONDS` once it said one
+    /// of the family's links went down while another did not. None
+    /// otherwise. Only a primary records its family's links. A caller that
+    /// saw its current family fail (`family_failed`) does not wait for this
+    /// session's own failure, which follows the family's last read.
+    pub(crate) fn lane_loss(&self, family_failed: bool) -> Option<u64> {
+        let at = self.failed_at.load(Ordering::Relaxed);
+        if at == 0 || !(family_failed || self.failed()) || self.reader().link_count() < 2 {
+            return None;
+        }
+        let elapsed = crate::clock::nanoseconds(libc::CLOCK_MONOTONIC_RAW).saturating_sub(at);
+        (elapsed < (LANE_LOSS_SETTLE_SECONDS * 1e9) as u64
+            || elapsed < (HANDOVER_HOLD_SECONDS * 1e9) as u64 && self.reader().lane_lost())
+        .then_some(at)
     }
     fn family(&self) -> crate::reader::Family {
         // SAFETY: a short membership mutex protects the retained snapshot.
@@ -231,7 +304,17 @@ impl Session {
             let reader = self.reader();
             let owner = Arc::clone(&reader.owner);
             let session = SessionRef(ptr::from_ref(self));
-            reader.resume.call_after(RESUME_POLL_SECONDS, move || {
+            let now = crate::clock::nanoseconds(libc::CLOCK_MONOTONIC_RAW);
+            // A lost link's resume is the Agent's to start at once, and the
+            // volume holds its operations for it as for a handover.
+            let seconds = if now < self.handover_until.load(Ordering::Relaxed)
+                || self.lane_loss(false).is_some()
+            {
+                HANDOVER_POLL_SECONDS
+            } else {
+                RESUME_POLL_SECONDS
+            };
+            reader.resume.call_after(seconds, move || {
                 if let Some(_owner) = owner.load() {
                     // SAFETY: the held owner keeps the reader, and so this
                     // session, alive through the poll.
@@ -260,6 +343,9 @@ impl Session {
         if self.failed.load(Ordering::Relaxed) && !deferred {
             return;
         }
+        if !deferred {
+            self.note_failure();
+        }
         self.lost.store(!report, Ordering::SeqCst);
         self.failed.store(true, Ordering::SeqCst);
         let primary = self.facts().primary;
@@ -271,6 +357,24 @@ impl Session {
         if primary {
             self.schedule_locked();
         }
+    }
+    /// Lets go of a healthy session the volume is handing over, as a
+    /// transport loss does, with nothing reported: the session that takes
+    /// it over is already the broker's. Its resume poll then runs at the
+    /// handover's pace for `HANDOVER_HOLD_SECONDS`. False for a session
+    /// that has already failed, which has nothing to hand over.
+    pub(crate) fn hand_over_locked(&self) -> bool {
+        self.assert_held();
+        if self.failed.load(Ordering::Relaxed) || !self.facts().primary {
+            return false;
+        }
+        let now = crate::clock::nanoseconds(libc::CLOCK_MONOTONIC_RAW);
+        self.handover_until.store(
+            now.saturating_add((HANDOVER_HOLD_SECONDS * 1e9) as u64),
+            Ordering::Relaxed,
+        );
+        self.fail_locked(false);
+        true
     }
     /// Fails the session for a transport fault, reporting it as terminal
     /// unless this lane or any other lost its transport, a fenced lane whose
@@ -391,6 +495,9 @@ impl Session {
         };
         let reader = self.reader();
         reader.report_outcome(outcome as u32);
+        if result.is_ok() {
+            self.handover_until.store(0, Ordering::Relaxed);
+        }
         match result {
             Ok(()) => reader.event_resumed(),
             Err(failure) => reader.event(c"share_session_resume_failed", failure),
@@ -510,6 +617,7 @@ impl Session {
         }
         self.lost.store(false, Ordering::SeqCst);
         self.deferred_failure.store(false, Ordering::SeqCst);
+        self.failed_at.store(0, Ordering::Relaxed);
         self.failed.store(false, Ordering::SeqCst);
         Ok(())
     }

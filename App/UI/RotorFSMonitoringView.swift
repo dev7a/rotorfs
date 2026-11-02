@@ -229,7 +229,7 @@ struct RotorFSMonitoringView: View {
         let moved = (read: series?.readBytes ?? 0, written: series?.writtenBytes ?? 0)
         let identifier = trustID.uuidString.lowercased()
         HStack(spacing: 12) {
-            RotorFSDeviceGlyphView(symbolName: card.glyph, size: 34)
+            RotorFSMacPicture(modelCode: card.hardwareModel, size: 32)
             RotorFSCardRowLabel(
                 title: card.displayName,
                 status: card.route?.title
@@ -242,12 +242,21 @@ struct RotorFSMonitoringView: View {
                     identifier: "monitoring-sparkline-\(identifier)",
                     windowSeconds: UInt64(seconds))
                 ratePair(rate)
-                Text(selectedHistory == nil ? "—" : "Read \(RotorFSPerformanceUnits.bytes(moved.read)) · Written \(RotorFSPerformanceUnits.bytes(moved.written))")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .frame(width: Self.bytesColumn, alignment: .trailing)
+                VStack(alignment: .trailing, spacing: 2) {
+                    if selectedHistory == nil {
+                        Text("—")
+                    } else {
+                        let lines = Self.movedLines(
+                            read: moved.read, written: moved.written)
+                        Text(lines.read)
+                        Text(lines.written)
+                    }
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .lineLimit(1)
+                .frame(width: Self.bytesColumn, alignment: .trailing)
             }
         }
         .padding(.vertical, 9)
@@ -258,6 +267,16 @@ struct RotorFSMonitoringView: View {
                  ?? RotorFSMacCardPresentation.notConnectedLine],
             rate: rate, moved: selectedHistory == nil ? nil : moved))
         .accessibilityIdentifier("monitoring-row-\(identifier)")
+    }
+
+    /// What a Mac's row moved in the window, one total to a line: on one
+    /// line, two totals of hundreds of gigabytes would overrun the column
+    /// and cut the written one short.
+    static func movedLines(
+        read: UInt64, written: UInt64
+    ) -> (read: String, written: String) {
+        ("Read \(RotorFSPerformanceUnits.bytes(read))",
+         "Written \(RotorFSPerformanceUnits.bytes(written))")
     }
 
     /// This Mac's folders that two or more Macs are reading at once, as
@@ -273,7 +292,7 @@ struct RotorFSMonitoringView: View {
             RotorFSCardRowIcon(
                 systemImage: "folder.fill",
                 tint: RotorFSPalette.folderColor(named: store.folderColorName))
-                .frame(width: 34, height: 34)
+                .frame(width: 32, height: 32)
             RotorFSCardRowLabel(title: row.title, status: row.subtitle)
             HStack(spacing: 16) {
                 Color.clear

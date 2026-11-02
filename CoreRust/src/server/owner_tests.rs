@@ -1684,17 +1684,18 @@ mod production {
         sequence: u64,
         offset: u64,
         payload: &[u8],
-        checksum: u32,
+        flip: u32,
     ) {
         let mut header = [0; size_of::<protocol::TLShareDataHeader>()];
-        crate::frame::DataHeader::new(
+        let mut sealed = crate::frame::DataHeader::new(
             u64_at(response, 16),
             sequence,
             offset,
             payload.len() as u32,
-            checksum,
         )
-        .encode(&mut header);
+        .sealed(payload);
+        sealed.checksum ^= flip;
+        sealed.encode(&mut header);
         client.write_all(&header).unwrap();
         client.write_all(payload).unwrap();
     }
@@ -1812,14 +1813,7 @@ mod production {
             b"",
         );
         assert_eq!(u32_at(&ready, 8), 0);
-        data(
-            &mut client,
-            &ready,
-            0,
-            contents.len() as u64,
-            appended,
-            crate::crc::checksum(appended),
-        );
+        data(&mut client, &ready, 0, contents.len() as u64, appended, 0);
         let mut committed = [0; size_of::<protocol::TLShareResponseWire>()];
         client.read_exact(&mut committed).unwrap();
         assert_eq!(u32_at(&committed, 8), 0);
@@ -1843,7 +1837,11 @@ mod production {
         client.read_exact(&mut frame).unwrap();
         client.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes, contents);
-        assert_eq!(u32_at(&frame, 36), crate::crc::checksum(&bytes));
+        assert!(
+            crate::frame::DataHeader::decode(&frame)
+                .unwrap()
+                .intact(&bytes)
+        );
         server.control(&control(
             1,
             protocol::TLShareServerControlRemoveTrustedPeer as u64,
@@ -1904,14 +1902,7 @@ mod production {
             b"",
         );
         assert_eq!(u32_at(&ready, 8), 0);
-        data(
-            &mut client,
-            &ready,
-            0,
-            contents.len() as u64,
-            appended,
-            crate::crc::checksum(appended) ^ 1,
-        );
+        data(&mut client, &ready, 0, contents.len() as u64, appended, 1);
         let mut refused = [0; size_of::<protocol::TLShareResponseWire>()];
         client.read_exact(&mut refused).unwrap();
         assert_eq!(u32_at(&refused, 8), libc::EBADMSG as u32);
@@ -2716,14 +2707,7 @@ mod production {
         );
         assert_eq!(u32_at(&ready, 8), 0);
         let bytes = vec![0x5a; payload];
-        data(
-            &mut client,
-            &ready,
-            0,
-            0,
-            &bytes,
-            crate::crc::checksum(&bytes),
-        );
+        data(&mut client, &ready, 0, 0, &bytes, 0);
         data(&mut client, &ready, 1, payload as u64, &bytes[..17], 1);
         let mut failed = [0; size_of::<protocol::TLShareResponseWire>()];
         client.read_exact(&mut failed).unwrap();
@@ -2813,14 +2797,7 @@ mod production {
                 b"",
             );
             assert_eq!(u32_at(&ready, 8), 0);
-            data(
-                &mut client,
-                &ready,
-                0,
-                0,
-                payload,
-                crate::crc::checksum(payload),
-            );
+            data(&mut client, &ready, 0, 0, payload, 0);
             let mut committed = [0; size_of::<protocol::TLShareResponseWire>()];
             client.read_exact(&mut committed).unwrap();
             assert_eq!(

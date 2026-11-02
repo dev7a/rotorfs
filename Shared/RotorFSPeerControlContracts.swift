@@ -29,8 +29,8 @@ enum RotorFSPeerControlConstants {
     static let maximumNameBytes = 255
     static let maximumHostBytes = 255
     static let maximumDetailBytes = 512
-    /// The advertised hardware family ("Mac Studio (2025)"): one line,
-    /// never a secret, only a glyph hint for the cards.
+    /// The advertised model code ("Mac15,14"): one line, never a secret,
+    /// only a picture hint for the cards.
     static let maximumHardwareModelBytes = 64
     static let maximumTransactionLifetime: TimeInterval = 5 * 60
 
@@ -312,7 +312,7 @@ struct RotorFSTrustedPeer: Codable, Equatable, Sendable {
     let revokedAt: Date?
     let remoteRevocationAcknowledgedAt: Date?
     let routeHints: [RotorFSPeerRouteHint]
-    /// The peer's advertised hardware family; nil until it described one.
+    /// The peer's advertised model code; nil until it described one.
     /// Status only: the rows a peer-control response sends leave it nil.
     let hardwareModel: String?
     /// The folder list the peer last served; nil until the first
@@ -511,7 +511,8 @@ struct RotorFSPeerControlDescription: Codable, Equatable, Sendable {
     let identityFingerprint: String
     let controlPort: UInt16
     let protocolVersion: UInt16
-    /// Absent when the Mac could not read its own hardware family.
+    /// The Mac's model code ("Mac15,14"); absent when it could not read
+    /// its own.
     let hardwareModel: String?
 
     init(

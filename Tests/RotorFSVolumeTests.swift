@@ -392,7 +392,11 @@ private func renameOverAliasTests() {
     ).error
     let retained = checked.map { Unmanaged<RotorFSFile>.fromOpaque($0).takeRetainedValue() }
     check(checkedError == nil && retained === target.file, "retained old item remains its own object")
-    check(open(v, target)?.code == Int(ESTALE), "final alias loss retires the old locating paths")
+    let cache = probe(v)
+    cache.releaseGate.signal()
+    check(
+        open(v, target)?.code == Int(ENOENT) && cache.calls == 1,
+        "final alias loss retires the old locating paths, and the open revokes the lost item")
     stop(v)
 }
 
@@ -465,7 +469,11 @@ private func namespacePublicationTests() {
         reader.openError = 0
         reader.listFault = 0
         check(list(v, top) == nil, "valid listing recovers after malformed response")
-        check(open(v, old)?.code == Int(ESTALE), "valid listing removes the old locating path")
+        let cache = probe(v)
+        cache.releaseGate.signal()
+        check(
+            open(v, old)?.code == Int(ENOENT) && cache.calls == 1,
+            "valid listing removes the old locating path, and the open revokes the lost item")
         stop(v)
     }
     let reader = LocalReader()
@@ -1518,6 +1526,75 @@ private func unsentWriteCloseDuringOutageTests() {
             result != nil && error == nil && contents(second) == Array("abc".utf8),
             "the next read succeeds and finds the server's bytes: the failure is reported once")
     }
+    stop(v)
+}
+
+/// A handover lets its session go only once what the volume admitted
+/// before the notice has run on it and its buffered writes went out: the
+/// write an outage loses (unsentWriteCloseDuringOutageTests) reaches the
+/// server here. A read asked for meanwhile waits at admission, neither
+/// failing nor meeting the failed session, and is answered from the session
+/// that took the volume over once the resume has taken it. That session's
+/// volume asks to hear of a handover again; one whose session has already
+/// failed refuses it.
+private func handoverTests() {
+    let reader = LocalReader()
+    reader.hostFile("a", "abc")
+    let v = reader.volume()
+    let a = lookup(v, root(v), "a")!
+    let first = readBuffer(3)
+    read(v, a, 0, 3, into: first, reporting: 3) { result, error in
+        check(result != nil && error == nil && contents(first) == Array("abc".utf8), "the first session reads")
+    }
+    guard let notice = takeHandoverNotice() else {
+        fail("the volume asks to hear of a handover")
+    }
+    check(write(v, a, 0, "xyz") == nil, "the write is admitted")
+    check(
+        handOver(notice) == UInt32(TLConnectionBrokerHandoverDrained),
+        "the volume answers the notice once it drained")
+    check(reader.writes == 1, "the buffered write went out before the volume let its session go")
+    check(reader.sessionFailed, "the volume let its session go")
+    let held = readBuffer(3)
+    let answered = DispatchSemaphore(value: 0)
+    let outcome = Mutex<(read: Int, error: Int)?>(nil)
+    DispatchQueue.global().async {
+        handler(v).read(from: a, at: 0, length: 3, into: held) { result, error in
+            outcome.withLock { $0 = (result?.actuallyRead ?? -1, code(error)) }
+            answered.signal()
+        }
+    }
+    check(
+        answered.wait(timeout: .now() + 0.3) == .timedOut,
+        "a read during the handover waits rather than failing")
+    reader.resumeThroughBroker()
+    awaitSignal(answered, "the held read is answered once the resume took the volume")
+    check(
+        outcome.withLock { $0?.read == 3 && $0?.error == 0 } && contents(held) == Array("xyz".utf8),
+        "the held read is answered from the session that took the volume over")
+    guard let again = takeHandoverNotice() else {
+        fail("the resumed volume asks to hear of a handover again")
+    }
+    // An Agent that stops waiting closes the notice: the volume keeps its
+    // session, and asks to hear of the next handover.
+    var word = wire32(TLConnectionBrokerHandoverNotice)
+    check(sendAll(again, &word, MemoryLayout<UInt32>.size), "the notice is sent")
+    _ = Darwin.close(again)
+    guard let next = takeHandoverNotice() else {
+        fail("a volume that kept its session asks to hear of a handover again")
+    }
+    check(!reader.sessionFailed, "a volume whose Agent stopped waiting keeps its session")
+    let kept = readBuffer(3)
+    read(v, a, 0, 3, into: kept, reporting: 3) { result, error in
+        check(
+            result != nil && error == nil && contents(kept) == Array("xyz".utf8),
+            "the kept session still reads")
+    }
+    reader.sessionFailed = true
+    check(
+        handOver(next) == UInt32(TLConnectionBrokerHandoverRefused),
+        "a volume whose session failed refuses the handover")
+    reader.sessionFailed = false
     stop(v)
 }
 
@@ -2578,6 +2655,181 @@ private func failureAndReclaimTests() {
     cache.releaseGate.signal()
     awaitSignal(opened)
     stop(v)
+}
+
+/// An item this volume looked up and the serving Mac then moved out of the
+/// folder, as `mv` to the Trash does, or replaced: the kernel keeps its
+/// name for the old item, so a create there would open the old item
+/// instead of making a new one. An attribute lookup that finds the item
+/// lost, whether its name fails to resolve or a listing already dropped
+/// it, revokes it from the kernel's cache before it answers ENOENT, and the
+/// namespace stops naming it, so the kernel looks the name up again and
+/// a create, a new folder or a symbolic link makes the name anew. A rename
+/// over the lost item, which the kernel hands the volume while it still
+/// holds the name, replaces nothing on the share and hands the item back
+/// with its link gone. A lost folder goes with the item below it, an
+/// attribute lookup joins the revocation an open started, and nothing is
+/// revoked for an item open on this Mac or for the share's own ESTALE.
+private func lostItemTests() {
+    let outside = makeTemporaryDirectory("rotorfs-volume-trash")
+    let trash = Darwin.open(outside, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    check(trash >= 0, "the folder outside the share")
+    for scenario in ["file", "directory", "symlink", "listed", "replaced", "rename"] {
+        let reader = LocalReader()
+        reader.hostFile("gone", "old")
+        reader.hostFile("source", "renamed")
+        let v = reader.volume()
+        let top = root(v)
+        let stale = lookup(v, top, "gone")!
+        check(renameat(reader.rootFD, "gone", trash, scenario) == 0, "the host moves the item away")
+        if scenario == "replaced" { reader.hostFile("gone", "new") }
+        expireObservations(v, stale)
+        let done = DispatchSemaphore(value: 0)
+        if scenario == "rename" {
+            let source = lookup(v, top, "source")!
+            handler(v).renameItem(
+                source, inDirectory: top, named: fileName("source"), to: fileName("gone"),
+                inDirectory: top, overItem: stale, context: testContext()
+            ) { result, error in
+                check(error == nil, "a rename over the item the share lost succeeds, not \(code(error))")
+                check(
+                    result?.overItemAttributes?.fileID.rawValue == stale.file.identifier
+                        && result?.overItemAttributes?.linkCount == 0,
+                    "the rename hands back the lost item with its link gone")
+                done.signal()
+            }
+            awaitSignal(done)
+            check(
+                fileBytes(reader, "gone", count: 7) == Array("renamed".utf8)
+                    && faccessat(reader.rootFD, "source", F_OK, AT_SYMLINK_NOFOLLOW) != 0,
+                "the rename puts the source at the name")
+            check(lookup(v, top, "gone") === source, "the name holds the renamed item")
+            stop(v)
+            continue
+        }
+        if scenario == "listed" {
+            check(list(v, top) == nil, "a listing without the name")
+        }
+        let cache = probe(v)
+        cache.releaseGate.signal()
+        check(
+            attributes(v, stale)?.code == Int(ENOENT),
+            "an attribute lookup of the item the share lost answers ENOENT")
+        check(
+            cache.calls == 1 && stale.file.revocation == .complete,
+            "it revokes the item from the kernel's cache before it answers")
+        check(
+            attributes(v, stale)?.code == Int(ENOENT) && open(v, stale)?.code == Int(ENOENT)
+                && cache.calls == 1,
+            "a revoked item stays gone")
+        if scenario == "replaced" {
+            check(lookup(v, top, "gone") !== stale, "the name finds the replacement")
+            check(open(v, lookup(v, top, "gone")) == nil, "the replacement opens")
+            stop(v)
+            continue
+        }
+        let made = Box<FSItem?>(nil)
+        let created: @Sendable (FSItem?, (any Error)?) -> Void = { item, error in
+            check(error == nil, "a \(scenario) at the name the share lost is made, not \(code(error))")
+            made.value = item
+            done.signal()
+        }
+        if scenario == "symlink" {
+            handler(v).createSymbolicLink(
+                named: fileName("gone"), in: top, attributes: FSItem.SetAttributesRequest(),
+                linkContents: fileName("target"), context: testContext()
+            ) { created($0?.createdItem, $1) }
+        } else {
+            handler(v).createItem(
+                named: fileName("gone"), type: scenario == "directory" ? .directory : .file, in: top,
+                attributes: FSItem.SetAttributesRequest(), context: testContext()
+            ) { created($0?.createdItem, $1) }
+        }
+        awaitSignal(done)
+        check(made.value != nil && made.value !== stale, "the name holds a new item")
+        check(lookup(v, top, "gone") === made.value, "a lookup finds the new item")
+        var status = stat()
+        check(fstatat(reader.rootFD, "gone", &status, AT_SYMLINK_NOFOLLOW) == 0, "the share holds the name")
+        let format =
+            switch scenario {
+            case "directory": S_IFDIR
+            case "symlink": S_IFLNK
+            default: S_IFREG
+            }
+        check(
+            status.st_mode & S_IFMT == format && (format != S_IFREG || status.st_size == 0),
+            "the share holds the new item")
+        stop(v)
+    }
+
+    // A folder the host moved away goes with the item below it that this
+    // volume looked up, each revoked by its own attribute lookup.
+    var reader = LocalReader()
+    check(mkdirat(reader.rootFD, "folder", 0o700) == 0, "the host's folder")
+    reader.hostFile("folder/child", "old")
+    var v = reader.volume()
+    let folder = lookup(v, root(v), "folder")!
+    let child = lookup(v, folder, "child")!
+    check(renameat(reader.rootFD, "folder", trash, "folder") == 0, "the host moves the folder away")
+    expireObservations(v, folder, child)
+    var cache = probe(v)
+    cache.releaseGate.signal()
+    cache.releaseGate.signal()
+    check(
+        attributes(v, folder)?.code == Int(ENOENT) && attributes(v, child)?.code == Int(ENOENT)
+            && cache.calls == 2 && folder.file.revocation == .complete
+            && child.file.revocation == .complete,
+        "a lost folder and the item below it are each revoked")
+    stop(v)
+
+    // An attribute lookup joins the revocation an open started.
+    reader = LocalReader()
+    reader.hostFile("joined")
+    v = reader.volume()
+    let joined = lookup(v, root(v), "joined")!
+    check(unlinkat(reader.rootFD, "joined", 0) == 0, "the host deletes the file")
+    expireObservations(v, joined)
+    cache = probe(v)
+    let opened = openAsync(v, joined, ENOENT)
+    awaitSignal(cache.entered, "the kernel's revoke holds the revocation")
+    let looked = DispatchSemaphore(value: 0)
+    handler(v).getAttributes(FSItem.GetAttributesRequest(), of: joined, context: testContext()) {
+        result, error in
+        check(result == nil && code(error) == Int(ENOENT), "the joined lookup answers ENOENT")
+        looked.signal()
+    }
+    execute(v) {}
+    check(!signalled(looked, within: 0), "the attribute lookup waits for the open's revocation")
+    cache.releaseGate.signal()
+    awaitSignal(opened)
+    awaitSignal(looked)
+    check(cache.calls == 1, "the lookup joins the open's revocation")
+    stop(v)
+
+    // Nothing is revoked while the item is open on this Mac, whose handle
+    // still reaches it, or when the share's ESTALE leaves its names: here
+    // the host's open of a name that is still the file's fails.
+    reader = LocalReader()
+    reader.hostFile("kept", "kept")
+    check(linkat(reader.rootFD, "kept", reader.rootFD, "alias", 0) == 0, "the host's second name")
+    v = reader.volume()
+    let kept = lookup(v, root(v), "kept")!
+    check(lookup(v, root(v), "alias") === kept, "both names lead to one item")
+    reader.openError = ESTALE
+    check(
+        open(v, kept)?.code == Int(ESTALE) && kept.file.revocation == .none,
+        "the share's own ESTALE revokes nothing")
+    reader.openError = 0
+    check(open(v, kept) == nil, "the open")
+    check(
+        unlinkat(reader.rootFD, "kept", 0) == 0 && unlinkat(reader.rootFD, "alias", 0) == 0,
+        "the host deletes both names")
+    expireObservations(v, kept)
+    check(
+        attributes(v, kept) == nil && kept.file.revocation == .none,
+        "an item open on this Mac answers through its handle")
+    stop(v)
+    Darwin.close(trash)
 }
 
 private func resumeTests() {
@@ -3877,8 +4129,10 @@ private enum RotorFSVolumeTests {
             ("writeReplyAheadOfStopTests", writeReplyAheadOfStopTests),
             ("readsBehindRevocationTests", readsBehindRevocationTests),
             ("failureAndReclaimTests", failureAndReclaimTests),
+            ("lostItemTests", lostItemTests),
             ("failedSessionRootTests", failedSessionRootTests),
             ("resumeTests", resumeTests),
+            ("handoverTests", handoverTests),
             ("resumeCredentialCustodyTests", resumeCredentialCustodyTests),
             ("tcpReadAheadRetirementTests", tcpReadAheadRetirementTests),
         ] + (hostFollowsFolderChanges ? [

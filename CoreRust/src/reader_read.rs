@@ -1486,13 +1486,9 @@ impl crate::client_read::ReadState for Runtime {
         // return.
         unsafe { crate::verbs::ready(&self.transport) }
     }
-    fn post(&self, id: u64, sequence: u64, bank: u32, lengths: &[u32]) -> c_int {
+    fn post(&self, id: u64, sequence: u64, bank: u32, slot: u32, lengths: &[u32]) -> c_int {
         // SAFETY: admitted producer owns registered slots through DMA retirement.
-        unsafe { crate::verbs::post_receives(&self.transport, id, sequence, bank, lengths) }
-    }
-    fn poll(&self, id: u64, first_sequence: u64, lengths: &[u32]) -> c_int {
-        // SAFETY: sole CQ consumer; resources remain stable through worker return.
-        unsafe { crate::verbs::poll_receives(&self.transport, id, first_sequence, lengths) }
+        unsafe { crate::verbs::post_receives(&self.transport, id, sequence, bank, slot, lengths) }
     }
     fn poll_progress(
         &self,
@@ -1502,8 +1498,10 @@ impl crate::client_read::ReadState for Runtime {
         progress: &mut crate::verbs::ReceiveProgress,
         wait: bool,
         until: usize,
+        slack: bool,
     ) -> c_int {
-        // SAFETY: same exclusive lane owner; progress owns only bounded values.
+        // SAFETY: sole CQ consumer; progress owns only bounded values, and
+        // resources remain stable through worker return.
         unsafe {
             crate::verbs::poll_receive_progress(
                 &self.transport,
@@ -1513,6 +1511,7 @@ impl crate::client_read::ReadState for Runtime {
                 progress,
                 wait,
                 until,
+                slack,
             )
         }
     }

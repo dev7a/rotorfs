@@ -469,7 +469,7 @@ private func serveRead(
             frame.sequence = sequence.bigEndian
             frame.logicalOffset = (offset + UInt64(done)).bigEndian
             frame.payloadBytes = wire32(count)
-            frame.checksum = checksum(payload).bigEndian
+            sealData(&frame, payload)
             return sendRecord(descriptor, frame) && sendAll(descriptor, payload.baseAddress, count)
         }
         guard sent else { return false }
@@ -509,7 +509,7 @@ private func serveWrite(
         let intact = data.withUnsafeMutableBytes { buffer -> Bool? in
             let payload = UnsafeMutableRawBufferPointer(rebasing: buffer[done..<done + count])
             guard receiveAll(descriptor, payload.baseAddress, count) else { return nil }
-            return checksum(UnsafeRawBufferPointer(payload)) == host32(frame.checksum)
+            return dataIntact(frame, UnsafeRawBufferPointer(payload))
         }
         guard let intact else { return false }
         check(intact, "real writer segment checksum")

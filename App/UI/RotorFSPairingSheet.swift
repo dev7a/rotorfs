@@ -57,10 +57,8 @@ struct RotorFSPairingSheet: View {
             ScrollView {
                 VStack(spacing: 14) {
                     RotorFSMapPairGlyphs(
-                        localSymbolName: store.snapshot.identity?.glyph
-                            ?? RotorFSDeviceGlyph.fallbackSymbolName,
-                        peerSymbolName: RotorFSDeviceGlyph.symbolName(
-                            hardwareModel: state.peer.hardwareModel))
+                        localModelCode: store.snapshot.identity?.hardwareModel,
+                        peerModelCode: state.peer.hardwareModel)
                     RotorFSMapPairingCodeText(code: state.code)
                     linkLine(state)
                     phaseLine(state)
@@ -313,9 +311,8 @@ struct RotorFSTrustRequestSheet: View {
             ScrollView {
                 VStack(spacing: 14) {
                     RotorFSMapPairGlyphs(
-                        localSymbolName: store.snapshot.identity?.glyph
-                            ?? RotorFSDeviceGlyph.fallbackSymbolName,
-                        peerSymbolName: request.glyph)
+                        localModelCode: store.snapshot.identity?.hardwareModel,
+                        peerModelCode: request.hardwareModel)
                     RotorFSMapPairingCodeText(code: request.code)
                     Text(request.message)
                         .font(.body)
@@ -441,15 +438,15 @@ struct RotorFSTrustRequestSheet: View {
     }
 }
 
-/// The two Macs joined by the cable: 64 pt glyph tiles either side of a
-/// solid line with the bolt in the middle.
+/// The two Macs joined by the cable: their 64 pt pictures either side of
+/// a solid line with the bolt in the middle.
 struct RotorFSMapPairGlyphs: View {
-    let localSymbolName: String
-    let peerSymbolName: String
+    let localModelCode: String?
+    let peerModelCode: String?
 
     var body: some View {
         HStack(spacing: 0) {
-            RotorFSDeviceGlyphView(symbolName: localSymbolName, size: 64)
+            RotorFSMacPicture(modelCode: localModelCode, size: 64)
             HStack(spacing: 0) {
                 Rectangle()
                     .fill(RotorFSPalette.accent)
@@ -460,7 +457,7 @@ struct RotorFSMapPairGlyphs: View {
                     .frame(height: 2)
             }
             .frame(width: 90)
-            RotorFSDeviceGlyphView(symbolName: peerSymbolName, size: 64)
+            RotorFSMacPicture(modelCode: peerModelCode, size: 64)
         }
         .padding(.top, 6)
         .accessibilityHidden(true)

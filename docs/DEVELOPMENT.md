@@ -340,12 +340,26 @@ Launch Services registers the FSKit module of every RotorFS bundle it finds,
 and FSKit elects among them, so a build product left on disk — any Xcode or
 `xcodebuild` build on a Mac that also has the app installed — can be the
 module elected over the installed one. The app then reports a RotorFS
-registered somewhere else, and no eject cures it. The check fails when more
-than one copy is registered; the repair unregisters every copy but the
-installed one and puts the installed module in use. pluginkit's `+` is that
-election only: FSKit keeps its own switch under File System Extensions, which
-the check reads through the installed app. It reports the switch when it is
-off, and fails when FSKit finds RotorFS's module outside the installed app.
+registered somewhere else, and no eject cures it. The repair unregisters every
+copy but the installed one, without deleting any file, and puts the installed
+module in use. pluginkit's `+` is that election only: FSKit keeps its own
+switch under File System Extensions, which the check reads through the
+installed app. It reports the switch when it is off, and fails when FSKit
+finds RotorFS's module outside the installed app.
+
+The check is stricter than the app, which reacts only to the modules FSKit
+lists. The check also fails when:
+
+- pluginkit lists a RotorFS module outside the installed app, under the
+  product's identifier or a build's own, or does not list the installed
+  module exactly once;
+- Launch Services has a record of the app, the Agent or the module outside
+  the installed app;
+- Spotlight finds a RotorFS app anywhere else, such as in Downloads.
+
+So a failed check after an install does not by itself mean the installed app
+is broken. The repair deletes nothing, so a copy that Spotlight still finds
+keeps failing the check until it is removed.
 
 ## Components
 

@@ -526,6 +526,12 @@ impl Reader {
             self.session().terminal_locked();
             return Err(failure);
         }
+        let mut links = vec![self.device_name()];
+        for child in &children {
+            // SAFETY: each connected child stays owned in the list.
+            links.push(unsafe { &*child.reader }.device_name());
+        }
+        self.record_links(links);
         // SAFETY: the monitor is held; ownership moves into the family.
         unsafe { self.publish_children(children) };
         Ok(())

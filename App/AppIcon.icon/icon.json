@@ -1,37 +1,67 @@
 {
-  "fill": {
-    "linear-gradient": [
-      "extended-srgb:0.08627,0.16078,0.36863,1.00000",
-      "extended-srgb:0.01961,0.03922,0.08627,1.00000"
-    ]
-  },
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.06275,0.12157,0.29020,1.00000",
+          "extended-srgb:0.01176,0.02353,0.05490,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.04706,0.09020,0.21961,1.00000",
+          "extended-srgb:0.00784,0.01569,0.03922,1.00000"
+        ]
+      }
+    }
+  ],
   "groups": [
     {
       "layers": [
         {
           "name": "bolt",
           "image-name": "bolt.svg"
-        },
-        {
-          "name": "rotor",
-          "image-name": "rotor.svg"
         }
       ],
-      "lighting": "individual",
+      "lighting": "combined",
       "shadow": {
-        "kind": "neutral",
-        "opacity": 0.5
+        "kind": "layer-color",
+        "opacity": 0.8
       },
       "translucency": {
-        "enabled": false,
-        "value": 0.5
+        "enabled": true,
+        "value": 0.2
       }
     },
     {
       "layers": [
         {
-          "name": "glow",
-          "image-name": "glow.svg",
+          "name": "rim",
+          "image-name": "rim.svg"
+        },
+        {
+          "name": "ring",
+          "image-name": "ring.svg"
+        }
+      ],
+      "lighting": "combined",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.6
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.35
+      }
+    },
+    {
+      "layers": [
+        {
+          "name": "view",
+          "image-name": "view.svg",
           "glass": false
         },
         {

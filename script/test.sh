@@ -991,6 +991,14 @@ if ! swift_has 'reduceMotion ? .held : .pulsing' "$APP_UI/RotorFSLinkView.swift"
   echo "The App's views lost a hookup: Reduce Motion, the notification switch, Settings…, a dismissal's error, the rows' modal gate, or Show in Finder" >&2
   exit 1
 fi
+# The window draws each Mac as its model's picture; only the menu bar
+# extra's rows, where macOS tints, keep the family's symbol tile.
+GLYPH_TILE_FILES="$({ /usr/bin/grep -l -F 'RotorFSDeviceGlyphView(' \
+  "$APP_UI"/*.swift || true; } | /usr/bin/sed 's|.*/||' | /usr/bin/tr '\n' ' ')"
+if [[ "$GLYPH_TILE_FILES" != "RotorFSMenuBarView.swift RotorFSRows.swift " ]]; then
+  echo "A window view draws a Mac's symbol tile instead of its model's picture" >&2
+  exit 1
+fi
 # Trust-and-connect checks its stop flag again inside the mount save's
 # commit; the service client ends the Agent connection when its task is
 # cancelled, and gives the two connect verbs the long timeout.
@@ -1062,6 +1070,19 @@ if ! /usr/bin/grep -Fq 'RotorFSAppPollRecord.trustNotificationChannel(' \
    [[ "$(/usr/bin/grep -c 'noteAppClientPoll()' \
       "$ROOT_DIR/Agent/RotorFSAgentMain.swift")" != 3 ]]; then
   echo "The Agent does not leave an arriving trust request to a running app" >&2
+  exit 1
+fi
+
+# A notification response opens the installed app by its place. Launch
+# Services answers a bundle identifier with whichever copy it prefers, and
+# a copy outside the installed place refuses to start, so the Agent looks
+# up no app by its bundle identifier.
+if /usr/bin/grep -R -q -E --include='*.swift' \
+      'withBundleIdentifier|ForBundleIdentifier' "$ROOT_DIR/Agent" ||
+   ! swift_has 'NSWorkspace.shared.openApplication(
+        at: URL(fileURLWithPath: rotorFSInstalledApplicationPath,' \
+      "$ROOT_DIR/Agent/RotorFSTrustNotificationPublisher.swift"; then
+  echo "The Agent does not open the installed app for a notification response" >&2
   exit 1
 fi
 

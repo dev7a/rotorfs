@@ -29,6 +29,70 @@ typealias RotorFSConnectionInterruptionPublisher = @Sendable (
 typealias RotorFSConnectionRestartPublisher =
     @Sendable ([RotorFSConnectionRestartAdoption]) -> Void
 
+/// Something that reports a change to this Mac's network interfaces until
+/// it is cancelled: a link coming up, an address arriving.
+protocol RotorFSInterfaceChangeWatching: AnyObject {
+    func cancel()
+}
+
+/// Starts a watcher that calls its argument on every change, or returns
+/// nil where none can be started.
+typealias RotorFSInterfaceChangeWatcherFactory =
+    @Sendable (@escaping @Sendable () -> Void)
+        -> (any RotorFSInterfaceChangeWatching)?
+
+#if !ROTORFS_SERVICE_TESTING
+extension RotorFSPeerControlInterfaceChanges: RotorFSInterfaceChangeWatching {}
+#endif
+
+/// When the Agent starts the attempts of one interruption's automatic
+/// reconnect. Each wait runs from the end of the session before it: the
+/// interrupted session for the first, the failed attempt for the rest.
+/// The last wait repeats until `windowSeconds` after the ladder began;
+/// past that only an interface change starts an attempt, and it starts
+/// the ladder again.
+struct RotorFSAutomaticReconnectSchedule: Sendable {
+    let delays: [TimeInterval]
+    let windowSeconds: TimeInterval
+    /// The wait after an interface change, for the link to settle.
+    let settleSeconds: TimeInterval
+    /// The longest an interruption's banner waits for the first attempt.
+    let notificationHoldSeconds: TimeInterval
+    /// An interruption this soon after an automatic reconnect brought the
+    /// same volume back is a link that keeps dropping: its banner is not
+    /// held. Its attempts come as any ladder's do.
+    let flapWindowSeconds: TimeInterval
+
+    static let standard = Self(
+        delays: [2, 10, 30, 60, 120, 300], windowSeconds: 3_600,
+        settleSeconds: 1, notificationHoldSeconds: 60,
+        flapWindowSeconds: 600)
+
+    /// The wait before attempt `attempt`, counted from zero, on a ladder
+    /// that began `elapsedNanoseconds` ago; nil once the window has
+    /// closed.
+    func delay(
+        beforeAttempt attempt: Int, elapsedNanoseconds: UInt64
+    ) -> TimeInterval? {
+        guard let last = delays.last,
+              Double(elapsedNanoseconds) / 1e9 < windowSeconds
+        else { return nil }
+        return attempt < delays.count ? delays[attempt] : last
+    }
+}
+
+/// When the Agent looks for a faster route to the folders it runs, each
+/// delay counted from the last interface change: a change before a look
+/// comes due starts the count again, so a link that keeps flapping is
+/// never looked at mid-flap. The later looks are for a link that came up
+/// before its Mac could be found over it: a cable's peer appears in the
+/// scan a few seconds after the link itself does.
+struct RotorFSAutomaticFasterLinkSchedule: Sendable {
+    let lookDelays: [TimeInterval]
+
+    static let standard = Self(lookDelays: [5, 15, 45])
+}
+
 private final class RotorFSLockedBox<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var stored: Value?
@@ -740,6 +804,68 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         }
     }
 
+    /// One interruption's automatic reconnect: how far its attempts have
+    /// gone, the one timer that may start the next, and the banner it is
+    /// holding back.
+    private struct AutomaticReconnect {
+        /// The interruption the attempts resume. A newer one starts over.
+        let eventID: UUID
+        /// Set when an automatic reconnect brought this volume back only for
+        /// it to drop again within the flap window: a link that keeps
+        /// dropping is news, so the banner is not held.
+        let flapping: Bool
+        /// Attempts started, counted as rungs from the bottom.
+        var attempts = 0
+        /// When the ladder began or last restarted, on the monotonic clock.
+        var startedAtNanoseconds: UInt64
+        /// The timer that may start the next attempt. Scheduling again
+        /// replaces it, so an older timer finds a different number and
+        /// does nothing.
+        var timer = 0
+        /// Set while the interruption's banner waits for the first attempt:
+        /// a link that is back in seconds needs no banner.
+        var notificationHeld = false
+        /// Set once the ladder's timers have stopped for the window, so the
+        /// wait for an interface change is logged once.
+        var windowClosed = false
+        /// Set on the ladder of a handover: nothing failed, so its banner
+        /// is held whatever the switch says, its first attempt starts the
+        /// moment the handed-over session has ended, and a resume it brings
+        /// back makes no later interruption a flapping one.
+        var upgrade = false
+        /// The session generation of a handover's first resume, once it
+        /// has started: while that session runs, the folder is still
+        /// moving. A later attempt is a session of another generation.
+        var upgradeResumeGeneration: Int?
+        /// Set on the ladder of a lost link's interruption: one of the
+        /// session's Thunderbolt links went down while another stayed up,
+        /// and the volume holds what apps ask of it. As for a handover, its
+        /// banner is held whatever the switch says, its first attempt starts
+        /// the moment the session has ended, and a resume it brings back
+        /// makes no later interruption a flapping one; the folder is
+        /// reconnecting, not moving to a faster link.
+        var laneLost = false
+
+        init(
+            eventID: UUID, startedAtNanoseconds: UInt64, flapping: Bool = false
+        ) {
+            self.eventID = eventID
+            self.flapping = flapping
+            self.startedAtNanoseconds = startedAtNanoseconds
+        }
+    }
+
+    /// What scheduled an automatic attempt, as its log line names it: the
+    /// interrupted session ending, a failed attempt before it, or an
+    /// interface change.
+    private enum AutomaticReconnectTrigger: String {
+        case interruption
+        case retry
+        case interfaceChanged = "interface_changed"
+        case upgrade
+        case laneLost = "lane_lost"
+    }
+
     private final class ManagedItem {
         var item: Item
         var hostedShare: HostedShare?
@@ -794,6 +920,42 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         /// connect. It is what lets a ready event change the transport
         /// under a mounted volume — the one press that is allowed to.
         var connectionResumeInFlight = false
+        /// The interruption whose resume the mounted folder's module
+        /// refused for good. Nothing resumes it after that, a press
+        /// included: the answer is the eject and a new Connect.
+        var connectionResumeRefusedEventID: UUID?
+        /// The automatic reconnect of the current interruption, from the
+        /// moment it is recorded until a resume takes or the interruption
+        /// is replaced.
+        var automaticReconnect: AutomaticReconnect?
+        /// When a resume last brought this volume back while a ladder ran:
+        /// an interruption within the flap window after it is a flapping
+        /// one. A Connect, which opens a new volume, clears it.
+        var automaticReconnectTook: UInt64?
+        /// Set when the person disconnected this connection's Mac: nothing
+        /// reconnects it on its own until a press or a Connect. It is not
+        /// keyed to an interruption, because the session the disconnect
+        /// stops may still be reporting one: a session that saw its
+        /// transport go just before the stop reports the interruption
+        /// after the disconnect has run.
+        var automaticReconnectWithdrawn = false
+        /// The upgrade press waiting for the running session's answer to
+        /// its handover: set from the request until the session hands the
+        /// volume over, refuses, or ends. A session claims a handover only
+        /// while one is asked for.
+        var connectionHandoverCompletion: (@Sendable (RotorFSServiceReply) -> Void)?
+        var connectionHandoverRequested = false
+        /// The interface-change count at which this folder last started a
+        /// move, by a press or on its own: it is not moved again on its own
+        /// until another change, whether the move landed on a faster
+        /// route, the same one, or was refused.
+        var fasterLinkMovedGeneration: Int?
+        /// The last move the Agent started on its own and the volume took,
+        /// as the look saw it. A look that would start the same move from
+        /// the same route on the same evidence starts nothing: the last one
+        /// landed where it began. A Connect, which opens a new volume,
+        /// clears it.
+        var fasterLinkLastMove: FasterLinkMove?
         var pauseToken: String?
         var restartFailureStops = false
         var removedFromInventory = false
@@ -866,6 +1028,11 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         label: "com.dev7a.RotorFS.agent.peer-verbs", qos: .userInitiated)
     private let discoveryQueue = DispatchQueue(
         label: "com.dev7a.RotorFS.agent.discovery", qos: .userInitiated)
+    /// The Agent's own looks for a faster route, one at a time: each scans
+    /// and browses through the App's verbs, which wait on their own queues
+    /// under their own deadlines, so the supervisor queue never waits.
+    private let fasterLinkQueue = DispatchQueue(
+        label: "com.dev7a.RotorFS.agent.faster-link", qos: .utility)
     private let inventoryQueue = DispatchQueue(
         label: "com.dev7a.RotorFS.agent.inventory", qos: .userInitiated)
     /// App verbs that call back into the supervisor (pause, reload) run
@@ -897,6 +1064,33 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
     /// Reads the exact mount table for one connection.
     private let connectionExactMountInspector:
         @Sendable (UUID) -> RotorFSExactMountInspection
+    /// "Reconnect folders automatically", read each time an attempt
+    /// would start.
+    private let automaticReconnectEnabled: @Sendable () -> Bool
+    private let automaticReconnectSchedule: RotorFSAutomaticReconnectSchedule
+    private let interfaceChangeWatcherFactory:
+        RotorFSInterfaceChangeWatcherFactory
+    /// Started with the first automatic reconnect or the first folder
+    /// that runs, and kept until shutdown: a link coming back is the moment
+    /// an attempt is most likely to take, and a link coming up is the
+    /// moment a faster route may have appeared.
+    private var interfaceChangeWatcher: (any RotorFSInterfaceChangeWatching)?
+    /// "Move folders to faster links automatically", read before each look
+    /// and again before each move.
+    private let automaticFasterLinkEnabled: @Sendable () -> Bool
+    private let automaticFasterLinkSchedule:
+        RotorFSAutomaticFasterLinkSchedule
+    /// Counts interface changes. A look that comes due after a newer change
+    /// does nothing, and a folder the Agent moved on its own is not moved
+    /// again until the count has moved on.
+    private var fasterLinkGeneration = 0
+    /// The looks the newest change scheduled that have not finished, and
+    /// the switch as the change or a look last read it. While looks are
+    /// still to come with the switch on, a folder that could move says so
+    /// on the status, and the App says it is moving rather than offering
+    /// the press the Agent is about to make.
+    private var fasterLinkLooksOutstanding = 0
+    private var fasterLinkSwitchOn = false
     private var items: [ItemKey: ManagedItem] = [:]
     /// Set once the first inventory has been reconciled: volumes found
     /// mounted after that are not a restart.
@@ -984,7 +1178,18 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             @escaping @Sendable (UUID) -> RotorFSExactMountInspection =
                 { RotorFSExactMountTable.inspect(connectionID: $0) },
         monotonicClock: @escaping () -> UInt64 =
-            RotorFSShareSupervisor.monotonicNanoseconds
+            RotorFSShareSupervisor.monotonicNanoseconds,
+        automaticReconnectEnabled: @escaping @Sendable () -> Bool =
+            RotorFSShareSupervisor.defaultAutomaticReconnectEnabled(),
+        automaticReconnectSchedule: RotorFSAutomaticReconnectSchedule =
+            .standard,
+        interfaceChangeWatcherFactory:
+            @escaping RotorFSInterfaceChangeWatcherFactory =
+                RotorFSShareSupervisor.defaultInterfaceChangeWatcherFactory(),
+        automaticFasterLinkEnabled: @escaping @Sendable () -> Bool =
+            RotorFSShareSupervisor.defaultAutomaticFasterLinkEnabled(),
+        automaticFasterLinkSchedule: RotorFSAutomaticFasterLinkSchedule =
+            .standard
     ) {
         self.hostedShareLauncher = hostedShareLauncher
         self.hostedPeerControlLauncher = hostedPeerControlLauncher
@@ -994,6 +1199,11 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         self.connectionExactMountInspector =
             connectionExactMountInspector
         self.monotonicClock = monotonicClock
+        self.automaticReconnectEnabled = automaticReconnectEnabled
+        self.automaticReconnectSchedule = automaticReconnectSchedule
+        self.interfaceChangeWatcherFactory = interfaceChangeWatcherFactory
+        self.automaticFasterLinkEnabled = automaticFasterLinkEnabled
+        self.automaticFasterLinkSchedule = automaticFasterLinkSchedule
         self.hostedConnectionLauncher = hostedConnectionLauncher ??
             Self.defaultHostedConnectionLauncher()
         self.inventoryProvider = inventoryProvider ??
@@ -1059,6 +1269,38 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         return RotorFSUnavailableHostedConnectionLauncher()
 #else
         return RotorFSLiveHostedConnectionLauncher()
+#endif
+    }
+
+    /// Off in the service tests unless a test turns it on, so a test
+    /// that interrupts a connection sees only the presses it makes.
+    static func defaultAutomaticReconnectEnabled() -> @Sendable () -> Bool {
+#if ROTORFS_SERVICE_TESTING
+        return { false }
+#else
+        return { RotorFSAutoReconnectPreference.isEnabled() }
+#endif
+    }
+
+    /// Off in the service tests unless a test turns it on, so a test that
+    /// changes an interface sees only the moves it asks for.
+    static func defaultAutomaticFasterLinkEnabled() -> @Sendable () -> Bool {
+#if ROTORFS_SERVICE_TESTING
+        return { false }
+#else
+        return { RotorFSAutoFasterLinkPreference.isEnabled() }
+#endif
+    }
+
+    static func defaultInterfaceChangeWatcherFactory()
+        -> RotorFSInterfaceChangeWatcherFactory
+    {
+#if ROTORFS_SERVICE_TESTING
+        return { _ in nil }
+#else
+        return { changed in
+            RotorFSPeerControlInterfaceChanges { _ in changed() }
+        }
 #endif
     }
 
@@ -1349,7 +1591,8 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         guard let interruption = managed.interruption,
               interruption.mountOutcome == .exactPresent,
               let sessionDirectory = managed.connectionSessionDirectory,
-              managed.connectionShardingPolicy != nil
+              managed.connectionShardingPolicy != nil,
+              managed.connectionResumeRefusedEventID != interruption.eventID
         else {
             return .refused(Self.reconnectNeedsEjectMessage(name: name))
         }
@@ -1437,13 +1680,38 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
     /// transient is that nothing was kept for a volume this Agent adopted
     /// rather than mounted, and that volume is exactly the one a banner
     /// must not offer a press for.
+    ///
+    /// Whether RotorFS is trying again on its own is not transient in that
+    /// way, so a banner a ladder held carries the live answer: it is what
+    /// lets the banner say the attempts go on instead of sending the reader
+    /// to press for them. A volume the Agent finds on a reload or a restart
+    /// has no ladder, so its banner names the press.
     private static func interruptionForNotification(
         _ interruption: RotorFSConnectionInterruption,
-        _ managed: ManagedItem
+        _ managed: ManagedItem, reconnectsAutomatically: Bool = false
     ) -> RotorFSConnectionInterruption {
         interruption.withResumable(
             interruption.mountOutcome == .exactPresent &&
-                managed.connectionSessionDirectory != nil)
+                managed.connectionSessionDirectory != nil &&
+                managed.connectionResumeRefusedEventID !=
+                    interruption.eventID,
+            reconnectsAutomatically: reconnectsAutomatically)
+    }
+
+    /// Posts the banner for `managed`'s interruption as it stands now.
+    private func publishConnectionInterruptionLocked(
+        _ managed: ManagedItem,
+        interruption: RotorFSConnectionInterruption,
+        connection: RotorFSConnectionRecord
+    ) {
+        connectionInterruptionPublisher(
+            Self.interruptionForNotification(
+                interruption, managed,
+                reconnectsAutomatically:
+                    connectionReconnectsAutomaticallyLocked(managed)),
+            interruption.sessionAccess ?? connection.cachedAccess,
+            interruptionTrustLocked(connection),
+            Self.interruptionSubject(connection))
     }
 
     /// What a banner may honestly say about the way back to the folder,
@@ -1482,8 +1750,10 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             macTrustID: connection.peerTrustID)
     }
 
-    /// Reconnect: the one press that resumes an interrupted connection on
-    /// the volume it left mounted, over whatever route is available now.
+    /// Reconnect: the press that resumes an interrupted connection on the
+    /// volume it left mounted, over whatever route is available now. The
+    /// Agent's own automatic attempts start the same resume through
+    /// `startResumeLocked`, so a press and an attempt are refused alike.
     ///
     /// Every precondition is checked here, on the supervisor queue, and
     /// answered with a sentence rather than left to fail inside a session
@@ -1510,60 +1780,182 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
                     message: "No saved connection with ID '\(id.uuidString.lowercased())' is configured.",
                     status: statusLocked())
             }
-            let name = managed.item.displayName
-            // The user may have ejected while the row still offered
-            // Reconnect. Look before refusing, so the answer names what
-            // is true now. It runs before the readiness answer because
-            // that answer reads the presentation this settles, and it
-            // costs a mount-table read only where something is fenced.
-            if resolveConnectionMountAbsenceLocked(managed) {
+            if let refusal = startResumeLocked(managed, eventID: eventID) {
                 return RotorFSServiceReply(
-                    success: false,
-                    message: "\u{201C}\(name)\u{201D} is no longer mounted, so there is nothing to reconnect. Click Connect to open it again.",
+                    success: false, message: refusal,
                     status: statusLocked())
             }
-            let connection: RotorFSConnectionRecord
-            let interruption: RotorFSConnectionInterruption
-            let sessionDirectory: String
-            switch connectionResumeReadinessLocked(managed) {
-            case .refused(let message):
-                return RotorFSServiceReply(
-                    success: false, message: message,
-                    status: statusLocked())
-            case .ready(let readyConnection, let readyInterruption,
-                        let readySessionDirectory):
-                connection = readyConnection
-                interruption = readyInterruption
-                sessionDirectory = readySessionDirectory
-            }
-            // The volume itself, which the readiness answer deliberately
-            // leaves out: a mount-table read on every status would cost a
-            // syscall per poll, and the row's copy of it would be stale
-            // by the time anyone pressed. The press looks for itself.
-            guard case .present =
-                    connectionExactMountInspector(connection.id) else {
-                return RotorFSServiceReply(
-                    success: false,
-                    message: Self.reconnectNeedsEjectMessage(name: name),
-                    status: statusLocked())
-            }
-            guard interruption.eventID == eventID else {
-                return RotorFSServiceReply(
-                    success: false,
-                    message: "The interruption changed before Reconnect could start. Look at the folder again, then reconnect.",
-                    status: statusLocked())
-            }
-            // The interruption stays visible for the whole attempt: a
-            // resume that fails leaves the row exactly as the person
-            // found it, and a Dismiss already on screen still matches.
-            // Only the ready event takes it away.
-            managed.desired = true
-            managed.connectionFailureAwaitsExplicitRetry = false
-            startHostedConnectionLocked(
-                managed, resumingSessionDirectory: sessionDirectory)
+            // A press is the person asking for the folder now: an
+            // automatic reconnect waiting on its ladder starts over once
+            // this attempt ends, and one the person withdrew by
+            // disconnecting the Mac is theirs again.
+            managed.automaticReconnectWithdrawn = false
+            restartAutomaticReconnectLadderLocked(managed)
             return RotorFSServiceReply(
                 success: true, message: nil, status: statusLocked())
         }
+    }
+
+    /// Moves a running connection's mounted volume to the fastest route its
+    /// Mac has now: more Thunderbolt links, the cable instead of a network,
+    /// Ethernet instead of Wi-Fi. The session hands the volume over — what
+    /// it admitted runs, its buffered writes go out, and what comes next
+    /// waits — and a resume takes it over at once, choosing its route as
+    /// any resume does, so an app sees a pause rather than an error. The
+    /// reply comes once the volume has answered: refused, the folder stays
+    /// on its route; handed over, the resume is on its way, and the
+    /// connection's ready event says where it landed.
+    func upgradeConnection(id: UUID) -> RotorFSServiceReply {
+        let semaphore = DispatchSemaphore(value: 0)
+        let result = RotorFSLockedBox<RotorFSServiceReply>()
+        upgradeConnection(id: id) { reply in
+            result.set(reply)
+            semaphore.signal()
+        }
+        guard semaphore.wait(
+            timeout: .now() +
+                TLConnectionTimingPolicy.serviceReplyTimeoutSeconds
+        ) == .success,
+              let reply = result.value else {
+            let snapshot = status()
+            return RotorFSServiceReply(
+                success: false,
+                message: "RotorFS did not finish moving the folder before the service deadline.",
+                status: snapshot.status)
+        }
+        return reply
+    }
+
+    func upgradeConnection(
+        id: UUID, completion: @escaping @Sendable (RotorFSServiceReply) -> Void
+    ) {
+        queue.async { [weak self] in
+            self?.beginConnectionUpgradeLocked(id: id, completion: completion)
+        }
+    }
+
+    private func beginConnectionUpgradeLocked(
+        id: UUID, completion: @escaping @Sendable (RotorFSServiceReply) -> Void
+    ) {
+        guard let managed = items[ItemKey(id: id, isShare: false)],
+              case .connection(let connection) = managed.item else {
+            completion(RotorFSServiceReply(
+                success: false,
+                message: "No saved connection with ID '\(id.uuidString.lowercased())' is configured.",
+                status: statusLocked()))
+            return
+        }
+        if let refusal = connectionUpgradeRefusalLocked(
+            managed, connection: connection) {
+            completion(RotorFSServiceReply(
+                success: false, message: refusal, status: statusLocked()))
+            return
+        }
+        managed.connectionHandoverRequested = true
+        managed.connectionHandoverCompletion = completion
+        // A press counts as this change's move, so a look that comes due
+        // after it does not move the folder a second time.
+        managed.fasterLinkMovedGeneration = fasterLinkGeneration
+        managed.hostedConnection?.handle?.requestHandover()
+        RotorFSLog.connection.notice(
+            "connection \(id.uuidString.lowercased(), privacy: .public) event=upgrade_requested")
+    }
+
+    /// Why a connection cannot be moved to another route now, or nil. Only
+    /// a running session over a mounted volume can hand it over, and only
+    /// one the Agent could resume: the directory its mount names is known,
+    /// the trust is active, and nothing else is moving or pausing it.
+    private func connectionUpgradeRefusalLocked(
+        _ managed: ManagedItem, connection: RotorFSConnectionRecord
+    ) -> String? {
+        let name = managed.item.displayName
+        if managed.pauseToken != nil {
+            return "\u{201C}\(name)\u{201D} is paused. Resume it before moving it to a faster link."
+        }
+        if managed.connectionHandoverRequested {
+            return "\u{201C}\(name)\u{201D} is already moving to a faster link."
+        }
+        guard connection.mounted, managed.state == .running,
+              managed.interruption == nil,
+              !managed.connectionResumeInFlight,
+              managed.hostedConnection?.handle != nil else {
+            return "\u{201C}\(name)\u{201D} is not connected right now, so there is nothing to move."
+        }
+        guard managed.connectionSessionDirectory != nil,
+              managed.connectionShardingPolicy != nil else {
+            return "RotorFS cannot move \u{201C}\(name)\u{201D} while it stays connected. Eject it in Finder, then connect again."
+        }
+        guard let peer = trustedPeers?.first(where: {
+            $0.id == connection.peerTrustID
+        }), peer.state == .active else {
+            return "Trust with \(connection.cachedPeerName) is not active, so RotorFS cannot move \u{201C}\(name)\u{201D}."
+        }
+        return nil
+    }
+
+    /// Answers the upgrade press still waiting on `managed`'s session, once.
+    private func finishConnectionUpgradeLocked(
+        _ managed: ManagedItem, refusal: String?
+    ) {
+        managed.connectionHandoverRequested = false
+        guard let completion = managed.connectionHandoverCompletion else {
+            return
+        }
+        managed.connectionHandoverCompletion = nil
+        completion(RotorFSServiceReply(
+            success: refusal == nil, message: refusal,
+            status: statusLocked()))
+    }
+
+    /// Starts a resume of `managed` on the interruption `eventID` names,
+    /// or returns the sentence that says why it cannot start. A press
+    /// passes the interruption the row showed; an automatic attempt
+    /// passes the one its ladder answers, so neither acts on a newer
+    /// interruption than the one it was started for.
+    private func startResumeLocked(
+        _ managed: ManagedItem, eventID: UUID
+    ) -> String? {
+        let name = managed.item.displayName
+        // The user may have ejected while the row still offered
+        // Reconnect. Look before refusing, so the answer names what
+        // is true now. It runs before the readiness answer because
+        // that answer reads the presentation this settles, and it
+        // costs a mount-table read only where something is fenced.
+        if resolveConnectionMountAbsenceLocked(managed) {
+            return "\u{201C}\(name)\u{201D} is not mounted, so there is nothing to reconnect. Click Connect to open it again."
+        }
+        let connection: RotorFSConnectionRecord
+        let interruption: RotorFSConnectionInterruption
+        let sessionDirectory: String
+        switch connectionResumeReadinessLocked(managed) {
+        case .refused(let message):
+            return message
+        case .ready(let readyConnection, let readyInterruption,
+                    let readySessionDirectory):
+            connection = readyConnection
+            interruption = readyInterruption
+            sessionDirectory = readySessionDirectory
+        }
+        // The volume itself, which the readiness answer deliberately
+        // leaves out: a mount-table read on every status would cost a
+        // syscall per poll, and the row's copy of it would be stale
+        // by the time anyone pressed. The press looks for itself.
+        guard case .present =
+                connectionExactMountInspector(connection.id) else {
+            return Self.reconnectNeedsEjectMessage(name: name)
+        }
+        guard interruption.eventID == eventID else {
+            return "The interruption changed before Reconnect could start. Look at the folder again, then reconnect."
+        }
+        // The interruption stays visible for the whole attempt: a
+        // resume that fails leaves the row exactly as the person
+        // found it, and a Dismiss already on screen still matches.
+        // Only the ready event takes it away.
+        managed.desired = true
+        managed.connectionFailureAwaitsExplicitRetry = false
+        startHostedConnectionLocked(
+            managed, resumingSessionDirectory: sessionDirectory)
+        return nil
     }
 
     func stopConnection(id: UUID) -> RotorFSServiceReply {
@@ -1911,6 +2303,18 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
                     // that report is handled.
                     Self.releaseRetainedSessionDirectoryLocked(managed)
                 }
+                // The person disconnected this Mac, or its trust is going:
+                // nothing reconnects these folders on its own, including
+                // from an interruption the stopping session has yet to
+                // report. A banner a ladder held is not news after a
+                // disconnect the person asked for, but a trust going away
+                // is, and the banner is what says the folder is now theirs
+                // to eject.
+                managed.automaticReconnectWithdrawn = true
+                if action == .remove {
+                    publishHeldInterruptionLocked(managed)
+                }
+                managed.automaticReconnect = nil
                 managed.desired = false
                 managed.pauseToken = nil
                 managed.restartPending = false
@@ -2272,6 +2676,8 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
              [HostedLaunchGate<RotorFSHostedShareHandle>],
              [HostedLaunchGate<RotorFSHostedConnectionHandle>]) = queue.sync {
             shuttingDown = true
+            interfaceChangeWatcher?.cancel()
+            interfaceChangeWatcher = nil
             let peerHandle = peerControlHandle
             stopPeerControlLocked()
             for managed in items.values {
@@ -4000,6 +4406,12 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             mode = .resume(sessionDirectory: directory, shardingPolicy: policy)
         } else {
             mode = .connect
+            // A Connect opens a new volume, which owes nothing to how
+            // often the last one dropped, and is the person asking for the
+            // folder after any disconnect.
+            managed.automaticReconnectTook = nil
+            managed.automaticReconnectWithdrawn = false
+            managed.fasterLinkLastMove = nil
         }
         let eventCoordinator = RotorFSConnectionEventCoordinator(limit: 65_536)
         let itemKey = managed.item.key
@@ -4273,6 +4685,15 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         // finds it.
         let endedBusy = exit.status == RotorFSSessionExitStatus.busy &&
             managed.runtimeAdmitted && !hosted.reportedEvent
+        // The module refused this resume for good: nothing resumes the
+        // interruption after it, a press or an automatic attempt.
+        if managed.connectionResumeInFlight,
+           exit.status == RotorFSSessionExitStatus.resumeRefused,
+           let interruption = managed.interruption {
+            managed.connectionResumeRefusedEventID = interruption.eventID
+            RotorFSLog.connection.notice(
+                "connection \(managed.item.id.uuidString.lowercased(), privacy: .public) event=resume_refused_for_good")
+        }
         if managed.connectionStopConfirmed {
             RotorFSLog.connection.notice(
                 "connection \(managed.item.id.uuidString.lowercased(), privacy: .public) session exited status=\(exit.status, privacy: .public)")
@@ -4322,6 +4743,20 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
     ) {
         guard managed.hostedConnection === hosted else { return }
         retirementInputsChanged?()
+        // Whatever this session's end settles below, an interruption it
+        // leaves resumable is the automatic reconnect's to act on next.
+        let resumeEnded = managed.connectionResumeInFlight
+        defer {
+            automaticReconnectAfterSessionLocked(
+                managed, resumeEnded: resumeEnded)
+            // A handover's press is answered by the resume that takes the
+            // volume over, which starts just above. One still waiting here
+            // asked a session that ended without handing anything over, or
+            // whose resume could not start.
+            finishConnectionUpgradeLocked(
+                managed,
+                refusal: "The connection to \u{201C}\(managed.item.displayName)\u{201D} ended before RotorFS could move it.")
+        }
         var unreportedEnd: RotorFSConnectionRecord?
         // A session that ended busy mounted nothing, so it leaves the fence
         // and the mount table as the press found them: a volume standing
@@ -4397,11 +4832,24 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         // The session has ended and released its handles: what the mount
         // table says now is the whole answer.
         if let connection = unreportedEnd {
-            recordConnectionMountOutcomeLocked(
+            guard let interruption = recordConnectionMountOutcomeLocked(
                 managed, connection: connection,
                 cause: .supervisingProcessEnded,
                 reason: .sessionEndedWithoutReport,
-                exitObservedAtNanoseconds: exitObservedAtNanoseconds)
+                exitObservedAtNanoseconds: exitObservedAtNanoseconds,
+                publish: false) else { return }
+            // As for an interruption the session reported: a volume a
+            // resume can still reach holds its banner for the ladder the
+            // deferred call above begins.
+            let held = interruption.mountOutcome == .exactPresent &&
+                managed.connectionSessionDirectory != nil &&
+                beginAutomaticReconnectLocked(
+                    managed, eventID: interruption.eventID)
+            if !held {
+                publishConnectionInterruptionLocked(
+                    managed, interruption: interruption,
+                    connection: connection)
+            }
             return
         }
         if !managed.desired || shuttingDown {
@@ -4810,6 +5258,14 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
                 managed.connectionResumeInFlight = false
                 managed.interruption = nil
                 managed.connectionExactAbsenceRequired = false
+                // The folder is back, so the banner a ladder was holding
+                // for it is never posted. If the volume drops again soon,
+                // its next banner is not held.
+                if let ladder = managed.automaticReconnect,
+                   !ladder.upgrade, !ladder.laneLost {
+                    managed.automaticReconnectTook = monotonicClock()
+                }
+                managed.automaticReconnect = nil
             }
             // The lane count is the session's own, set on every ready
             // including a resume's, which can come back over fewer lanes
@@ -4823,6 +5279,8 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
                 : nil
             managed.item = .connection(readyConnection)
             managed.state = .running
+            // A running folder is what a faster link would be found for.
+            startInterfaceChangeWatcherLocked()
             if let telemetryPath = event.telemetryPath {
                 managed.connectionTelemetryPath = telemetryPath
             }
@@ -4908,6 +5366,22 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
                 managed.detail = nil
             }
 
+        case "connection_handover_refused":
+            // The volume kept its session: one that was stopping, whose
+            // session had already failed, or that did not answer in time.
+            // The connection runs on as it was.
+            guard managed.connectionHandoverRequested,
+                  event.mounted, event.stopReason == nil,
+                  event.interruption == nil, managed.hasProcess
+            else {
+                rejectConnectionEventLocked(
+                    managed, "The RotorFS inventory emitted an invalid handover refusal.")
+                return
+            }
+            finishConnectionUpgradeLocked(
+                managed,
+                refusal: "RotorFS could not move \u{201C}\(eventConnection.cachedShareName)\u{201D} to a faster link right now. It stays connected as it was.")
+
         case "connection_interrupted":
             let expectedPreviousTransport = connection.runtimeTransport
             // A session never decides whether its own interruption can
@@ -4920,6 +5394,8 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
                   var interruption = event.interruption,
                   !interruption.resumable,
                   interruption.cause != .agentRestarted,
+                  interruption.cause != .handover ||
+                    managed.connectionHandoverRequested,
                   interruption.diagnosticReason != .mountAdoptedAtAgentStart,
                   interruption.diagnosticReason != .sessionEndedWithoutReport,
                   interruption.previousTransport ==
@@ -4980,12 +5456,42 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
                 ? "RotorFS Connection Needs Attention. " +
                     interruption.detail
                 : nil
+            // A press that asked for a handover hears of it once the resume
+            // that takes the volume over has started, when this session has
+            // ended; one whose session was lost first hears that now.
+            let handedOver = interruption.cause == .handover &&
+                exactMountPresent &&
+                managed.connectionSessionDirectory != nil
+            // A lost link's volume is holding what apps ask of it for the
+            // resume that moves it to the links still up.
+            let laneLost = interruption.cause == .laneLost &&
+                exactMountPresent &&
+                managed.connectionSessionDirectory != nil
+            if !handedOver, managed.connectionHandoverRequested {
+                finishConnectionUpgradeLocked(
+                    managed,
+                    refusal: "The connection to \u{201C}\(eventConnection.cachedShareName)\u{201D} ended before RotorFS could move it.")
+            }
             if shouldPublish {
-                connectionInterruptionPublisher(
-                    Self.interruptionForNotification(interruption, managed),
-                    interruption.sessionAccess ?? eventConnection.cachedAccess,
-                    interruptionTrustLocked(eventConnection),
-                    Self.interruptionSubject(eventConnection))
+                // A volume that stayed mounted gets a ladder. A link that
+                // returns in seconds needs no banner, so with the switch
+                // on the banner waits for the first attempt, or for the
+                // moment none can run. A handover's ladder and a lost
+                // link's hold it whatever the switch says: nothing failed,
+                // or a link is still up to carry the folder.
+                let held = exactMountPresent &&
+                    managed.connectionSessionDirectory != nil &&
+                    (handedOver || laneLost
+                        ? beginUpgradeResumeLocked(
+                            managed, eventID: interruption.eventID,
+                            laneLost: laneLost)
+                        : beginAutomaticReconnectLocked(
+                            managed, eventID: interruption.eventID))
+                if !held {
+                    publishConnectionInterruptionLocked(
+                        managed, interruption: interruption,
+                        connection: eventConnection)
+                }
             }
 
         default:
@@ -5281,6 +5787,619 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             current.retryPending = false
             self.startLocked(current)
         }
+    }
+
+    // MARK: - Automatic reconnect
+
+    /// Whether `managed` still has the interruption `eventID` names and a
+    /// volume a resume could ever bring back. It leaves out what can change
+    /// on its own — the switch, a trust RotorFS could not read this moment,
+    /// a pause, a mount table it could not read — so a ladder outlives
+    /// those and its next rung looks again. What it checks ends the ladder:
+    /// an eject, Forget, a removed trust, a resume the module refused for
+    /// good, a person who disconnected the Mac, the Agent shutting down.
+    private func automaticReconnectMayContinueLocked(
+        _ managed: ManagedItem, eventID: UUID
+    ) -> Bool {
+        guard !shuttingDown, !managed.removedFromInventory,
+              case .connection(let connection) = managed.item,
+              connection.mounted,
+              let interruption = managed.interruption,
+              interruption.eventID == eventID,
+              interruption.mountOutcome == .exactPresent,
+              managed.connectionSessionDirectory != nil,
+              managed.connectionResumeRefusedEventID != eventID,
+              !managed.automaticReconnectWithdrawn
+        else { return false }
+        // A trust RotorFS could not read is not one that was removed.
+        guard let trustedPeers else { return true }
+        guard let peer = trustedPeers.first(where: {
+            $0.id == connection.peerTrustID
+        }) else { return false }
+        return peer.state != .revoking && peer.state != .revoked
+    }
+
+    /// Whether `managed`'s interruption has attempts still coming on their
+    /// own: the switch is on, its ladder runs, and the ladder's window is
+    /// open. Past the window only an interface change starts an attempt,
+    /// which RotorFS cannot promise, so the row and the banner then name
+    /// the press instead.
+    private func connectionReconnectsAutomaticallyLocked(
+        _ managed: ManagedItem
+    ) -> Bool {
+        guard let interruption = managed.interruption,
+              let ladder = managed.automaticReconnect,
+              ladder.eventID == interruption.eventID, !ladder.windowClosed,
+              automaticReconnectEnabled()
+        else { return false }
+        return automaticReconnectMayContinueLocked(
+            managed, eventID: interruption.eventID)
+    }
+
+    /// Begins the ladder of an interruption that left its volume mounted,
+    /// and says whether it holds the interruption's banner. It holds it
+    /// with the switch on, unless the person disconnected the Mac, so that
+    /// nothing will try, or the volume is dropping again within the flap
+    /// window of an automatic reconnect that brought it back: a link that
+    /// keeps dropping is news. A deadline posts a held banner regardless,
+    /// so a session that is slow to end cannot keep it back.
+    private func beginAutomaticReconnectLocked(
+        _ managed: ManagedItem, eventID: UUID
+    ) -> Bool {
+        var ladder = newAutomaticReconnectLocked(managed, eventID: eventID)
+        let hold = !ladder.flapping && automaticReconnectEnabled() &&
+            !managed.automaticReconnectWithdrawn
+        ladder.notificationHeld = hold
+        managed.automaticReconnect = ladder
+        guard hold else { return false }
+        scheduleHeldInterruptionDeadlineLocked(managed, eventID: eventID)
+        return true
+    }
+
+    /// Begins the ladder of a handover's interruption, or with `laneLost`
+    /// a lost link's, holding its banner: its first attempt starts as soon
+    /// as the session has ended (`automaticReconnectAfterSessionLocked`),
+    /// and only if that attempt does not bring the volume back does the
+    /// banner go out.
+    private func beginUpgradeResumeLocked(
+        _ managed: ManagedItem, eventID: UUID, laneLost: Bool = false
+    ) -> Bool {
+        var ladder = AutomaticReconnect(
+            eventID: eventID, startedAtNanoseconds: monotonicClock())
+        ladder.upgrade = !laneLost
+        ladder.laneLost = laneLost
+        ladder.notificationHeld = true
+        managed.automaticReconnect = ladder
+        scheduleHeldInterruptionDeadlineLocked(managed, eventID: eventID)
+        return true
+    }
+
+    /// Posts the banner a ladder holds once the hold has lasted its
+    /// longest, if nothing posted it or took it away first.
+    private func scheduleHeldInterruptionDeadlineLocked(
+        _ managed: ManagedItem, eventID: UUID
+    ) {
+        let itemKey = managed.item.key
+        queue.asyncAfter(
+            deadline: .now() +
+                automaticReconnectSchedule.notificationHoldSeconds
+        ) { [weak self] in
+            guard let self, let current = self.items[itemKey],
+                  current.automaticReconnect?.eventID == eventID
+            else { return }
+            self.publishHeldInterruptionLocked(current)
+        }
+    }
+
+    /// A new ladder for the interruption `eventID` names, flapping when an
+    /// automatic reconnect brought this volume back within the flap window.
+    private func newAutomaticReconnectLocked(
+        _ managed: ManagedItem, eventID: UUID
+    ) -> AutomaticReconnect {
+        let now = monotonicClock()
+        let flapping = managed.automaticReconnectTook.map {
+            Double(now >= $0 ? now - $0 : 0) / 1e9 <
+                automaticReconnectSchedule.flapWindowSeconds
+        } ?? false
+        return AutomaticReconnect(
+            eventID: eventID, startedAtNanoseconds: now, flapping: flapping)
+    }
+
+    /// Posts the banner a ladder held back, once, while its interruption
+    /// is still the connection's.
+    private func publishHeldInterruptionLocked(_ managed: ManagedItem) {
+        guard var ladder = managed.automaticReconnect,
+              ladder.notificationHeld else { return }
+        ladder.notificationHeld = false
+        managed.automaticReconnect = ladder
+        guard !managed.removedFromInventory,
+              let interruption = managed.interruption,
+              interruption.eventID == ladder.eventID,
+              case .connection(let connection) = managed.item
+        else { return }
+        publishConnectionInterruptionLocked(
+            managed, interruption: interruption, connection: connection)
+    }
+
+    /// Runs once a connection's session has ended and released its
+    /// handles. An interruption that can still be resumed gets its next
+    /// rung scheduled; one nothing will resume gets the banner its ladder
+    /// held. `resumeEnded` says the session was a resume, so it ended
+    /// without the folder coming back: a failed attempt, which posts a
+    /// held banner too.
+    private func automaticReconnectAfterSessionLocked(
+        _ managed: ManagedItem, resumeEnded: Bool
+    ) {
+        guard case .connection = managed.item, !managed.hasProcess else {
+            return
+        }
+        guard let interruption = managed.interruption,
+              automaticReconnectMayContinueLocked(
+                managed, eventID: interruption.eventID) else {
+            publishHeldInterruptionLocked(managed)
+            return
+        }
+        // A handover's resume, and a lost link's, starts the moment the
+        // session has ended: the volume is holding what apps ask of it
+        // until this resume takes it over.
+        if !resumeEnded, var ladder = managed.automaticReconnect,
+           ladder.upgrade || ladder.laneLost, ladder.attempts == 0,
+           ladder.eventID == interruption.eventID {
+            ladder.attempts = 1
+            managed.automaticReconnect = ladder
+            let connectionID = managed.item.id.uuidString.lowercased()
+            let trigger: AutomaticReconnectTrigger =
+                ladder.upgrade ? .upgrade : .laneLost
+            let refusal = startResumeLocked(
+                managed, eventID: interruption.eventID)
+            if ladder.upgrade {
+                if refusal == nil {
+                    managed.automaticReconnect?.upgradeResumeGeneration =
+                        managed.runtimeGeneration
+                }
+                finishConnectionUpgradeLocked(managed, refusal: refusal)
+            }
+            if refusal == nil {
+                RotorFSLog.connection.notice(
+                    "connection \(connectionID, privacy: .public) event=auto_reconnect_attempt trigger=\(trigger.rawValue, privacy: .public) attempt=1")
+                return
+            }
+            RotorFSLog.connection.notice(
+                "connection \(connectionID, privacy: .public) event=auto_reconnect_refused trigger=\(trigger.rawValue, privacy: .public) attempt=1")
+            publishHeldInterruptionLocked(managed)
+        }
+        if resumeEnded {
+            publishHeldInterruptionLocked(managed)
+        }
+        scheduleAutomaticReconnectLocked(
+            managed, interruption: interruption,
+            trigger: resumeEnded ? .retry : .interruption, restart: false)
+    }
+
+    /// Schedules the next rung on `managed`'s ladder for `interruption`,
+    /// replacing any timer it had. `restart` starts the ladder again from
+    /// the bottom, after the settle wait: a link just came up. Every change
+    /// replaces the timer, so a link that keeps changing gets its attempt
+    /// once it has been quiet for the settle wait.
+    private func scheduleAutomaticReconnectLocked(
+        _ managed: ManagedItem,
+        interruption: RotorFSConnectionInterruption,
+        trigger: AutomaticReconnectTrigger, restart: Bool
+    ) {
+        let now = monotonicClock()
+        var ladder = managed.automaticReconnect.flatMap {
+            $0.eventID == interruption.eventID ? $0 : nil
+        } ?? newAutomaticReconnectLocked(
+            managed, eventID: interruption.eventID)
+        if restart {
+            ladder.attempts = 0
+            ladder.startedAtNanoseconds = now
+            ladder.windowClosed = false
+        }
+        ladder.timer += 1
+        let delay = restart
+            ? automaticReconnectSchedule.settleSeconds
+            : automaticReconnectSchedule.delay(
+                beforeAttempt: ladder.attempts,
+                elapsedNanoseconds: now >= ladder.startedAtNanoseconds
+                    ? now - ladder.startedAtNanoseconds : 0)
+        startInterfaceChangeWatcherLocked()
+        guard let delay else {
+            // The window is over. The next attempt waits for a link to
+            // come up, which starts the ladder again.
+            if !ladder.windowClosed {
+                ladder.windowClosed = true
+                RotorFSLog.connection.notice(
+                    "connection \(managed.item.id.uuidString.lowercased(), privacy: .public) event=auto_reconnect_waiting reason=window_closed attempts=\(ladder.attempts, privacy: .public)")
+            }
+            managed.automaticReconnect = ladder
+            return
+        }
+        managed.automaticReconnect = ladder
+        let timer = ladder.timer
+        let eventID = ladder.eventID
+        let itemKey = managed.item.key
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, let current = self.items[itemKey],
+                  let ladder = current.automaticReconnect,
+                  ladder.eventID == eventID, ladder.timer == timer
+            else { return }
+            self.startAutomaticReconnectLocked(current, trigger: trigger)
+        }
+    }
+
+    /// Starts the attempt a ladder's timer came due for. An attempt that
+    /// cannot start now — the switch off, a trust that could not be read,
+    /// a pause — moves the ladder on rather than ending it; a connection
+    /// that can never be resumed again ends it. Either way the banner the
+    /// ladder held goes out, since nothing brought the folder back.
+    private func startAutomaticReconnectLocked(
+        _ managed: ManagedItem, trigger: AutomaticReconnectTrigger
+    ) {
+        // A press is running: its end schedules the next rung.
+        guard !managed.hasProcess,
+              var ladder = managed.automaticReconnect else { return }
+        guard automaticReconnectMayContinueLocked(
+                managed, eventID: ladder.eventID),
+              let interruption = managed.interruption else {
+            publishHeldInterruptionLocked(managed)
+            return
+        }
+        ladder.attempts += 1
+        managed.automaticReconnect = ladder
+        let connectionID = managed.item.id.uuidString.lowercased()
+        if automaticReconnectEnabled() {
+            if startResumeLocked(managed, eventID: ladder.eventID) == nil {
+                RotorFSLog.connection.notice(
+                    "connection \(connectionID, privacy: .public) event=auto_reconnect_attempt trigger=\(trigger.rawValue, privacy: .public) attempt=\(ladder.attempts, privacy: .public)")
+                return
+            }
+            RotorFSLog.connection.notice(
+                "connection \(connectionID, privacy: .public) event=auto_reconnect_refused trigger=\(trigger.rawValue, privacy: .public) attempt=\(ladder.attempts, privacy: .public)")
+        }
+        // The switch is off, or the look before the resume refused it.
+        // With the switch off the ladder keeps its timers, so turning it
+        // back on takes effect at the next rung.
+        publishHeldInterruptionLocked(managed)
+        guard automaticReconnectMayContinueLocked(
+                managed, eventID: interruption.eventID) else { return }
+        scheduleAutomaticReconnectLocked(
+            managed, interruption: interruption, trigger: .retry,
+            restart: false)
+    }
+
+    /// A press, or a link that came up during an attempt, starts the
+    /// ladder over: once the running attempt ends, the next one waits the
+    /// bottom rung rather than the rung it had reached, and a timer it had
+    /// pending does nothing.
+    private func restartAutomaticReconnectLadderLocked(
+        _ managed: ManagedItem
+    ) {
+        guard var ladder = managed.automaticReconnect else { return }
+        ladder.attempts = 0
+        ladder.startedAtNanoseconds = monotonicClock()
+        ladder.windowClosed = false
+        ladder.timer += 1
+        managed.automaticReconnect = ladder
+    }
+
+    /// Starts the interface watcher the first time a ladder or a running
+    /// folder needs it. It stays until shutdown: it costs nothing while no
+    /// change comes.
+    private func startInterfaceChangeWatcherLocked() {
+        guard interfaceChangeWatcher == nil, !shuttingDown else { return }
+        interfaceChangeWatcher = interfaceChangeWatcherFactory {
+            [weak self] in
+            self?.queue.async { [weak self] in
+                self?.networkInterfacesChangedLocked()
+            }
+        }
+    }
+
+    /// A network interface changed: a link came up, an address arrived.
+    /// Every interruption that can still be resumed starts its ladder
+    /// again, and one whose attempt is running starts again once that
+    /// attempt ends. The folders that run are looked at for a faster route
+    /// once the interfaces have been quiet.
+    private func networkInterfacesChangedLocked() {
+        scheduleFasterLinkLooksLocked()
+        for managed in items.values {
+            guard case .connection = managed.item else { continue }
+            if managed.hasProcess {
+                if managed.connectionResumeInFlight {
+                    restartAutomaticReconnectLadderLocked(managed)
+                }
+                continue
+            }
+            guard let interruption = managed.interruption,
+                  automaticReconnectMayContinueLocked(
+                    managed, eventID: interruption.eventID)
+            else { continue }
+            scheduleAutomaticReconnectLocked(
+                managed, interruption: interruption,
+                trigger: .interfaceChanged, restart: true)
+        }
+    }
+
+    // MARK: - Faster links
+
+    /// What a look found faster than a folder's route, as its log line
+    /// names it.
+    private enum FasterLinkReason: String {
+        case cable
+        case moreLinks = "more_links"
+        case ethernet
+    }
+
+    /// One automatic move as the look that started it saw it: what it
+    /// found faster, the standalone links the scan counted to the Mac, and
+    /// the route the folder was on.
+    private struct FasterLinkMove: Equatable {
+        let reason: FasterLinkReason
+        let links: Int
+        let transport: String?
+        let routeClass: String?
+        let lanes: Int?
+    }
+
+    /// A folder a look could move: it runs over a route something faster
+    /// could replace, could be moved now, and has not been moved on its own
+    /// since the last interface change. `fingerprint` is its Mac's, which
+    /// the scan names that Mac by.
+    private struct FasterLinkCandidate {
+        let managed: ManagedItem
+        let connection: RotorFSConnectionRecord
+        let fingerprint: String
+    }
+
+    /// Starts the count of looks again from now: each comes due a delay of
+    /// the schedule after this change, and does nothing once a newer
+    /// change has come.
+    private func scheduleFasterLinkLooksLocked() {
+        fasterLinkGeneration += 1
+        fasterLinkLooksOutstanding =
+            automaticFasterLinkSchedule.lookDelays.count
+        fasterLinkSwitchOn = automaticFasterLinkEnabled()
+        let generation = fasterLinkGeneration
+        for delay in automaticFasterLinkSchedule.lookDelays {
+            queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.fasterLinkGeneration == generation
+                else { return }
+                self.lookForFasterLinksLocked(generation: generation)
+            }
+        }
+    }
+
+    /// The running folders a faster route could replace now: one over the
+    /// network, which the cable or Ethernet could carry instead, and one
+    /// that reads across fewer Thunderbolt links than a multi-link session
+    /// could use. Whether it can be moved is the press's own answer.
+    private func fasterLinkCandidatesLocked(
+        generation: Int
+    ) -> [FasterLinkCandidate] {
+        items.values.compactMap {
+            fasterLinkCandidateLocked($0, generation: generation)
+        }
+    }
+
+    private func fasterLinkCandidateLocked(
+        _ managed: ManagedItem, generation: Int
+    ) -> FasterLinkCandidate? {
+        guard case .connection(let connection) = managed.item,
+              !managed.removedFromInventory,
+              managed.fasterLinkMovedGeneration != generation,
+              connectionUpgradeRefusalLocked(
+                managed, connection: connection) == nil,
+              let peer = trustedPeers?.first(where: {
+                  $0.id == connection.peerTrustID
+              })
+        else { return nil }
+        switch connection.runtimeTransport {
+        case "authenticated_tcp":
+            break
+        case "rdma":
+            // "Use multiple Thunderbolt links" turned off since the
+            // folder opened withdraws the offer, as it does the row's.
+            guard managed.connectionShardingPolicy == .multiLink,
+                  RotorFSMultiLinkPreference.isEnabled(),
+                  let lanes = connection.readLanes,
+                  lanes < Self.maximumReadLanes else { return nil }
+        default:
+            return nil
+        }
+        return FasterLinkCandidate(
+            managed: managed, connection: connection,
+            fingerprint: peer.fingerprint)
+    }
+
+    /// The Agent is about to look for a faster route for `managed`: the
+    /// newest change's looks are still to come, the switch is on, and the
+    /// folder could move and has not this change. Read from the values the
+    /// looks keep, so a status reads no preference.
+    private func connectionAwaitsFasterLinkLookLocked(
+        _ managed: ManagedItem
+    ) -> Bool {
+        fasterLinkSwitchOn && fasterLinkLooksOutstanding > 0 &&
+            fasterLinkCandidateLocked(
+                managed, generation: fasterLinkGeneration) != nil
+    }
+
+    /// One of the newest change's looks has finished.
+    private func finishFasterLinkLookLocked(generation: Int) {
+        guard generation == fasterLinkGeneration,
+              fasterLinkLooksOutstanding > 0 else { return }
+        fasterLinkLooksOutstanding -= 1
+    }
+
+    /// A multi-link session reads across at most this many links.
+    private static let maximumReadLanes = 4
+
+    /// Looks for a faster route to the folders that could move, off the
+    /// supervisor queue: one Thunderbolt scan, which finds the cable and
+    /// its links, and a browse of each Mac a folder reaches over Wi-Fi
+    /// that the scan has not found on the cable, since a browse walks the
+    /// wired routes before the wireless ones and records the one that
+    /// answered. Nothing runs while no folder could move.
+    private func lookForFasterLinksLocked(generation: Int) {
+        fasterLinkSwitchOn = automaticFasterLinkEnabled()
+        let candidates = !shuttingDown && fasterLinkSwitchOn
+            ? fasterLinkCandidatesLocked(generation: generation) : []
+        guard !candidates.isEmpty else {
+            finishFasterLinkLookLocked(generation: generation)
+            return
+        }
+        var wifi: [UUID: String] = [:]
+        for candidate in candidates
+        where candidate.connection.runtimeTransport == "authenticated_tcp" &&
+            candidate.connection.routeClass ==
+                RotorFSLinkClass.wifi.rawValue {
+            wifi[candidate.connection.peerTrustID] = candidate.fingerprint
+        }
+        let wifiPeers = wifi
+        fasterLinkQueue.async { [weak self] in
+            // A look a newer change overtook while it waited here scans
+            // and browses nothing: the browses share their queue with the
+            // App's.
+            guard let self,
+                  self.fasterLinkLookIsCurrent(generation: generation)
+            else { return }
+            let scan = self.discoverPhysicalPeers().value
+            var browsed: [UUID: Date] = [:]
+            for (trustID, fingerprint) in wifiPeers
+            where Self.cablePeer(fingerprint, in: scan) == nil {
+                guard self.fasterLinkLookIsCurrent(generation: generation)
+                else { return }
+                let startedAt = Date()
+                if self.browsePeer(trustID: trustID).error == nil {
+                    browsed[trustID] = startedAt
+                }
+            }
+            let browsedAt = browsed
+            self.queue.async { [weak self] in
+                self?.moveToFasterLinksLocked(
+                    generation: generation, scan: scan,
+                    browsedAt: browsedAt)
+            }
+        }
+    }
+
+    /// Whether the look `generation` names is still the newest, asked from
+    /// the faster-link queue.
+    private func fasterLinkLookIsCurrent(generation: Int) -> Bool {
+        queue.sync { !shuttingDown && fasterLinkGeneration == generation }
+    }
+
+    /// Starts the move of each folder the look found a faster route to,
+    /// asked again of the folder as it is now: the same handover a Use
+    /// Faster Link press starts, with nothing to answer but the log. A
+    /// look a newer interface change overtook moves nothing; that
+    /// change's own looks will.
+    private func moveToFasterLinksLocked(
+        generation: Int, scan: RotorFSPeerDiscoveryResult?,
+        browsedAt: [UUID: Date]
+    ) {
+        guard fasterLinkGeneration == generation else { return }
+        defer { finishFasterLinkLookLocked(generation: generation) }
+        fasterLinkSwitchOn = automaticFasterLinkEnabled()
+        guard !shuttingDown, fasterLinkSwitchOn else { return }
+        for candidate in fasterLinkCandidatesLocked(generation: generation) {
+            let connection = candidate.connection
+            guard let reason = fasterLinkReasonLocked(
+                connection, fingerprint: candidate.fingerprint, scan: scan,
+                browsedAt: browsedAt[connection.peerTrustID])
+            else { continue }
+            let move = FasterLinkMove(
+                reason: reason,
+                links: Self.cablePeer(candidate.fingerprint, in: scan)?
+                    .standaloneLinkCount ?? 0,
+                transport: connection.runtimeTransport,
+                routeClass: connection.routeClass,
+                lanes: connection.readLanes)
+            let managed = candidate.managed
+            guard managed.fasterLinkLastMove != move else { continue }
+            managed.fasterLinkLastMove = move
+            let connectionID = connection.id.uuidString.lowercased()
+            let itemKey = managed.item.key
+            RotorFSLog.connection.notice(
+                "connection \(connectionID, privacy: .public) event=auto_upgrade reason=\(reason.rawValue, privacy: .public)")
+            // The completion runs on this queue. A move the volume refused
+            // did not land anywhere, so the next change may try it again.
+            beginConnectionUpgradeLocked(id: connection.id) {
+                [weak self] reply in
+                guard !reply.success else { return }
+                if let current = self?.items[itemKey],
+                   current.fasterLinkLastMove == move {
+                    current.fasterLinkLastMove = nil
+                }
+                RotorFSLog.connection.notice(
+                    "connection \(connectionID, privacy: .public) event=auto_upgrade_refused")
+            }
+        }
+    }
+
+    /// What is faster than `connection`'s route now, by the rules Use
+    /// Faster Link is offered by: the cable, which a ready scan entry for
+    /// its Mac proves, for a folder over the network; more standalone
+    /// links to that Mac than a multi-link folder reads across; or, for a
+    /// folder over Wi-Fi, Ethernet, which the browse proves when the route
+    /// it just authenticated is the Mac's newest route hint and is wired.
+    private func fasterLinkReasonLocked(
+        _ connection: RotorFSConnectionRecord, fingerprint: String,
+        scan: RotorFSPeerDiscoveryResult?, browsedAt: Date?
+    ) -> FasterLinkReason? {
+        let cable = Self.cablePeer(fingerprint, in: scan)
+        switch connection.runtimeTransport {
+        case "rdma":
+            guard let lanes = connection.readLanes, let cable,
+                  min(cable.standaloneLinkCount, Self.maximumReadLanes) >
+                    lanes else { return nil }
+            return .moreLinks
+        case "authenticated_tcp":
+            if cable != nil { return .cable }
+            // A hint's moment is stored to the second, so one recorded by
+            // this browse can read as up to a second before it started.
+            guard connection.routeClass == RotorFSLinkClass.wifi.rawValue,
+                  let browsedAt,
+                  let newest = trustedPeers?.first(where: {
+                      $0.id == connection.peerTrustID
+                  })?.routeHints.min(by: {
+                      if $0.authenticatedAt != $1.authenticatedAt {
+                          return $0.authenticatedAt > $1.authenticatedAt
+                      }
+                      return $0.linkClass.rank < $1.linkClass.rank
+                  }),
+                  newest.linkClass == .ethernet,
+                  newest.authenticatedAt >= browsedAt.addingTimeInterval(-1)
+            else { return nil }
+            return .ethernet
+        default:
+            return nil
+        }
+    }
+
+    /// The scan's entry for the Mac `fingerprint` names, where RDMA can
+    /// reach it over the cable now.
+    private static func cablePeer(
+        _ fingerprint: String, in scan: RotorFSPeerDiscoveryResult?
+    ) -> RotorFSPhysicalPeer? {
+        scan?.peers.first {
+            $0.isEnabled && $0.identityFingerprint == fingerprint
+        }
+    }
+
+    /// A move is running on `managed`: its volume has been asked to hand
+    /// over, or the session running now is the resume that took the
+    /// handed-over volume and it has not ended.
+    private func connectionMovingToFasterLinkLocked(
+        _ managed: ManagedItem
+    ) -> Bool {
+        if managed.connectionHandoverRequested { return true }
+        guard let ladder = managed.automaticReconnect, ladder.upgrade,
+              ladder.eventID == managed.interruption?.eventID,
+              let generation = ladder.upgradeResumeGeneration
+        else { return false }
+        return managed.connectionResumeInFlight &&
+            managed.runtimeGeneration == generation
     }
 
     @discardableResult
@@ -5947,7 +7066,10 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         }.sorted { $0.share.name.localizedCaseInsensitiveCompare($1.share.name) == .orderedAscending }
         let connectionStatuses = items.values.compactMap {
             managed -> RotorFSServiceConnectionStatus? in
-            guard case .connection(let connection) = managed.item else { return nil }
+            guard case .connection(var connection) = managed.item else { return nil }
+            connection.multiLink = connection.mounted
+                ? managed.connectionShardingPolicy.map { $0 == .multiLink }
+                : nil
             return RotorFSServiceConnectionStatus(
                 connection: connection, state: managed.state,
                 processIdentifier: managed.activeProcessIdentifier,
@@ -5959,8 +7081,15 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
                 // event was recorded, and the row must not offer a press
                 // the verb is bound to refuse.
                 interruption: managed.interruption.map {
-                    $0.withResumable(connectionIsResumableLocked(managed))
-                })
+                    $0.withResumable(
+                        connectionIsResumableLocked(managed),
+                        reconnectsAutomatically:
+                            connectionReconnectsAutomaticallyLocked(managed))
+                },
+                movingToFasterLink:
+                    connectionMovingToFasterLinkLocked(managed),
+                awaitsFasterLinkLook:
+                    connectionAwaitsFasterLinkLookLocked(managed))
         }.sorted {
             let lhs = $0.connection
             let rhs = $1.connection

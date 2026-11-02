@@ -939,8 +939,10 @@ struct TLPeerTrust: Codable, Identifiable, Equatable, Hashable, Sendable {
     var revokedAt: Date?
     var remoteRevocationAcknowledgedAt: Date?
     var routeHints: [TLPeerRouteHint]
-    /// The peer's advertised hardware family, refreshed on authenticated
-    /// contact; nil until the peer describes one.
+    /// The peer's advertised model code ("Mac15,14"), refreshed on
+    /// authenticated contact; nil until the peer describes one. A record
+    /// that holds a model name instead of a code shows in the App as a
+    /// Mac of no known model until the next contact.
     var hardwareModel: String?
     var lastCatalog: TLPeerCatalogSnapshot?
     /// The unanswered half of the confirmation while this epoch is
@@ -2600,6 +2602,14 @@ enum TLCredentialBrokerResumeOutcome: UInt32, Sendable {
             return "The mounted folder could not re-establish its session with the peer."
         }
     }
+
+    /// Whether the refusal holds for every later resume of this volume:
+    /// the module checked the peer's answer against what the volume was
+    /// mounted with, and only an eject and a new Connect can change that.
+    /// A transport failure is not one: the route may come back.
+    var refusesEveryResume: Bool {
+        self == .identityMismatch || self == .readOnlyDowngrade
+    }
 }
 
 /// Outer software allowances for the two resume waits. The report follows
@@ -2641,6 +2651,8 @@ struct TLCredentialBrokerRequestLifecycle: Sendable {
         case mountedCredential(TLShareAccess)
         case terminal
         case resumeReport(TLCredentialBrokerResumeOutcome)
+        /// The mounted volume's standing request to hear of a handover.
+        case handoverNotice
     }
 
     enum Decision: Equatable, Sendable {
@@ -2649,6 +2661,7 @@ struct TLCredentialBrokerRequestLifecycle: Sendable {
         case acceptTerminal
         case acceptResumeReport
         case rejectResumeReport
+        case acceptHandoverNotice
     }
 
     private enum State: Equatable, Sendable {
@@ -2695,6 +2708,10 @@ struct TLCredentialBrokerRequestLifecycle: Sendable {
 
     mutating func begin(_ request: Request) -> Decision {
         switch request {
+        case .handoverNotice:
+            // A request to be told something later, which changes nothing
+            // of what this broker serves now.
+            return .acceptHandoverNotice
         case .terminal:
             state = .terminal
             return .acceptTerminal
@@ -2745,6 +2762,22 @@ struct TLCredentialBrokerRequestLifecycle: Sendable {
 struct TLCredentialBrokerDrainResult: Sendable {
     let state: TLCredentialBrokerDrainState
     let failureDetail: String?
+}
+
+/// What the mounted volume answered when its session asked it to hand over.
+enum TLCredentialBrokerHandoverAnswer: Equatable, Sendable {
+    /// Every operation admitted before the notice ran and every buffered
+    /// write went out on this session, which the volume has let go of: the
+    /// session may end, and the volume holds what comes next until a resume
+    /// takes it over.
+    case drained
+    /// The volume could not hand over, and keeps this session: one that
+    /// was stopping, or whose session had already failed.
+    case refused
+    /// No answer: no volume asked to hear of a handover, the request ended,
+    /// or its answer did not come in time. Nothing was handed over that
+    /// this session knows of.
+    case unavailable
 }
 
 private enum TLCredentialBrokerClientRequestError: LocalizedError {
@@ -2856,6 +2889,7 @@ final class TLCredentialBroker: @unchecked Sendable {
     static let requestMagic = UInt32(TLConnectionBrokerRequestMagic)
     static let terminalMagic = UInt32(TLConnectionBrokerTerminalMagic)
     static let resumeReportMagic = UInt32(TLConnectionBrokerResumeReportMagic)
+    static let handoverNoticeMagic = UInt32(TLConnectionBrokerHandoverNoticeMagic)
     static let responseMagic = UInt32(TLConnectionBrokerResponseMagic)
     static let protocolVersion = UInt32(TLConnectionBrokerProtocolVersion)
     static let requestBytes = MemoryLayout<TLConnectionBrokerRequestWire>.size
@@ -2898,6 +2932,10 @@ final class TLCredentialBroker: @unchecked Sendable {
     /// The actual selected family, including its primary channel. Resume
     /// waits must use this count rather than the preference or a saved count.
     var readLaneCount: Int { 1 + readLaneBrokers.count }
+    /// The RDMA devices the family's lanes run over, the primary's first.
+    var readLaneDevices: [String] {
+        ([selection] + readLaneBrokers.map(\.selection)).compactMap(\.rdmaDevice)
+    }
     private let identity: SecIdentity
     private let socketDirectory: String
     private var listener: Int32
@@ -2905,6 +2943,10 @@ final class TLCredentialBroker: @unchecked Sendable {
     private var currentRuntimeTransport: String?
     private var terminalRequested = false
     private var resumeReportOutcome: TLCredentialBrokerResumeOutcome?
+    /// The mounted volume's handover request, kept open until this broker
+    /// answers it or goes: the newest one, since a volume asks again after
+    /// every resume.
+    private var handoverNoticeClient: Int32?
     private var requestLifecycle: TLCredentialBrokerRequestLifecycle
     private let relayStateLock = NSLock()
     private let relayUploadQueue = DispatchQueue(
@@ -3377,11 +3419,65 @@ final class TLCredentialBroker: @unchecked Sendable {
         // Idempotent: `stopRelay` clears the client and remote under the
         // lock before closing them, so a later call finds nothing to do.
         stopRelay()
+        closeHandoverNotice()
+    }
+
+    /// Asks the mounted volume to hand this session over, and waits until
+    /// `deadline` for its answer, or until `stopRequested`. The volume
+    /// answers once the operations it admitted before the notice have run on
+    /// this session and its buffered writes have gone out, so the wait is as
+    /// long as those take. Giving up closes the notice connection, which the
+    /// volume reads as the end of the request: it keeps its session.
+    func requestHandover(
+        deadline: Date, stopRequested: () -> Bool = { false }
+    ) -> TLCredentialBrokerHandoverAnswer {
+        guard let client = relayStateLock.withLock({ () -> Int32? in
+            defer { handoverNoticeClient = nil }
+            return handoverNoticeClient
+        }) else { return .unavailable }
+        defer { Darwin.close(client) }
+        var notice = UInt32(TLConnectionBrokerHandoverNotice).bigEndian
+        let deadlineNanoseconds = TLMonotonicTimePolicy.addingSaturated(
+            TLMonotonicTimePolicy.nanoseconds(
+                for: max(0, deadline.timeIntervalSinceNow)),
+            to: DispatchTime.now().uptimeNanoseconds)
+        guard (try? Self.writeExactly(
+                Data(bytes: &notice, count: MemoryLayout<UInt32>.size),
+                to: client)) != nil else { return .unavailable }
+        // A stop is looked for between short waits, so a session asked to
+        // stop is never held behind a slow drain.
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard !stopRequested(), now < deadlineNanoseconds else {
+                return .unavailable
+            }
+            var readiness = pollfd(fd: client, events: Int16(POLLIN), revents: 0)
+            let slice = Int32(min(250, (deadlineNanoseconds - now) / 1_000_000 + 1))
+            let result = Darwin.poll(&readiness, 1, slice)
+            if result < 0 && errno == EINTR { continue }
+            guard result >= 0 else { return .unavailable }
+            if result > 0 { break }
+        }
+        guard let answer = try? Self.readExactly(
+                MemoryLayout<UInt32>.size, from: client,
+                deadlineNanoseconds: deadlineNanoseconds)
+        else { return .unavailable }
+        return Self.uint32(answer, at: 0) ==
+            UInt32(TLConnectionBrokerHandoverDrained) ? .drained : .refused
+    }
+
+    private func closeHandoverNotice() {
+        let client = relayStateLock.withLock { () -> Int32? in
+            defer { handoverNoticeClient = nil }
+            return handoverNoticeClient
+        }
+        if let client { Darwin.close(client) }
     }
 
     deinit {
         if listener >= 0 { Darwin.close(listener) }
         stopRelay()
+        closeHandoverNotice()
         guard !retainsSessionDirectory else { return }
         Self.removeLocalListenerPaths(
             path: socketPath, directory: socketDirectory)
@@ -3565,6 +3661,15 @@ final class TLCredentialBroker: @unchecked Sendable {
                 // Answered by taking the request and closing: the module
                 // reads nothing back from any of these, and a rejection
                 // is the same silence as a report already taken.
+                return true
+            case .acceptHandoverNotice:
+                // Kept: it is answered only by a handover.
+                clientOwned = false
+                let previous = relayStateLock.withLock { () -> Int32? in
+                    defer { handoverNoticeClient = client }
+                    return handoverNoticeClient
+                }
+                if let previous { Darwin.close(previous) }
                 return true
             case .acquireCredential:
                 break
@@ -3917,7 +4022,8 @@ final class TLCredentialBroker: @unchecked Sendable {
                    requestMagic == readOnlyIntentMagic ||
                    requestMagic == readWriteIntentMagic ||
                    requestMagic == terminalMagic ||
-                   requestMagic == resumeReportMagic),
+                   requestMagic == resumeReportMagic ||
+                   requestMagic == handoverNoticeMagic),
                   uint32(request, at: 4) == protocolVersion else {
                 throw TLCredentialBrokerClientRequestError.rejected(
                     "The credential request was rejected.")
@@ -3929,6 +4035,18 @@ final class TLCredentialBroker: @unchecked Sendable {
                     "The credential request was rejected.")
             }
             if requestMagic == terminalMagic { return .terminal }
+            if requestMagic == handoverNoticeMagic {
+                // Kept open and written to later: the write must not raise
+                // SIGPIPE at a volume that went away, and is bounded.
+                let refusal = protectAcceptedSocket(
+                    descriptor,
+                    timeoutMilliseconds: max(1, exchangeTimeoutMilliseconds))
+                guard refusal == 0 else {
+                    throw TLProductError.system(
+                        "Could not protect the handover notice: \(String(cString: strerror(refusal)))")
+                }
+                return .handoverNotice
+            }
             if requestMagic == resumeReportMagic {
                 // The report carries its outcome past the request every
                 // message shares, so the extra word is read only once the

@@ -119,7 +119,7 @@ impl<'a, S: ReadState> Batch<'a, S> {
                     size_of::<protocol::TLShareDataHeader>() as u32 + self.entries[index].length;
                 if self
                     .state
-                    .post(self.id, index as u64, self.banks[index], &[length])
+                    .post(self.id, index as u64, self.banks[index], 0, &[length])
                     != 0
                 {
                     return Err(libc::EIO);
@@ -147,8 +147,7 @@ impl<'a, S: ReadState> Batch<'a, S> {
             return false;
         };
         header.matches(self.id, index as u64, entry.offset, entry.length as usize)
-            && crate::crc::checksum(&bytes[size_of::<protocol::TLShareDataHeader>()..])
-                == header.checksum
+            && header.intact(&bytes[size_of::<protocol::TLShareDataHeader>()..])
     }
     fn group_bytes(&self, first: usize, end: usize) -> usize {
         self.entries[first..end]
@@ -269,6 +268,7 @@ impl<'a, S: ReadState> Batch<'a, S> {
                 receive,
                 true,
                 until,
+                false,
             );
             phases.receive_ns = phases.receive_ns.saturating_add(elapsed_ns(started));
             if error != 0 {
@@ -286,6 +286,7 @@ impl<'a, S: ReadState> Batch<'a, S> {
                         receive,
                         true,
                         count,
+                        false,
                     ) != 0
                     {
                         return Err(libc::EIO);
@@ -694,6 +695,7 @@ pub(crate) unsafe fn absorb<S: ReadState>(
             &mut pending.receive,
             true,
             count,
+            false,
         );
         pending.phases.receive_ns += elapsed_ns(poll_started);
         if code != 0 {
@@ -763,6 +765,7 @@ pub(crate) unsafe fn progress<S: ReadState>(
             &mut pending.receive,
             false,
             count,
+            false,
         );
         pending.phases.receive_ns += elapsed_ns(poll_started);
         if code != 0 {

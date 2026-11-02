@@ -23,6 +23,7 @@ private enum RotorFSUIViewTests {
         try await testFolderConnectVerb()
         try await testCatalogAnswersAnUnservedConnect()
         try await testFolderReconnectVerb()
+        try await testFolderUpgradeVerb()
         try await testConnectionObservationCanRemainPending()
         try await testTrustVerbsEnterTheAgentOneAtATime()
         try await testFoldersConnectOneAtATime()
@@ -72,11 +73,13 @@ private enum RotorFSUIViewTests {
         try testNetworkListsTheMacsByTheirLink()
         try testMoreThunderboltLinksHint()
         try testWindowSidebarAndPagesRender()
+        testMonitoringRowTotalsFitTheirColumn()
         try testWindowPresentsAFlowRaisedOnAnyPage()
         try testMenuBarRenders()
         try testNotificationAuthorizationReachesSettings()
         try testSettingsStatusPaneRenders()
         try testEverySymbolTheAppNamesExists()
+        testMacPicturesFollowTheModel()
         try await testNotificationAuthorizationIsAsked()
         try await testConfigurationResetFlow()
         try testServiceUpdateIsNotAnError()
@@ -472,7 +475,7 @@ private enum RotorFSUIViewTests {
                     directAddress: "fe80::1%en3", rdmaDevice: "rdma_en3",
                     authenticatedAt: Date(timeIntervalSinceReferenceDate: 50)),
             ],
-            hardwareModel: "Mac Studio (2025)",
+            hardwareModel: "Mac15,14",
             catalog: RotorFSPeerCatalogSnapshot(
                 observedAt: catalogObservedAt,
                 shares: catalogShares ??
@@ -484,7 +487,7 @@ private enum RotorFSUIViewTests {
                 inventoryError: inventoryError, presentationError: nil,
                 identity: RotorFSIdentityStatus(
                     status: "configured", fingerprint: fingerprint("a"),
-                    detail: nil, hardwareModel: "MacBook Pro (14-inch, 2024)"),
+                    detail: nil, hardwareModel: "Mac17,2"),
                 discoveryAvailable: current.status.discoveryAvailable,
                 trustedPeers: [enriched],
                 peerControl: current.status.peerControl,
@@ -1412,6 +1415,50 @@ private enum RotorFSUIViewTests {
                     state: .failed, processIdentifier: nil,
                     detail: "The Thunderbolt link was lost.",
                     interruption: interruption)]))
+    }
+
+    /// Use Faster Link on a folder reading over one of two links: a volume
+    /// that keeps its session answers the press with why, which the row
+    /// keeps while the offer stands; one that hands over is waited for as a
+    /// Reconnect is, with the row saying it is moving, and nothing opens in
+    /// Finder, where the folder already is.
+    private static func testFolderUpgradeVerb() async throws {
+        let refused = try moreLinksStore(lanes: 1, standalone: 2)
+        refused.browseCatalog = { _, _ in throw CancellationError() }
+        final class Presses: @unchecked Sendable {
+            private let lock = NSLock()
+            private var ids: [UUID] = []
+            var value: [UUID] { lock.withLock { ids } }
+            func note(_ id: UUID) { lock.withLock { ids.append(id) } }
+        }
+        let presses = Presses()
+        let refusal = "RotorFS could not move \u{201C}Engineering\u{201D} to a faster link right now. It stays connected as it was."
+        let status = withReadLanes(
+            1, try catalogServiceReply(), multiLinkVolume: true).status
+        refused.upgradeConnectionCall = { id, _ in
+            presses.note(id)
+            return RotorFSServiceReply(
+                success: false, message: refusal, status: status)
+        }
+        guard let card = refused.macCards.first,
+              let row = card.folders.first(where: \.isMounted) else {
+            fail("the live fixture mounts one folder")
+        }
+        check(row.offersUpgrade && !row.offersReconnect && !row.offersConnect,
+              "the folder on one of two links offers Use Faster Link alone")
+        refused.upgrade(row, of: card)
+        try await waitUntil(
+            refused.pendingFolders.isEmpty, "the refused upgrade settles")
+        let after = refused.macCards[0].folders.first(where: \.isMounted)
+        check(presses.value == [row.mount!.id] &&
+                refused.folderErrors[row.id]?.code ==
+                    "connection_upgrade_rejected" &&
+                refused.folderErrors[row.id]?.stepTitle ==
+                    "Move the shared folder to a faster link" &&
+                after?.attentionLine == refusal &&
+                after?.offersUpgrade == true &&
+                refused.upgradingFolders.isEmpty,
+              "a refused Use Faster Link says why on the connected row, which keeps the offer")
     }
 
     /// The per-row Reconnect through its own Agent seam: the interrupted
@@ -5806,7 +5853,7 @@ private enum RotorFSUIViewTests {
             return RotorFSIdentityStatus(
                 status: "configured",
                 fingerprint: String(repeating: "a", count: 64),
-                detail: nil, hardwareModel: "MacBook Pro (14-inch, 2024)")
+                detail: nil, hardwareModel: "Mac17,2")
         }
     }
 
@@ -5818,8 +5865,7 @@ private enum RotorFSUIViewTests {
         store.apply(try catalogServiceReply())
         let current = try serviceReply(peerState: "active")
         let mac = store.snapshot.trustedMacs[0]
-        check(mac.hardwareModel == "Mac Studio (2025)" &&
-                mac.glyph == "macstudio" &&
+        check(mac.hardwareModel == "Mac15,14" &&
                 mac.catalog?.observedAt ==
                     Date(timeIntervalSinceReferenceDate: 9) &&
                 mac.catalog?.shares.map(\.id) == [shareID, uuid(4)] &&
@@ -5828,8 +5874,7 @@ private enum RotorFSUIViewTests {
                     Date(timeIntervalSinceReferenceDate: 50),
               "status lifts the hardware model, the persisted catalog and the newest authentication onto the trusted-Mac row")
         check(store.snapshot.identity?.hardwareModel ==
-                "MacBook Pro (14-inch, 2024)" &&
-                store.snapshot.identity?.glyph == "macbook",
+                "Mac17,2",
               "status lifts this Mac's hardware model onto its identity")
 
         let cards = store.snapshot.macCards()
@@ -7814,7 +7859,7 @@ private enum RotorFSUIViewTests {
             createdAt: first.createdAt, activatedAt: first.activatedAt,
             revokedAt: nil, remoteRevocationAcknowledgedAt: nil,
             routeHints: first.routeHints,
-            hardwareModel: "Mac mini (2024)",
+            hardwareModel: "Mac16,10",
             catalog: RotorFSPeerCatalogSnapshot(
                 observedAt: Date(timeIntervalSinceReferenceDate: 9),
                 shares: [captures]))
@@ -8029,7 +8074,7 @@ private enum RotorFSUIViewTests {
         let codeless = readyStore()
         codeless.snapshot.identity = RotorFSIdentityPresentation(
             state: .configured, fingerprint: nil, detail: nil,
-            hardwareModel: "Mac Studio (2025)")
+            hardwareModel: "Mac15,14")
         codeless.applyPhysicalPeerDiscovery(
             physicalDiscovery(peers: [physicalPeer(id: uuid(9))]))
         guard let codelessCard = codeless.macCards.first else {
@@ -8859,7 +8904,7 @@ private enum RotorFSUIViewTests {
         store.snapshot.serviceHealth = .ready
         store.snapshot.identity = RotorFSIdentityPresentation(
             state: .configured, fingerprint: fingerprint("a"), detail: nil,
-            hardwareModel: "Mac Studio (2025)")
+            hardwareModel: "Mac15,14")
         store.snapshot.fileSystemExtension = .enabled
         store.snapshot.shareInventoryAvailable = true
         store.snapshot.mountInventoryAvailable = true
@@ -9370,25 +9415,25 @@ private enum RotorFSUIViewTests {
             store.snapshot.trustedMacs = [
                 networkTrustedMac(
                     macbookTrust, "mac-laptop", "m",
-                    hardwareModel: "MacBook Pro (14-inch, 2024)",
+                    hardwareModel: "Mac17,2",
                     trustedSince: fixtureDate(2026, 9, 5),
                     lastAuthenticatedAt: authenticated,
                     lastAuthenticatedLinkClass: .thunderbolt),
                 networkTrustedMac(
                     miniTrust, "Lab Mac mini", "n",
-                    hardwareModel: "Mac mini (2024)",
+                    hardwareModel: "Mac16,10",
                     trustedSince: fixtureDate(2026, 9, 7),
                     lastAuthenticatedAt: authenticated,
                     lastAuthenticatedLinkClass: .thunderbolt),
                 networkTrustedMac(
                     boothTrust, "Sound Booth", "o",
-                    hardwareModel: "Mac mini (2024)",
+                    hardwareModel: "Mac16,10",
                     trustedSince: fixtureDate(2026, 9, 9),
                     lastAuthenticatedAt: authenticated,
                     lastAuthenticatedLinkClass: .ethernet),
                 networkTrustedMac(
                     editBayTrust, "Edit Bay", "p",
-                    hardwareModel: "Mac Studio (2025)",
+                    hardwareModel: "Mac15,14",
                     trustedSince: fixtureDate(2026, 8, 30),
                     lastAuthenticatedAt: yesterdayEvening,
                     lastAuthenticatedLinkClass: .ethernet),
@@ -9596,53 +9641,67 @@ private enum RotorFSUIViewTests {
     /// on RDMA with a lane count its session reported, and more standalone
     /// ports in the current scan than that count; the bridge is a link for
     /// the Map's label but never a lane, so it does not count here.
+    private static func withReadLanes(
+        _ lanes: Int?, _ reply: RotorFSServiceReply,
+        multiLinkVolume: Bool
+    ) -> RotorFSServiceReply {
+        let status = reply.status
+        return RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: status.agentProcessIdentifier,
+                inventoryError: status.inventoryError,
+                presentationError: status.presentationError,
+                identity: status.identity,
+                discoveryAvailable: status.discoveryAvailable,
+                trustedPeers: status.trustedPeers,
+                peerControl: status.peerControl,
+                shares: status.shares,
+                connections: status.connections.map { item in
+                    // The shared fixture's folder runs over TCP; this
+                    // one is on the cable, where lanes exist.
+                    var connection = item.connection.withLiveState(
+                        mounted: true, trustState: "verified",
+                        runtimeTransport: "rdma", routeClass: "thunderbolt")
+                    connection.readLanes = lanes
+                    connection.multiLink = multiLinkVolume
+                    return RotorFSServiceConnectionStatus(
+                        connection: connection, state: item.state,
+                        processIdentifier: item.processIdentifier,
+                        detail: item.detail)
+                }))
+    }
+    private static func moreLinksStore(
+        lanes: Int?, standalone: Int, multiLink: Bool = true,
+        multiLinkVolume: Bool = true
+    ) throws -> RotorFSUIStore {
+        let value = RotorFSUIStore()
+        value.apply(withReadLanes(
+            lanes, try catalogServiceReply(),
+            multiLinkVolume: multiLinkVolume))
+        value.setFileSystemExtensionState(.enabled)
+        value.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
+            RotorFSPhysicalPeer(
+                discoveryID: uuid(9), displayName: "Studio Mac",
+                hostName: "peer-a.local", address: "fe80::1%en3",
+                identityFingerprint: fingerprint("c"), controlPort: 19_819,
+                protocolVersion: 2, bridgeMember: "en3",
+                rdmaDevice: "rdma_en3", mappingState: .ready,
+                disabledReason: nil, linkCount: 2,
+                standaloneLinkCount: standalone),
+        ]))
+        value.snapshot.multiLinkEnabled = multiLink
+        return value
+    }
+
     private static func testMoreThunderboltLinksHint() throws {
-        func withReadLanes(
-            _ lanes: Int?, _ reply: RotorFSServiceReply
-        ) -> RotorFSServiceReply {
-            let status = reply.status
-            return RotorFSServiceReply(
-                success: true, message: nil,
-                status: RotorFSServiceStatus(
-                    agentProcessIdentifier: status.agentProcessIdentifier,
-                    inventoryError: status.inventoryError,
-                    presentationError: status.presentationError,
-                    identity: status.identity,
-                    discoveryAvailable: status.discoveryAvailable,
-                    trustedPeers: status.trustedPeers,
-                    peerControl: status.peerControl,
-                    shares: status.shares,
-                    connections: status.connections.map { item in
-                        // The shared fixture's folder runs over TCP; this
-                        // one is on the cable, where lanes exist.
-                        var connection = item.connection.withLiveState(
-                            mounted: true, trustState: "verified",
-                            runtimeTransport: "rdma", routeClass: "thunderbolt")
-                        connection.readLanes = lanes
-                        return RotorFSServiceConnectionStatus(
-                            connection: connection, state: item.state,
-                            processIdentifier: item.processIdentifier,
-                            detail: item.detail)
-                    }))
-        }
         func store(
-            lanes: Int?, standalone: Int, multiLink: Bool = true
+            lanes: Int?, standalone: Int, multiLink: Bool = true,
+            multiLinkVolume: Bool = true
         ) throws -> RotorFSUIStore {
-            let value = RotorFSUIStore()
-            value.apply(withReadLanes(lanes, try catalogServiceReply()))
-            value.setFileSystemExtensionState(.enabled)
-            value.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
-                RotorFSPhysicalPeer(
-                    discoveryID: uuid(9), displayName: "Studio Mac",
-                    hostName: "peer-a.local", address: "fe80::1%en3",
-                    identityFingerprint: fingerprint("c"), controlPort: 19_819,
-                    protocolVersion: 2, bridgeMember: "en3",
-                    rdmaDevice: "rdma_en3", mappingState: .ready,
-                    disabledReason: nil, linkCount: 2,
-                    standaloneLinkCount: standalone),
-            ]))
-            value.snapshot.multiLinkEnabled = multiLink
-            return value
+            try moreLinksStore(
+                lanes: lanes, standalone: standalone, multiLink: multiLink,
+                multiLinkVolume: multiLinkVolume)
         }
         func mountedRow(_ value: RotorFSUIStore) -> RotorFSMacFolderRow? {
             value.macCards.first?.folders.first(where: \.isMounted)
@@ -9652,16 +9711,30 @@ private enum RotorFSUIViewTests {
             fail("the live fixture mounts one folder")
         }
         check(row.moreLinksLine == RotorFSMacFolderRow.moreLinksLine &&
-                row.moreLinksLine ==
-                    "More Thunderbolt links are available. Eject it in Finder, then connect again to use them." &&
+                row.moreLinksLine == "More Thunderbolt links are available." &&
+                row.offersUpgrade &&
                 row.attentionLine == nil && row.fasterLinkLine == nil &&
                 row.accessibilitySummary.contains(RotorFSMacFolderRow.moreLinksLine) &&
                 oneOfTwo.macCards.first?.moreLinksLine ==
                     RotorFSMacFolderRow.offer(
                         "More Thunderbolt links are available.",
-                        naming: row.name, toUse: true) &&
+                        naming: row.name) &&
                 oneOfTwo.macCards.first?.fasterLinkLine == nil,
-              "a folder on one of two standalone links says, quietly, that connecting again uses both")
+              "a folder on one of two standalone links says, quietly, that more are there, and offers Use Faster Link")
+        let oneLinkVolume = try store(
+            lanes: 1, standalone: 2, multiLinkVolume: false)
+        guard let singleRow = mountedRow(oneLinkVolume) else {
+            fail("the live fixture mounts one folder")
+        }
+        check(singleRow.moreLinksLine == RotorFSMacFolderRow.moreLinksEjectLine &&
+                singleRow.moreLinksLine ==
+                    "More Thunderbolt links are available. Eject it in Finder, then connect again to use them." &&
+                !singleRow.offersUpgrade &&
+                oneLinkVolume.macCards.first?.moreLinksLine ==
+                    RotorFSMacFolderRow.ejectOffer(
+                        "More Thunderbolt links are available.",
+                        naming: singleRow.name),
+              "a volume mounted to read over one link names the eject and a new Connect, since a resume keeps it on one")
         let allLanes = try store(lanes: 2, standalone: 2)
         let bridgeBeside = try store(lanes: 1, standalone: 1)
         let settingOff = try store(lanes: 1, standalone: 2, multiLink: false)
@@ -9681,8 +9754,10 @@ private enum RotorFSUIViewTests {
                 offered.offersReconnect == quiet.offersReconnect &&
                 offered.attentionLine == nil &&
                 RotorFSReportCode.display(RotorFSMacFolderRow.moreLinksLine) ==
-                    RotorFSMacFolderRow.moreLinksLine,
-              "the offer moves no verb, adds no attention line, and carries no report code")
+                    RotorFSMacFolderRow.moreLinksLine &&
+                RotorFSReportCode.display(RotorFSMacFolderRow.moreLinksEjectLine) ==
+                    RotorFSMacFolderRow.moreLinksEjectLine,
+              "the offer moves neither Connect nor Reconnect, adds no attention line, and carries no report code")
         guard sessionHasGraphicAccess else { return }
         let quietCapture = folderRowCapture(quiet, height: 140)
         let offeredCapture = folderRowCapture(offered, height: 140)
@@ -9729,6 +9804,34 @@ private enum RotorFSUIViewTests {
                 RotorFSDateText.lastSeenText(lastSeen)
                     .hasPrefix("yesterday at "),
               "a Mac nothing reaches leads with when it was last seen, not with Not connected")
+    }
+
+    /// A Mac's row on Monitoring ends with what it moved in the window, one
+    /// total to a line: after a minute of reading and writing at once, both
+    /// totals on one line would overrun the row's 190 pt column and lose
+    /// the written total to an ellipsis. Each line is measured as the view
+    /// draws it, at the widest value every unit can print, so a longer word
+    /// or a narrower column fails here rather than on someone's screen.
+    private static func testMonitoringRowTotalsFitTheirColumn() {
+        let size = NSFont.preferredFont(forTextStyle: .subheadline).pointSize
+        let font = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .regular)
+        func width(_ text: String) -> CGFloat {
+            NSAttributedString(string: text, attributes: [.font: font])
+                .size().width
+        }
+        // Each just short of the next unit, which from kB up prints as
+        // 1000.00 of this one, and an hour at well past the link's speed
+        // in TB.
+        let widest: [UInt64] = [
+            999, 999_999, 999_999_999, 999_999_999_999, 99_990_000_000_000,
+        ]
+        for bytes in widest {
+            let lines = RotorFSMonitoringView.movedLines(
+                read: bytes, written: bytes)
+            check(width(lines.read) <= RotorFSMonitoringView.bytesColumn &&
+                    width(lines.written) <= RotorFSMonitoringView.bytesColumn,
+                  "\(lines.read) and \(lines.written) each fit a Mac row's totals column")
+        }
     }
 
     /// The shell and its two new pages draw, in both appearances, and each
@@ -10093,6 +10196,18 @@ private enum RotorFSUIViewTests {
                 RotorFSAppSettingsView.notificationsUnaskedButton ==
                 "Turn On…",
             "the unasked footer says macOS has not been asked, and offers the card's own Turn On…")
+        // The automatic reconnect's footer says when RotorFS tries, what
+        // turning it off leaves, and when a change applies.
+        check(
+            RotorFSAppSettingsView.autoReconnectFooter ==
+                "When a connection ends and the folder is still in Finder, RotorFS tries to reconnect it: within seconds, then less often for an hour, and again whenever a cable or network comes back. With this off, folders wait for you to click Reconnect. Changes apply from the next attempt.",
+            "the automatic reconnect footer says when RotorFS tries and what the switch leaves")
+        // The automatic move's footer names the links, the cost that makes
+        // it a switch, and what turning it off leaves.
+        check(
+            RotorFSAppSettingsView.autoFasterLinkFooter ==
+                "When a faster way to reach a Mac comes up, such as a Thunderbolt cable, a second cable or Ethernet instead of Wi-Fi, RotorFS moves the folders connected from that Mac onto it. Apps using a folder pause for a few seconds while it moves. With this off, click Use Faster Link on the folder instead.",
+            "the automatic faster-link footer names the links, the pause and what the switch leaves")
         // The answer is what swaps the footer and puts each button there,
         // which a capture of any one state cannot tell apart: captured at
         // one size, the three answers draw three different panes.
@@ -10210,6 +10325,29 @@ private enum RotorFSUIViewTests {
               "the sweep reads a glyph the model chooses, not a call site")
     }
 
+    /// The window draws each Mac as Finder pictures its model, at the size
+    /// it stands at, and a code macOS declares no Mac for — a newer model,
+    /// a marketing name — as macOS's generic Mac. NSWorkspace makes
+    /// a new image on every call, so each picture is kept per model and
+    /// size. This needs no graphic access.
+    private static func testMacPicturesFollowTheModel() {
+        let studio = RotorFSMacPicture.picture("Mac15,14", side: 44)
+        let generic = RotorFSMacPicture.picture(nil, side: 44)
+        check(studio != nil &&
+                studio?.size == NSSize(width: 44, height: 44) &&
+                studio === RotorFSMacPicture.picture("Mac16,9", side: 44) &&
+                studio === RotorFSMacPicture.picture("Mac15,14", side: 44) &&
+                RotorFSMacPicture.picture("Mac15,14", side: 64)?.size ==
+                    NSSize(width: 64, height: 64),
+              "a Mac Studio's code draws its model's picture, kept per model and size")
+        check(generic != nil && generic !== studio &&
+                RotorFSMacPicture.picture("Mac99,1", side: 44) === generic &&
+                RotorFSMacPicture.picture(
+                    "Mac Studio (2025)", side: 44) === generic &&
+                RotorFSMacPicture.picture("iPhone15,2", side: 44) === generic,
+              "an unknown model, a marketing name and another device's code draw the generic Mac")
+    }
+
     /// Every SF Symbol name the App writes at a call site: the literals
     /// passed to `systemName:`, `systemImage:`, `systemSymbolName:` and
     /// `symbolName:`. The scan runs by call span rather than by line
@@ -10321,13 +10459,10 @@ private enum RotorFSUIViewTests {
                 kind: .identity, state: state, detail: "", remedy: nil)
                 .systemImage)
         }
-        let hardwareModels: [String?] = [
-            "MacBook Pro", "Mac mini", "Mac Studio", "Mac Pro", nil,
+        let families: [RotorFSMacFamily] = [
+            .macStudio, .macMini, .macBook, .iMac, .macPro, .mac,
         ]
-        for model in hardwareModels {
-            names.insert(RotorFSDeviceGlyph.symbolName(hardwareModel: model))
-        }
-        names.insert(RotorFSDeviceGlyph.fallbackSymbolName)
+        for family in families { names.insert(family.symbolName) }
         names.insert(RotorFSUIStore.pendingTrustRequestBadgeSystemImage)
         names.insert("exclamationmark.circle.fill")
         names.insert("xmark.circle.fill")
@@ -11467,7 +11602,9 @@ private enum RotorFSUIViewTests {
                 "runtimeTransport": "authenticated_tcp"
               },
               "state": "running",
-              "processIdentifier": 789
+              "processIdentifier": 789,
+              "movingToFasterLink": false,
+              "awaitsFasterLinkLook": false
             }]
           }
         }

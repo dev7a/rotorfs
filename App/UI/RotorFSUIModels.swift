@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 enum RotorFSSceneID {
     static let management = "management"
@@ -195,21 +196,64 @@ enum RotorFSRunState: String, Equatable, Sendable {
     var isTransitioning: Bool { self == .starting || self == .stopping }
 }
 
-/// The SF Symbol for a Mac's hardware family, chosen by the product-name
-/// prefix the peer advertised ("Mac Studio (2025)"). A model identifier
-/// ("Mac15,14"), an iMac, or no model at all falls back to a desktop.
-enum RotorFSDeviceGlyph {
-    static let fallbackSymbolName = "desktopcomputer"
+/// What a Mac is, from the model code it advertised (`hw.model`, such as
+/// "Mac15,14"). macOS declares a type for every Mac model it knows, under
+/// the tag class `com.apple.device-model-code`: the type conforms to its
+/// family's, and its icon is Finder's picture of the model. A code this
+/// Mac's macOS declares no Mac for — a newer model, a model name sent
+/// in place of a code ("Mac Studio (2025)"), another device's code — or no
+/// code at all is a Mac of no family it knows.
+enum RotorFSMacFamily: Equatable, Sendable {
+    case macStudio
+    case macMini
+    case macBook
+    case iMac
+    case macPro
+    case mac
 
-    static func symbolName(hardwareModel: String?) -> String {
-        guard let hardwareModel else { return fallbackSymbolName }
-        let family = hardwareModel
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if family.hasPrefix("macbook") { return "macbook" }
-        if family.hasPrefix("mac mini") { return "macmini" }
-        if family.hasPrefix("mac studio") { return "macstudio" }
-        if family.hasPrefix("mac pro") { return "macpro.gen3" }
-        return fallbackSymbolName
+    private static let families: [(String, RotorFSMacFamily)] = [
+        ("com.apple.macstudio", .macStudio), ("com.apple.macmini", .macMini),
+        ("com.apple.mac.laptop", .macBook), ("com.apple.imac", .iMac),
+        ("com.apple.macpro", .macPro),
+    ]
+
+    init(modelCode: String?) {
+        guard let type = Self.modelType(modelCode) else {
+            self = .mac
+            return
+        }
+        self = Self.families.first { identifier, _ in
+            UTType(identifier).map { type.conforms(to: $0) } ?? false
+        }?.1 ?? .mac
+    }
+
+    /// The type macOS declares for the Mac model `code`, such as
+    /// `com.apple.macstudio-2025` for "Mac15,14"; nil for a code it does
+    /// not declare, or declares for a device that is not a Mac.
+    static func modelType(_ code: String?) -> UTType? {
+        guard let code, !code.isEmpty,
+              let type = UTType(
+                tag: code, tagClass: UTTagClass(
+                    rawValue: "com.apple.device-model-code"),
+                conformingTo: nil),
+              type.isDeclared, let mac = macType, type.conforms(to: mac)
+        else { return nil }
+        return type
+    }
+
+    /// A Mac of no particular model, whose icon is macOS's picture of one.
+    static let macType = UTType("com.apple.mac")
+
+    /// The family's SF Symbol, for the places macOS tints: the menu bar
+    /// extra's rows draw a Mac with it, where the window draws its picture.
+    var symbolName: String {
+        switch self {
+        case .macStudio: return "macstudio"
+        case .macMini: return "macmini"
+        case .macBook: return "macbook"
+        case .macPro: return "macpro.gen3"
+        case .iMac, .mac: return "desktopcomputer"
+        }
     }
 }
 
@@ -460,8 +504,8 @@ struct RotorFSIdentityPresentation: Equatable, Sendable {
     let state: RotorFSIdentityState
     let fingerprint: String?
     let detail: String?
-    /// This Mac's hardware family ("Mac Studio (2025)"); nil when the
-    /// Agent could not read it.
+    /// This Mac's model code ("Mac15,14"); nil when the Agent could not
+    /// read it.
     let hardwareModel: String?
 
     init(
@@ -481,10 +525,6 @@ struct RotorFSIdentityPresentation: Equatable, Sendable {
             state: RotorFSIdentityState(serviceValue: identity.status),
             fingerprint: identity.fingerprint, detail: identity.detail,
             hardwareModel: identity.hardwareModel)
-    }
-
-    var glyph: String {
-        RotorFSDeviceGlyph.symbolName(hardwareModel: hardwareModel)
     }
 }
 
@@ -629,6 +669,17 @@ struct RotorFSMountPresentation: Identifiable, Equatable, Sendable {
     /// How many RDMA lanes the running session reads over, 1 to 4; nil
     /// over TCP and whenever the Agent reported none.
     let readLanes: Int?
+    /// Whether the volume reads across more than one Thunderbolt link, as
+    /// "Use multiple Thunderbolt links" was when it mounted and every
+    /// resume of it keeps: only then can moving it to a faster link add
+    /// links. Nil when the Agent reported no volume.
+    let multiLink: Bool?
+    /// The Agent is moving the volume to a faster link: a press, from this
+    /// Mac or another window, or the Agent's own move after a link came up.
+    let movingToFasterLink: Bool
+    /// The Agent is about to look for a faster route for this folder on its
+    /// own, after an interface change, and move it if it finds one.
+    let awaitsFasterLinkLook: Bool
 
     init(
         id: UUID, peerTrustID: UUID, remoteShareID: UUID,
@@ -640,7 +691,10 @@ struct RotorFSMountPresentation: Identifiable, Equatable, Sendable {
         routeClass: RotorFSLinkClass?,
         trust: RotorFSTrustState, detail: String?,
         interruption: RotorFSConnectionInterruption? = nil,
-        readLanes: Int? = nil
+        readLanes: Int? = nil,
+        multiLink: Bool? = nil,
+        movingToFasterLink: Bool = false,
+        awaitsFasterLinkLook: Bool = false
     ) {
         self.id = id
         self.peerTrustID = peerTrustID
@@ -660,6 +714,9 @@ struct RotorFSMountPresentation: Identifiable, Equatable, Sendable {
         self.detail = detail
         self.interruption = interruption
         self.readLanes = readLanes
+        self.multiLink = multiLink
+        self.movingToFasterLink = movingToFasterLink
+        self.awaitsFasterLinkLook = awaitsFasterLinkLook
     }
 
     var isMounted: Bool { mounted }
@@ -846,6 +903,12 @@ struct RotorFSMountPresentation: Identifiable, Equatable, Sendable {
                 return "RotorFS Connection Needs Attention. The connection ended and \u{201C}\(name)\u{201D} is still mounted. \(interruptionAdvice(.exactPresent))" +
                     writeWarning
             }
+            // Attempts still coming on their own: nothing needs the
+            // reader yet, and Reconnect is only a way to try sooner.
+            if interruption.reconnectsAutomatically {
+                return "RotorFS Connection Was Interrupted. The connection ended and \u{201C}\(name)\u{201D} is still mounted. RotorFS keeps trying to reconnect it: the volume stays in Finder, and ejecting it there is still how you disconnect." +
+                    writeWarning
+            }
             return "RotorFS Connection Needs Attention. The connection ended and \u{201C}\(name)\u{201D} is still mounted. Reconnect to use it again: the volume stays in Finder, and ejecting it there is still how you disconnect." +
                 writeWarning
         case .unproved:
@@ -939,7 +1002,7 @@ struct RotorFSActionErrorPresentation: Equatable, Sendable {
     /// refusal is history the row keeps as `Last reconnect attempt`, so it
     /// is never one of these.
     var connectRefusalSentence: String? {
-        guard step != "connection_reconnect",
+        guard step != "connection_reconnect", step != "connection_upgrade",
               code == "invalid_configuration" || code == "connection_failed"
         else { return nil }
         return message
@@ -967,6 +1030,7 @@ struct RotorFSActionErrorPresentation: Equatable, Sendable {
         case "peer_connect_share": return "Connect to the shared folder"
         case "connection": return "Mount the shared folder"
         case "connection_reconnect": return "Reconnect the shared folder"
+        case "connection_upgrade": return "Move the shared folder to a faster link"
         case "connection_failure_dismissal": return "Dismiss the failure warning"
         case "connection_interruption_dismissal":
             return "Dismiss the interruption warning"
@@ -1091,7 +1155,7 @@ struct RotorFSPhysicalPeerPresentation: Identifiable, Equatable, Sendable {
     let mappingState: RotorFSThunderboltPeerMappingState
     let disabledReason: String?
     let trustedPeerID: UUID?
-    /// The hardware family the Mac advertised on the link; nil until it
+    /// The model code the Mac advertised on the link; nil until it
     /// described one.
     let hardwareModel: String?
     /// When a Mac kept visible after leaving the link was last on it; nil
@@ -1245,7 +1309,7 @@ struct RotorFSTrustedMacPresentation: Identifiable, Equatable, Sendable {
     let activeSessionCount: Int?
     let sessionTransports: [RotorFSTransport]
     let sessionInventoryStale: Bool
-    /// The hardware family the Mac advertised; nil until it described one.
+    /// The model code the Mac advertised; nil until it described one.
     let hardwareModel: String?
     /// The folder list the Mac last served; nil until the first
     /// authenticated catalog fetch.
@@ -1293,10 +1357,6 @@ struct RotorFSTrustedMacPresentation: Identifiable, Equatable, Sendable {
         self.lastAuthenticatedAt = lastAuthenticatedAt
         self.lastAuthenticatedLinkClass = lastAuthenticatedLinkClass
         self.pendingApproval = pendingApproval
-    }
-
-    var glyph: String {
-        RotorFSDeviceGlyph.symbolName(hardwareModel: hardwareModel)
     }
 
     var stateDate: Date {
@@ -1899,6 +1959,10 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
     /// `connectionTitle` vocabulary: what is being reconnected is a
     /// volume that never left Finder, which "Connecting…" does not say.
     static let reconnectingTitle = "Reconnecting…"
+    /// The words for a Use Faster Link in flight: the folder stays in
+    /// Finder and nothing was lost, so neither "Reconnecting…" nor
+    /// "Connecting…" says it.
+    static let upgradingTitle = "Moving to a faster link…"
 
     /// The row's identity: the trust the folder is reached through and the
     /// remote share, together. A Mac trusted again under a new record may
@@ -1938,14 +2002,12 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
     let allowsRecordActions: Bool
     /// Thunderbolt reaches this folder's Mac while the folder itself is
     /// open over the network, by `RotorFSUISnapshot.cableIsAvailable(to:of:)`.
-    /// The row states it and offers nothing: the route is chosen when a
-    /// folder opens, so the cable is reached by ejecting the volume and
-    /// connecting again, and RotorFS moves nothing on its own.
+    /// The row states it and offers Use Faster Link (`offersUpgrade`),
+    /// which moves the running volume onto the cable without an eject.
     let cableIsAvailable: Bool
     /// Ethernet reaches this folder's Mac while the folder itself runs
     /// over Wi-Fi, by `RotorFSUISnapshot.ethernetIsAvailable(to:of:)`. The
-    /// same statement one rank down the link order, with the same remedy
-    /// and the same silence about verbs.
+    /// same statement one rank down the link order, with the same verb.
     let ethernetIsAvailable: Bool
     /// A Connect the store started for this row and has not resolved.
     let isPending: Bool
@@ -1954,10 +2016,11 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
     let error: RotorFSActionErrorPresentation?
 
     /// The folder reads over fewer Thunderbolt links than now reach its
-    /// Mac, by `RotorFSUISnapshot.moreLinksAreAvailable(to:of:)`. Like the
-    /// faster-link facts, the row states it and offers nothing: a running
-    /// session keeps its lanes, and the rest are reached by ejecting the
-    /// folder and connecting again.
+    /// Mac, by `RotorFSUISnapshot.moreLinksAreAvailable(to:of:)`. A volume
+    /// that reads across several links reaches the rest with Use Faster
+    /// Link (`offersUpgrade`); one mounted to read over a single link keeps
+    /// that through every resume, so for it the row names the eject and a
+    /// new Connect instead.
     var moreLinksAreAvailable: Bool = false
 
     /// A recent authenticated catalog fetched after this interruption.
@@ -1968,6 +2031,10 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
     /// this row, which `answeredRefusal` reads against the row's current
     /// catalog entry.
     var catalogRefusal: RotorFSCatalogRefusal? = nil
+
+    /// A Use Faster Link the store started for this row and has not
+    /// resolved, which `isUpgrading` reads.
+    var isUpgradePending: Bool = false
 
     /// The trust the folder is reached through.
     var trustID: UUID { id.trustID }
@@ -2042,17 +2109,72 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
         if hasCurrentRecoveryCatalog, share?.isSelectable != true { return false }
         return mount.interruptionIsResumable
     }
-    /// A Reconnect is running on this row: the press the store holds, or
-    /// the Agent's own resume, over a volume that never left Finder. The
-    /// row's own progress cannot be read from the connection alone —
-    /// `starting` under a mounted volume is exactly this and nothing
-    /// else — and the trailing spinner and the status line share the one
-    /// answer, so the button cannot stay live under a press in flight.
+    /// Use Faster Link: the folder runs, mounted, on a route slower than
+    /// one that reaches its Mac now — the network while the cable is
+    /// there, Wi-Fi while Ethernet is, or fewer Thunderbolt links than
+    /// reach it where the volume reads across several — so a press moves
+    /// the running volume there without an eject. The Agent hands the
+    /// volume over and resumes it over the fastest route it finds; apps
+    /// using the folder see a pause, not an error.
+    var offersUpgrade: Bool { !isPending && upgradeIsAvailable }
+    /// Use Faster Link's conditions apart from a press of the row's own:
+    /// the faster link is there and the Agent is not about to take it.
+    var upgradeIsAvailable: Bool {
+        fasterLinkIsThere && !awaitsAutomaticMove
+    }
+    /// The Agent is about to move this folder to the faster link the row
+    /// sees: **Move folders to faster links automatically** is on and the
+    /// looks after the link came up are still to come. The row says the
+    /// folder is moving rather than offering the press the Agent is about
+    /// to make; if the looks end without a move, the offer comes back.
+    var awaitsAutomaticMove: Bool {
+        mount?.awaitsFasterLinkLook == true && fasterLinkIsThere
+    }
+    /// A link faster than this running folder's reaches its Mac, one a move
+    /// could take it to.
+    private var fasterLinkIsThere: Bool {
+        guard allowsActions, let mount, mount.isMounted,
+              mount.state == .running, mount.interruption == nil,
+              !mount.movingToFasterLink
+        else { return false }
+        return cableIsAvailable || ethernetIsAvailable ||
+            (moreLinksAreAvailable && mount.multiLink == true)
+    }
+    /// A move to a faster link is running on this row, under a volume that
+    /// never left Finder: the store's press, which lasts until the resume
+    /// that takes the handed-over volume reports ready, or the Agent's own
+    /// answer, which also covers a move it started after a link came up
+    /// and the seconds before it starts one. It outranks `isReconnecting`
+    /// for the row's words: nothing was lost. Neither says it of a later
+    /// attempt on a handover whose resume failed, which is a reconnect like
+    /// any other.
+    var isUpgrading: Bool {
+        guard let mount, mount.isMounted else { return false }
+        return isUpgradePending || mount.movingToFasterLink ||
+            awaitsAutomaticMove
+    }
+    /// A Reconnect is running on this row: the press the store holds, the
+    /// Agent's own resume, or the Agent's attempts still coming on their
+    /// own, over a volume that never left Finder. The row's own progress
+    /// cannot be read from the connection alone — `starting` under a
+    /// mounted volume is exactly this and nothing else — and the trailing
+    /// spinner and the status line share the one answer, so the button
+    /// cannot stay live under a press in flight.
     var isReconnecting: Bool {
         guard let mount, mount.isMounted, mount.interruption != nil else {
             return false
         }
-        return isPending || mount.state == .starting
+        return isPending || mount.state == .starting || reconnectsOnItsOwn
+    }
+    /// The Agent says its attempts are still coming on their own:
+    /// **Reconnect folders automatically** is on and the interruption's
+    /// hour is not over. The row reads as reconnecting between attempts
+    /// too, rather than asking for a press RotorFS is about to make, and
+    /// keeps the sentence that says why under it; Reconnect Now in the
+    /// row's menu tries at once rather than at the next attempt.
+    var reconnectsOnItsOwn: Bool {
+        guard allowsActions, let mount, mount.isMounted else { return false }
+        return mount.interruption?.reconnectsAutomatically == true
     }
     var canReveal: Bool { mount?.canReveal ?? false }
     var mustEjectToDisconnect: Bool { mount?.mustEjectToDisconnect ?? false }
@@ -2100,43 +2222,49 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
     /// What a folder open over the network says while the cable is there
     /// and unused. It is an offer, not a fault, so like the more-links
     /// offer it carries no report code and is drawn as a quiet note
-    /// wherever it appears. The Mac details popover says it under the
+    /// wherever it appears. The row's Use Faster Link is the remedy, so the
+    /// note only states the link. The Mac details popover says it under the
     /// route, naming the folder, so one fact reads one way wherever it is
     /// met.
-    static let cableAvailableLine =
-        "Thunderbolt is available. Eject it in Finder, then connect again."
+    static let cableAvailableLine = "Thunderbolt is available."
 
     /// The same sentence for the wired link one rank below the cable,
     /// said to a folder running over Wi-Fi. One shape, so a reader who has
     /// met the cable's line reads this one without stopping.
-    static let ethernetAvailableLine =
-        "Ethernet is available. Eject it in Finder, then connect again."
+    static let ethernetAvailableLine = "Ethernet is available."
 
     /// The same two sentences said of a Mac with more than one such
-    /// folder. "It" would name neither of two folders, so the plural
-    /// names each of them, and ejecting one leaves the other where it
-    /// was. Only `RotorFSMacCardPresentation.fasterLinkLine` chooses
-    /// between the forms: a folder row is always about one folder.
+    /// folder, on a surface about the Mac, which has no button of its own:
+    /// they name the folders' button. Only
+    /// `RotorFSMacCardPresentation.fasterLinkLine` chooses between the
+    /// forms: a folder row is always about one folder.
     static let cableAvailableLines =
-        "Thunderbolt is available. Eject each folder in Finder, then connect it again."
+        "Thunderbolt is available. Click Use Faster Link on each folder."
     static let ethernetAvailableLines =
-        "Ethernet is available. Eject each folder in Finder, then connect it again."
+        "Ethernet is available. Click Use Faster Link on each folder."
 
     /// An offer said of a Mac with one such folder, on a surface about the
     /// Mac — the Network row, the details popover — where "it" would name
-    /// the link: the folder is named instead.
-    static func offer(_ lead: String, naming folder: String, toUse: Bool = false) -> String {
-        "\(lead) Eject \u{201C}\(folder)\u{201D} in Finder, then connect it again\(toUse ? " to use them" : "")."
+    /// the link: the folder is named instead, with the button that moves it.
+    static func offer(_ lead: String, naming folder: String) -> String {
+        "\(lead) Click Use Faster Link on \u{201C}\(folder)\u{201D}."
+    }
+
+    /// The more-links offer for a volume mounted to read over one link,
+    /// which keeps that through every resume: an eject and a new Connect
+    /// are the only way it reads across more.
+    static func ejectOffer(_ lead: String, naming folder: String) -> String {
+        "\(lead) Eject \u{201C}\(folder)\u{201D} in Finder, then connect it again to use them."
     }
 
     /// The faster link's sentence on this row, or nothing. The cable wins
-    /// where both are there: it is the fastest route RotorFS has, and one
-    /// eject and Connect is the whole remedy either way, so naming the
-    /// slower of two available links would send the reader through that
-    /// remedy for less than it can get. It is a quiet line rather than an
-    /// attention line: nothing is wrong with the folder, and the reader is
-    /// not being asked to act.
+    /// where both are there: it is the fastest route RotorFS has, and Use
+    /// Faster Link moves the folder to the fastest route it finds either
+    /// way, so naming the slower of two available links would undersell
+    /// the press. It is a quiet line rather than an attention line:
+    /// nothing is wrong with the folder.
     var fasterLinkLine: String? {
+        guard !awaitsAutomaticMove else { return nil }
         if cableIsAvailable { return Self.cableAvailableLine }
         return ethernetIsAvailable ? Self.ethernetAvailableLine : nil
     }
@@ -2144,14 +2272,20 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
     /// What a folder says while more Thunderbolt links reach its Mac than
     /// it reads over: an offer, not a fault, so it carries no code and is
     /// drawn as a quiet note wherever it appears. It has the faster link's
-    /// shape, so the two offers read as one kind of line.
-    static let moreLinksLine =
+    /// shape, so the two offers read as one kind of line, and beside Use
+    /// Faster Link it states the links alone. A volume mounted to read over
+    /// one link names the eject and a new Connect instead.
+    static let moreLinksLine = "More Thunderbolt links are available."
+    static let moreLinksEjectLine =
         "More Thunderbolt links are available. Eject it in Finder, then connect again to use them."
     static let moreLinksLines =
+        "More Thunderbolt links are available. Click Use Faster Link on each folder."
+    static let moreLinksEjectLines =
         "More Thunderbolt links are available. Eject each folder in Finder, then connect it again to use them."
 
     var moreLinksLine: String? {
-        moreLinksAreAvailable ? Self.moreLinksLine : nil
+        guard moreLinksAreAvailable, !awaitsAutomaticMove else { return nil }
+        return mount?.multiLink == true ? Self.moreLinksLine : Self.moreLinksEjectLine
     }
 
     /// The connection's progress while it changes, the access alone while
@@ -2172,6 +2306,7 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
         // connection's own words — the access, or "Connecting…" once the
         // Agent has the session — would either say nothing was happening
         // or claim a first connect. The row has one word for it.
+        if isUpgrading { return Self.upgradingTitle }
         if isReconnecting { return Self.reconnectingTitle }
         if isPending, !occupiesSessionOrVolume {
             return RotorFSRunState.starting.connectionTitle
@@ -2228,7 +2363,11 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
     /// catalog can answer, and once one has, the refusal is not shown:
     /// see `answeredRefusal`.
     var activeError: RotorFSActionErrorPresentation? {
-        guard let error, !isConnected, !isReconnecting,
+        // A refused Use Faster Link leaves the folder connected where it
+        // was, which is exactly when the row has to say why it did not move.
+        guard let error,
+              !isConnected || error.step == "connection_upgrade",
+              !isReconnecting, !isUpgrading,
               allowsActions || presence != .lastKnown else {
             return nil
         }
@@ -2289,16 +2428,25 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
     var attentionLine: String? {
         // A press in flight, Reconnect or a Connect waiting its turn behind
         // another folder, replaces the last attempt's sentence until it
-        // has its own outcome.
-        if isReconnecting || isPending { return nil }
+        // has its own outcome. The Agent's own attempts keep theirs: it
+        // says why the row reads as reconnecting.
+        if isPending || (isReconnecting && !reconnectsOnItsOwn) { return nil }
         if let activeError {
+            if activeError.step == "connection_upgrade" {
+                return activeError.message
+            }
             return reconnectRecoveryLine == nil ? activeError.message :
                 "Last reconnect attempt: \(activeError.message)"
         }
         if allowsActions, mount?.interruptionIsResumable == true {
             guard hasCurrentRecoveryCatalog else { return mount?.attentionLine }
             guard let share else { return "No longer shared by \(macDisplayName)." }
-            return share.isSelectable ? nil : (share.detail ?? share.availabilityTitle)
+            // Served again: the Agent's attempts will take it, so the
+            // row keeps saying they are coming rather than naming a press.
+            if share.isSelectable {
+                return reconnectsOnItsOwn ? mount?.attentionLine : nil
+            }
+            return share.detail ?? share.availabilityTitle
         }
         if presence == .dropped {
             return "No longer shared by \(macDisplayName)."
@@ -2378,18 +2526,21 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
 
     /// What an interrupted read & write session may have lost, under the
     /// row's own rules for saying anything about the interruption: none
-    /// while it reconnects, and none on a row that says nothing else
-    /// about it.
+    /// while a press reconnects it, and none on a row that says nothing
+    /// else about it. The Agent's own attempts can take an hour, so their
+    /// row keeps it.
     var unsavedChangesWarning: String? {
-        guard !isReconnecting, attentionLine != nil || recoveryLine != nil
+        guard !isReconnecting || reconnectsOnItsOwn,
+              attentionLine != nil || recoveryLine != nil
         else { return nil }
         return mount?.unsavedChangesWarning
     }
 
     var interruptionWarning: String? {
-        guard !isReconnecting else { return nil }
+        guard !isReconnecting || reconnectsOnItsOwn else { return nil }
         guard allowsActions, hasCurrentRecoveryCatalog,
-              let mount, mount.interruptionIsResumable else {
+              let mount, mount.interruptionIsResumable,
+              !(reconnectsOnItsOwn && share?.isSelectable == true) else {
             return mount?.interruptionWarning
         }
         let availability: String
@@ -2498,8 +2649,9 @@ struct RotorFSMacCardPresentation: Identifiable, Equatable, Sendable {
     var hasCatalog = false
     let folders: [RotorFSMacFolderRow]
 
+    /// The family's symbol, which the menu bar extra's rows draw.
     var glyph: String {
-        RotorFSDeviceGlyph.symbolName(hardwareModel: hardwareModel)
+        RotorFSMacFamily(modelCode: hardwareModel).symbolName
     }
     var isTrusted: Bool { kind == .trusted }
     /// The other Mac is asking to trust this one and nobody here has
@@ -2554,14 +2706,16 @@ struct RotorFSMacCardPresentation: Identifiable, Equatable, Sendable {
     /// themselves, and the rule is theirs — the cable's line first, then
     /// Ethernet's — lifted to the card so one Mac says one thing.
     var fasterLinkLine: String? {
-        let cabled = folders.filter(\.cableIsAvailable)
+        // A folder the Agent is about to move says so on its own row.
+        let offered = folders.filter { !$0.awaitsAutomaticMove }
+        let cabled = offered.filter(\.cableIsAvailable)
         if let only = cabled.first {
             return cabled.count == 1
                 ? RotorFSMacFolderRow.offer(
                     "Thunderbolt is available.", naming: only.name)
                 : RotorFSMacFolderRow.cableAvailableLines
         }
-        let wired = folders.filter(\.ethernetIsAvailable)
+        let wired = offered.filter(\.ethernetIsAvailable)
         guard let only = wired.first else { return nil }
         return wired.count == 1
             ? RotorFSMacFolderRow.offer(
@@ -2570,14 +2724,23 @@ struct RotorFSMacCardPresentation: Identifiable, Equatable, Sendable {
     }
     /// The more-links offer lifted to the card, for the Network row and the
     /// details popover, which draw it as quietly as the folder row does.
+    /// It names Use Faster Link only where every such folder reads across
+    /// several links; otherwise the eject, which works for all of them.
     var moreLinksLine: String? {
-        let offered = folders.filter(\.moreLinksAreAvailable)
+        let offered = folders.filter {
+            $0.moreLinksAreAvailable && !$0.awaitsAutomaticMove
+        }
         guard let only = offered.first else { return nil }
-        return offered.count == 1
-            ? RotorFSMacFolderRow.offer(
-                "More Thunderbolt links are available.", naming: only.name,
-                toUse: true)
-            : RotorFSMacFolderRow.moreLinksLines
+        let upgradable = offered.allSatisfy { $0.mount?.multiLink == true }
+        let lead = "More Thunderbolt links are available."
+        if offered.count == 1 {
+            return upgradable
+                ? RotorFSMacFolderRow.offer(lead, naming: only.name)
+                : RotorFSMacFolderRow.ejectOffer(lead, naming: only.name)
+        }
+        return upgradable
+            ? RotorFSMacFolderRow.moreLinksLines
+            : RotorFSMacFolderRow.moreLinksEjectLines
     }
     /// The code as the cards and the sheet draw it: "7K2 · F9Q".
     var pairingCodeDisplay: String? {
@@ -3183,6 +3346,7 @@ extension RotorFSUISnapshot {
     /// the store's per-row Connect state keyed by row ID.
     func macCards(
         pending: Set<RotorFSMacFolderRow.ID> = [],
+        upgrading: Set<RotorFSMacFolderRow.ID> = [],
         errors: [RotorFSMacFolderRow.ID: RotorFSActionErrorPresentation] = [:],
         refusals: [RotorFSMacFolderRow.ID: RotorFSCatalogRefusal] = [:],
         now: Date = Date()
@@ -3322,8 +3486,8 @@ extension RotorFSUISnapshot {
                         cableAvailableShares: cableAvailableShares,
                         ethernetAvailableShares: ethernetAvailableShares,
                         moreLinksShares: moreLinksShares,
-                        pending: pending, errors: errors,
-                        refusals: refusals, now: now),
+                        pending: pending, upgrading: upgrading,
+                        errors: errors, refusals: refusals, now: now),
                     fingerprint: mac.fingerprint, cardID: cardID,
                     displayName: mac.displayName)))
             claimedFingerprints.insert(mac.fingerprint)
@@ -3530,6 +3694,7 @@ extension RotorFSUISnapshot {
         ethernetAvailableShares: Set<UUID> = [],
         moreLinksShares: Set<UUID> = [],
         pending: Set<RotorFSMacFolderRow.ID>,
+        upgrading: Set<RotorFSMacFolderRow.ID> = [],
         errors: [RotorFSMacFolderRow.ID: RotorFSActionErrorPresentation],
         refusals: [RotorFSMacFolderRow.ID: RotorFSCatalogRefusal] = [:],
         now: Date = Date()
@@ -3565,7 +3730,8 @@ extension RotorFSUISnapshot {
                 isPending: pending.contains(id), error: errors[id],
                 moreLinksAreAvailable: moreLinksShares.contains(share.id),
                 hasCurrentRecoveryCatalog: hasCurrentRecoveryCatalog(mount),
-                catalogRefusal: refusals[id]))
+                catalogRefusal: refusals[id],
+                isUpgradePending: upgrading.contains(id)))
         }
         for mount in mounts where !listed.contains(mount.remoteShareID) {
             listed.insert(mount.remoteShareID)
@@ -3594,7 +3760,8 @@ extension RotorFSUISnapshot {
                 moreLinksAreAvailable: moreLinksShares.contains(
                     mount.remoteShareID),
                 hasCurrentRecoveryCatalog: hasCurrentRecoveryCatalog(mount),
-                catalogRefusal: refusals[id]))
+                catalogRefusal: refusals[id],
+                isUpgradePending: upgrading.contains(id)))
         }
         return rows
     }
@@ -4196,7 +4363,7 @@ struct RotorFSTrustRequestState: Identifiable, Equatable, Sendable {
     /// The pairing code, canonical ("7K2F9Q"). The sheet exists to have the
     /// two people compare it, so the store raises none without one.
     let code: String
-    /// The hardware family the Mac advertised, for its glyph.
+    /// The model code the Mac advertised, for its picture.
     let hardwareModel: String?
     /// A folder this Mac still holds from a revoked epoch of the same Mac,
     /// from `RotorFSUISnapshot.previousEpochVolume(peerFingerprint:)`. The
@@ -4212,10 +4379,6 @@ struct RotorFSTrustRequestState: Identifiable, Equatable, Sendable {
     /// the menu bar's line and that Mac's own card carry these words, so
     /// one request reads the same on both surfaces.
     static let stateLine = "Wants to trust this Mac"
-
-    var glyph: String {
-        RotorFSDeviceGlyph.symbolName(hardwareModel: hardwareModel)
-    }
 
     /// The Trust sheet's own question, asked on this side of the cable:
     /// one trust, one sentence for it, and the same word on the button

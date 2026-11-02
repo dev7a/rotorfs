@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="rim" x1="230" y1="200" x2="800" y2="830" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#c9f7ff"/><stop offset="0.35" stop-color="#4de3ff"/><stop offset="0.65" stop-color="#6fa8ff"/><stop offset="1" stop-color="#9b84ff"/></linearGradient>
+  </defs>
+  <circle cx="512" cy="512" r="318" fill="none" stroke="url(#rim)" stroke-opacity="0.3" stroke-width="58"/>
+</svg>

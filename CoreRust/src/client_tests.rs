@@ -109,14 +109,14 @@ impl Fixture {
         for (sequence, start) in (0..length).step_by(P).enumerate() {
             let payload: Vec<_> = (start..length.min(start + P)).map(pattern).collect();
             let mut h = [0; size_of::<protocol::TLShareDataHeader>()];
-            let sum = crate::crc::checksum(&payload);
             DataHeader::new(
                 ID,
                 sequence as u64,
                 OFFSET + start as u64,
                 payload.len() as u32,
-                sum,
             )
+            .checked()
+            .sealed(&payload)
             .encode(&mut h);
             self.input.extend_from_slice(&h);
             self.input.extend_from_slice(&payload);

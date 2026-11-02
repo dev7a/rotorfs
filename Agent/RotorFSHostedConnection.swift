@@ -54,6 +54,11 @@ protocol RotorFSHostedConnectionHandle: AnyObject, Sendable {
     /// Asks the session to stop: it ends its data path, reports the
     /// administrative stop and where its volume stands, and ends.
     func requestStop()
+    /// Asks the running session to hand its volume over for a resume over
+    /// a faster route: it reports an interruption whose cause is the
+    /// handover once the volume drained, or `connection_handover_refused`
+    /// and keeps running.
+    func requestHandover()
     func waitForExit(until deadline: DispatchTime) -> Bool
     /// Joins the ended session and releases its channel. Returns false,
     /// releasing nothing, while it still runs.

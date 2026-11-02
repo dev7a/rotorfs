@@ -38,13 +38,17 @@ pub(crate) trait ReadState {
     // Before a stream's first post on its idle lane: zero, or ENOTCONN once
     // the lane is fenced (verbs::ready).
     fn ready(&self) -> c_int;
-    fn post(&self, id: u64, sequence: u64, bank: u32, lengths: &[u32]) -> c_int;
-    // Exact receive sizes come from the admitted request, never from a received
-    // header. Successful polling validates all completions before payload access.
-    fn poll(&self, id: u64, sequence: u64, lengths: &[u32]) -> c_int;
-    // The pending batch owns this partial-WC state across copy boundaries and
+    // Receives for frames `sequence..` at `lengths`, into `bank`'s slots from
+    // `slot`. Exact receive sizes come from the admitted request, never from a
+    // received header.
+    fn post(&self, id: u64, sequence: u64, bank: u32, slot: u32, lengths: &[u32]) -> c_int;
+    // The caller owns this partial-WC state across copy boundaries and
     // executor handoff. wait=false performs at most one native CQ poll; a
     // waiting poll returns once the group's first `until` receives retired.
+    // `slack`: receives are posted behind those, so the wait may see them
+    // late (verbs::poll_receive_progress). Successful polling validates all
+    // completions before payload access.
+    #[allow(clippy::too_many_arguments)]
     fn poll_progress(
         &self,
         id: u64,
@@ -53,6 +57,7 @@ pub(crate) trait ReadState {
         progress: &mut crate::verbs::ReceiveProgress,
         wait: bool,
         until: usize,
+        slack: bool,
     ) -> c_int;
     // Seals and sends one uplink frame, waiting for its SEND completion.
     // `starts` marks a frame that starts a server step (BATCH or READ): it
@@ -133,6 +138,9 @@ impl<'a, C: ReadState> Read<'a, C> {
         }
         lengths
     }
+    /// Posts receives for messages sequence..sequence+count, into their
+    /// bank's slots: message m is slot m % TLRangeDepth of bank(m), since
+    /// every window, and so every group, starts at a multiple of the depth.
     fn post(&self, sequence: u64, count: u32) -> Result<(), c_int> {
         let lengths = self.lengths(sequence, count);
         // SAFETY: this request exclusively owns the bank and no CPU reference
@@ -142,6 +150,7 @@ impl<'a, C: ReadState> Read<'a, C> {
             self.id,
             sequence,
             self.bank(sequence),
+            (sequence % TLRangeDepth as u64) as u32,
             &lengths[..count as usize],
         ) == 0
         {
@@ -176,8 +185,7 @@ impl<'a, C: ReadState> Read<'a, C> {
                 || header.sequence != sequence
                 || header.offset != self.offset + relative
                 || header.length as usize != length
-                || crate::crc::checksum(&bytes[size_of::<protocol::TLShareDataHeader>()..])
-                    != header.checksum
+                || !header.intact(&bytes[size_of::<protocol::TLShareDataHeader>()..])
             {
                 return None;
             }
@@ -223,6 +231,69 @@ impl<'a, C: ReadState> Read<'a, C> {
         let length = self.length.min(TLRangePayloadBytes as usize) as u32;
         refused(header, self.id, 0, self.offset, length)
     }
+    /// Waits for the group of messages first..first+count of the window
+    /// ending at `end`, frame by frame. As each frame lands, the message a
+    /// group behind it in the window gets its receive, so the server's
+    /// SENDs never wait for this client between groups. Every frame but the
+    /// window's last has receives posted behind it: the wait may see it late
+    /// with the link still busy. The first pass's first frame is checked for
+    /// a refusal, which fills the group; the rest of the group retires
+    /// before the refusal is returned.
+    fn receive(
+        &self,
+        first: u64,
+        count: u32,
+        end: u64,
+        retries: u32,
+        progress: &mut crate::verbs::ReceiveProgress,
+        dma_wait_ns: &mut u64,
+    ) -> Result<(), c_int> {
+        let lengths = self.lengths(first, count);
+        let lengths = &lengths[..count as usize];
+        // The group's frames land after the previous group's.
+        *progress = progress.following();
+        for until in 1..=count as usize {
+            let frame = first + until as u64 - 1;
+            // SAFETY: the adapter waits for these posted receives, checking
+            // SDK completions and cancellation inside the Rust verbs module.
+            let started = Instant::now();
+            let error = self.cache.poll_progress(
+                self.id,
+                first,
+                lengths,
+                progress,
+                true,
+                until,
+                frame + 1 < end,
+            );
+            *dma_wait_ns = dma_wait_ns.saturating_add(crate::read_profile::elapsed_ns(started));
+            if error != 0 {
+                return Err(libc::EIO);
+            }
+            if frame == 0
+                && retries == 0
+                && let Err(status) = self.refusal()
+            {
+                if self.cache.poll_progress(
+                    self.id,
+                    first,
+                    lengths,
+                    progress,
+                    true,
+                    count as usize,
+                    false,
+                ) != 0
+                {
+                    return Err(libc::EIO);
+                }
+                return Err(status);
+            }
+            if frame + (TLRangeDepth as u64) < end {
+                self.post(frame + TLRangeDepth as u64, 1)?;
+            }
+        }
+        Ok(())
+    }
     fn run(&self, handle: u64, dma_wait_ns: &mut u64) -> Result<(), c_int> {
         let started = Instant::now();
         let result = self.start(handle);
@@ -230,30 +301,14 @@ impl<'a, C: ReadState> Read<'a, C> {
         result?;
         let mut sequence = 0;
         let mut retries = 0;
+        let mut progress = crate::verbs::ReceiveProgress::default();
         while sequence < self.messages {
             let end = (sequence + TLRangeWindowMessages as u64).min(self.messages);
             let mut retry = None;
             let mut first = sequence;
             while first < end {
                 let count = (end - first).min(TLRangeDepth as u64) as u32;
-                let lengths = self.lengths(first, count);
-                // SAFETY: the adapter waits for this posted batch, checking
-                // SDK completions and cancellation inside the Rust verbs module.
-                let started = Instant::now();
-                let error = self.cache.poll(self.id, first, &lengths[..count as usize]);
-                *dma_wait_ns = dma_wait_ns.saturating_add(crate::read_profile::elapsed_ns(started));
-                if error != 0 {
-                    return Err(libc::EIO);
-                }
-                if first == 0 && retries == 0 {
-                    self.refusal()?;
-                }
-                if first + (count as u64) < end {
-                    self.post(
-                        first + count as u64,
-                        (end - first - count as u64).min(TLRangeDepth as u64) as u32,
-                    )?;
-                }
+                self.receive(first, count, end, retries, &mut progress, dma_wait_ns)?;
                 let bytes = if retry.is_none() {
                     self.verify(first, count)
                 } else {

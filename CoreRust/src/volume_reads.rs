@@ -35,16 +35,23 @@ struct Lane {
 pub(super) struct State {
     active: usize,
     active_files: BTreeMap<u64, usize>,
-    failed: bool,
+    pub(super) failed: bool,
     family: Option<Arc<read_operations::DemandFamily>>,
     lanes: [Lane; LANES],
     /// The file and byte range of each read admitted and not yet replied,
     /// which hold back the writes that conflict with it (read_conflict).
     ranges: Vec<(u64, u64, u64)>,
     /// Reads in the intake that their batch's drain has not started. Only
-    /// RotorFSVolumeReadAsync adds one and only a drain takes one, always
-    /// through start(); nothing drops a waiting read.
+    /// RotorFSVolumeReadAsync and a parked read's release (release_parked)
+    /// add one and only a drain takes one, always through start(); nothing
+    /// drops a waiting read.
     scheduled: usize,
+    /// Reads that met a failed session while a lost link's hold holds the
+    /// volume (Core::hold_for_lane_loss), oldest first: each still counts
+    /// as admitted, its range included, and its reply waits for the hold's
+    /// end, which runs it again on a session that resumed or answers it
+    /// from the failed one (release_parked).
+    pub(super) parked: Vec<Input>,
     /// Reads a drain has started; ages each armed lane.
     starts: u64,
     /// Latest read callback, for the arrival-gap profile.
@@ -331,10 +338,10 @@ unsafe fn retire(core: &Core, inputs: &[(&Input, bool, bool, u64)]) {
     let retired_family = unsafe {
         core.state(|s| {
             for &(input, fence, active, rank) in inputs {
+                if rank != 0 {
+                    s.reads.finish(rank);
+                }
                 if fence {
-                    if rank != 0 {
-                        s.reads.finish(rank);
-                    }
                     if let Some(key) = input.key {
                         let range = input.range(key);
                         let at = s
@@ -417,6 +424,107 @@ unsafe fn reject(core: &Core, input: Input, error: Failure) {
     read_trace::record(read_trace::REJECT, input.trace, error.code() as u64);
     // SAFETY: no lane job holds the input; the reply owns it.
     unsafe { queue_reply(core, input, None, 0, Some(error)) };
+}
+
+/// Answers a callback that met the failed session with `error`, unless a
+/// lost link's hold holds the volume: then it waits, still admitted, for
+/// the hold's end (release_parked). `family` is the demand family it met
+/// failed, if any.
+unsafe fn park_or_reject(
+    core: &Core,
+    input: Input,
+    error: Failure,
+    family: Option<&read_operations::DemandFamily>,
+) {
+    let held = core.lock();
+    // SAFETY: condition held; the read joins the parked reads under the
+    // same hold whose end takes them.
+    let input = unsafe {
+        if core.hold_for_lane_loss(family) {
+            core.state(|s| s.reads.parked.push(input));
+            None
+        } else {
+            Some(input)
+        }
+    };
+    drop(held);
+    if let Some(input) = input {
+        // SAFETY: no lane job holds the input; the reply owns it.
+        unsafe { reject(core, input, error) };
+    }
+}
+
+/// Keeps an admitted read that met the failed session for the hold's end
+/// while a lost link's hold holds the volume: its reply moves from
+/// `completion` to a new input of the same callback, and its admission
+/// stays, so the caller retires the request without its fence. False, and
+/// nothing moved, otherwise.
+unsafe fn park(core: &Core, request: &Request, completion: &mut Completion) -> bool {
+    let input = &request.input;
+    let held = core.lock();
+    // SAFETY: condition held, as for park_or_reject; the request retains
+    // the item and buffer the new input keeps again.
+    let parked = unsafe { core.hold_for_lane_loss(Some(&request.family)) };
+    if parked {
+        let kept = Input {
+            // SAFETY: the request retains both objects through this call.
+            item: unsafe { core.keep(input.item.pointer) },
+            // SAFETY: as above.
+            buffer: unsafe { core.keep(input.buffer.pointer) },
+            reply: completion.reply.take(),
+            key: input.key,
+            offset: input.offset,
+            wanted: input.wanted,
+            submitted: input.submitted,
+            trace: input.trace,
+        };
+        // SAFETY: condition held.
+        unsafe { core.state(|s| s.reads.parked.push(kept)) };
+    }
+    drop(held);
+    parked
+}
+
+/// The end of a lost link's hold for the reads it kept: they start again,
+/// in the order they met the failed session, on a session that resumed the
+/// volume, and a stopping volume or a session still failed answers them
+/// EIO, as at any interruption.
+pub(super) unsafe fn release_parked(core: &Core, parked: Vec<Input>) {
+    if parked.is_empty() {
+        return;
+    }
+    let count = parked.len();
+    let jobs = core.jobs.load(Ordering::Acquire);
+    let held = core.lock();
+    // SAFETY: condition held; the reads begin a batch of their own, still
+    // counted as admitted, and its drain is queued as a read's would be,
+    // under the condition that orders it with a stop.
+    let rejected = unsafe {
+        if core.failed() || core.stopping() {
+            Some(parked)
+        } else {
+            let batch = core.state(|s| {
+                let reads = &mut s.reads;
+                reads.batch += 1;
+                reads.open = true;
+                reads.batch_jobs = jobs;
+                reads.batch_began = Some(Instant::now());
+                reads.scheduled += count;
+                for input in parked {
+                    reads.intake.push_back((reads.batch, input));
+                }
+                reads.batch
+            });
+            core.intake_len.fetch_add(count, Ordering::Release);
+            submit_drain(core, batch);
+            None
+        }
+    };
+    drop(held);
+    for input in rejected.into_iter().flatten() {
+        // SAFETY: no lane job holds the input; the reply owns it.
+        unsafe { reject(core, input, core.error(libc::EIO as u64)) };
+    }
 }
 
 /// Physical output spans are disjoint; lane offsets retain the protocol's
@@ -630,7 +738,7 @@ unsafe fn admit(core: &Core, input: Input) {
         drop(held);
         crate::read_profile::record_read(crate::read_profile::elapsed_ns(started), 0, true);
         // SAFETY: no lane was admitted; the independent reply owns its input.
-        unsafe { reject(core, input, core.error(libc::EIO as u64)) };
+        unsafe { park_or_reject(core, input, core.error(libc::EIO as u64), family.as_deref()) };
         return;
     }
     let family = if let Some(family) = family {
@@ -671,7 +779,7 @@ unsafe fn admit(core: &Core, input: Input) {
             crate::read_profile::record_read(crate::read_profile::elapsed_ns(started), 0, true);
             let error = Failure::reader(failure, c"read");
             // SAFETY: the independent reply owns its input.
-            unsafe { reject(core, input, error) };
+            unsafe { park_or_reject(core, input, error, None) };
             return;
         }
     };
@@ -682,7 +790,7 @@ unsafe fn admit(core: &Core, input: Input) {
             Err(error) => {
                 crate::read_profile::record_read(crate::read_profile::elapsed_ns(started), 0, true);
                 // SAFETY: no lane job was admitted; the reply owns its input.
-                unsafe { reject(core, input, error) };
+                unsafe { park_or_reject(core, input, error, Some(&family)) };
                 return;
             }
         };
@@ -806,7 +914,7 @@ unsafe fn admit(core: &Core, input: Input) {
         let error = core.error(libc::EIO as u64);
         crate::read_profile::record_read(crate::read_profile::elapsed_ns(started), 0, true);
         // SAFETY: failed admission dispatched no job; the reply owns its input.
-        unsafe { reject(core, input, error) };
+        unsafe { park_or_reject(core, input, error, Some(&request.family)) };
         return;
     }
     if crate::read_report::started(request.prepared.amount) {
@@ -1092,10 +1200,18 @@ unsafe extern "C" fn run_lane(context: *mut c_void) {
         // An undelivered fragment ends here, and replies if it was the
         // request's last; a delivered one was counted when delivered.
         let reply = !delivered && request.remaining.fetch_sub(1, Ordering::AcqRel) == 1;
+        let mut parked = false;
         if reply {
             // SAFETY: last original-request fragment constructs its snapshot while
             // ALL member fences are still held; no callback may run inside this loop.
-            completions.push(unsafe { finish_request(core, request) });
+            let mut completion = unsafe { finish_request(core, request) };
+            // A read that met the failed session waits for the one that
+            // resumes the volume while a lost link's hold holds it.
+            // SAFETY: the request retains its input; no callback runs here.
+            parked = completion.error.is_some() && unsafe { park(core, request, &mut completion) };
+            if !parked {
+                completions.push(completion);
+            }
         }
         // The last lane holding the request retires it from `active`, even
         // when another lane replied: until then that lane still runs. A reply
@@ -1108,7 +1224,7 @@ unsafe extern "C" fn run_lane(context: *mut c_void) {
             } else {
                 0
             };
-            retiring.push((&request.input, reply, active, rank));
+            retiring.push((&request.input, reply && !parked, active, rank));
         }
     }
     // SAFETY: all results constructed and every member's output borrower ended.
@@ -1224,11 +1340,14 @@ pub unsafe extern "C" fn RotorFSVolumeReadAsync(
         );
         crate::read_profile::record_arrival_gap(gap);
     }
+    // SAFETY: condition held.
+    unsafe { core.hold_for_lane_loss(None) };
     let deadline = core.deadline();
     // SAFETY: condition held for each observation, no state borrow across wait.
     while unsafe {
         core.state(|s| {
-            !s.stopping && s.operations >= crate::volume::RotorFSVolumeOperationLimit as u64
+            !s.stopping
+                && (s.operations >= crate::volume::RotorFSVolumeOperationLimit as u64 || s.holding)
         })
     } {
         let (again, signalled) = core.wait(held, deadline);
@@ -1242,7 +1361,8 @@ pub unsafe extern "C" fn RotorFSVolumeReadAsync(
         core.state(|s| {
             if s.stopping {
                 libc::ENXIO as u64
-            } else if s.operations >= crate::volume::RotorFSVolumeOperationLimit as u64 {
+            } else if s.operations >= crate::volume::RotorFSVolumeOperationLimit as u64 || s.holding
+            {
                 libc::EAGAIN as u64
             } else {
                 0

@@ -102,7 +102,8 @@ struct RotorFSMacCard: View {
     /// rather than lose the date to a truncation.
     private var header: some View {
         HStack(spacing: 12) {
-            RotorFSDeviceGlyphView(symbolName: card.glyph)
+            RotorFSMacPicture(
+                modelCode: card.hardwareModel, isDimmed: card.isFaded)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 12) {
                     Text(card.displayName)
@@ -249,7 +250,8 @@ struct RotorFSMacCard: View {
                     RotorFSFolderRowView(
                         row: row, style: .card, store: store,
                         connect: { store.connect(row, of: card) },
-                        reconnect: { store.reconnect(row, of: card) })
+                        reconnect: { store.reconnect(row, of: card) },
+                        upgrade: { store.upgrade(row, of: card) })
                     if row.id != card.folders.last?.id {
                         Divider()
                     }

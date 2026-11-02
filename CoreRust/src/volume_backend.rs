@@ -390,6 +390,45 @@ impl Core {
             Err(self.fallback(failure, libc::ESTALE as u64))
         }
     }
+    /// Whether an operation that found `failure` on `file` must revoke it
+    /// from the kernel's cache (RotorFSVolumeRevoke) before it answers
+    /// ENOENT: the share lost the item, since no name the namespace held for
+    /// it resolves to it any more (ENOENT from every name, each missing or
+    /// another item's, or ESTALE once the namespace holds no name for it),
+    /// and it is not the root and holds no handle, no stored failure and no
+    /// unsent write. A server's own ESTALE, from a name that changed while
+    /// it looked, leaves the names, so it says nothing. Until then the kernel
+    /// keeps the item at its name, so a create there would find the old item
+    /// instead of making one, whichever Mac took it away. Its revocation is
+    /// then pending and the namespace names it no more, so the kernel's next
+    /// lookup of the name asks the share.
+    unsafe fn lost(&self, file: *mut c_void, failure: &Failure) -> bool {
+        if failure.code() != libc::ENOENT && failure.code() != libc::ESTALE {
+            return false;
+        }
+        let held = self.lock();
+        // SAFETY: caller retains file; record, namespace and writes are read
+        // and changed under the condition.
+        let revoke = unsafe {
+            let reference = self.file_reference(file);
+            let revoke = (failure.code() == libc::ENOENT
+                || (&*self.ns()).paths(reference).is_empty())
+                && !crate::namespace::is_root(self.ns(), reference)
+                && self.record_locked(file).handle == 0
+                && self.failure(file).is_none()
+                && !self.state(|s| s.writes.has_file(file));
+            if revoke {
+                self.set_revocation(file, crate::volume::RotorFSFileRevocationPending as u64);
+                crate::namespace::retire(self.ns(), reference);
+            }
+            revoke
+        };
+        drop(held);
+        if revoke {
+            self.invalidate_views();
+        }
+        revoke
+    }
     unsafe fn handle_call(&self, handle: u64, sync: bool) -> Result<(), Failure> {
         let input = Input::new(
             Request {
@@ -1021,23 +1060,8 @@ pub unsafe extern "C" fn RotorFSVolumePrepare(
             return false;
         }
         let failure = core.open_file(file.object, write).err();
-        if core.code(&failure) == libc::ENOENT as i64 {
-            let held = core.lock();
-            let revoke = core.record_locked(file.object).handle == 0
-                && core.failure(file.object).is_none()
-                && !core.state(|s| s.writes.has_file(file.object));
-            if revoke {
-                core.set_revocation(
-                    file.object,
-                    crate::volume::RotorFSFileRevocationPending as u64,
-                );
-                crate::namespace::retire(core.ns(), file);
-            }
-            drop(held);
-            if revoke {
-                core.invalidate_views();
-                return true;
-            }
+        if failure.as_ref().is_some_and(|f| core.lost(file.object, f)) {
+            return true;
         }
         *error = native_failure(failure);
         false

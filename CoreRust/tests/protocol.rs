@@ -3,9 +3,9 @@ use rotorfs_core::protocol::*;
 fn request_bytes() -> [u8; 72] {
     let mut b = [0; 72];
     b[0..4].copy_from_slice(&0x544c5351_u32.to_be_bytes());
-    // Independent wire fixture at protocol version 26; an ordinary Read is
+    // Independent wire fixture at protocol version 27; an ordinary Read is
     // opcode 9.
-    b[4..8].copy_from_slice(&26_u32.to_be_bytes());
+    b[4..8].copy_from_slice(&27_u32.to_be_bytes());
     b[8..12].copy_from_slice(&9_u32.to_be_bytes());
     b[16..24].copy_from_slice(&1_u64.to_be_bytes());
     b
@@ -40,7 +40,7 @@ fn request_bounds_and_auxiliary_authority() {
     }
     assert!(request(&[0; 73], false).is_none());
     assert_eq!(request(&b, false).unwrap().operation, 9);
-    for version in [25_u32, 27] {
+    for version in [26_u32, 28] {
         let mut incompatible = b;
         incompatible[4..8].copy_from_slice(&version.to_be_bytes());
         assert!(request(&incompatible, false).is_none());

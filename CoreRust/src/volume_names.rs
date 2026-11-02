@@ -527,21 +527,44 @@ pub unsafe extern "C" fn RotorFSVolumeLookup(
         native_failure((&*core).lookup(directory, name, &mut *output).err())
     }
 }
+/// The attributes of `item`'s file, from the share once its last look is a
+/// second old. An item the share lost (Core::lost), or whose revocation is
+/// pending, leaves its file (+1) in `*lost` instead: the adapter starts or
+/// joins its revocation (RotorFSVolumeRevoke), which answers ENOENT, as an
+/// open's preparation does. A revoked item answers ENOENT.
+///
+/// # Safety
+/// The executor lends the core, the item and the disjoint outputs.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn RotorFSVolumeGetAttributes(
     core: *const Core,
     item: *mut c_void,
+    lost: *mut *mut c_void,
     output: *mut Output,
 ) -> NativeFailure {
     // SAFETY: executor retains inputs/core and provides disjoint output storage.
     unsafe {
+        *lost = ptr::null_mut();
         *output = Output::default();
         let core = &*core;
         native_failure(
             (|| {
                 let file = core.checked(item)?;
-                core.refresh(file.pointer(), false)?;
-                (*output).file = core.projection(file.pointer(), ptr::null_mut());
+                let revocation = core.record(file.pointer()).revocation;
+                if revocation == crate::volume::RotorFSFileRevocationComplete as u64 {
+                    return Err(core.error(libc::ENOENT as u64));
+                }
+                if revocation == crate::volume::RotorFSFileRevocationNone as u64 {
+                    match core.refresh(file.pointer(), false) {
+                        Ok(()) => {
+                            (*output).file = core.projection(file.pointer(), ptr::null_mut());
+                            return Ok(());
+                        }
+                        Err(error) if !core.lost(file.pointer(), &error) => return Err(error),
+                        Err(_) => {}
+                    }
+                }
+                *lost = transfer(file.object);
                 Ok(())
             })()
             .err(),
@@ -898,13 +921,22 @@ pub unsafe extern "C" fn RotorFSVolumeRenameItem(
                 }
                 let (_, canonical_source) = core.named_authority(&file, &from, name)?;
                 core.refresh(to.pointer(), true)?;
+                // The kernel still holds an item at the new name that the
+                // share lost: the rename replaces nothing there, and the
+                // reply hands that item back with its link gone, as a
+                // replaced one, so the kernel lets go of it.
+                let mut replace = replaced.is_some();
                 if let Some(old) = &replaced {
-                    core.named_authority(old, &to, new_name)?;
+                    match core.named_authority(old, &to, new_name) {
+                        Ok(_) => {}
+                        Err(error) if error.code() == libc::ENOENT => replace = false,
+                        Err(error) => return Err(error),
+                    }
                 }
                 let attributes = core.attribute_request(Input::new(
                     Request {
                         operation: protocol::TLShareOperationRename,
-                        flags: if replaced.is_some() {
+                        flags: if replace {
                             protocol::TLShareRequestFlagReplace as u32
                         } else {
                             0
