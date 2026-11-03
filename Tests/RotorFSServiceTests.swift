@@ -10265,8 +10265,9 @@ private enum RotorFSServiceTests {
     /// the folder is moving while the volume hands over, and no banner goes
     /// out. A folder is moved on its own once per interface change, a move
     /// that landed where it began is not started again on the same
-    /// evidence, a scan or browse that finds nothing faster moves nothing,
-    /// and with the switch off the Agent neither scans nor moves.
+    /// evidence until the folder's route goes away and it comes back, a
+    /// scan or browse that finds nothing faster moves nothing, and with the
+    /// switch off the Agent neither scans nor moves.
     private static func verifyAutomaticFasterLinkMovesTheRunningVolume(
         mockURL: URL, connection: RotorFSConnectionRecord,
         connectionsURL: URL, logURL: URL,
@@ -10330,11 +10331,12 @@ private enum RotorFSServiceTests {
         automatic.setEnabled(false)
         let links = RotorFSTestFasterLinkFixture(
             trust: peer, peersURL: peersURL)
+        let connectionLauncher = RotorFSTestHostedConnectionLauncher(
+            mockURL: mockURL)
         let supervisor = RotorFSShareSupervisor(
             hostedShareLauncher: RotorFSTestHostedShareLauncher(
                 mockURL: mockURL),
-            hostedConnectionLauncher: RotorFSTestHostedConnectionLauncher(
-                mockURL: mockURL),
+            hostedConnectionLauncher: connectionLauncher,
             hostedPeerControlLauncher: RotorFSTestHostedPeerControlLauncher(),
             inventoryProvider: RotorFSTestInventoryProvider(),
             peerCatalogProvider: links,
@@ -10489,6 +10491,108 @@ private enum RotorFSServiceTests {
             "with the switch off the Agent neither scans nor moves")
         try check(interruptions.snapshot.isEmpty,
                   "a move posts no banner")
+
+        // The route goes away and the folder comes back over Wi-Fi: the
+        // move that landed where it began says nothing about the route
+        // now, so the next change starts it again. A press moves the
+        // folder, and the session it lands on drops at once, as one whose
+        // cable went away does.
+        links.setEnabled(true)
+        links.setStandaloneLinks(nil)
+        links.setBrowsedLink(.ethernet)
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL", "true", 1)
+        setenv(
+            "ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_MOUNT_OUTCOME",
+            "exact_present", 1)
+        defer {
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
+            unsetenv(
+                "ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_MOUNT_OUTCOME")
+        }
+        try check(supervisor.upgradeConnection(id: connection.id).success,
+                  "a press moves the folder")
+        try waitUntil("the route the folder landed on goes away") {
+            let status = current()
+            return status.state == .failed && status.connection.mounted &&
+                status.processIdentifier == nil &&
+                status.interruption?.cause == .serverEnded &&
+                status.interruption?.mountOutcome == .exactPresent &&
+                status.interruption?.resumable == true
+        }
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
+        guard let drop = current().interruption else {
+            throw TestFailure(
+                description: "the dropped folder exposes its interruption")
+        }
+        let dropped = try moves()
+        try check(
+            supervisor.reconnectConnection(
+                id: connection.id, eventID: drop.eventID).success,
+            "reconnect the folder")
+        try waitUntil("the folder is back over Wi-Fi") {
+            settled(dropped + 1, transport: "authenticated_tcp")
+        }
+        try changeInterface("the looks find Ethernet after the drop", reads: 4)
+        try waitUntil("the folder is moved to Ethernet again") {
+            settled(dropped + 2, transport: "authenticated_tcp")
+        }
+
+        // A session that ends without a report says the same: the Agent
+        // records the interruption from the mount table.
+        try check(connectionLauncher.killSession(for: connection.id),
+                  "end the session without a report")
+        try waitUntil("the folder whose session ended is interrupted") {
+            let status = current()
+            return status.state == .failed && status.connection.mounted &&
+                status.processIdentifier == nil &&
+                status.interruption?.mountOutcome == .exactPresent &&
+                status.interruption?.resumable == true
+        }
+        guard let ended = current().interruption else {
+            throw TestFailure(
+                description: "the folder whose session ended exposes its interruption")
+        }
+        let killed = try moves()
+        try check(
+            supervisor.reconnectConnection(
+                id: connection.id, eventID: ended.eventID).success,
+            "reconnect the folder whose session ended")
+        try waitUntil("the folder whose session ended is back over Wi-Fi") {
+            settled(killed + 1, transport: "authenticated_tcp")
+        }
+        try changeInterface(
+            "the looks find Ethernet after the session ended", reads: 4)
+        try waitUntil("the folder whose session ended is moved to Ethernet") {
+            settled(killed + 2, transport: "authenticated_tcp")
+        }
+
+        // A link that changes while a move is on its way: the folder lands
+        // where that change leaves it, back on Wi-Fi here, so the same move
+        // is started again.
+        links.setStandaloneLinks(2)
+        try? FileManager.default.removeItem(at: handoverHold)
+        try? FileManager.default.removeItem(at: handoverHeld)
+        let raced = try moves()
+        try check(automatic.interfaceChanged(), "report the cable")
+        try waitUntil("the move to the cable asks the volume to hand over") {
+            FileManager.default.fileExists(atPath: handoverHeld.path)
+        }
+        try check(automatic.interfaceChanged(),
+                  "a link changes while the folder moves")
+        try check(
+            FileManager.default.createFile(
+                atPath: handoverHold.path, contents: Data()),
+            "let the volume hand over")
+        try waitUntil("the move lands back on Wi-Fi") {
+            let status = current()
+            return (try? moves()) ?? 0 >= raced + 1 &&
+                status.state == .running && status.interruption == nil &&
+                !status.movingToFasterLink
+        }
+        try changeInterface("the looks find the cable after the move", reads: 4)
+        try waitUntil("the folder is moved to the cable again") {
+            settled(raced + 2, transport: "authenticated_tcp")
+        }
     }
 
     /// Past its window a ladder starts an attempt only when a link comes

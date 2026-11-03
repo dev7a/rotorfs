@@ -137,7 +137,9 @@ Known limitations:
   or replaced it, works only over the connection it was opened on: RotorFS
   doesn't move the folder to a faster link while such a file is open, and if
   the folder reconnects, or moves off a cable that lost its link, the app's
-  next use of the file fails.
+  next use of the file fails. RotorFS also doesn't move a folder while an
+  app has a file open that couldn't be opened the same way again, because
+  the other Mac changed the file or a folder it's in.
 - A RotorFS volume doesn't support hard links or changes to file permissions.
   It doesn't show the sockets, named pipes or device files in a shared
   folder, or volumes mounted inside it, and another Mac can't delete or

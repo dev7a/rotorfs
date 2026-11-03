@@ -154,7 +154,9 @@ the moment the new link comes up. If RotorFS doesn't move it, the row says the
 faster route is available and offers **Use Faster Link**, which makes the same
 move right away. RotorFS doesn't move a folder while an app has a file open in
 it that was deleted, or that the other Mac moved or replaced, after the app
-opened it: that file works only over the connection it was opened on. Once the
+opened it: that file works only over the connection it was opened on. Nor does
+it move a folder while an app has a file open that couldn't be opened the same
+way again, because the other Mac changed the file or a folder it's in. Once the
 app closes the file, click **Use Faster Link**, or RotorFS moves the folder the
 next time a link comes up. To move folders only when you choose, turn off **Move folders to
 faster links automatically** in **Settings → General**. The same applies to

@@ -954,7 +954,10 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         /// as the look saw it. A look that would start the same move from
         /// the same route on the same evidence starts nothing: the last one
         /// landed where it began. A Connect, which opens a new volume,
-        /// clears it.
+        /// clears it, and so does a route that goes away by anything but a
+        /// handover, or an interface change while a move is on its way: the
+        /// folder lands where whatever works then takes it, and the same
+        /// move from there is a new one.
         var fasterLinkLastMove: FasterLinkMove?
         var pauseToken: String?
         var restartFailureStops = false
@@ -5450,6 +5453,9 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             let shouldPublish = managed.interruption?.eventID !=
                 interruption.eventID
             managed.interruption = interruption
+            if interruption.cause != .handover {
+                managed.fasterLinkLastMove = nil
+            }
             managed.state = exactMountAbsent
                 ? (managed.hasProcess ? .stopping : .stopped) : .failed
             managed.detail = !exactMountAbsent
@@ -5597,6 +5603,8 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             Self.releaseRetainedSessionDirectoryLocked(managed)
         }
         managed.interruption = interruption
+        // No handover ends this way.
+        managed.fasterLinkLastMove = nil
         managed.state = exactMountAbsent
             ? (managed.hasProcess ? .stopping : .stopped) : .failed
         managed.detail = exactMountAbsent
@@ -6100,11 +6108,19 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
     /// Every interruption that can still be resumed starts its ladder
     /// again, and one whose attempt is running starts again once that
     /// attempt ends. The folders that run are looked at for a faster route
-    /// once the interfaces have been quiet.
+    /// once the interfaces have been quiet. A move still on its way lands
+    /// where this change leaves it, so where it lands says nothing about
+    /// the evidence it began on.
     private func networkInterfacesChangedLocked() {
         scheduleFasterLinkLooksLocked()
         for managed in items.values {
             guard case .connection = managed.item else { continue }
+            if managed.connectionHandoverRequested ||
+                (managed.automaticReconnect?.upgrade == true &&
+                 managed.automaticReconnect?.eventID ==
+                    managed.interruption?.eventID) {
+                managed.fasterLinkLastMove = nil
+            }
             if managed.hasProcess {
                 if managed.connectionResumeInFlight {
                     restartAutomaticReconnectLadderLocked(managed)

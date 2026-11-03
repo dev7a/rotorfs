@@ -332,7 +332,9 @@ costs.
   after the other Mac moved or replaced it, works only over the connection it
   was opened on: RotorFS doesn't move a folder while such a file is open, and
   if the folder reconnects, or moves off a cable that lost its link, the app's
-  next use of the file fails. An extra
+  next use of the file fails. RotorFS also doesn't move a folder while an app
+  has a file open that couldn't be opened the same way again, because the
+  other Mac changed the file or a folder it's in. An extra
   Thunderbolt cable joins an open folder
   only if **Use multiple Thunderbolt links** was on when the folder opened
   and still is; if the folder opened with it off, eject the folder in Finder
