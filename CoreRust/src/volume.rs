@@ -693,8 +693,10 @@ impl Core {
     /// writes still copying, sends every buffered write on the old session
     /// and lets that session go. False when nothing was handed over: the
     /// volume is stopping, the session failed before or during the flush,
-    /// or the drain outlived `deadline` or the Agent's wait on `answer`, so
-    /// the session the Agent keeps running is the one the volume keeps.
+    /// a file open on its handle could not be opened again on the next
+    /// session (strands_open_file), or the drain outlived `deadline` or the
+    /// Agent's wait on `answer`, so the session the Agent keeps running is
+    /// the one the volume keeps.
     unsafe fn hand_over(&self, answer: &OwnedFd, deadline: Instant) -> bool {
         let mut held = self.lock();
         // SAFETY: condition held at each look; no borrow crosses the wait.
@@ -709,7 +711,9 @@ impl Core {
         }
         // SAFETY: serial flush with no condition or state borrow held.
         unsafe { self.flush(ptr::null_mut()) };
-        if Instant::now() >= deadline || agent_left(answer) {
+        let gave_up = || Instant::now() >= deadline || agent_left(answer);
+        // SAFETY: serial executor with no condition or state borrow held.
+        if unsafe { self.strands_open_file(gave_up) } || gave_up() {
             return false;
         }
         let session = self.reader().session();

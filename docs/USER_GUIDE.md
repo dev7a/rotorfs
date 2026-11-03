@@ -152,7 +152,11 @@ comes up. Apps using the folder wait a few seconds while it moves rather than
 getting an error, and the folder's row says **Moving to a faster link…** from
 the moment the new link comes up. If RotorFS doesn't move it, the row says the
 faster route is available and offers **Use Faster Link**, which makes the same
-move right away. To move folders only when you choose, turn off **Move folders to
+move right away. RotorFS doesn't move a folder while an app has a file open in
+it that was deleted, or that the other Mac moved or replaced, after the app
+opened it: that file works only over the connection it was opened on. Once the
+app closes the file, click **Use Faster Link**, or RotorFS moves the folder the
+next time a link comes up. To move folders only when you choose, turn off **Move folders to
 faster links automatically** in **Settings → General**. The same applies to
 extra cables you plug in after a folder opened, if **Use multiple Thunderbolt
 links** was on when the folder opened and is still on. If the folder opened
@@ -174,7 +178,9 @@ the folder to the cables still up at once, without a notification, even with
 **Reconnect folders automatically** turned off. The folder's row says
 **Reconnecting…** meanwhile, and apps wait a few seconds rather than getting
 an error: a read in flight runs again, and a write in flight fails. When the
-cable comes back, the folder moves back onto it as onto any faster link. If
+cable comes back, the folder moves back onto it as onto any faster link. A
+file an app has open after it was deleted, or after the other Mac moved or
+replaced it, can't move with the folder: the app's next use of it fails. If
 RotorFS can't move the folder, it's interrupted, as
 [When a connection is interrupted](#when-a-connection-is-interrupted)
 describes.
@@ -195,7 +201,9 @@ RotorFS offers **Reconnect** when all of these are true:
 Clicking **Reconnect** resumes that same volume over whichever route works
 now, so a folder opened over Thunderbolt comes back over the network when the
 cable is out. The volume keeps its place in Finder, its name and its files;
-only the route under it changes.
+only the route under it changes. A file that an app has open after it was
+deleted, or after the other Mac moved or replaced it, can't come back: the
+app's next use of it fails.
 
 With **Reconnect folders automatically** turned on in **Settings → General**,
 as it is by default, RotorFS does the same by itself. It tries within seconds,

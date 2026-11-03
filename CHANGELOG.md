@@ -31,7 +31,8 @@ Thunderbolt 5.
 - Open a trusted Mac's folder with **Connect**. Apps can list folders, read
   file information and free space, read and write, create, delete, truncate
   and atomically rename files, and use symbolic links. A file that's still
-  open keeps working after it's deleted.
+  open keeps working after it's deleted, as long as the folder doesn't
+  reconnect or move to another link while the file is open.
 - **Connect** tries the RDMA routes on the Thunderbolt cable first. If none
   answers, it tries the TCP routes at once, preferring the cable, then wired
   Ethernet, then Wi-Fi.
@@ -132,6 +133,11 @@ Known limitations:
   shut down a Mac.
 - A write in progress when a folder's route goes away fails and can be left
   partly written, and reconnecting doesn't resend it.
+- A file an app has open after it was deleted, or after the other Mac moved
+  or replaced it, works only over the connection it was opened on: RotorFS
+  doesn't move the folder to a faster link while such a file is open, and if
+  the folder reconnects, or moves off a cable that lost its link, the app's
+  next use of the file fails.
 - A RotorFS volume doesn't support hard links or changes to file permissions.
   It doesn't show the sockets, named pipes or device files in a shared
   folder, or volumes mounted inside it, and another Mac can't delete or

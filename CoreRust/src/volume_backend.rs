@@ -470,51 +470,120 @@ impl Core {
             }
             let mut failure = None;
             for path in self.paths(file) {
-                let input = Input::new(
-                    Request {
-                        operation: protocol::TLShareOperationOpen,
-                        flags: (protocol::TLShareRequestFlagOpenRead as u64
-                            | if write {
-                                protocol::TLShareRequestFlagOpenWrite as u64
-                            } else {
-                                0
-                            }) as u32,
-                        ..Default::default()
-                    },
-                    path.as_bytes(),
-                    &[],
-                );
-                let result = self.metadata(input);
-                let handle = if result.success { result.handle } else { 0 };
-                let attributes = match result.value {
-                    Some(Value::Attributes(a)) if result.success => Some(a),
-                    _ => None,
-                };
-                failure = result.error;
-                if handle == 0 && self.code(&failure) != libc::ENOENT as i64 {
-                    return Err(self.fallback(failure, libc::EIO as u64));
-                }
-                let facts = attributes.as_ref().map(|a| a.facts());
-                if handle == 0
-                    || facts.is_none_or(|f| {
-                        f.identity != record.facts.identity || f.kind != record.facts.kind
-                    })
-                {
-                    if handle != 0 {
-                        let _ = self.handle_call(handle, false);
+                match self.open_path(&record, &path, write)? {
+                    Opened::Same(handle, facts) => {
+                        if let Err(error) = self.install(file, &facts) {
+                            let _ = self.handle_call(handle, false);
+                            return Err(error);
+                        }
+                        return self.adopt(file, handle, write);
+                    }
+                    Opened::Other => {
                         self.remove_path(file, &path);
                         failure = Some(self.error(libc::ESTALE as u64));
                     }
-                    continue;
+                    Opened::Missing(error) => failure = error,
                 }
-                if let Err(error) = self.install(file, &facts.expect("validated attributes")) {
-                    let _ = self.handle_call(handle, false);
-                    return Err(error);
-                }
-                return self.adopt(file, handle, write);
             }
             Err(self.fallback(failure, libc::ESTALE as u64))
         }
+    }
+    /// Opens `path` for `record`'s file as open_file does, for reading or
+    /// also writing: the handle and facts when the path names the file's
+    /// item, Other once the handle it opened on another item is closed, or
+    /// Missing when the path names nothing; any other failure is open_file's
+    /// answer.
+    unsafe fn open_path(
+        &self,
+        record: &Record,
+        path: &str,
+        write: bool,
+    ) -> Result<Opened, Failure> {
+        let input = Input::new(
+            Request {
+                operation: protocol::TLShareOperationOpen,
+                flags: (protocol::TLShareRequestFlagOpenRead as u64
+                    | if write {
+                        protocol::TLShareRequestFlagOpenWrite as u64
+                    } else {
+                        0
+                    }) as u32,
+                ..Default::default()
+            },
+            path.as_bytes(),
+            &[],
+        );
+        // SAFETY: the path stays borrowed through the serialized reader call.
+        let result = unsafe { self.metadata(input) };
+        let handle = if result.success { result.handle } else { 0 };
+        let facts = match result.value {
+            Some(Value::Attributes(a)) if result.success => Some(a.facts()),
+            _ => None,
+        };
+        if handle == 0 {
+            return if self.code(&result.error) == libc::ENOENT as i64 {
+                Ok(Opened::Missing(result.error))
+            } else {
+                Err(self.fallback(result.error, libc::EIO as u64))
+            };
+        }
+        match facts {
+            Some(f) if f.identity == record.facts.identity && f.kind == record.facts.kind => {
+                Ok(Opened::Same(handle, f))
+            }
+            _ => {
+                // SAFETY: the handle this call opened, closed once.
+                let _ = unsafe { self.handle_call(handle, false) };
+                Ok(Opened::Other)
+            }
+        }
+    }
+    /// Whether letting the session go would strand a file open on its
+    /// handle. A resume drops every handle and reopens a file only by a path
+    /// the namespace holds for it (open_file), so a file deleted while open,
+    /// one whose every path now names another item or none, or one that now
+    /// refuses the mode it is open in goes on only through the handle the old
+    /// session holds. Opens each open file's paths on the session that still
+    /// runs, as open_file would on the next, and closes what it opened. Stops,
+    /// as if a file were stranded, once `gave_up` says the answer comes too
+    /// late.
+    pub(super) unsafe fn strands_open_file(&self, gave_up: impl Fn() -> bool) -> bool {
+        let mut open = OpenFiles {
+            core: ptr::from_ref(self),
+            files: Vec::new(),
+        };
+        let held = self.lock();
+        // SAFETY: condition held; the visitor copies each open file's record
+        // and retains the file past the visit.
+        unsafe {
+            crate::namespace::files(self.ns(), (&raw mut open).cast(), keep_open_file);
+        }
+        drop(held);
+        for (file, record) in &open.files {
+            let mut reopens = false;
+            // SAFETY: the file stays retained; the path copy and each open
+            // lock internally and hold no condition across the reader call.
+            for path in unsafe { self.paths(file.pointer) } {
+                if gave_up() {
+                    return true;
+                }
+                // SAFETY: as above.
+                match unsafe { self.open_path(record, &path, record.writable) } {
+                    Ok(Opened::Same(handle, _)) => {
+                        // SAFETY: the probe's own handle, closed once.
+                        let _ = unsafe { self.handle_call(handle, false) };
+                        reopens = true;
+                        break;
+                    }
+                    Ok(Opened::Other | Opened::Missing(_)) => {}
+                    Err(_) => break,
+                }
+            }
+            if !reopens {
+                return true;
+            }
+        }
+        false
     }
     /// Puts `handle` on `file`, writable or not, and closes the handle it
     /// replaces.
@@ -875,6 +944,28 @@ pub unsafe extern "C" fn RotorFSVolumeStatistics(core: *const Core) -> Space {
     }
     drop(held);
     result
+}
+enum Opened {
+    Same(u64, Facts),
+    Other,
+    Missing(Option<Failure>),
+}
+struct OpenFiles {
+    core: *const Core,
+    files: Vec<(Object, Record)>,
+}
+unsafe extern "C" fn keep_open_file(context: *mut c_void, file: *mut c_void) {
+    // SAFETY: synchronous visitor with a live record and a disjoint stack context.
+    let open = unsafe { &mut *context.cast::<OpenFiles>() };
+    // SAFETY: the visitor's caller holds the condition.
+    let core = unsafe { &*open.core };
+    // SAFETY: condition held, live record; the lease keeps the file past the visit.
+    unsafe {
+        let record = core.record_locked(file);
+        if record.handle != 0 {
+            open.files.push((core.keep(file), record));
+        }
+    }
 }
 pub(super) struct PreparedRead {
     pub(super) file: Object,

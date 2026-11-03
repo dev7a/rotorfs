@@ -559,9 +559,10 @@ broker writes only the notice on it. On the notice, the volume holds every
 new operation at admission, finishes the ones it already admitted, sends its
 buffered writes on the old session, lets that session go and answers
 `Drained`. It answers `Refused` and keeps its session while it is stopping,
-while a hold is already running, once its session has failed, or when the
-drain takes longer than 10 seconds or the Agent stops waiting, which it does
-after 15 seconds. A refused move leaves the folder on its route.
+while a hold is already running, once its session has failed, while a file
+open on this Mac could not be opened again on the next session, such as one
+deleted while open, or when the drain takes longer than 10 seconds or the
+Agent stops waiting, which it does after 15 seconds. A refused move leaves the folder on its route.
 
 After `Drained`, the Agent starts the same single-arm resume as a Reconnect:
 the same kept-directory checks, pinned handshake, route walk and

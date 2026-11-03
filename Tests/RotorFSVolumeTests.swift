@@ -1598,6 +1598,102 @@ private func handoverTests() {
     stop(v)
 }
 
+/// A handover lets its session go only while every file open on its handle
+/// can be opened again, in the mode it is open in, by one of its paths: the
+/// resume drops every handle. A file deleted on this Mac while it is open,
+/// or one the serving Mac replaced, moved away or made read-only, goes on
+/// only through its handle, so the volume refuses, keeps its session and
+/// asks to hear of the next handover; once the file is closed, the volume
+/// hands over.
+private func deletedOpenFileHandoverTests() {
+    let reader = LocalReader()
+    reader.hostFile("a", "abc")
+    reader.hostFile("b", "def")
+    reader.hostFile("c", "ghi")
+    reader.hostFile("d", "jkl")
+    let v = reader.volume()
+    let top = root(v)
+    let a = lookup(v, top, "a")!
+    let b = lookup(v, top, "b")!
+    let c = lookup(v, top, "c")!
+    let d = lookup(v, top, "d")!
+    guard let notice = takeHandoverNotice() else {
+        fail("the volume asks to hear of a handover")
+    }
+    check(open(v, a, write: true) == nil, "the file opens for writing")
+    let done = DispatchSemaphore(value: 0)
+    handler(v).removeItem(a, named: fileName("a"), from: top, context: testContext()) { result, error in
+        check(result != nil && error == nil, "the open file is deleted through the volume")
+        done.signal()
+    }
+    awaitSignal(done)
+    check(
+        handOver(notice) == UInt32(TLConnectionBrokerHandoverRefused),
+        "the volume refuses while a file deleted on this Mac is open")
+    check(!reader.sessionFailed, "the volume keeps its session")
+    check(
+        write(v, a, 0, "xyz") == nil && synchronize(v) == nil,
+        "the deleted file still writes through its handle")
+    let kept = readBuffer(3)
+    read(v, a, 0, 3, into: kept, reporting: 3) { result, error in
+        check(
+            result != nil && error == nil && contents(kept) == Array("xyz".utf8),
+            "the deleted file still reads through its handle")
+    }
+    close(v, a)
+    check(a.file.handle == 0, "closing the deleted file ends its handle")
+    guard let replaced = takeHandoverNotice() else {
+        fail("a volume that kept its session asks to hear of a handover again")
+    }
+    check(open(v, b) == nil, "the second file opens")
+    check(unlinkat(reader.rootFD, "b", 0) == 0, "the serving Mac deletes the open file")
+    reader.hostFile("b", "new")
+    check(
+        handOver(replaced) == UInt32(TLConnectionBrokerHandoverRefused),
+        "the volume refuses while a file the serving Mac replaced is open")
+    check(!reader.sessionFailed, "the volume keeps its session again")
+    let old = readBuffer(3)
+    read(v, b, 0, 3, into: old, reporting: 3) { result, error in
+        check(
+            result != nil && error == nil && contents(old) == Array("def".utf8),
+            "the replaced file still reads its own bytes through its handle")
+    }
+    close(v, b)
+    guard let moved = takeHandoverNotice() else {
+        fail("the volume asks to hear of a handover after the second refusal")
+    }
+    check(open(v, c) == nil, "the third file opens")
+    check(
+        renameat(reader.rootFD, "c", reader.rootFD, "elsewhere") == 0,
+        "the serving Mac moves the open file away")
+    check(
+        handOver(moved) == UInt32(TLConnectionBrokerHandoverRefused),
+        "the volume refuses while a file the serving Mac moved away is open")
+    check(!reader.sessionFailed, "the volume keeps its session a third time")
+    close(v, c)
+    guard let locked = takeHandoverNotice() else {
+        fail("the volume asks to hear of a handover after the third refusal")
+    }
+    check(open(v, d, write: true) == nil, "the fourth file opens for writing")
+    check(fchmodat(reader.rootFD, "d", 0o444, 0) == 0, "the serving Mac makes the open file read-only")
+    check(
+        handOver(locked) == UInt32(TLConnectionBrokerHandoverRefused),
+        "the volume refuses while a file open for writing can't be opened for writing again")
+    check(
+        write(v, d, 0, "xyz") == nil && synchronize(v) == nil,
+        "the read-only file still writes through its handle")
+    close(v, d)
+    guard let next = takeHandoverNotice() else {
+        fail("the volume asks to hear of a handover once more")
+    }
+    check(
+        handOver(next) == UInt32(TLConnectionBrokerHandoverDrained),
+        "with no such file open, the volume hands over")
+    check(reader.sessionFailed, "the volume let its session go")
+    reader.resumeThroughBroker()
+    stop(v)
+}
+
 /// How a file is closed after a resume dropped the handle it wrote through.
 private enum ResumedClose {
     /// Opened again after the resume; the close's Synchronize is refused.
@@ -4133,6 +4229,7 @@ private enum RotorFSVolumeTests {
             ("failedSessionRootTests", failedSessionRootTests),
             ("resumeTests", resumeTests),
             ("handoverTests", handoverTests),
+            ("deletedOpenFileHandoverTests", deletedOpenFileHandoverTests),
             ("resumeCredentialCustodyTests", resumeCredentialCustodyTests),
             ("tcpReadAheadRetirementTests", tcpReadAheadRetirementTests),
         ] + (hostFollowsFolderChanges ? [
