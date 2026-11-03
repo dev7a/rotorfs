@@ -2084,8 +2084,8 @@ private enum RotorFSUITests {
                 networkCurrent.macCards()[0].route?.title == "Network",
             "a Mac reached over the network reports the network whatever the scan says of the cable, since its folder travels the network")
         // The cable is there and this folder is not on it. The row states
-        // the fact and offers Use Faster Link, which moves the running
-        // volume there; the Mac's details say the same of the folder. It needs both halves — a
+        // the fact and offers Use Faster Link, which upgrades the running
+        // folder's connection to the cable; the Mac's details say the same of the folder. It needs both halves — a
         // current scan with the Mac on the link, and a live route over
         // the network — so it is not there while the scan is stale.
         let cableBesideNetwork = networkCurrent.macCards()[0]
@@ -2101,7 +2101,7 @@ private enum RotorFSUITests {
                         "Thunderbolt is available.", naming: "Projects") &&
                 networkRow?.cableIsAvailable == true &&
                 networkRow?.fasterLinkLine == "Thunderbolt is available." &&
-                // The row moves the folder itself: Use Faster Link.
+                // The row upgrades the folder's connection itself: Use Faster Link.
                 networkRow?.offersUpgrade == true &&
                 networkRow?.attentionLine == nil &&
                 networkRow?.statusLine == "Read & write" &&
@@ -2129,10 +2129,10 @@ private enum RotorFSUITests {
                     $0.fasterLinkLine == nil
                 },
             "a last-known connection inventory says nothing about the cable, on a card whose folder verbs are already withdrawn")
-        // Both ways the line goes: the folder moved onto the cable, and
-        // the cable went away. A stopped volume over the network is not a
-        // live route either, so it carries no line while it waits on its
-        // eject.
+        // Both ways the line goes: the folder's connection was upgraded to
+        // the cable, and the cable went away. A stopped volume over the
+        // network is not a live route either, so it carries no line while
+        // it waits on its eject.
         var cableInUse = networkCurrent
         cableInUse.mounts = [mount(
             62, share: projects, state: .running, mounted: true,
@@ -4747,9 +4747,10 @@ private enum RotorFSUITests {
     /// or fewer Thunderbolt links than reach it where the volume reads
     /// across several — and never on a volume mounted to read over one
     /// link, whose more-links line names the eject and a new Connect
-    /// instead. A press in flight withdraws the button and says the folder
-    /// is moving, and so does the resume that takes the handed-over volume,
-    /// and so does a move the Agent says it is making with no press here.
+    /// instead. A press in flight withdraws the button and says RotorFS is
+    /// upgrading the connection, and so does the resume that takes the
+    /// handed-over volume, and so does an upgrade the Agent says it is
+    /// making with no press here.
     private static func testUpgradeOffer() {
         let fixture = routeFixture()
         let projects = fixture.projects
@@ -4773,13 +4774,13 @@ private enum RotorFSUITests {
             pressed?.offersUpgrade == false && pressed?.isUpgrading == true &&
                 pressed?.statusLine == RotorFSMacFolderRow.upgradingTitle &&
                 pressed?.attentionLine == nil,
-            "a press in flight withdraws the button and says the folder is moving")
+            "a press in flight withdraws the button and says the folder is upgrading its connection")
         let handover = RotorFSConnectionInterruption(
             eventID: uuid(93), connectionID: uuid(91),
             occurredAt: Date(timeIntervalSince1970: 1_700_000_400),
             previousTransport: "authenticated_tcp", cause: .handover,
             mountOutcome: .exactPresent,
-            detail: "RotorFS is moving the connection to a faster link. The volume is still mounted.",
+            detail: "RotorFS is upgrading the connection to a faster link. The volume is still mounted.",
             resumable: false, diagnosticReason: .handover)
         var resuming = fixture.snapshot
         resuming.mounts = [mount(
@@ -4793,14 +4794,15 @@ private enum RotorFSUITests {
                 moving?.statusLine == RotorFSMacFolderRow.upgradingTitle &&
                 moving?.offersUpgrade == false &&
                 moving?.offersReconnect == false,
-            "the resume that takes the handed-over volume says the folder is moving while the press waits for it")
+            "the resume that takes the handed-over volume says the folder is upgrading its connection while the press waits for it")
         let retried = row(resuming.macCards())
         check(
             retried?.isUpgrading == false &&
                 retried?.statusLine == RotorFSMacFolderRow.reconnectingTitle,
             "an attempt on a handover nobody is pressing reads as a reconnect")
-        // The Agent's own move, or a press from another window: the Agent
-        // says the folder is moving, from the handover to the resume.
+        // The Agent's own upgrade, or a press from another window: the
+        // Agent says the folder is upgrading its connection, from the
+        // handover to the resume.
         var draining = overNetwork
         draining.mounts = [mount(
             90, share: projects, state: .running, mounted: true,
@@ -4811,7 +4813,7 @@ private enum RotorFSUITests {
             automatic?.isUpgrading == true &&
                 automatic?.statusLine == RotorFSMacFolderRow.upgradingTitle &&
                 automatic?.offersUpgrade == false,
-            "a move the Agent makes with no press here withdraws the button and says the folder is moving")
+            "an upgrade the Agent makes with no press here withdraws the button and says the folder is upgrading its connection")
         resuming.mounts = [mount(
             91, share: projects, state: .starting, mounted: true,
             transport: .authenticatedTCP, routeClass: .wifi,
@@ -4822,11 +4824,11 @@ private enum RotorFSUITests {
                 automaticResume?.statusLine ==
                     RotorFSMacFolderRow.upgradingTitle &&
                 automaticResume?.offersReconnect == false,
-            "the resume of the Agent's own move says the folder is moving, not reconnecting")
+            "the resume of the Agent's own upgrade says the folder is upgrading its connection, not reconnecting")
         // The Agent is about to look after the cable came up: the row says
-        // the folder is moving rather than offering the press, and neither
-        // the row nor its Mac names the link. Once the looks are done, the
-        // offer stands again.
+        // the folder is upgrading its connection rather than offering the
+        // press, and neither the row nor its Mac names the link. Once the
+        // looks are done, the offer stands again.
         var looking = overNetwork
         looking.mounts = [mount(
             90, share: projects, state: .running, mounted: true,
@@ -4841,7 +4843,7 @@ private enum RotorFSUITests {
                 awaiting?.offersUpgrade == false &&
                 awaiting?.fasterLinkLine == nil &&
                 lookingCards.first?.fasterLinkLine == nil,
-            "while the Agent is about to move the folder, the row says it is moving and offers nothing")
+            "while the Agent is about to upgrade the folder's connection to a faster link, the row says RotorFS is upgrading the connection and offers nothing")
         var quiet = overNetwork
         quiet.mounts = [mount(
             90, share: projects, state: .running, mounted: true,

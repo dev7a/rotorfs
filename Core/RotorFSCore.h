@@ -528,8 +528,8 @@ enum {
     TLConnectionBrokerTerminalMagic = 0x544c4354,
     TLConnectionBrokerResumeReportMagic = 0x544c4352,
     // The mounted volume's standing request to hear of a handover: the
-    // broker keeps the connection and answers it only when the session
-    // moves the volume to another route.
+    // broker keeps the connection and answers it only when the session is
+    // about to hand the volume over for a resume on another route.
     TLConnectionBrokerHandoverNoticeMagic = 0x544c4348,
     // 0x544c434e is reserved and never valid.
     TLConnectionBrokerResponseMagic = 0x544c4353,
@@ -558,10 +558,10 @@ enum {
 };
 
 // A handover, one word each way on the notice connection. The broker sends
-// Notice when its session is about to move the volume to a new route; the
-// volume answers Drained once every operation admitted before it has run and
-// every buffered write has gone out on the old session, which it has then
-// let go of, or Refused when it cannot hand over.
+// Notice when its session is about to upgrade the folder's connection to a
+// new route; the volume answers Drained once every operation admitted before
+// it has run and every buffered write has gone out on the old session, which
+// it has then let go of, or Refused when it cannot hand over.
 enum {
     TLConnectionBrokerHandoverNotice = 1,
     TLConnectionBrokerHandoverDrained = 0,

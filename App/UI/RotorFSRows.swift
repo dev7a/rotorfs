@@ -462,8 +462,8 @@ struct RotorFSFolderRowView: View {
     @Bindable var store: RotorFSUIStore
     let connect: () -> Void
     let reconnect: () -> Void
-    /// Use Faster Link, which moves the running folder to the faster link
-    /// its note names without an eject.
+    /// Use Faster Link, which upgrades the running folder's connection to
+    /// the faster link its note names without an eject.
     var upgrade: () -> Void = {}
     /// The menu's `openRotorFS()`, for the one verb whose alert the window
     /// hosts; nil on the card, which is already inside that window.
@@ -586,7 +586,7 @@ struct RotorFSFolderRowView: View {
         if row.isUpgrading {
             ProgressView()
                 .controlSize(.mini)
-                .accessibilityLabel("Moving \(row.name) to a faster link")
+                .accessibilityLabel("Upgrading the connection to \(row.name)")
         } else if row.isReconnecting {
             ProgressView()
                 .controlSize(.mini)
@@ -615,7 +615,7 @@ struct RotorFSFolderRowView: View {
                 .rotorFSHelp(connectDisabledReason)
                 .accessibilityLabel("Use a faster link for \(row.name)")
                 .accessibilityHint(
-                    "Moves the folder to the faster link without ejecting it.")
+                    "Upgrades the connection to the faster link without ejecting the folder.")
         } else if row.offersConnect {
             Button("Connect", action: connect)
                 .controlSize(.small)

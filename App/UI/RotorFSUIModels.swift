@@ -671,14 +671,16 @@ struct RotorFSMountPresentation: Identifiable, Equatable, Sendable {
     let readLanes: Int?
     /// Whether the volume reads across more than one Thunderbolt link, as
     /// "Use multiple Thunderbolt links" was when it mounted and every
-    /// resume of it keeps: only then can moving it to a faster link add
+    /// resume of it keeps: only then can upgrading its connection add
     /// links. Nil when the Agent reported no volume.
     let multiLink: Bool?
-    /// The Agent is moving the volume to a faster link: a press, from this
-    /// Mac or another window, or the Agent's own move after a link came up.
+    /// The Agent is upgrading the volume's connection to a faster link: a
+    /// press, from this Mac or another window, or the Agent's own upgrade
+    /// after a link came up.
     let movingToFasterLink: Bool
     /// The Agent is about to look for a faster route for this folder on its
-    /// own, after an interface change, and move it if it finds one.
+    /// own, after an interface change, and upgrade its connection to that
+    /// route if it finds one.
     let awaitsFasterLinkLook: Bool
 
     init(
@@ -1030,7 +1032,7 @@ struct RotorFSActionErrorPresentation: Equatable, Sendable {
         case "peer_connect_share": return "Connect to the shared folder"
         case "connection": return "Mount the shared folder"
         case "connection_reconnect": return "Reconnect the shared folder"
-        case "connection_upgrade": return "Move the shared folder to a faster link"
+        case "connection_upgrade": return "Upgrade the connection to the shared folder"
         case "connection_failure_dismissal": return "Dismiss the failure warning"
         case "connection_interruption_dismissal":
             return "Dismiss the interruption warning"
@@ -1962,7 +1964,7 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
     /// The words for a Use Faster Link in flight: the folder stays in
     /// Finder and nothing was lost, so neither "Reconnecting…" nor
     /// "Connecting…" says it.
-    static let upgradingTitle = "Moving to a faster link…"
+    static let upgradingTitle = "Upgrading the connection…"
 
     /// The row's identity: the trust the folder is reached through and the
     /// remote share, together. A Mac trusted again under a new record may
@@ -2003,7 +2005,8 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
     /// Thunderbolt reaches this folder's Mac while the folder itself is
     /// open over the network, by `RotorFSUISnapshot.cableIsAvailable(to:of:)`.
     /// The row states it and offers Use Faster Link (`offersUpgrade`),
-    /// which moves the running volume onto the cable without an eject.
+    /// which upgrades the running folder's connection to the cable without
+    /// an eject.
     let cableIsAvailable: Bool
     /// Ethernet reaches this folder's Mac while the folder itself runs
     /// over Wi-Fi, by `RotorFSUISnapshot.ethernetIsAvailable(to:of:)`. The
@@ -2112,26 +2115,27 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
     /// Use Faster Link: the folder runs, mounted, on a route slower than
     /// one that reaches its Mac now — the network while the cable is
     /// there, Wi-Fi while Ethernet is, or fewer Thunderbolt links than
-    /// reach it where the volume reads across several — so a press moves
-    /// the running volume there without an eject. The Agent hands the
-    /// volume over and resumes it over the fastest route it finds; apps
-    /// using the folder see a pause, not an error.
+    /// reach it where the volume reads across several — so a press
+    /// upgrades the running folder's connection to it without an eject.
+    /// The Agent hands the volume over and resumes it over the fastest
+    /// route it finds; apps using the folder see a pause, not an error.
     var offersUpgrade: Bool { !isPending && upgradeIsAvailable }
     /// Use Faster Link's conditions apart from a press of the row's own:
     /// the faster link is there and the Agent is not about to take it.
     var upgradeIsAvailable: Bool {
         fasterLinkIsThere && !awaitsAutomaticMove
     }
-    /// The Agent is about to move this folder to the faster link the row
-    /// sees: **Move folders to faster links automatically** is on and the
-    /// looks after the link came up are still to come. The row says the
-    /// folder is moving rather than offering the press the Agent is about
-    /// to make; if the looks end without a move, the offer comes back.
+    /// The Agent is about to upgrade this folder's connection to the faster
+    /// link the row sees: **Upgrade connections automatically** is on and
+    /// the looks after the link came up are still to come. The row says
+    /// RotorFS is upgrading the connection rather than offering the press
+    /// the Agent is about to make; if the looks end without an upgrade, the
+    /// offer comes back.
     var awaitsAutomaticMove: Bool {
         mount?.awaitsFasterLinkLook == true && fasterLinkIsThere
     }
-    /// A link faster than this running folder's reaches its Mac, one a move
-    /// could take it to.
+    /// A link faster than this running folder's reaches its Mac, one its
+    /// connection could be upgraded to.
     private var fasterLinkIsThere: Bool {
         guard allowsActions, let mount, mount.isMounted,
               mount.state == .running, mount.interruption == nil,
@@ -2140,14 +2144,14 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
         return cableIsAvailable || ethernetIsAvailable ||
             (moreLinksAreAvailable && mount.multiLink == true)
     }
-    /// A move to a faster link is running on this row, under a volume that
-    /// never left Finder: the store's press, which lasts until the resume
-    /// that takes the handed-over volume reports ready, or the Agent's own
-    /// answer, which also covers a move it started after a link came up
-    /// and the seconds before it starts one. It outranks `isReconnecting`
-    /// for the row's words: nothing was lost. Neither says it of a later
-    /// attempt on a handover whose resume failed, which is a reconnect like
-    /// any other.
+    /// This row's folder is upgrading its connection to a faster link,
+    /// under a volume that never left Finder: the store's press, which
+    /// lasts until the resume that takes the handed-over volume reports
+    /// ready, or the Agent's own answer, which also covers an upgrade it
+    /// started after a link came up and the seconds before it starts one.
+    /// It outranks `isReconnecting` for the row's words: nothing was lost.
+    /// Neither says it of a later attempt on a handover whose resume
+    /// failed, which is a reconnect like any other.
     var isUpgrading: Bool {
         guard let mount, mount.isMounted else { return false }
         return isUpgradePending || mount.movingToFasterLink ||
@@ -2245,7 +2249,8 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
 
     /// An offer said of a Mac with one such folder, on a surface about the
     /// Mac — the Network row, the details popover — where "it" would name
-    /// the link: the folder is named instead, with the button that moves it.
+    /// the link: the folder is named instead, with the button that
+    /// upgrades its connection to that link.
     static func offer(_ lead: String, naming folder: String) -> String {
         "\(lead) Click Use Faster Link on \u{201C}\(folder)\u{201D}."
     }
@@ -2259,10 +2264,10 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
 
     /// The faster link's sentence on this row, or nothing. The cable wins
     /// where both are there: it is the fastest route RotorFS has, and Use
-    /// Faster Link moves the folder to the fastest route it finds either
-    /// way, so naming the slower of two available links would undersell
-    /// the press. It is a quiet line rather than an attention line:
-    /// nothing is wrong with the folder.
+    /// Faster Link upgrades the folder's connection to the fastest route it
+    /// finds either way, so naming the slower of two available links would
+    /// undersell the press. It is a quiet line rather than an attention
+    /// line: nothing is wrong with the folder.
     var fasterLinkLine: String? {
         guard !awaitsAutomaticMove else { return nil }
         if cableIsAvailable { return Self.cableAvailableLine }
@@ -2364,7 +2369,8 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
     /// see `answeredRefusal`.
     var activeError: RotorFSActionErrorPresentation? {
         // A refused Use Faster Link leaves the folder connected where it
-        // was, which is exactly when the row has to say why it did not move.
+        // was, which is exactly when the row has to say why RotorFS did
+        // not upgrade its connection.
         guard let error,
               !isConnected || error.step == "connection_upgrade",
               !isReconnecting, !isUpgrading,
@@ -2706,7 +2712,8 @@ struct RotorFSMacCardPresentation: Identifiable, Equatable, Sendable {
     /// themselves, and the rule is theirs — the cable's line first, then
     /// Ethernet's — lifted to the card so one Mac says one thing.
     var fasterLinkLine: String? {
-        // A folder the Agent is about to move says so on its own row.
+        // A folder whose connection the Agent is about to upgrade says so
+        // on its own row.
         let offered = folders.filter { !$0.awaitsAutomaticMove }
         let cabled = offered.filter(\.cableIsAvailable)
         if let only = cabled.first {
@@ -3088,10 +3095,9 @@ extension RotorFSUISnapshot {
 
     /// This folder is open over the network while a current scan has its
     /// Mac on the cable: Thunderbolt is there and this connection is not
-    /// on it. RotorFS chooses a route when a folder opens and never moves
-    /// a running volume between routes, so what the reader can do about
-    /// it is eject the volume and connect again — which is a statement,
-    /// not a verb the row grows.
+    /// on it. RotorFS chooses a route when a folder opens and keeps it
+    /// until the connection is upgraded to a faster link without an
+    /// eject, by Use Faster Link on the row or by the Agent on its own.
     ///
     /// Both halves are the rules the route itself is read by:
     /// `isOnLink(fingerprint:)` is what puts a Mac on the cable, and

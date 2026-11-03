@@ -1420,8 +1420,9 @@ private enum RotorFSUIViewTests {
     /// Use Faster Link on a folder reading over one of two links: a volume
     /// that keeps its session answers the press with why, which the row
     /// keeps while the offer stands; one that hands over is waited for as a
-    /// Reconnect is, with the row saying it is moving, and nothing opens in
-    /// Finder, where the folder already is.
+    /// Reconnect is, with the row saying RotorFS is upgrading the
+    /// connection, and nothing opens in Finder, where the folder already
+    /// is.
     private static func testFolderUpgradeVerb() async throws {
         let refused = try moreLinksStore(lanes: 1, standalone: 2)
         refused.browseCatalog = { _, _ in throw CancellationError() }
@@ -1432,7 +1433,7 @@ private enum RotorFSUIViewTests {
             func note(_ id: UUID) { lock.withLock { ids.append(id) } }
         }
         let presses = Presses()
-        let refusal = "RotorFS could not move \u{201C}Engineering\u{201D} to a faster link right now. It stays connected as it was."
+        let refusal = "RotorFS could not upgrade the connection to \u{201C}Engineering\u{201D} right now. The folder stays connected as it was."
         let status = withReadLanes(
             1, try catalogServiceReply(), multiLinkVolume: true).status
         refused.upgradeConnectionCall = { id, _ in
@@ -1454,7 +1455,7 @@ private enum RotorFSUIViewTests {
                 refused.folderErrors[row.id]?.code ==
                     "connection_upgrade_rejected" &&
                 refused.folderErrors[row.id]?.stepTitle ==
-                    "Move the shared folder to a faster link" &&
+                    "Upgrade the connection to the shared folder" &&
                 after?.attentionLine == refusal &&
                 after?.offersUpgrade == true &&
                 refused.upgradingFolders.isEmpty,
@@ -10202,11 +10203,11 @@ private enum RotorFSUIViewTests {
             RotorFSAppSettingsView.autoReconnectFooter ==
                 "When a connection ends and the folder is still in Finder, RotorFS tries to reconnect it: within seconds, then less often for an hour, and again whenever a cable or network comes back. With this off, folders wait for you to click Reconnect. Changes apply from the next attempt.",
             "the automatic reconnect footer says when RotorFS tries and what the switch leaves")
-        // The automatic move's footer names the links, the cost that makes
-        // it a switch, and what turning it off leaves.
+        // The faster-link footer names the links, the cost that makes it a
+        // switch, and what turning it off leaves.
         check(
             RotorFSAppSettingsView.autoFasterLinkFooter ==
-                "When a faster way to reach a Mac comes up, such as a Thunderbolt cable, a second cable or Ethernet instead of Wi-Fi, RotorFS moves the folders connected from that Mac onto it. Apps using a folder pause for a few seconds while it moves. With this off, click Use Faster Link on the folder instead.",
+                "When a faster way to reach a Mac comes up, such as a Thunderbolt cable, a second cable or Ethernet instead of Wi-Fi, RotorFS upgrades the connection to each folder from that Mac. Apps using a folder pause for a few seconds while RotorFS upgrades its connection. With this off, click Use Faster Link on the folder instead.",
             "the automatic faster-link footer names the links, the pause and what the switch leaves")
         // The answer is what swaps the footer and puts each button there,
         // which a capture of any one state cannot tell apart: captured at

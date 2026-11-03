@@ -32,19 +32,20 @@ Thunderbolt 5.
   file information and free space, read and write, create, delete, truncate
   and atomically rename files, and use symbolic links. A file that's still
   open keeps working after it's deleted, as long as the folder doesn't
-  reconnect or move to another link while the file is open.
+  reconnect and RotorFS doesn't upgrade or downgrade its connection while the
+  file is open.
 - **Connect** tries the RDMA routes on the Thunderbolt cable first. If none
   answers, it tries the TCP routes at once, preferring the cable, then wired
   Ethernet, then Wi-Fi.
 - When a faster link comes up while a folder is open, such as the cable
   coming back, another Thunderbolt cable, or Ethernet for a folder on Wi-Fi,
-  RotorFS moves the folder to it a few seconds later, without ejecting it.
-  It finishes what the folder was doing on the old link and holds what apps
-  ask of it while the new one comes up, so apps wait a few seconds rather
-  than getting an error. The folder's row says **Moving to a faster link…**
-  meanwhile. To move folders only when you click **Use Faster Link** on the
-  folder's row, turn off **Move folders to faster links automatically** in
-  **Settings → General**.
+  RotorFS upgrades the folder's connection to it a few seconds later,
+  without ejecting the folder. It finishes what the folder was doing on the
+  old link and holds what apps ask of it while the new one comes up, so apps
+  wait a few seconds rather than getting an error. The folder's row says
+  **Upgrading the connection…** meanwhile. To upgrade connections only when
+  you click **Use Faster Link** on the folder's row, turn off **Upgrade
+  connections automatically** in **Settings → General**.
 - Eject a volume in Finder to disconnect it. RotorFS keeps the saved
   connection for the next **Connect**.
 - If a connection loses its route, the volume stays in Finder, and RotorFS
@@ -60,12 +61,12 @@ Thunderbolt 5.
   Finder and connect again.
 - Read and write over two to four Thunderbolt cables between the same two
   Macs, each on a standalone port outside Thunderbolt Bridge. Reads gain the
-  most. If one of the cables loses its link, RotorFS moves the folder to the
-  cables still up at once, without a notification, and runs the reads in
-  flight again there, so apps wait a few seconds rather than getting an
-  error. When the cable comes back, the folder moves back onto it as onto
-  any faster link. [RDMALink](https://github.com/dev7a/rdmalink) sets up
-  the ports.
+  most. If one of the cables loses its link, RotorFS downgrades the folder's
+  connection to the cables still up at once, without a notification, and
+  runs the reads in flight again there, so apps wait a few seconds rather
+  than getting an error. When the cable comes back, RotorFS upgrades the
+  connection again, as for any faster link.
+  [RDMALink](https://github.com/dev7a/rdmalink) sets up the ports.
 - RotorFS saves processor time on both Macs during large transfers over
   RDMA. While a read's data crosses the cable, RotorFS sleeps until shortly
   before it can have arrived rather than checking for it without pause.
@@ -75,11 +76,11 @@ Thunderbolt 5.
   fault that repeats. Over TCP, RotorFS checks every byte.
 - **Settings → General** has switches for opening at login, the menu bar item
   and notifications. Two more, **Reconnect folders automatically** and
-  **Move folders to faster links automatically**, are on by default, and so
-  are the four Advanced switches: **Use multiple Thunderbolt links**, **Use
-  extra processor cores for shared folders**, **Use an extra processor core
-  for small reads** and **Recheck missing items from other Macs**, which
-  needs macOS 27.2 or later. The
+  **Upgrade connections automatically**, are on by default, and so are the
+  four Advanced switches: **Use multiple Thunderbolt links**, **Use extra
+  processor cores for shared folders**, **Use an extra processor core for
+  small reads** and **Recheck missing items from other Macs**, which needs
+  macOS 27.2 or later. The
   [user guide](https://github.com/dev7a/rotorfs/blob/main/docs/USER_GUIDE.md#settings)
   says what each one does and costs.
 - RotorFS has one window, with Map, Network and Monitoring pages, and a menu
@@ -135,11 +136,12 @@ Known limitations:
   partly written, and reconnecting doesn't resend it.
 - A file an app has open after it was deleted, or after the other Mac moved
   or replaced it, works only over the connection it was opened on: RotorFS
-  doesn't move the folder to a faster link while such a file is open, and if
-  the folder reconnects, or moves off a cable that lost its link, the app's
-  next use of the file fails. RotorFS also doesn't move a folder while an
-  app has a file open that couldn't be opened the same way again, because
-  the other Mac changed the file or a folder it's in.
+  doesn't upgrade the folder's connection while such a file is open, and if
+  the folder reconnects, or RotorFS downgrades its connection after a cable
+  loses its link, the app's next use of the file fails. RotorFS also doesn't
+  upgrade a folder's connection while an app has a file open that couldn't be
+  opened the same way again, because the other Mac changed the file or a
+  folder it's in.
 - A RotorFS volume doesn't support hard links or changes to file permissions.
   It doesn't show the sockets, named pipes or device files in a shared
   folder, or volumes mounted inside it, and another Mac can't delete or

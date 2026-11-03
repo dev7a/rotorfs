@@ -126,7 +126,8 @@ route when you connect, trying the cable first, and
 Apps can list folders, read file information and free space, create, delete,
 truncate and atomically rename files, and use symbolic links. A file that's
 still open in an app keeps working after it's deleted, as long as the folder
-doesn't reconnect or move to another link while the file is open.
+doesn't reconnect and RotorFS doesn't upgrade or downgrade its connection
+while the file is open.
 
 The name stands for RDMA Over Thunderbolt Or Roam.
 
@@ -255,12 +256,13 @@ eject the volume, it names the app that still has a file open.
 If a connection drops, for example because the cable was unplugged, the
 volume stays in Finder and RotorFS reconnects it by itself over whichever
 route works now, such as Wi-Fi once the cable is out, trying for up to an
-hour. When you plug the cable back in, RotorFS moves the folder back onto it
-a few seconds later, without an eject. With **Reconnect folders
-automatically** or **Move folders to faster links automatically** turned off
-in **Settings → General**, click **Reconnect** or **Use Faster Link** on the
-folder's row instead. If RotorFS doesn't offer **Reconnect**, eject the
-volume if it's still in Finder, then click **Connect**. The user guide explains
+hour. When you plug the cable back in, RotorFS upgrades the folder's
+connection to the cable again a few seconds later, without an eject. With
+**Reconnect folders automatically** or **Upgrade connections automatically**
+turned off in **Settings → General**, click **Reconnect** or **Use Faster
+Link** on the folder's row instead. If RotorFS doesn't offer **Reconnect**,
+eject the volume if it's still in Finder, then click **Connect**.
+The user guide explains
 [when a connection is interrupted](docs/USER_GUIDE.md#when-a-connection-is-interrupted)
 and [which route a folder takes](docs/USER_GUIDE.md#which-route-a-folder-takes).
 
@@ -296,12 +298,12 @@ it later. To trust it again, pair the two Macs over the cable.
 You can close the window: your shares and open folders keep working, and
 the menu bar item lists the same Macs and folders. **Settings** (⌘,) has
 switches for opening at login, the menu bar item and notifications;
-**Reconnect folders automatically** and **Move folders to faster links
-automatically**, which reconnect a folder whose connection drops and move it
-to a faster link when one comes up; and four Advanced switches that use extra
-cables and processor cores for speed and help your Mac see files that
-another Mac has just created. All but **Open at login** are on by default,
-the last Advanced one from macOS 27.2. The
+**Reconnect folders automatically** and **Upgrade connections
+automatically**, which reconnect a folder whose connection drops and upgrade
+its connection to a faster link when one comes up; and four Advanced
+switches that use extra cables and processor cores for speed and help your
+Mac see files that another Mac has just created. All but **Open at login**
+are on by default, the last Advanced one from macOS 27.2. The
 [settings table](docs/USER_GUIDE.md#settings) says what each one does and
 costs.
 
@@ -325,20 +327,21 @@ costs.
   [When a connection is interrupted](docs/USER_GUIDE.md#when-a-connection-is-interrupted)
   explains. A write in progress when the route goes away fails and can be
   left partly written, and reconnecting doesn't resend it. When a faster
-  route appears while a folder is open, RotorFS moves the folder to it, and
-  apps using the folder wait a few seconds while it moves, unless you turned
-  off **Move folders to faster links automatically**; then it moves when you
-  click **Use Faster Link**. A file an app has open after it was deleted, or
-  after the other Mac moved or replaced it, works only over the connection it
-  was opened on: RotorFS doesn't move a folder while such a file is open, and
-  if the folder reconnects, or moves off a cable that lost its link, the app's
-  next use of the file fails. RotorFS also doesn't move a folder while an app
-  has a file open that couldn't be opened the same way again, because the
-  other Mac changed the file or a folder it's in. An extra
-  Thunderbolt cable joins an open folder
-  only if **Use multiple Thunderbolt links** was on when the folder opened
-  and still is; if the folder opened with it off, eject the folder in Finder
-  and click **Connect** with it on.
+  route appears while a folder is open, RotorFS upgrades the folder's
+  connection to it, and apps using the folder wait a few seconds meanwhile,
+  unless you turned off **Upgrade connections automatically**; then RotorFS
+  upgrades the connection when you click **Use Faster Link**. A file an app
+  has open after it was deleted, or after the other Mac moved or replaced it,
+  works only over the connection it was opened on: RotorFS doesn't upgrade a
+  folder's connection while such a file is open, and if the folder
+  reconnects, or RotorFS downgrades the folder's connection after a cable
+  loses its link, the app's next use of the file fails. RotorFS also doesn't
+  upgrade a folder's connection while an app has a file open that couldn't be
+  opened the same way again, because the other Mac changed the file or a
+  folder it's in. An extra Thunderbolt cable joins an open folder only if
+  **Use multiple Thunderbolt links** was on when the folder opened and still
+  is; if the folder opened with it off, eject the folder in Finder and click
+  **Connect** with it on.
 - **Login.** Saved connections don't open at login or after a restart; click
   **Connect** to open them. Folders you were sharing are shared again as soon
   as you log in.
