@@ -11,7 +11,7 @@
 <main id="main" class="wrap doc">
   <header class="doc-head">
     <h1>Privacy policy</h1>
-    <p>Effective October 24, 2026. This policy covers the RotorFS app and this website.</p>
+    <p>Effective October 30, 2026. This policy covers the RotorFS app and this website.</p>
   </header>
   <nav class="toc" aria-label="On this page">
     <p class="toc-title">On this page</p>
@@ -30,7 +30,7 @@
 <h2 id="announce">What your Mac announces on the local network</h2>
 <p>So that your Macs can find each other, RotorFS announces each Mac over Bonjour while you’re logged in. The announcements aren’t encrypted, and any device on the same network can read them.</p>
 <ul>
-  <li><strong>On a Thunderbolt cable</strong>, where pairing happens, the announcement contains the Mac’s name, as set in <strong>System Settings → General → About</strong>; the fingerprint of the Mac’s RotorFS identity, which stays the same everywhere and after you reinstall RotorFS; the Mac’s model, such as Mac Studio (2025); the hardware addresses of its Thunderbolt ports; and the RotorFS protocol version. It goes out on that cable only.</li>
+  <li><strong>On a Thunderbolt cable</strong>, where pairing happens, the announcement contains the Mac’s name, as set in <strong>System Settings → General → About</strong>; the fingerprint of the Mac’s RotorFS identity, which stays the same everywhere and after you reinstall RotorFS; the Mac’s model identifier, such as Mac15,14, which also tells which chip family it has; the hardware addresses of its Thunderbolt ports; and the RotorFS protocol version. It goes out on that cable only.</li>
   <li><strong>On Ethernet and Wi-Fi</strong>, RotorFS announces nothing unless this Mac trusts another Mac, or is finishing the removal of one, for at most 24 hours. While it does, the announcement carries only the protocol version and a random tag that changes each time you log in or join a network. Your trusted Macs recognize the tag; any other device learns only that a Mac there runs RotorFS.</li>
 </ul>
 <p>Like every Bonjour service, the announcements also point to the Mac’s local host name, such as Example-Mac.local, which macOS itself announces on every network. If your Mac’s name includes your name, so do the cable announcement and, by default, the local host name. You can change both in System Settings.</p>

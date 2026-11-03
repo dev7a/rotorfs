@@ -252,6 +252,18 @@ private final class RotorFSAgentService: NSObject, RotorFSAgentXPCProtocol {
         }
     }
 
+    /// Upgrade: answered once the volume answered its handover, which
+    /// waits for what the volume admitted before it, so the reply goes out
+    /// from the supervisor's completion rather than this queue.
+    func upgradeConnection(id: UUID, reply: @escaping (Data) -> Void) {
+        perform(reply: reply) {
+            let pendingReply = RotorFSAgentDataReply(reply)
+            supervisor.upgradeConnection(id: id) { result in
+                pendingReply.send(RotorFSServiceCoding.encode(result))
+            }
+        }
+    }
+
     func stopConnection(id: UUID, reply: @escaping (Data) -> Void) {
         perform(reply: reply) {
             let pendingReply = RotorFSAgentDataReply(reply)

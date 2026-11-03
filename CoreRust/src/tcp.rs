@@ -94,13 +94,10 @@ impl<'a, S: Stream + ?Sized> Transfer<'a, S> {
                 }
                 break;
             }
-            let header = DataHeader::new(
-                self.id,
-                sequence,
-                offset,
-                length as u32,
-                crate::crc::checksum(payload),
-            );
+            // TCP checks every payload (frame.rs).
+            let header = DataHeader::new(self.id, sequence, offset, length as u32)
+                .checked()
+                .sealed(payload);
             header.encode(&mut frame);
             self.write(&frame[..size_of::<protocol::TLShareDataHeader>() + length])?;
             completed += length as u64;
@@ -127,7 +124,7 @@ impl<'a, S: Stream + ?Sized> Transfer<'a, S> {
             let bytes = &mut payload[..expected];
             self.read(bytes)?;
             result.received += expected as u64;
-            if crate::crc::checksum(bytes) != h.checksum {
+            if !h.intact(bytes) {
                 result.status = libc::EBADMSG;
                 break;
             }

@@ -755,6 +755,7 @@ private enum RotorFSUITests {
         testRouteValue()
         testNetworkGroups()
         testFasterLinkPlural()
+        testUpgradeOffer()
         testSessionsAndSharedFolders()
 
         print("RotorFS UI model tests passed")
@@ -787,7 +788,7 @@ private enum RotorFSUITests {
             remoteRevocationAcknowledgedAt: nil,
             activeSessionCount: 0, sessionTransports: sessionTransports,
             sessionInventoryStale: false,
-            hardwareModel: "MacBook Pro (14-inch, 2024)",
+            hardwareModel: "Mac17,2",
             catalog: catalog,
             lastAuthenticatedAt: Date(timeIntervalSince1970: 1_700_000_400),
             lastAuthenticatedLinkClass: lastAuthenticatedLinkClass,
@@ -802,7 +803,9 @@ private enum RotorFSUITests {
         transport: RotorFSTransport? = nil,
         routeClass: RotorFSLinkClass? = nil,
         access: RotorFSAccess? = nil,
-        interruption: RotorFSConnectionInterruption? = nil
+        interruption: RotorFSConnectionInterruption? = nil,
+        readLanes: Int? = nil, multiLink: Bool? = nil,
+        movingToFasterLink: Bool = false, awaitsFasterLinkLook: Bool = false
     ) -> RotorFSMountPresentation {
         RotorFSMountPresentation(
             id: uuid(value), peerTrustID: trustID, remoteShareID: share.id,
@@ -813,7 +816,10 @@ private enum RotorFSUITests {
             state: state, mounted: mounted,
             transport: transport ?? (mounted ? .rdma : nil),
             routeClass: routeClass, trust: trust,
-            detail: nil, interruption: interruption)
+            detail: nil, interruption: interruption,
+            readLanes: readLanes, multiLink: multiLink,
+            movingToFasterLink: movingToFasterLink,
+            awaitsFasterLinkLook: awaitsFasterLinkLook)
     }
 
     /// RotorFS reaches a trusted Mac over the cable or over
@@ -1029,7 +1035,7 @@ private enum RotorFSUITests {
         // do not, and keep the verb and the advice they had.
         func interruption(
             _ outcome: RotorFSConnectionInterruptionMountOutcome,
-            resumable: Bool
+            resumable: Bool, reconnectsAutomatically: Bool
         ) -> RotorFSConnectionInterruption {
             RotorFSConnectionInterruption(
                 eventID: uuid(80), connectionID: uuid(60),
@@ -1037,19 +1043,23 @@ private enum RotorFSUITests {
                 previousTransport: "rdma", cause: .serverEnded,
                 mountOutcome: outcome,
                 detail: "The session ended.", resumable: resumable,
-                diagnosticReason: .extensionTerminalReport)
+                diagnosticReason: .extensionTerminalReport,
+                reconnectsAutomatically: reconnectsAutomatically)
         }
         func interrupted(
             _ outcome: RotorFSConnectionInterruptionMountOutcome,
             state: RotorFSRunState = .failed,
             pending: Bool = false,
-            resumable: Bool = true
+            resumable: Bool = true,
+            reconnectsAutomatically: Bool = false
         ) -> RotorFSMacFolderRow {
             var snapshot = offCable
             snapshot.mounts = [mount(
                 60, share: projects, state: state,
                 mounted: outcome == .exactPresent,
-                interruption: interruption(outcome, resumable: resumable))]
+                interruption: interruption(
+                    outcome, resumable: resumable,
+                    reconnectsAutomatically: reconnectsAutomatically))]
             return snapshot.macCards(
                 pending: pending ? [rowID] : [])[0].folders[0]
         }
@@ -1063,6 +1073,27 @@ private enum RotorFSUITests {
                 resumable.canReveal &&
                 resumable.statusLine == "Not connected",
             "the volume RotorFS proved is still its own offers Reconnect, reads Not connected rather than its access, and ejecting is still how it disconnects")
+        // While RotorFS keeps trying on its own the row reads as
+        // reconnecting and says why, rather than asking for the press,
+        // which the row's menu keeps to try now.
+        let trying = interrupted(.exactPresent, reconnectsAutomatically: true)
+        check(
+            trying.isReconnecting && trying.reconnectsOnItsOwn &&
+                trying.statusLine == RotorFSMacFolderRow.reconnectingTitle &&
+                trying.unsavedChangesWarning ==
+                    "Some in-progress changes might not have been saved." &&
+                trying.offersReconnect && !trying.offersConnect &&
+                trying.attentionLine ==
+                    "Disconnected unexpectedly. RotorFS keeps trying to reconnect it." &&
+                trying.interruptionWarning ==
+                    "RotorFS Connection Was Interrupted. The connection ended and \u{201C}Projects\u{201D} is still mounted. RotorFS keeps trying to reconnect it: the volume stays in Finder, and ejecting it there is still how you disconnect. Some in-progress changes might not have been saved." &&
+                RotorFSReportCode.matching(trying.attentionLine ?? "")?
+                    .code == "RFS-166" &&
+                RotorFSReportCode.matching(trying.interruptionWarning ?? "")?
+                    .code == "RFS-167" &&
+                !trying.canDismissInterruption &&
+                trying.mustEjectToDisconnect,
+            "a volume RotorFS keeps trying reads as reconnecting, says why under its own codes, and keeps Reconnect for the menu")
         let gone = interrupted(.exactAbsent)
         let unproved = interrupted(.unproved)
         check(
@@ -1363,7 +1394,7 @@ private enum RotorFSUITests {
         let now = interruptedAt.addingTimeInterval(20)
         func row(available: Bool, observedAt: Date, state: RotorFSRunState = .failed,
                  resumable: Bool = true, pending: Bool = false,
-                 listed: Bool = true,
+                 listed: Bool = true, reconnectsAutomatically: Bool = false,
                  error: RotorFSActionErrorPresentation? = nil) -> RotorFSMacFolderRow {
             let share = RotorFSRemoteSharePresentation(
                 id: uuid(30), name: "Projects", port: 19_820, access: .readOnly,
@@ -1376,7 +1407,8 @@ private enum RotorFSUITests {
                     previousTransport: "rdma", cause: .serverEnded,
                     mountOutcome: .exactPresent,
                     detail: "The session ended.", resumable: resumable,
-                    diagnosticReason: .extensionTerminalReport))
+                    diagnosticReason: .extensionTerminalReport,
+                    reconnectsAutomatically: reconnectsAutomatically))
             return RotorFSUISnapshot.folderRows(
                 catalog: RotorFSCatalogPresentation(
                     observedAt: observedAt, shares: listed ? [share] : []),
@@ -1396,6 +1428,19 @@ private enum RotorFSUITests {
                 available.recoveryLine == "The folder is available again. Reconnect to use it." &&
                 available.accessibilitySummary.contains("The folder is available again"),
               "a catalog received after interruption announces availability without claiming the volume is connected")
+        // While RotorFS's own attempts are still coming, the news names no
+        // press: the attempts will take the folder the Mac serves again.
+        let automatic = row(available: true, observedAt: now,
+                            reconnectsAutomatically: true)
+        check(automatic.isReconnecting &&
+                automatic.statusLine == RotorFSMacFolderRow.reconnectingTitle &&
+                automatic.recoveryLine == nil &&
+                automatic.attentionLine ==
+                    "Disconnected unexpectedly. RotorFS keeps trying to reconnect it." &&
+                automatic.interruptionWarning?.hasPrefix(
+                    "RotorFS Connection Was Interrupted.") == true &&
+                automatic.offersReconnect,
+              "a catalog that serves the folder again while RotorFS keeps trying reads as reconnecting, not as a press to make")
         let previousFailure = row(available: true, observedAt: now,
             error: RotorFSActionErrorPresentation(code: "connection_failed", step: "connection_reconnect",
                 message: "The share is stopped.", recovery: "Review the folder's status, then reconnect."))
@@ -1470,26 +1515,42 @@ private enum RotorFSUITests {
                 "Needs approval",
             "an approval the user still owes is Needs approval")
 
-        check(
-            RotorFSDeviceGlyph.symbolName(hardwareModel: "Mac Studio (2025)") ==
-                "macstudio" &&
-                RotorFSDeviceGlyph.symbolName(
-                    hardwareModel: "MacBook Pro (14-inch, 2024)") == "macbook" &&
-                RotorFSDeviceGlyph.symbolName(hardwareModel: "MacBook Air") ==
-                    "macbook" &&
-                RotorFSDeviceGlyph.symbolName(hardwareModel: "Mac mini (2024)") ==
-                    "macmini" &&
-                RotorFSDeviceGlyph.symbolName(hardwareModel: "Mac Pro (2023)") ==
-                    "macpro.gen3" &&
-                RotorFSDeviceGlyph.symbolName(
-                    hardwareModel: "iMac (24-inch, 2024)") == "desktopcomputer" &&
-                RotorFSDeviceGlyph.symbolName(hardwareModel: "Mac15,14") ==
-                    "desktopcomputer" &&
-                RotorFSDeviceGlyph.symbolName(hardwareModel: nil) ==
-                    "desktopcomputer" &&
-                RotorFSDeviceGlyph.symbolName(hardwareModel: "") ==
-                    "desktopcomputer",
-            "the device glyph follows the product-name family and falls back to a desktop")
+        // The families resolve through the types this Mac's macOS declares
+        // for each model code, so the codes are ones every supported macOS
+        // knows.
+        let families: [(String?, RotorFSMacFamily, String)] = [
+            ("Mac15,14", .macStudio, "macstudio"),
+            ("Mac16,9", .macStudio, "macstudio"),
+            ("Mac16,7", .macBook, "macbook"),
+            ("Mac17,2", .macBook, "macbook"),
+            ("Mac16,10", .macMini, "macmini"),
+            ("Mac14,8", .macPro, "macpro.gen3"),
+            ("iMac21,1", .iMac, "desktopcomputer"),
+        ]
+        for (code, family, symbol) in families {
+            check(
+                RotorFSMacFamily(modelCode: code) == family &&
+                    family.symbolName == symbol &&
+                    RotorFSMacFamily.modelType(code)
+                        .map { $0.isDeclared } == true,
+                "the model code \(code ?? "nil") is a declared \(symbol)")
+        }
+        // A newer model this macOS does not declare, a marketing name,
+        // another device's code, a virtual Mac, and no
+        // code at all are each a Mac of no family it knows, with no model
+        // type: the picture is macOS's generic Mac.
+        for code in [
+            "Mac99,1", "Mac Studio (2025)", "iPhone15,2", "VirtualMac2,1",
+            "", nil,
+        ] as [String?] {
+            check(
+                RotorFSMacFamily(modelCode: code) == .mac &&
+                    RotorFSMacFamily.modelType(code) == nil &&
+                    RotorFSMacFamily.mac.symbolName == "desktopcomputer",
+                "the model code \(code ?? "nil") is a Mac of no known family")
+        }
+        check(RotorFSMacFamily.macType?.isDeclared == true,
+              "macOS declares the generic Mac whose picture an unknown model draws")
 
         check(
             RotorFSActionErrorPresentation(
@@ -1570,7 +1631,7 @@ private enum RotorFSUITests {
             bridgeMember: "en3", rdmaDevice: "rdma_en3",
             mappingState: .ready, disabledReason: nil,
             trustedPeerID: studio.id,
-            hardwareModel: "MacBook Pro (14-inch, 2024)")
+            hardwareModel: "Mac17,2")
 
         var snapshot = RotorFSUISnapshot()
         snapshot.serviceAvailable = true
@@ -1581,14 +1642,15 @@ private enum RotorFSUITests {
         snapshot.lastUpdated = Date(timeIntervalSince1970: 1_700_000_410)
         snapshot.identity = RotorFSIdentityPresentation(
             state: .configured, fingerprint: localFingerprint, detail: nil,
-            hardwareModel: "Mac Studio (2025)")
+            hardwareModel: "Mac15,14")
         snapshot.trustedMacs = [studio]
         snapshot.mounts = [projectsMount]
         snapshot.physicalPeerInventoryAvailable = true
         snapshot.physicalPeers = [studioPeer]
         check(
-            snapshot.identity?.glyph == "macstudio" && studio.glyph == "macbook",
-            "this Mac and a trusted Mac draw their own hardware family")
+            snapshot.identity?.hardwareModel == "Mac15,14" &&
+                studio.hardwareModel == "Mac17,2",
+            "this Mac and a trusted Mac carry their own model codes")
 
         let code = RotorFSPairingCode.derive(localFingerprint, studioFingerprint)
         let cards = snapshot.macCards()
@@ -2021,10 +2083,9 @@ private enum RotorFSUITests {
                 networkCurrent.route(studio)?.title == "Network" &&
                 networkCurrent.macCards()[0].route?.title == "Network",
             "a Mac reached over the network reports the network whatever the scan says of the cable, since its folder travels the network")
-        // The cable is there and this folder is not on it. RotorFS never
-        // moves a running volume between routes, so the row states the
-        // fact and offers nothing; the statement is the same sentence on
-        // the row and in the Mac's details. It needs both halves — a
+        // The cable is there and this folder is not on it. The row states
+        // the fact and offers Use Faster Link, which moves the running
+        // volume there; the Mac's details say the same of the folder. It needs both halves — a
         // current scan with the Mac on the link, and a live route over
         // the network — so it is not there while the scan is stale.
         let cableBesideNetwork = networkCurrent.macCards()[0]
@@ -2039,8 +2100,9 @@ private enum RotorFSUITests {
                     RotorFSMacFolderRow.offer(
                         "Thunderbolt is available.", naming: "Projects") &&
                 networkRow?.cableIsAvailable == true &&
-                networkRow?.fasterLinkLine ==
-                    "Thunderbolt is available. Eject it in Finder, then connect again." &&
+                networkRow?.fasterLinkLine == "Thunderbolt is available." &&
+                // The row moves the folder itself: Use Faster Link.
+                networkRow?.offersUpgrade == true &&
                 networkRow?.attentionLine == nil &&
                 networkRow?.statusLine == "Read & write" &&
                 !networkStale.cableIsAvailable(to: networkMount, of: studio) &&
@@ -2144,7 +2206,7 @@ private enum RotorFSUITests {
                 wiredRow?.ethernetIsAvailable == true &&
                 wiredRow?.cableIsAvailable == false &&
                 wiredRow?.fasterLinkLine ==
-                    "Ethernet is available. Eject it in Finder, then connect again." &&
+                    "Ethernet is available." &&
                 wiredCard.fasterLinkLine ==
                     RotorFSMacFolderRow.offer(
                         "Ethernet is available.", naming: "Projects") &&
@@ -3975,14 +4037,13 @@ private enum RotorFSUITests {
             localFingerprint: localFingerprint,
             code: RotorFSPairingCode.derive(
                 localFingerprint, studioFingerprint) ?? "",
-            hardwareModel: "Mac Studio (2025)",
+            hardwareModel: "Mac15,14",
             previousVolumeName: nil)
         check(
             request.id == uuid(41) && request.trustID == uuid(41) &&
                 request.code == RotorFSPairingCode.derive(
                     studioFingerprint, localFingerprint) &&
-                request.glyph == RotorFSDeviceGlyph.symbolName(
-                    hardwareModel: "Mac Studio (2025)"),
+                request.hardwareModel == "Mac15,14",
             "the decision sheet is the epoch being asked about, with the code both Macs derive in either order")
         check(
             request.title == "Trust Studio?" &&
@@ -4002,7 +4063,7 @@ private enum RotorFSUITests {
             localFingerprint: localFingerprint,
             code: RotorFSPairingCode.derive(
                 localFingerprint, studioFingerprint) ?? "",
-            hardwareModel: "Mac Studio (2025)",
+            hardwareModel: "Mac15,14",
             previousVolumeName: "media")
         check(
             !fenced.canApprove &&
@@ -4397,7 +4458,7 @@ private enum RotorFSUITests {
             bridgeMember: "en3", rdmaDevice: "rdma_en3",
             mappingState: .ready, disabledReason: nil,
             trustedPeerID: mac.id,
-            hardwareModel: "MacBook Pro (14-inch, 2024)")]
+            hardwareModel: "Mac17,2")]
         return (snapshot, mac, projects, renders, archive)
     }
 
@@ -4657,7 +4718,7 @@ private enum RotorFSUITests {
             fingerprint: String(repeating: "e", count: 64),
             controlPort: 19_819, bridgeMember: "en3", rdmaDevice: "rdma_en3",
             mappingState: .ready, disabledReason: nil, trustedPeerID: nil,
-            hardwareModel: "Mac mini (2024)")]
+            hardwareModel: "Mac16,10")]
         let cards = mixed.macCards()
         let mixedGroups = RotorFSUISnapshot.networkGroups(cards: cards)
         check(
@@ -4681,6 +4742,151 @@ private enum RotorFSUITests {
             "Monitoring names its link by the trusted Macs online")
     }
 
+    /// Use Faster Link: offered on a folder that runs, mounted, on a route
+    /// slower than one now reaching its Mac — the network beside the cable,
+    /// or fewer Thunderbolt links than reach it where the volume reads
+    /// across several — and never on a volume mounted to read over one
+    /// link, whose more-links line names the eject and a new Connect
+    /// instead. A press in flight withdraws the button and says the folder
+    /// is moving, and so does the resume that takes the handed-over volume,
+    /// and so does a move the Agent says it is making with no press here.
+    private static func testUpgradeOffer() {
+        let fixture = routeFixture()
+        let projects = fixture.projects
+        func row(_ cards: [RotorFSMacCardPresentation]) -> RotorFSMacFolderRow? {
+            cards.first?.folders.first { $0.shareID == projects.id }
+        }
+        var overNetwork = fixture.snapshot
+        overNetwork.mounts = [mount(
+            90, share: projects, state: .running, mounted: true,
+            transport: .authenticatedTCP, routeClass: .wifi)]
+        let offered = row(overNetwork.macCards())
+        check(
+            offered?.offersUpgrade == true &&
+                offered?.fasterLinkLine == RotorFSMacFolderRow.cableAvailableLine &&
+                offered?.offersReconnect == false &&
+                offered?.statusLine == "Read & write",
+            "a folder over the network beside the cable offers Use Faster Link")
+        let pressed = row(overNetwork.macCards(
+            pending: [offered!.id], upgrading: [offered!.id]))
+        check(
+            pressed?.offersUpgrade == false && pressed?.isUpgrading == true &&
+                pressed?.statusLine == RotorFSMacFolderRow.upgradingTitle &&
+                pressed?.attentionLine == nil,
+            "a press in flight withdraws the button and says the folder is moving")
+        let handover = RotorFSConnectionInterruption(
+            eventID: uuid(93), connectionID: uuid(91),
+            occurredAt: Date(timeIntervalSince1970: 1_700_000_400),
+            previousTransport: "authenticated_tcp", cause: .handover,
+            mountOutcome: .exactPresent,
+            detail: "RotorFS is moving the connection to a faster link. The volume is still mounted.",
+            resumable: false, diagnosticReason: .handover)
+        var resuming = fixture.snapshot
+        resuming.mounts = [mount(
+            91, share: projects, state: .starting, mounted: true,
+            transport: .authenticatedTCP, routeClass: .wifi,
+            interruption: handover)]
+        let moving = row(resuming.macCards(
+            pending: [offered!.id], upgrading: [offered!.id]))
+        check(
+            moving?.isUpgrading == true &&
+                moving?.statusLine == RotorFSMacFolderRow.upgradingTitle &&
+                moving?.offersUpgrade == false &&
+                moving?.offersReconnect == false,
+            "the resume that takes the handed-over volume says the folder is moving while the press waits for it")
+        let retried = row(resuming.macCards())
+        check(
+            retried?.isUpgrading == false &&
+                retried?.statusLine == RotorFSMacFolderRow.reconnectingTitle,
+            "an attempt on a handover nobody is pressing reads as a reconnect")
+        // The Agent's own move, or a press from another window: the Agent
+        // says the folder is moving, from the handover to the resume.
+        var draining = overNetwork
+        draining.mounts = [mount(
+            90, share: projects, state: .running, mounted: true,
+            transport: .authenticatedTCP, routeClass: .wifi,
+            movingToFasterLink: true)]
+        let automatic = row(draining.macCards())
+        check(
+            automatic?.isUpgrading == true &&
+                automatic?.statusLine == RotorFSMacFolderRow.upgradingTitle &&
+                automatic?.offersUpgrade == false,
+            "a move the Agent makes with no press here withdraws the button and says the folder is moving")
+        resuming.mounts = [mount(
+            91, share: projects, state: .starting, mounted: true,
+            transport: .authenticatedTCP, routeClass: .wifi,
+            interruption: handover, movingToFasterLink: true)]
+        let automaticResume = row(resuming.macCards())
+        check(
+            automaticResume?.isUpgrading == true &&
+                automaticResume?.statusLine ==
+                    RotorFSMacFolderRow.upgradingTitle &&
+                automaticResume?.offersReconnect == false,
+            "the resume of the Agent's own move says the folder is moving, not reconnecting")
+        // The Agent is about to look after the cable came up: the row says
+        // the folder is moving rather than offering the press, and neither
+        // the row nor its Mac names the link. Once the looks are done, the
+        // offer stands again.
+        var looking = overNetwork
+        looking.mounts = [mount(
+            90, share: projects, state: .running, mounted: true,
+            transport: .authenticatedTCP, routeClass: .wifi,
+            awaitsFasterLinkLook: true)]
+        let lookingCards = looking.macCards()
+        let awaiting = row(lookingCards)
+        check(
+            awaiting?.awaitsAutomaticMove == true &&
+                awaiting?.isUpgrading == true &&
+                awaiting?.statusLine == RotorFSMacFolderRow.upgradingTitle &&
+                awaiting?.offersUpgrade == false &&
+                awaiting?.fasterLinkLine == nil &&
+                lookingCards.first?.fasterLinkLine == nil,
+            "while the Agent is about to move the folder, the row says it is moving and offers nothing")
+        var quiet = overNetwork
+        quiet.mounts = [mount(
+            90, share: projects, state: .running, mounted: true,
+            transport: .rdma, routeClass: .thunderbolt,
+            awaitsFasterLinkLook: true)]
+        check(
+            row(quiet.macCards())?.isUpgrading == false &&
+                row(quiet.macCards())?.statusLine == "Read & write",
+            "a look the App sees nothing faster for changes nothing on the row")
+
+        // More links than the folder reads over: the button where the
+        // volume reads across several, the eject where it reads over one.
+        var lanes = fixture.snapshot
+        lanes.multiLinkEnabled = true
+        lanes.physicalPeers = [RotorFSPhysicalPeerPresentation(
+            id: uuid(5), displayName: "Studio", address: "fe80::5%en3",
+            fingerprint: studioFingerprint, controlPort: 19_819,
+            bridgeMember: "en3", rdmaDevice: "rdma_en3",
+            mappingState: .ready, disabledReason: nil,
+            trustedPeerID: fixture.mac.id, hardwareModel: "Mac17,2",
+            standaloneLinkCount: 2)]
+        lanes.mounts = [mount(
+            92, share: projects, state: .running, mounted: true,
+            transport: .rdma, routeClass: .thunderbolt,
+            readLanes: 1, multiLink: true)]
+        let several = lanes.macCards()
+        check(
+            row(several)?.offersUpgrade == true &&
+                row(several)?.moreLinksLine == RotorFSMacFolderRow.moreLinksLine &&
+                several.first?.moreLinksLine ==
+                    "More Thunderbolt links are available. Click Use Faster Link on \u{201C}Projects\u{201D}.",
+            "a volume reading across several links offers Use Faster Link for the links it does not use")
+        lanes.mounts = [mount(
+            92, share: projects, state: .running, mounted: true,
+            transport: .rdma, routeClass: .thunderbolt,
+            readLanes: 1, multiLink: false)]
+        let single = lanes.macCards()
+        check(
+            row(single)?.offersUpgrade == false &&
+                row(single)?.moreLinksLine == RotorFSMacFolderRow.moreLinksEjectLine &&
+                single.first?.moreLinksLine ==
+                    "More Thunderbolt links are available. Eject \u{201C}Projects\u{201D} in Finder, then connect it again to use them.",
+            "a volume mounted to read over one link names the eject and a new Connect")
+    }
+
     /// The faster link's sentence, which is one statement per Mac and has
     /// a plural because "it" cannot name either of two folders.
     private static func testFasterLinkPlural() {
@@ -4696,7 +4902,7 @@ private enum RotorFSUITests {
         check(
             single.folders.filter(\.cableIsAvailable).count == 1 &&
                 single.fasterLinkLine ==
-                    "Thunderbolt is available. Eject \u{201C}Projects\u{201D} in Finder, then connect it again.",
+                    "Thunderbolt is available. Click Use Faster Link on \u{201C}Projects\u{201D}.",
             "one folder over the network beside the cable names it on the Mac's surfaces, where it would name the link")
         var two = overNetwork
         two.mounts.append(mount(
@@ -4708,7 +4914,7 @@ private enum RotorFSUITests {
                 plural.fasterLinkLine ==
                     RotorFSMacFolderRow.cableAvailableLines &&
                 plural.fasterLinkLine ==
-                    "Thunderbolt is available. Eject each folder in Finder, then connect it again." &&
+                    "Thunderbolt is available. Click Use Faster Link on each folder." &&
                 plural.folders.allSatisfy {
                     $0.fasterLinkLine == nil ||
                         $0.fasterLinkLine ==
@@ -4734,11 +4940,11 @@ private enum RotorFSUITests {
         let wiredPlural = wiredTwo.macCards()[0]
         check(
             wiredSingle.fasterLinkLine ==
-                "Ethernet is available. Eject \u{201C}Projects\u{201D} in Finder, then connect it again." &&
+                "Ethernet is available. Click Use Faster Link on \u{201C}Projects\u{201D}." &&
                 wiredPlural.fasterLinkLine ==
                     RotorFSMacFolderRow.ethernetAvailableLines &&
                 wiredPlural.fasterLinkLine ==
-                    "Ethernet is available. Eject each folder in Finder, then connect it again.",
+                    "Ethernet is available. Click Use Faster Link on each folder.",
             "Ethernet's statement has the same two forms as the cable's")
         var both = wiredTwo
         both.physicalPeerInventoryStale = false

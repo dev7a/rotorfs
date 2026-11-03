@@ -693,6 +693,14 @@ final class RotorFSTrustNotificationPublisher: NSObject,
                     title: "Connection Needs Attention",
                     body: "\(ending) and the volume is still mounted. Eject it in Finder, then connect again.")
             }
+            // Attempts still coming on their own leave the reader nothing
+            // to do, so the banner says what RotorFS is doing rather than
+            // asking for a press it will make itself.
+            if interruption.reconnectsAutomatically {
+                return notice(
+                    title: "Connection Interrupted",
+                    body: "\(ending) and the volume is still mounted. RotorFS keeps trying to reconnect it.")
+            }
             return notice(
                 title: "Connection Needs Attention",
                 body: "\(ending) and the volume is still mounted. Open RotorFS to reconnect it.")
@@ -798,15 +806,21 @@ final class RotorFSTrustNotificationPublisher: NSObject,
     ) {
         _ = center
         _ = response
-        if let applicationURL = NSWorkspace.shared.urlForApplication(
-            withBundleIdentifier: rotorFSAppSigningIdentifier) {
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = true
-            NSWorkspace.shared.openApplication(
-                at: applicationURL, configuration: configuration) {
-                    _, _ in
+        // The installed app, by its place rather than its bundle
+        // identifier: Launch Services answers the identifier with whichever
+        // copy it prefers, and a copy anywhere else, such as one on a
+        // mounted disk image, refuses to start.
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        NSWorkspace.shared.openApplication(
+            at: URL(fileURLWithPath: rotorFSInstalledApplicationPath,
+                    isDirectory: true),
+            configuration: configuration) { _, error in
+                if let error {
+                    RotorFSLog.agent.error(
+                        "Opening RotorFS for a notification failed: \((error as NSError).domain, privacy: .public) \((error as NSError).code, privacy: .public) \(error.localizedDescription, privacy: .private)")
                 }
-        }
+            }
         completionHandler()
     }
 }

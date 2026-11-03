@@ -192,6 +192,7 @@ impl Harness {
                 stop: ptr::from_ref(&f.stop),
                 control: ptr::from_ref(f.control.as_ref()),
                 fence: &raw const f.device.fence,
+                posts: std::ptr::null(),
             },
         })
     }
@@ -317,9 +318,9 @@ impl Fixture {
         } else {
             assert_eq!(payload, &self.source[relative..relative + count]);
         }
-        assert_eq!(header.checksum, crc(payload));
+        assert!(header.intact(payload) && (sequence != 0 || header.checks_payload()));
         assert!(
-            frame[40..size_of::<protocol::TLShareDataHeader>()]
+            frame[44..size_of::<protocol::TLShareDataHeader>()]
                 .iter()
                 .all(|n| *n == 0)
         );

@@ -1,6 +1,8 @@
 from dc_kit import *
 import json
 import math
+import os
+import re
 
 # ---------- shared pieces for the Map ----------
 I_CABLE = '<path d="M2 8h3M11 8h3"></path><rect x="5" y="5.5" width="6" height="5" rx="1.5"></rect>'
@@ -10,7 +12,7 @@ I_BELL = '<path d="M8 2.6a3.6 3.6 0 0 0-3.6 3.6c0 3-1.2 3.9-1.2 3.9h9.6s-1.2-.9-
 I_COPY = '<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"></rect><path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"></path>'
 
 # Two grouped boxes, each trailed by its own footer, under a 44 pt title bar.
-SETTINGS_H = 300
+SETTINGS_H = 548
 
 # Three cards side by side, sized to the tallest of them with room under it.
 # The refused row carries a sentence and its Open System Settings…, which
@@ -570,7 +572,7 @@ def pop_action(icon, label):
 pdiv = f'<div style="height: 1px; background: {ink(0.1)}; margin: 6px 0;"></div>'
 popover = (f'<div style="width: 340px; border-radius: 14px; background: {P.sheet}; box-shadow: 0 0 0 1px {P.sheet_edge}, 0 16px 40px {P.sheet_shadow}; padding: 8px; display: flex; flex-direction: column;">'
            f'<div style="display: flex; align-items: center; gap: 10px; padding: 6px 8px;">'
-           f'<div style="width: 34px; height: 34px; border-radius: 8px; background: {ink(0.08)}; display: flex; align-items: center; justify-content: center;">{ico(D_MACBOOK, 24, ink(0.9), w=1.5, vb=32)}</div>'
+           f'<div style="width: 32px; height: 32px; border-radius: 8px; background: {ink(0.08)}; display: flex; align-items: center; justify-content: center;">{ico(D_MACBOOK, 22, ink(0.9), w=1.5, vb=32)}</div>'
            f'<div style="display: flex; flex-direction: column; gap: 1px; flex-grow: 1;"><div style="font-size: 13px; font-weight: 600;">mac-laptop</div>{secondary("Thunderbolt · ↓ 5.63 GB/s · ↑ 118 MB/s")}</div>'
            f'<span style="display: flex; color: {P.green};">{ico(I_SHIELD_CHECK, 16, "currentColor", w=1.5)}</span></div>'
            f'{pdiv}{pop_caption("Folders from mac-laptop")}'
@@ -598,10 +600,16 @@ menu_bar = section(
 notifications = section(
     None, group(toggle_row("Show notifications", True)),
     footer="When another Mac asks to trust this one or a connection is interrupted.")
+auto_reconnect = section(
+    None, group(toggle_row("Reconnect folders automatically", True)),
+    footer="When a connection ends and the folder is still in Finder, RotorFS tries to reconnect it: within seconds, then less often for an hour, and again whenever a cable or network comes back. With this off, folders wait for you to click Reconnect. Changes apply from the next attempt.")
+auto_faster_link = section(
+    None, group(toggle_row("Move folders to faster links automatically", True)),
+    footer="When a faster way to reach a Mac comes up, such as a Thunderbolt cable, a second cable or Ethernet instead of Wi-Fi, RotorFS moves the folders connected from that Mac onto it. Apps using a folder pause for a few seconds while it moves. With this off, click Use Faster Link on the folder instead.")
 settings = (f'<div style="width: 480px; border-radius: 11px; overflow: hidden; background: {P.window}; box-shadow: 0 0 0 1px {P.window_edge}; display: flex; flex-direction: column;">'
             f'<div style="display: flex; align-items: center; gap: 14px; height: 44px; padding: 0 14px;">{traffic()}<div style="font-size: 13px; font-weight: 600;">RotorFS Settings</div></div>'
             f'<div style="display: flex; flex-direction: column; gap: 18px; padding: 6px 20px 20px 20px;">'
-            f'{open_at_login}{menu_bar}{notifications}</div></div>')
+            f'{open_at_login}{menu_bar}{notifications}{auto_reconnect}{auto_faster_link}</div></div>')
 write("Settings.dc.html", settings, 480, SETTINGS_H)
 
 # ---------- 10. Edge states (three Mac cards) ----------
@@ -627,22 +635,43 @@ write("States.dc.html", states, 1180, STATES_H)
 
 # ---------- 11. App icon concept ----------
 # The icon is artwork: its own colours in both appearances, on the artboard's
-# own backdrop. It mirrors App/AppIcon.icon: navy fill, a floor grid fading in
-# at the bottom, a cyan glow, three equal arcs on one circle and the bolt.
+# own backdrop. It draws App/AppIcon.icon itself, the fill and then every layer
+# from the back, so the two cannot drift apart: a glass porthole whose rim is
+# the rotor's three arcs, with the floor and the bolt inside. Icon Composer's
+# glass (specular edges, translucency and shadows) is drawn by macOS, not here.
+ICON_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "App", "AppIcon.icon")
+
+
+def icon_color(spec):
+    # "extended-srgb:r,g,b,a" with components from 0 to 1, as Icon Composer writes them.
+    r, g, b, _ = (float(v) for v in spec.split(":", 1)[1].split(","))
+    return "#%02x%02x%02x" % (round(r * 255), round(g * 255), round(b * 255))
+
+
+def icon_layer(name, prefix):
+    with open(os.path.join(ICON_DIR, "Assets", name)) as handle:
+        svg = handle.read()
+    body = svg[svg.index(">", svg.index("<svg")) + 1:svg.rindex("</svg>")]
+    body = "".join(line.strip() for line in body.splitlines())
+    # Every layer names its own gradients, so give each layer's ids a prefix,
+    # and close every element the way the other artboards do.
+    body = re.sub(r'id="([^"]+)"', lambda m: f'id="{prefix}{m[1]}"', body)
+    body = re.sub(r"url\(#([^)]+)\)", lambda m: f"url(#{prefix}{m[1]})", body)
+    return re.sub(r"<([a-zA-Z]+)([^<>]*?)\s*/>", r"<\1\2></\1>", body)
+
+
+with open(os.path.join(ICON_DIR, "icon.json")) as handle:
+    icon_doc = json.load(handle)
+icon_top, icon_bottom = (icon_color(c) for c in icon_doc["fill-specializations"][0]["value"]["linear-gradient"])
+icon_art = "".join(icon_layer(layer["image-name"], f'icon-{layer["name"]}-')
+                   for group in reversed(icon_doc["groups"]) for layer in reversed(group["layers"]))
+ICON_BODY = "M56 8h144c26.5 0 48 21.5 48 48v144c0 26.5-21.5 48-48 48H56c-26.5 0-48-21.5-48-48V56C8 29.5 29.5 8 56 8z"
 icon = (f'<div style="width: 320px; height: 320px; display: flex; align-items: center; justify-content: center; background: {P.page};">'
         '<svg width="256" height="256" viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">'
-        '<defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#16295e"></stop><stop offset="1" stop-color="#050a16"></stop></linearGradient>'
-        '<radialGradient id="glow" cx="0.5" cy="0.47" r="0.5"><stop offset="0" stop-color="#4de3ff" stop-opacity="0.46"></stop><stop offset="0.6" stop-color="#4de3ff" stop-opacity="0.09"></stop><stop offset="1" stop-color="#4de3ff" stop-opacity="0"></stop></radialGradient>'
-        '<linearGradient id="arc" x1="-74" y1="-74" x2="74" y2="74" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#b8f4ff"></stop><stop offset="0.55" stop-color="#4de3ff"></stop><stop offset="1" stop-color="#8b7bff"></stop></linearGradient>'
-        '<linearGradient id="fade" x1="0" y1="600" x2="0" y2="1024" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#4de3ff" stop-opacity="0"></stop><stop offset="1" stop-color="#4de3ff" stop-opacity="0.26"></stop></linearGradient>'
-        '<clipPath id="body"><path d="M56 8h144c26.5 0 48 21.5 48 48v144c0 26.5-21.5 48-48 48H56c-26.5 0-48-21.5-48-48V56C8 29.5 29.5 8 56 8z"></path></clipPath></defs>'
-        '<path d="M56 8h144c26.5 0 48 21.5 48 48v144c0 26.5-21.5 48-48 48H56c-26.5 0-48-21.5-48-48V56C8 29.5 29.5 8 56 8z" fill="url(#bg)"></path>'
-        '<g clip-path="url(#body)"><g transform="translate(8 8) scale(0.234375)"><path d="M-1200 1024L-440 585M-1200 1024L-1960 585M-1072 1024L-312 585M-1072 1024L-1832 585M-944 1024L-184 585M-944 1024L-1704 585M-816 1024L-56 585M-816 1024L-1576 585M-688 1024L72 585M-688 1024L-1448 585M-560 1024L200 585M-560 1024L-1320 585M-432 1024L328 585M-432 1024L-1192 585M-304 1024L456 585M-304 1024L-1064 585M-176 1024L584 585M-176 1024L-936 585M-48 1024L712 585M-48 1024L-808 585M80 1024L840 585M80 1024L-680 585M208 1024L968 585M208 1024L-552 585M336 1024L1096 585M336 1024L-424 585M464 1024L1224 585M464 1024L-296 585M592 1024L1352 585M592 1024L-168 585M720 1024L1480 585M720 1024L-40 585M848 1024L1608 585M848 1024L88 585M976 1024L1736 585M976 1024L216 585M1104 1024L1864 585M1104 1024L344 585M1232 1024L1992 585M1232 1024L472 585M1360 1024L2120 585M1360 1024L600 585M1488 1024L2248 585M1488 1024L728 585M1616 1024L2376 585M1616 1024L856 585M1744 1024L2504 585M1744 1024L984 585M1872 1024L2632 585M1872 1024L1112 585M2000 1024L2760 585M2000 1024L1240 585M2128 1024L2888 585M2128 1024L1368 585" fill="none" stroke="url(#fade)" stroke-width="3"></path></g></g>'
-        '<circle cx="128" cy="124" r="100" fill="url(#glow)"></circle>'
-        '<g transform="translate(128 128)" fill="none" stroke="url(#arc)" stroke-width="10" stroke-linecap="round">'
-        '<path d="M0 -74A74 74 0 0 1 69.54 -25.31"></path><path d="M64.09 37A74 74 0 0 1 -12.85 72.88"></path><path d="M-64.09 37A74 74 0 0 1 -56.69 -47.57"></path></g>'
-        '<path d="M140 62l-38 74h30l-10 58 44-80h-32z" fill="#ffffff"></path>'
-        '<circle cx="128" cy="128" r="112" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="2"></circle>'
+        f'<defs><linearGradient id="icon-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="{icon_top}"></stop><stop offset="1" stop-color="{icon_bottom}"></stop></linearGradient>'
+        f'<clipPath id="icon-body"><path d="{ICON_BODY}"></path></clipPath></defs>'
+        f'<path d="{ICON_BODY}" fill="url(#icon-fill)"></path>'
+        f'<g clip-path="url(#icon-body)"><g transform="translate(8 8) scale(0.234375)">{icon_art}</g></g>'
         '</svg></div>')
 write("Icon.dc.html", icon, 320, 320)
 
@@ -768,11 +797,11 @@ def page_body(cards, footer_text=None):
     return (f'<div style="display: flex; flex-direction: column; gap: 16px; flex-shrink: 0; padding: 26px 40px 0 40px;">{cards}</div>'
             f'<div style="flex-grow: 1;"></div>{foot}')
 
-# A list row's glyph box is the menu bar popover's header box — 34 pt, 8 pt
-# radius, the glyph at 24 — and not a card header's 44 pt one.
+# A list row's glyph box is the menu bar popover's header box — 32 pt, 8 pt
+# radius, the glyph at 22 — and not a card header's 44 pt one.
 def glyph_box(glyph, dim=False):
-    return (f'<div style="width: 34px; height: 34px; border-radius: 8px; background: {ink(0.08)}; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">'
-            f'{ico(glyph, 24, ink(0.6) if dim else ink(0.9), w=1.5, vb=32)}</div>')
+    return (f'<div style="width: 32px; height: 32px; border-radius: 8px; background: {ink(0.08)}; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">'
+            f'{ico(glyph, 22, ink(0.6) if dim else ink(0.9), w=1.5, vb=32)}</div>')
 
 
 def compact_rate(mbs):
@@ -866,13 +895,11 @@ def network_card():
                 net_rates(compact_rate(BOOTH_READ[-1]), compact_rate(BOOTH_WRITE[-1])),
                 # A folder row's own sentence, carried onto the Mac: the
                 # folders opened over the network and stay there, and the
-                # cable is in and unused until each is ejected and opened
-                # again. With one such folder the row prints the folder
-                # row's own words, "Eject it in Finder, then connect
-                # again"; with two or more, "it" would name neither, so the
-                # sentence says each folder, and ejecting one leaves the
-                # other where it was.
-                detail="Thunderbolt is available. Eject each folder in Finder, then connect it again.",
+                # cable is in and unused until each is moved with Use Faster
+                # Link on its row. With one such folder the line names it,
+                # "Click Use Faster Link on “<folder>”"; with two or more,
+                # it says each folder.
+                detail="Thunderbolt is available. Click Use Faster Link on each folder.",
                 last=True)])
     # RotorFSMacCard.lastSeenText has three forms: the time alone for today,
     # "yesterday at <time>" for yesterday, and otherwise the abbreviated date
@@ -1076,17 +1103,18 @@ def activity_card(minutes=1, hover=None):
 
 def by_mac_row(glyph, name, route, read, write, last=False, minutes=1):
     # One Mac's own minute: its sparkline against its own peak, its current
-    # rates, and what it moved in the window. The three trailing columns are
-    # fixed so the numbers line up down the card, the rates in the same
-    # boxes the Network rows use.
+    # rates, and what it moved in the window, one total to a line. The three
+    # trailing columns are fixed so the numbers line up down the card, the
+    # rates in the same boxes the Network rows use.
     border = "" if last else f"border-bottom: 1px solid {ink(0.08)};"
-    moved = "Read " + perf_bytes(perf_window_bytes(read) * minutes) + " · Written " + perf_bytes(perf_window_bytes(write) * minutes)
+    moved = (secondary("Read " + perf_bytes(perf_window_bytes(read) * minutes)) +
+             secondary("Written " + perf_bytes(perf_window_bytes(write) * minutes)))
     return (f'<div style="display: flex; align-items: center; gap: 12px; padding: 9px 0; {border}">{glyph_box(glyph)}'
             f'<div style="display: flex; flex-direction: column; gap: 1px; min-width: 0; flex-grow: 1;">'
             f'<div style="font-size: 13px; line-height: 16px; color: {ink(0.85)};">{name}</div>{secondary(route)}</div>'
             f'<div style="display: flex; align-items: center; gap: 16px; flex-shrink: 0;">{sparkline(read, write)}'
             f'{net_rates(compact_rate(read[-1]), compact_rate(write[-1]))}'
-            f'<div style="width: 190px; text-align: right;">{secondary(moved)}</div></div></div>')
+            f'<div style="width: 190px; text-align: right; display: flex; flex-direction: column; gap: 2px;">{moved}</div></div></div>')
 
 # The rows print compactRate, the form the link and the menu bar print a rate
 # in, while the dials above them print rate, with its two decimals. Both are
@@ -1116,7 +1144,7 @@ def by_mac_rows(minutes=1):
 def shared_row(names, macs, read, write, last=False):
     name = ", ".join(names)
     border = "" if last else f"border-bottom: 1px solid {ink(0.08)};"
-    tile_box = (f'<div style="width: 34px; height: 34px; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">'
+    tile_box = (f'<div style="width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">'
                 f'{tile(I_FOLDER, *P.folder_tile, 26)}</div>')
     return (f'<div style="display: flex; align-items: center; gap: 12px; padding: 9px 0; {border}">{tile_box}'
             f'<div style="display: flex; flex-direction: column; gap: 1px; min-width: 0; flex-grow: 1;">'
@@ -1205,7 +1233,7 @@ canvas = {
     {"file": "MacDetails.dc.html", "x": 2080, "y": 800, "w": 920, "h": WINDOW_H, "title": "Mac details · popover from the card’s ⓘ"},
     {"file": "Popover.dc.html", "x": 1040, "y": 1600, "w": 440, "h": 560, "title": "Menu bar extra"},
     {"file": "Settings.dc.html", "x": 1600, "y": 1600, "w": 480, "h": SETTINGS_H, "title": "Settings"},
-    {"file": "Icon.dc.html", "x": 1600, "y": 1920, "w": 320, "h": 320, "title": "App icon concept"},
+    {"file": "Icon.dc.html", "x": 2140, "y": 1600, "w": 320, "h": 320, "title": "App icon concept"},
     {"file": "States.dc.html", "x": 0, "y": 2400, "w": 1180, "h": STATES_H, "title": "Edge states"},
     {"file": "MultiMac.dc.html", "x": 1300, "y": 2400, "w": 920, "h": WINDOW_H, "title": "Home · two Mac cards, one segment each"},
     {"file": "MultiMacLive.dc.html", "x": 2340, "y": 2400, "w": 920, "h": WINDOW_H, "title": "Home · two Macs connected"},
@@ -1230,14 +1258,14 @@ canvas = {
     {"id": "note-share", "x": 1040, "y": 700, "w": 560, "text": "Share a Folder is a sheet on the window. Two fields only: the folder and its access. The share takes the folder's own name (a second folder with the same name gets a numeral). Choose… summons the Agent's folder dialog."},
     {"id": "note-details", "x": 2080, "y": 700, "w": 560, "text": "Mac details is a popover anchored to the ⓘ on the Mac's card: pairing code with copy, folders open, both fingerprints with copy, Copy Trust ID, Remove Trust…."},
     {"id": "note-popover", "x": 1040, "y": 1500, "w": 440, "text": "Menu bar extra. The other Mac and its live rate lead; folders and shares follow; Open RotorFS… brings up the map. Footer commands in full contrast."},
-    {"id": "note-settings", "x": 1600, "y": 1500, "w": 480, "text": "Settings (⌘,): Open at login, Show in menu bar, Show notifications, and Advanced: Use multiple Thunderbolt links, Use extra processor cores for shared folders, Use an extra processor core for small reads and Recheck missing items from other Macs (not drawn here). Everything else the app needs it asks for in place."},
-    {"id": "note-icon", "x": 1600, "y": 1830, "w": 320, "text": "App icon: a three-blade rotor with the Thunderbolt bolt. Same silhouette becomes the menu bar template symbol."},
+    {"id": "note-settings", "x": 1600, "y": 1500, "w": 480, "text": "Settings (⌘,): Open at login, Show in menu bar, Show notifications, Reconnect folders automatically, Move folders to faster links automatically, and Advanced: Use multiple Thunderbolt links, Use extra processor cores for shared folders, Use an extra processor core for small reads and Recheck missing items from other Macs (not drawn here). Everything else the app needs it asks for in place."},
+    {"id": "note-icon", "x": 2140, "y": 1510, "w": 320, "text": "App icon: a glass porthole whose rim is the rotor's three arcs, with the Thunderbolt bolt inside. The arcs and the bolt, without the glass, become the menu bar template symbol."},
     {"id": "note-states", "x": 0, "y": 2300, "w": 560, "text": "Edge states on the same card: an offline Mac fades and keeps its folders listed, and keeps their Connect — the press tries the cable first, then the network, which is what the footer says; a folder whose connection dropped with its volume still in Finder carries one orange line and a Reconnect, which resumes that same volume rather than opening a second one; a Connect refused because Finder integration is not enabled carries the checklist's own Open System Settings… under its line; a pending approval is a banner inside This Mac's card, never a table value."},
     {"id": "note-multimac", "x": 1300, "y": 2300, "w": 560, "text": "Once the right column holds more than one card the link is one segment per card, aligned to the card it belongs to, each with its own node, dashed or solid by that card's state, its own second line, and its own rate where the card has one. The additional Macs hang off the first cable: a drop leaves it 24 pt from This Mac and turns into each further segment with a 12 pt elbow, so no cable starts in the background. Here mac-laptop is moving bytes and the Lab Mac mini is found on the cable, not yet trusted. A Mac that is not on the cable reads Not connected, the words its own card uses. One card keeps the single link, and Monitoring keeps the aggregate whatever the link draws."},
     {"id": "note-light", "x": 3120, "y": -170, "w": 480, "text": "The light appearance, the same Home. The Map follows Appearance: a folder tile wears Finder's folder colour (Appearance › Folder color; Automatic gives the accent), and the drive tiles, the cable and its node take the theme colour — the system blue under Multicolor, grey under Graphite. Read and write keep their blue and purple, which name data rather than taste. The cards are white on the grey the Map paints under them, so a card reads lighter than the ground here as it does in dark. macOS offers no one pair that does that: in aqua the window background and the control background are both white, so the Map names its grey outright rather than borrowing one."},
     {"id": "note-multimac-live", "x": 2340, "y": 2300, "w": 560, "text": "Both Macs trusted and moving bytes: each segment carries its own node, its own rates and its own sparkline under its own cable, attributed to that Mac and scaled to that Mac's own peak, so the Map says whose traffic moves. The Mac column is a scroller, and a segment aligned to its card scrolls with it rather than standing still beside it. mac-laptop is on two Thunderbolt links, so its label reads Thunderbolt · 2 links; the cable is drawn once."},
     {"id": "note-sidebar", "x": 0, "y": 3100, "w": 560, "text": "A 200 pt sidebar selects one of three views and the Map keeps its 920 pt beside it, unchanged — This Mac, a segment per card, the other Macs, the footer sentence, and no toolbar item. The pane is MultiMacLive's own content, drawn by the same call, so collapsing the sidebar leaves the window that board already draws. The selected row names the window, so the app's name moves to the menu bar. The sidebar toggle sits at the sidebar's trailing edge."},
-    {"id": "note-network", "x": 1240, "y": 3100, "w": 560, "text": "Network lists the trusted Macs by the link this Mac reaches them over, best link first, each group under the link's own name and a Mac nothing reaches last. A route is chosen when a folder opens and does not move afterwards, which is why the Sound Booth sits under ETHERNET with the cable in: its row carries the line a folder row carries in the Map — Thunderbolt is available — and, since two of its folders run over the network, tells the reader to eject each folder in Finder and connect it again, where a row with one such folder keeps the folder row's own words. A row carries the Mac, how many of its folders are open, when it was trusted, its current rates, and an info button that opens the Mac details popover. Nothing here connects or disconnects: the footer says where that is done. This board and Monitoring draw four trusted Macs where the Map board draws the two its own fixture has; the Map drawn from this one would carry a card for each, Edit Bay faded."},
+    {"id": "note-network", "x": 1240, "y": 3100, "w": 560, "text": "Network lists the trusted Macs by the link this Mac reaches them over, best link first, each group under the link's own name and a Mac nothing reaches last. A route is chosen when a folder opens and stays until a faster link takes over: with Move folders to faster links automatically on, the Agent moves the folder a few seconds after that link comes up; with it off, as drawn here, the reader clicks Use Faster Link. That is why the Sound Booth sits under ETHERNET with the cable in: its row carries the line a folder row carries in the Map — Thunderbolt is available — and, since two of its folders run over the network, tells the reader to click Use Faster Link on each folder, where a row with one such folder names it. A row carries the Mac, how many of its folders are open, when it was trusted, its current rates, and an info button that opens the Mac details popover. Nothing here connects or disconnects: the footer says where that is done. This board and Monitoring draw four trusted Macs where the Map board draws the two its own fixture has; the Map drawn from this one would carry a card for each, Edit Bay faded."},
     {"id": "note-monitoring", "x": 2480, "y": 3100, "w": 560, "text": "Monitoring is the link's activity, reached from the sidebar and with ⌘3; no view has a toolbar item. The first card is the link aggregate: two dials, Read and Write, beside a chart drawn to the same scale, so a dial and the newest sample of its line are one reading; the chart writes that scale on its trailing axis in round ticks, and the pointer over it reads out both rates at the nearest sample, on the side of the rule with more room. The native Time Range picker, at the header's edge with the link's state under the title, offers 1 minute (default), 5, 10 and 30 minutes, and 1 hour; history, axes, totals and peak follow it, while speeds and sessions stay live. The Agent retains at most an hour in memory even while the app is closed. Long charts show sampled peaks in bounded bins, with gaps preserved and totals computed before reduction. The Map stays at one minute. BY MAC shows the selected range per Mac, each sparkline against that Mac's own peak. The aggregate is the link's and the rows are what each Mac owns; what no Mac owns — a folder serving two or more Macs, and the bytes a checkpoint closes — is in the link's numbers alone, so the page promises no sum and draws the current part of that remainder as one row under SHARED BY TWO OR MORE MACS while a share is serving two or more Macs. The dials keep rate's two decimals and the rows the three significant digits the link prints, which is how the app writes each. Write is drawn dashed, so the two lines differ without their colours. SESSIONS is what this Mac's folders are serving: the folder, the Mac, the access and the transport, which is everything a session carries — no start time, no per-session bytes. It is a system table, so rows select, columns sort and resize, and Command-C copies. The chart takes the height rather than stopping short to keep the sessions card in view: the two cards want more than the window's 640 pt, so the page scrolls to SESSIONS."},
     {"id": "note-sidebar-light", "x": 3720, "y": 3100, "w": 560, "text": "The same window in the light appearance. The sidebar is the darker grey and the content the lighter, as Finder and Screen Sharing draw a sidebar; the hairline between them is the separator step both appearances share."},
   ],

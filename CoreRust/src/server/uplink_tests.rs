@@ -218,12 +218,13 @@ unsafe extern "C" fn poll_cq(cq: *mut ibv::ibv_cq, limit: c_int, out: *mut ibv::
                     *byte = written(offset + index as u64);
                 }
             }
-            let mut sum = crc(&slot[64..64 + length]);
+            let mut header = DataHeader::new(u.request, sequence, data, length as u32)
+                .sealed(&slot[64..64 + length]);
             if s.corrupt == Some(sequence) && s.corruptions > 0 {
                 s.corruptions -= 1;
-                sum ^= 1;
+                header.checksum ^= 1;
             }
-            DataHeader::new(u.request, sequence, data, length as u32, sum).encode(slot);
+            header.encode(slot);
             s.absorbed += 1;
             // SAFETY: the lane lends at least one record.
             unsafe {

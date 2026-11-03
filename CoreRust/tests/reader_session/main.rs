@@ -312,6 +312,10 @@ fn main() {
             writes::stripe_assembly_and_failure,
         ),
         (
+            "lost_lane_link_polls_at_the_handover_pace",
+            writes::lost_lane_link_polls_at_the_handover_pace,
+        ),
+        (
             "resume_rebuilds_read_lane_family",
             transport::resume_rebuilds_read_lane_family,
         ),

@@ -151,14 +151,18 @@ impl<'a> Write<'a> {
         // still idle.
         let payload = unsafe { slice::from_raw_parts(destination, length) };
         let mut header = [0; size_of::<protocol::TLShareDataHeader>()];
-        DataHeader::new(
+        let mut data = DataHeader::new(
             self.id,
             sequence,
             protocol::write_data_offset(sequence),
             length as u32,
-            crate::crc::checksum(payload),
-        )
-        .encode(&mut header);
+        );
+        // Message 0 is the write's table, which places every byte after it:
+        // its payload is always checked.
+        if sequence == 0 {
+            data = data.checked();
+        }
+        data.sealed(payload).encode(&mut header);
         // SAFETY: header fits the idle slot; stack source is disjoint. No Rust
         // reference to the slot or payload survives this function before posting.
         unsafe {

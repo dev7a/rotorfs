@@ -101,9 +101,21 @@ pub(crate) fn watch(device: &[u8], fence: &Arc<Fence>) -> Watched {
     Watched(id)
 }
 
+/// Each device whose peer ended, with the CLOCK_UPTIME_RAW time it last did:
+/// one entry a device, so it holds no more than the Mac has ports.
+static ENDED: Mutex<Vec<(Box<[u8]>, u64)>> = Mutex::new(Vec::new());
+
 /// Fences every lane watched on `device`, whose peer has gone, marks each
-/// lost, and returns how many there were.
+/// lost, records when, and returns how many lanes there were.
 pub(crate) fn lost(device: &[u8]) -> usize {
+    let at = crate::clock::nanoseconds(libc::CLOCK_UPTIME_RAW);
+    {
+        let mut ended = ENDED.lock().unwrap_or_else(PoisonError::into_inner);
+        match ended.iter_mut().find(|(name, _)| **name == *device) {
+            Some(entry) => entry.1 = at,
+            None => ended.push((device.into(), at)),
+        }
+    }
     let lanes = lanes();
     let mut fenced = 0;
     for lane in lanes.list.iter().filter(|lane| *lane.device == *device) {
@@ -111,6 +123,37 @@ pub(crate) fn lost(device: &[u8]) -> usize {
         fenced += 1;
     }
     fenced
+}
+
+/// Whether `device`'s peer ended at or after `since`, on the CLOCK_UPTIME_RAW
+/// clock, as far as this process's watcher has seen: it answers whether
+/// or not a lane is still watched there, so a family whose lanes cleanup
+/// already retired can still tell which of its links went down.
+pub(crate) fn lost_since(device: &[u8], since: u64) -> bool {
+    ENDED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|(name, at)| **name == *device && *at >= since)
+}
+
+/// Starts this process's watcher, if nothing has: the Agent's connection
+/// session asks for it before it reads a loss (RotorFSLinkLostSince).
+#[unsafe(no_mangle)]
+pub extern "C" fn RotorFSLinkWatchStart() {
+    start();
+}
+
+/// Whether the peer of the RDMA device named `device` ended at or after
+/// `since`, on the CLOCK_UPTIME_RAW clock in nanoseconds (Swift's
+/// DispatchTime.uptimeNanoseconds), as this process's watcher saw it.
+///
+/// # Safety
+/// `device` is null or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn RotorFSLinkLostSince(device: *const c_char, since: u64) -> bool {
+    // SAFETY: the caller's contract.
+    !device.is_null() && lost_since(unsafe { CStr::from_ptr(device) }.to_bytes(), since)
 }
 
 /// Writes `line` and the CLOCK_UPTIME_RAW time to the unified log, category

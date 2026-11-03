@@ -345,9 +345,9 @@ impl ReadState for Harness {
     fn ready(&self) -> c_int {
         panic!("a batch starts no stream")
     }
-    fn post(&self, id: u64, sequence: u64, bank: u32, lengths: &[u32]) -> c_int {
+    fn post(&self, id: u64, sequence: u64, bank: u32, slot: u32, lengths: &[u32]) -> c_int {
         self.state(|f| {
-            assert_eq!(id, f.id);
+            assert_eq!((id, slot), (f.id, 0));
             assert_eq!(lengths, &[64 + f.entries[sequence as usize].length]);
             assert_eq!(bank, ORDER[sequence as usize]);
             assert!(f.posted.len() < 3);
@@ -360,9 +360,6 @@ impl ReadState for Harness {
             0
         })
     }
-    fn poll(&self, _: u64, _: u64, _: &[u32]) -> c_int {
-        panic!("batch engine uses retained group progress")
-    }
     fn poll_progress(
         &self,
         id: u64,
@@ -371,9 +368,10 @@ impl ReadState for Harness {
         progress: &mut crate::verbs::ReceiveProgress,
         wait: bool,
         until: usize,
+        slack: bool,
     ) -> c_int {
         self.state(|f| {
-            assert_eq!(id, f.id);
+            assert_eq!((id, slack), (f.id, false));
             assert!((1..=lengths.len()).contains(&until));
             assert_eq!(f.posted.len(), lengths.len() - progress.completed);
             // As verbs does: a wait already satisfied makes no poll.
@@ -444,13 +442,9 @@ impl ReadState for Harness {
                     continue;
                 }
                 bytes[64..].copy_from_slice(&payload(entry)[0]);
-                let mut header = DataHeader::new(
-                    f.id,
-                    index as u64,
-                    entry.offset,
-                    entry.length,
-                    crc(&bytes[64..]),
-                );
+                let mut header = DataHeader::new(f.id, index as u64, entry.offset, entry.length)
+                    .checked()
+                    .sealed(&bytes[64..]);
                 if f.corrupt == Some(index) && f.corrupt_left != 0 {
                     f.corrupt_left -= 1;
                     match f.fault {

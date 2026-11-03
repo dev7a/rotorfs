@@ -63,6 +63,8 @@ extension RotorFSReportCode {
     static let rfs163 = Self(code: "RFS-163", message: "RotorFS restarted while this folder was open.", recovery: "")
     static let rfs164 = Self(code: "RFS-164", message: "RotorFS Connection Needs Attention. RotorFS restarted and “<name>” is still mounted. Eject it in Finder, then connect again.", recovery: "")
     static let rfs165 = Self(code: "RFS-165", message: "RotorFS Connection Was Interrupted. RotorFS restarted while “<name>” was open. Connect will choose its route again.", recovery: "")
+    static let rfs166 = Self(code: "RFS-166", message: "Disconnected unexpectedly. RotorFS keeps trying to reconnect it.", recovery: "")
+    static let rfs167 = Self(code: "RFS-167", message: "RotorFS Connection Was Interrupted. The connection ended and “<name>” is still mounted. RotorFS keeps trying to reconnect it: the volume stays in Finder, and ejecting it there is still how you disconnect.", recovery: "")
     static let rfs215 = Self(code: "RFS-215", message: "The Thunderbolt links could not connect to the same folder with the same access.", recovery: "Check the Thunderbolt links, or turn off “Use multiple Thunderbolt links” in Settings → General, then connect again.")
     static let rfs300 = Self(code: "RFS-300", message: "“<Folder>” is still mounted. Eject it in Finder, then forget the connection. The trust between the Macs and the remote files remain unchanged.", recovery: "")
     static let rfs301 = Self(code: "RFS-301", message: "RotorFS Connection Needs Attention. The connection ended and “<name>” is still mounted. Reconnect to use it again: the volume stays in Finder, and ejecting it there is still how you disconnect.", recovery: "")
@@ -138,6 +140,8 @@ extension RotorFSReportCode {
     static let rfs374 = Self(code: "RFS-374", message: "RotorFS can’t read this Mac’s configuration right now.", recovery: "Wait a few seconds for RotorFS to update, then try again.")
     static let rfs375 = Self(code: "RFS-375", message: "RotorFS is finishing an update.", recovery: "Eject RotorFS volumes in Finder. RotorFS finishes the update when they’re ejected.")
     static let rfs376 = Self(code: "RFS-376", message: "RotorFS was updated.", recovery: "Quit RotorFS and open it again.")
+    static let rfs377 = Self(code: "RFS-377", message: "The connection ended and the volume is still mounted. RotorFS keeps trying to reconnect it.", recovery: "")
+    static let rfs378 = Self(code: "RFS-378", message: "<Mac> ended the connection and the volume is still mounted. RotorFS keeps trying to reconnect it.", recovery: "")
     static let rfs400 = Self(code: "RFS-400", message: "The Mac at this connection is no longer the one this code describes.", recovery: "Click Try Again to see the new code, then compare it on both Macs.")
     static let rfs401 = Self(code: "RFS-401", message: "The connection is saved, but the folder did not mount.", recovery: "Connect again. RotorFS keeps the saved connection.")
     static let rfs402 = Self(code: "RFS-402", message: "These Macs no longer trust each other.", recovery: "Open the Mac’s details from its card to review trust before reconnecting.")
@@ -164,6 +168,13 @@ extension RotorFSReportCode {
     static let rfs424 = Self(code: "RFS-424", message: "“<name>” is still mounted from an earlier session. Eject it in Finder, then connect again.", recovery: "")
     static let rfs425 = Self(code: "RFS-425", message: "The volume did not finish mounting in time.", recovery: "")
     static let rfs426 = Self(code: "RFS-426", message: "“<name>” finished mounting after the connection stopped waiting for it. Eject it in Finder, then connect again.", recovery: "")
+    static let rfs427 = Self(code: "RFS-427", message: "RotorFS could not move “<name>” to a faster link right now. It stays connected as it was.", recovery: "")
+    static let rfs428 = Self(code: "RFS-428", message: "“<name>” is not connected right now, so there is nothing to move.", recovery: "")
+    static let rfs429 = Self(code: "RFS-429", message: "“<name>” is already moving to a faster link.", recovery: "")
+    static let rfs430 = Self(code: "RFS-430", message: "“<name>” is paused. Resume it before moving it to a faster link.", recovery: "")
+    static let rfs431 = Self(code: "RFS-431", message: "RotorFS cannot move “<name>” while it stays connected. Eject it in Finder, then connect again.", recovery: "")
+    static let rfs432 = Self(code: "RFS-432", message: "Trust with <Mac> is not active, so RotorFS cannot move “<name>”.", recovery: "")
+    static let rfs433 = Self(code: "RFS-433", message: "The connection to “<name>” ended before RotorFS could move it.", recovery: "")
 
     static let catalog: [Self] = [
         rfs101,
@@ -227,6 +238,8 @@ extension RotorFSReportCode {
         rfs163,
         rfs164,
         rfs165,
+        rfs166,
+        rfs167,
         rfs215,
         rfs300,
         rfs301,
@@ -302,6 +315,8 @@ extension RotorFSReportCode {
         rfs374,
         rfs375,
         rfs376,
+        rfs377,
+        rfs378,
         rfs400,
         rfs401,
         rfs402,
@@ -328,6 +343,13 @@ extension RotorFSReportCode {
         rfs424,
         rfs425,
         rfs426,
+        rfs427,
+        rfs428,
+        rfs429,
+        rfs430,
+        rfs431,
+        rfs432,
+        rfs433,
     ]
 
     static let recoveryVariants: [String] = [

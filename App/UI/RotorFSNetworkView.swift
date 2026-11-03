@@ -116,7 +116,9 @@ struct RotorFSNetworkRow: View {
     var body: some View {
         HStack(spacing: 16) {
             HStack(spacing: 12) {
-                RotorFSDeviceGlyphView(symbolName: card.glyph, size: 34)
+                RotorFSMacPicture(
+                    modelCode: card.hardwareModel, size: 32,
+                    isDimmed: !card.isOnline)
                     // The fade a Mac that is away wears on its card, on
                     // the one part of the row that is not already words.
                     .opacity(card.isOnline || contrast == .increased ? 1 : 0.7)

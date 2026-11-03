@@ -429,7 +429,7 @@ impl Fixture {
         let h = DataHeader::decode(b).unwrap();
         assert!(h.matches(id, sequence, logical, n));
         let payload = &b[H..H + n];
-        assert_eq!(h.checksum, crc(payload));
+        assert!(h.intact(payload));
         // A stripe's bytes are contiguous in the lane's file.
         let mut checked = 0;
         while checked < n {
@@ -2148,15 +2148,19 @@ fn read_frames_post_their_header_and_payload_only() {
     };
     let prepare = |slab: &mut [u8], slot: usize, sequence: u64, length: u32| {
         let frame = &mut slab[slot * S..(slot + 1) * S];
-        let sum = crc(&frame[H..H + length as usize]);
-        DataHeader::new(73, sequence, sequence * P as u64, length, sum).encode(frame);
+        DataHeader::new(73, sequence, sequence * P as u64, length)
+            .sealed(&frame[H..H + length as usize])
+            .encode(frame);
     };
     let posted = || COMPACT.with(|c| std::mem::take(&mut *c.borrow_mut()));
     for (index, payload) in [1, 4096, 16384, P as u32].into_iter().enumerate() {
         let sequence = 11 + index as u64;
         prepare(&mut slab, D + 1, sequence, payload);
+        let mut lengths = [0; D];
         // SAFETY: a prepared slot of the fixture's slab and device.
-        assert_eq!(unsafe { post_sends(&c, sequence, 1, D as u32 + 1) }, 0);
+        let error = unsafe { post_sends(&c, sequence, 1, D as u32 + 1, &mut lengths) };
+        assert_eq!(error, 0);
+        assert_eq!(lengths[0], H as u32 + payload);
         let at = slab[(D + 1) * S..].as_ptr().addr();
         assert_eq!(posted(), [(at, H as u32 + payload, KEY, sequence)]);
     }
@@ -2168,7 +2172,7 @@ fn read_frames_post_their_header_and_payload_only() {
     }
     // The second bank's whole group, messages 31 to 33.
     // SAFETY: the fixture's slab and device; a refused batch posts nothing.
-    let group = |c: &ReadContext| unsafe { post_sends(c, 31, D as u32, D as u32) };
+    let group = |c: &ReadContext| unsafe { post_sends(c, 31, D as u32, D as u32, &mut [0; D]) };
     assert_eq!(group(&c), 0);
     let expected: Vec<_> = (0..D)
         .map(|i| {
@@ -2205,7 +2209,7 @@ fn read_frames_post_their_header_and_payload_only() {
     // No messages, more than a group, or slots past the data banks.
     for (count, slot) in [(0, D), (D + 1, 0), (1, 2 * D), (2, 2 * D - 1)] {
         // SAFETY: rejected before any slot is read.
-        let error = unsafe { post_sends(&c, 31, count as u32, slot as u32) };
+        let error = unsafe { post_sends(&c, 31, count as u32, slot as u32, &mut [0; D]) };
         assert_eq!(error, libc::EINVAL, "{count} at {slot}");
     }
     assert!(posted().is_empty());

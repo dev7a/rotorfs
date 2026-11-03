@@ -38,7 +38,7 @@ fn checksum(bytes: &[u8]) -> u32 {
 
 #[test]
 fn share_version_geometry_and_limits() {
-    assert_eq!(protocol::TLShareProtocolVersion, 26);
+    assert_eq!(protocol::TLShareProtocolVersion, 27);
     assert_eq!(protocol::TLShareReadStripeBytes as u64, 4 * MIB);
     assert_eq!(protocol::TLShareFrameBytes, 4096);
     assert_eq!(protocol::TLShareSlotFrames, 257);
@@ -284,7 +284,8 @@ fn peer_proof_layout() {
 
 #[test]
 fn broker_constants() {
-    assert_eq!(broker::TLConnectionBrokerProtocolVersion, 14);
+    assert_eq!(broker::TLConnectionBrokerProtocolVersion, 15);
+    assert_eq!(broker::TLConnectionBrokerHandoverNoticeMagic, 0x544c4348);
     assert_eq!(broker::TLConnectionBrokerReadOnlyIntentMagic, 0x544c494f);
     assert_eq!(broker::TLConnectionBrokerReadWriteIntentMagic, 0x544c4957);
     assert_eq!(broker::TLConnectionBrokerTerminalMagic, 0x544c4354);
@@ -656,7 +657,7 @@ fn request_response_and_data_codecs_use_the_header_offsets() {
     );
     assert_eq!(response::Response(wire).handle(), 0x4545);
     let mut data = [0; size_of::<protocol::TLShareDataHeader>()];
-    DataHeader::new(0x0101, 0x0202, 0x0303, 0x0404, 0x0505).encode(&mut data);
+    DataHeader::new(0x0101, 0x0202, 0x0303, 0x0404).encode(&mut data);
     assert_eq!(
         u64_at(&data, offset_of!(protocol::TLShareDataHeader, sequence)),
         0x0202

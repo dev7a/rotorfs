@@ -151,7 +151,8 @@ impl<'a> Transfer<'a> {
         }
         let payload = &bytes[size_of::<protocol::TLShareDataHeader>()
             ..size_of::<protocol::TLShareDataHeader>() + length];
-        if crate::crc::checksum(payload) != header.checksum {
+        // The table is always checked (client_write.rs).
+        if !header.intact(payload) || (sequence == 0 && !header.checks_payload()) {
             return Err(libc::EBADMSG);
         }
         Ok(payload)

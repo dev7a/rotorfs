@@ -25,8 +25,8 @@
 - **Local network exposure.** Each Mac announces itself with DNS-SD on its
   Thunderbolt Bridge and its verified standalone Thunderbolt ports, and each
   announcement stays on its own link. For pairing, it carries the Mac's
-  computer name, identity fingerprint, protocol version, hardware model and
-  the link's hardware addresses, unencrypted. On Ethernet and Wi-Fi a Mac
+  computer name, identity fingerprint, protocol version, model identifier
+  and the link's hardware addresses, unencrypted. On Ethernet and Wi-Fi a Mac
   announces itself, and opens its peer-control port, only while it trusts
   another Mac, or is finishing the removal of one (at most 24 hours), and
   that announcement carries only the protocol version and a random tag that a
@@ -38,7 +38,16 @@
   has trusted, and serves it only what its trust state allows.
 - **Confinement.** The app, the Agent and the FSKit extension run in the App
   Sandbox. RotorFS installs no root daemon and no privileged helper. It mounts
-  a folder only when someone selects Connect or Reconnect. It cannot unmount a
+  a folder only when someone selects Connect. With **Reconnect folders
+  automatically** and **Move folders to faster links automatically**, both on
+  by default, the Agent also starts a new session on a folder that is still
+  mounted, with no press: it resumes one whose connection ended, and moves a
+  running one to a faster link. Whatever those switches say, it also resumes
+  a multi-link folder once when one of its Thunderbolt links goes down while
+  another stays up. Each of those sessions is a resume, under the same checks
+  as a Reconnect
+  ([Automatic reconnect](#automatic-reconnect),
+  [Faster-link moves](#faster-link-moves)). It cannot unmount a
   volume, so a person disconnects one by ejecting it in Finder. A connected
   Mac reaches only what is inside the shared folder.
 - **Reset.** **Reset RotorFS…** appears only when RotorFS can't read its
@@ -213,7 +222,7 @@ and the share catalog. The describe response carries only:
 - its SPKI fingerprint, and the discovery ID derived from it;
 - the control port, `19819`;
 - the peer-control protocol version;
-- its hardware family, when the Mac could read it.
+- its model identifier, when the Mac could read it.
 
 The catalog carries a revision, a timestamp and at most 128 shares. Each share
 row carries only:
@@ -265,19 +274,22 @@ pairs:
 - `fp`, the full SPKI fingerprint;
 - `ll`, the link's hardware addresses, when the Mac can read them: the
   bridge members' on the bridge, the port's own on a standalone port;
-- `model`, the Mac's hardware family, when the Mac knows it;
+- `model`, the Mac's model identifier, when the Mac knows it;
 - `n` and `t`, the contact tag that every record carries, described below.
 
 These values are public identity, not secrets. Any device on the same
 Thunderbolt link can read them, and the fingerprint is the same on every
 link.
 
-The model is one line of at most 64 bytes. It is the IORegistry
-`product-name` of `IODeviceTree:/product`, for example `Mac Studio (2025)`,
-or, when that read is refused, the `hw.model` identifier, such as
-`Mac15,14`. Either value names a product family that every Mac of that model
-shares. It carries no serial number or per-device identifier, and it is
-never bound into the trust transcript. The describe response gives the same
+The model is one line of at most 64 bytes: the Mac's `hw.model` identifier,
+such as `Mac15,14`. It names one model, which every Mac of that model shares,
+so it carries no serial number or per-device identifier, and it is never bound
+into the trust transcript. It is more specific than the marketing name: two
+Macs that are both a Mac Studio (2025), `Mac15,14` and `Mac16,9`, differ by
+their chip, M3 Ultra and M4 Max, so a peer on the cable learns the chip family
+before pairing. The receiving Mac looks the identifier up only in the types its
+own macOS declares, to draw the model's picture; an identifier it does not
+declare as a Mac draws a generic Mac. The describe response gives the same
 value to any peer that completes the mutual TLS handshake on the cable. Off
 the cable, records never carry it, and only an active pinned peer gets a
 describe response.
@@ -419,8 +431,13 @@ them.
 
 RotorFS fixes the selected transport before the mount starts. The transport
 stays fixed for the life of a session. It does not change under a live
-session, there is no failover, and nothing reconnects on its own after
-transport loss.
+session, and there is no failover. After transport loss only a resume begins
+a new session on the volume: one a person presses for, one the Agent starts
+under [Automatic reconnect](#automatic-reconnect), or the one it starts when
+one of a multi-link session's Thunderbolt links goes down while another stays
+up. Without transport loss, only a
+[faster-link move](#faster-link-moves) ends a live session and begins a new
+one, through the same resume.
 
 The control walk that reaches a trusted Mac, for a catalog, a trust verb or a
 revocation, races its own candidates in the same order and validates each one
@@ -437,8 +454,13 @@ that, or not at all.
 
 ### Reconnect
 
-A Reconnect that a person starts begins a new session on the same volume. It
-is the only thing that can change the transport under a mount.
+A Reconnect begins a new session on the same volume. It, and the faster-link
+move built on it, are the only things that can change the transport under a
+mount. A person starts one by pressing Reconnect or Reconnect Now; the Agent
+starts the same one on its own under
+[Automatic reconnect](#automatic-reconnect), after every
+[faster-link move](#faster-link-moves), and when one of a multi-link
+session's Thunderbolt links goes down while another stays up.
 
 The credential broker that a connection keeps across an interruption starts
 unarmed and rejects every credential request. `rearmForResume()`, called by
@@ -446,8 +468,9 @@ the resuming session under the connection runtime lease, arms it for exactly
 one credential, and that credential spends the arm. The arm is taken only
 from the unarmed state, so no caller can arm a broker a second time once it
 is serving a credential or has served one. A later press adopts the directory
-into a new unarmed broker of its own. A resume is therefore never available
-without a person pressing for it, and one press buys one session.
+into a new unarmed broker of its own. A resume therefore takes one arm, and
+one arm buys one session: a press arms it, an automatic attempt does, or the
+resume that follows a faster-link move does.
 
 The kept session directory is verified again before it is reused: a broker's
 own name shape, this user's ownership and mode 0700. So reusing a path cannot
@@ -484,6 +507,78 @@ restarted or shut down cannot be rebound at all. A revoked or revoking epoch
 fails the broker's active-trust check. Every one of those refusals leaves the
 volume mounted and failing, which is the state the eject answers.
 
+### Automatic reconnect
+
+**Reconnect folders automatically** in Settings, on by default, lets the Agent
+arm the broker without a press. It changes who asks for a resume, not what a
+resume is allowed to do. An automatic attempt starts only where a press would
+be accepted. The volume must be one a person mounted with Connect, still
+mounted and proved RotorFS's own, in the Agent that mounted it and kept its
+broker directory. The trust epoch must be active, the connection not paused,
+and the module must not have refused this interruption's resume for good. The
+attempt then runs the same pinned handshake, the same authenticated share
+resolution with the mount's original read-write intent, the same route walk
+and the same single arm as a press, and the module checks the credential
+exactly as it checks one a press bought. An automatic attempt never mounts a
+volume, so a folder still opens only when someone selects Connect.
+
+What the switch adds is armed windows a person did not ask for. Each attempt
+arms the broker once and holds it for at most the two bounded waits of a
+resume. The broker socket is in the App Group container, and the module's
+`LOCAL_PEERPID` check and the credential's identity checks apply in every one
+of those windows. Attempts are bounded in time: a ladder of waits from 2
+seconds to 5 minutes for an hour, then only on an interface change. Between
+Macs a person paired and trusts, that is a trade the switch lets them make.
+**Move folders to faster links automatically** arms the broker without a
+press too, whatever this switch says, as
+[Faster-link moves](#faster-link-moves) describes. So does the first resume
+after one of a multi-link session's Thunderbolt links goes down while another
+stays up, whatever either switch says. With both switches off, that resume is
+the only one that gets a credential without a press.
+
+### Faster-link moves
+
+**Use Faster Link** moves a running folder to a faster route without an
+eject, and **Move folders to faster links automatically** in Settings, on by
+default, lets the Agent make the same move on its own. A move is a handover
+followed by a resume. It changes when a resume starts, not what the resume
+is allowed to do, and it never mounts a volume.
+
+A move starts only where it can end in a resume: an active trust epoch; a
+mounted, running and unpaused connection with no interruption and no resume
+under way; and the broker directory and sharding policy the mount was made
+with, still kept. The Agent checks the same conditions for a press and for a
+move it starts on its own.
+
+The mounted volume keeps a standing handover-notice request open on its
+broker socket. That request passes the same checks as every other broker
+message: the module resolves the socket path and checks `LOCAL_PEERPID`
+against the Agent that made the mount, and the broker checks that the caller
+is this user and checks the protocol version and the connection ID. The
+broker writes only the notice on it. On the notice, the volume holds every
+new operation at admission, finishes the ones it already admitted, sends its
+buffered writes on the old session, lets that session go and answers
+`Drained`. It answers `Refused` and keeps its session while it is stopping,
+while a hold is already running, once its session has failed, while a file
+open on this Mac could not be opened again on the next session, such as one
+deleted while open, or when the drain takes longer than 10 seconds or the
+Agent stops waiting, which it does after 15 seconds. A refused move leaves the folder on its route.
+
+After `Drained`, the Agent starts the same single-arm resume as a Reconnect:
+the same kept-directory checks, pinned handshake, route walk and
+authenticated share resolution with the mount's original read-write intent.
+The module checks the credential as it checks any other. The volume holds
+operations for at most 15 seconds after it let the old session go; they then
+run on the new session, or meet the failed one as at any interruption. That
+first resume runs whatever **Reconnect folders automatically** says; later
+attempts, if it fails, follow that switch.
+
+The Agent looks for a faster route 5, 15 and 45 seconds after a network
+interface changes. Each look runs one Thunderbolt scan and, for a folder on
+Wi-Fi whose Mac the scan did not find on the cable, a browse of that trusted
+Mac: the same pinned control walk as a catalog request. The Agent moves a
+folder on its own at most once for each interface change.
+
 ### Multiple links
 
 Multi-link mode (**Use multiple Thunderbolt links** in Settings, on by
@@ -502,7 +597,9 @@ pinned control channel. The secret alone is not authority. The same registry
 generation and active-trust checks gate lane admission and the duplication of
 open descriptors. No auxiliary path reopens a user-supplied filename. When one
 lane ends, the group ends, and every lane is joined before the parent
-generation can retire.
+generation can retire. When a link goes down while another of the session's
+links stays up, the folder then resumes on the links still up, as
+[Automatic reconnect](#automatic-reconnect) describes.
 
 These checks contain file sessions. They do not prevent an Ethernet loop in
 the macOS network stack. The guide
@@ -619,8 +716,8 @@ longer than 1 MiB is discarded.
 RotorFS starts other software only through macOS. launchd starts the Agent
 that the app registers, and macOS opens the app at login when the person turns
 on Open at login. FSKit starts the file system extension when the Agent mounts
-a connection. The Agent asks Launch Services to open the app when the person
-clicks one of its notifications. The app opens System Settings at a pane the
+a connection. The Agent asks Launch Services to open the installed app, at
+its place in Applications, when the person clicks one of its notifications. The app opens System Settings at a pane the
 person asks for, and asks Finder to show a share's folder or a connected
 volume.
 
@@ -882,9 +979,9 @@ chooses **Remove Trust…** for this Mac there.
 ## Protocol versions
 
 - Configuration schema 7
-- Service XPC 29
-- Share setup/data 26
-- FSKit broker 14
+- Service XPC 32
+- Share setup/data 27
+- FSKit broker 15
 - Local share control 2
 - Peer control 4
 

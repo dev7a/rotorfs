@@ -6,7 +6,7 @@ use crate::{
     core::{Options, Reader},
     hooks::Signal,
     peer::{next_request, response, tcp_session},
-    verbs::checksum,
+    verbs::{data_sum, seal},
 };
 use rotorfs_core::protocol;
 use std::{
@@ -226,7 +226,7 @@ fn serve(mut peer: UnixStream, state: &State) {
                     put_u64(&mut header, 16, sequence);
                     put_u64(&mut header, 24, offset + done);
                     put_u32(&mut header, 32, amount as u32);
-                    put_u32(&mut header, 36, checksum(bytes));
+                    seal(&mut header, bytes);
                     peer.write_all(&header).unwrap();
                     if sequence == 1 && fault == Refill::Corrupt as u8 {
                         bytes[amount / 2] ^= 1;
@@ -257,7 +257,7 @@ fn serve(mut peer: UnixStream, state: &State) {
                 let mut byte = [0u8];
                 peer.read_exact(&mut byte).unwrap();
                 assert!(header[8..16] == request[16..24] && u32_at(&header, 32) == 1);
-                assert_eq!(u32_at(&header, 36), checksum(&byte));
+                assert_eq!(u32_at(&header, 36), data_sum(&header, &byte));
                 // Another handle of the same file sees the change.
                 state.revision.fetch_add(1, Ordering::SeqCst);
                 peer.write_all(&answer).unwrap();

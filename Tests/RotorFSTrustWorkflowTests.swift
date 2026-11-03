@@ -643,7 +643,7 @@ enum RotorFSTrustWorkflowTests {
         // on the trust row, and the status-shaped result; no connection.
         peerTrust = try requesterStore.recordAuthenticatedPeerContact(
             id: trustID, displayName: "Studio", routeHint: route,
-            hardwareModel: "Mac Studio (2025)")
+            hardwareModel: "Mac15,14")
         let catalog = try client.catalog(trustID: trustID)
         peerTrust = try requesterStore.recordPeerCatalog(
             id: trustID, catalog: catalog.shares.map(TLPeerCatalogShare.init),
@@ -660,7 +660,7 @@ enum RotorFSTrustWorkflowTests {
         let trusted = try requesterStore.load()
         try check(
             result.peer.state == .active &&
-                result.peer.hardwareModel == "Mac Studio (2025)" &&
+                result.peer.hardwareModel == "Mac15,14" &&
                 catalog.shares.map(\.id) == [servedShare.id] &&
                 result.catalog.observedAt == catalog.observedAt &&
                 result.peer.catalog == RotorFSPeerCatalogSnapshot(lastCatalog) &&

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>RotorFS: fast shared folders between Macs, over Thunderbolt 5</title>
-<meta name="description" content="RotorFS opens a folder from another Mac as a native volume and reads it over RDMA on Thunderbolt 5, at up to about 8 GB/s over one cable and 16 GB/s over two.">
+<meta name="description" content="RotorFS opens a folder from another Mac as a native volume and reads it over RDMA on Thunderbolt 5, at about 8.5 GB/s over one cable and 17 GB/s over two.">
 <!-- build:head -->
 </head>
 <body>
@@ -14,7 +14,7 @@
   <div class="wrap hero-copy">
     <h1 id="hero-title">Keep it on one Mac. Use it from all of them.</h1>
     <div class="hero-intro">
-    <p class="lede">RotorFS opens a folder from another Mac as a native volume on yours, and moves its data over RDMA on Thunderbolt 5. A file the sharing Mac already has in memory reads at about 8 GB/s over one cable and 16 GB/s over two. Keep AI models, datasets and other large files in one place, and open them from any app on any of your Macs, without copying them first.</p>
+    <p class="lede">RotorFS opens a folder from another Mac as a native volume on yours, and moves its data over RDMA on Thunderbolt 5. A file the sharing Mac already has in memory reads at about 8.5 GB/s over one cable and 17 GB/s over two. Keep AI models, datasets and other large files in one place, and open them from any app on any of your Macs, without copying them first.</p>
     <div class="actions">
       <a class="button" href="https://github.com/dev7a/rotorfs/releases">Download RotorFS</a>
       <a class="button button-quiet" href="get-started/">Get started</a>
@@ -25,7 +25,7 @@
   <div class="hero-art" id="hero-art">
 <!-- build:lab -->
     <div class="wrap art-foot">
-      <p class="art-caption" aria-hidden="true">A Mac Studio shares its folders, with Thunderbolt storage on a rear port. A Mac mini and a MacBook Pro each open them over a Thunderbolt 5 cable of their own, at about 8 GB/s.</p>
+      <p class="art-caption" aria-hidden="true">A Mac Studio shares its folders, with Thunderbolt storage on a rear port. A Mac mini and a MacBook Pro each open them over a Thunderbolt 5 cable of their own, at about 8.5 GB/s.</p>
       <button class="pause" type="button" data-pause="hero-art" hidden>Pause animation</button>
     </div>
   </div>
@@ -61,15 +61,15 @@
 <section class="section" aria-labelledby="speed">
   <div class="wrap">
     <div class="section-head">
-      <h2 id="speed">Up to about 8 GB/s on one cable, 16 on two.</h2>
-      <p>Sequential reads of 50 to 100 GB files from another Mac, in GB/s. A MacBook Pro with M5 Max read from a Mac Studio with M3 Ultra, both on macOS 27.2.</p>
+      <h2 id="speed">About 8.5 GB/s on one cable, 17 on two.</h2>
+      <p>Sequential reads of about 50 GB from 50 to 480 GB files on another Mac, in GB/s. A MacBook Pro with M5 Max read from a Mac Studio with M3 Ultra, both on macOS 27.2.</p>
     </div>
     <div class="chart">
       <figure>
         <figcaption>File already in the sharing Mac’s memory <span>Warm cache, one app reading from start to end</span></figcaption>
         <ul class="bars">
-          <li class="strong"><span class="label">RotorFS, two cables</span><span class="track"><span class="bar" style="--v: 16.2"></span><span class="value">16.2</span></span></li>
-          <li class="soft"><span class="label">RotorFS, one cable</span><span class="track"><span class="bar" style="--v: 8.1"></span><span class="value">8.1</span></span></li>
+          <li class="strong"><span class="label">RotorFS, two cables</span><span class="track"><span class="bar" style="--v: 16.9"></span><span class="value">16.9</span></span></li>
+          <li class="soft"><span class="label">RotorFS, one cable</span><span class="track"><span class="bar" style="--v: 8.6"></span><span class="value">8.6</span></span></li>
           <li><span class="label">SMB, one cable</span><span class="track"><span class="bar" style="--v: 1.7"></span><span class="value">1.7</span></span></li>
           <li><span class="label">NFS, one cable</span><span class="track"><span class="bar" style="--v: 0.8"></span><span class="value">0.8</span></span></li>
         </ul>
@@ -77,8 +77,8 @@
       <figure>
         <figcaption>File read from the sharing Mac’s disk <span>Cold cache, four streams at once</span></figcaption>
         <ul class="bars">
-          <li class="strong"><span class="label">RotorFS, two cables</span><span class="track"><span class="bar" style="--v: 7.9"></span><span class="value">7.9</span></span></li>
-          <li class="soft"><span class="label">RotorFS, one cable</span><span class="track"><span class="bar" style="--v: 6.0"></span><span class="value">5.1–6.0</span></span></li>
+          <li class="strong"><span class="label">RotorFS, two cables</span><span class="track"><span class="bar" style="--v: 8.1"></span><span class="value">7.4–8.1</span></span></li>
+          <li class="soft"><span class="label">RotorFS, one cable</span><span class="track"><span class="bar" style="--v: 5.6"></span><span class="value">5.4–5.6</span></span></li>
           <li><span class="label">SMB, one cable</span><span class="track"><span class="bar" style="--v: 4.4"></span><span class="value">4.4</span></span></li>
           <li><span class="label">NFS, one cable</span><span class="track"><span class="bar" style="--v: 2.8"></span><span class="value">2.8</span></span></li>
         </ul>
@@ -93,8 +93,8 @@
             <tr><th scope="col">Method</th><th scope="col">Warm, 1 stream</th><th scope="col">Warm, 4 streams</th><th scope="col">Cold, 1 stream</th><th scope="col">Cold, 4 streams</th></tr>
           </thead>
           <tbody>
-            <tr class="ours"><th scope="row">RotorFS, two cables</th><td>16.2</td><td>15.7</td><td>5.7</td><td>7.9</td></tr>
-            <tr class="ours"><th scope="row">RotorFS, one cable</th><td>8.1</td><td>9.2</td><td>2.1–3.0</td><td>5.1–6.0</td></tr>
+            <tr class="ours"><th scope="row">RotorFS, two cables</th><td>16.9</td><td>14.6</td><td>4.4–5.4</td><td>7.4–8.1</td></tr>
+            <tr class="ours"><th scope="row">RotorFS, one cable</th><td>8.6</td><td>9.2</td><td>2.7–3.2</td><td>5.4–5.6</td></tr>
             <tr><th scope="row">SMB, one cable</th><td>1.7</td><td>6.0</td><td>1.1</td><td>4.4</td></tr>
             <tr><th scope="row">NFS v3, one cable</th><td>0.8</td><td>2.6</td><td>0.8</td><td>2.8</td></tr>
           </tbody>
@@ -116,7 +116,7 @@
     </div>
 
     <ul class="notes">
-      <li>With a warm cache the file is already in the sharing Mac’s memory. With a cold cache it comes from the sharing Mac’s disk, here a RAID that reads 8.7 GB/s locally, so no cold result can go faster. The one-cable cold results are ranges because two test files gave different results.</li>
+      <li>With a warm cache the file is already in the sharing Mac’s memory. With a cold cache it comes from the sharing Mac’s disk, here a RAID that reads 8.7 GB/s locally, so no cold result can go faster. The cold results are ranges because different files, and different parts of one file, read at different speeds.</li>
       <li>One stream reads a file from start to end; four streams each read a quarter of it at once. Measured with <code>fio</code> in 8 MiB blocks, bypassing the reading Mac’s cache. SMB ran with multichannel off and NFS with 1 MiB reads and writes.</li>
       <li>The writes went to the Mac Studio’s internal SSD, which writes 6.5 GB/s locally, so RotorFS wrote as fast as that disk allows. Writing the other way, into the MacBook Pro’s faster SSD, RotorFS reached about 7.4 GB/s over one cable, and 9.3 GB/s over two with four streams.</li>
     </ul>
@@ -124,9 +124,9 @@
     <figure class="shot" style="margin-top: 48px">
       <picture>
         <source media="(prefers-color-scheme: light)" srcset="assets/shots/monitoring-light.png">
-        <img src="assets/shots/monitoring-dark.png" width="1640" height="1086" loading="lazy" alt="The RotorFS Monitoring page during a two-cable read. The read gauge shows about 16 GB/s, the one-minute chart holds steady near that rate, and the Sessions table lists the hub folder, read only, used by the MacBook Pro over Thunderbolt RDMA.">
+        <img src="assets/shots/monitoring-dark.png" width="1640" height="1139" loading="lazy" alt="The RotorFS Monitoring page during a two-cable read and write. The read gauge shows about 17 GB/s and the write gauge about 6.6 GB/s, of 20 GB/s; the one-minute chart holds both near those rates; the MacBook Pro’s row shows about 1 TB read and 400 GB written in the last minute; and the Sessions table lists Downloads, read and write, and hub, read only, both used by the MacBook Pro over Thunderbolt RDMA.">
       </picture>
-      <figcaption>The Monitoring page as the MacBook Pro reads a 49 GB model file from the Mac Studio’s <code>hub</code> folder over two cables.</figcaption>
+      <figcaption>The Monitoring page as the MacBook Pro reads a 32 GB model file from the Mac Studio’s <code>hub</code> folder and writes into its <code>Downloads</code> folder at the same time, over two cables.</figcaption>
     </figure>
   </div>
 </section>
@@ -136,7 +136,7 @@
     <div class="prose">
       <h2 id="how">A volume in Finder, with RDMA underneath.</h2>
       <p>RotorFS runs on every Mac you use with it. Any Mac can share folders, and any Mac can open the folders the others share.</p>
-      <p>When you click <strong>Connect</strong>, RotorFS tries RDMA over each Thunderbolt cable first, and reads and writes over up to four cables at once. If no RDMA route answers, it uses TCP: on the cable, then over Ethernet, then over Wi-Fi. A folder keeps the route it opened with, so to move it to a faster one, eject it in Finder and connect again.</p>
+      <p>When you click <strong>Connect</strong>, RotorFS tries RDMA over each Thunderbolt cable first, and reads and writes over up to four cables at once. If no RDMA route answers, it uses TCP: on the cable, then over Ethernet, then over Wi-Fi. If a faster route comes up while a folder is open, for example when you plug the cable back in, RotorFS moves the folder to the fastest one a few seconds later without ejecting it, and apps using the folder wait a few seconds rather than getting an error. If the folder’s route goes away while its volume is still in Finder, RotorFS reconnects it by itself over whichever route works now. You can turn off either one in <strong>Settings → General</strong>.</p>
       <p>The name stands for RDMA Over Thunderbolt Or Roam.</p>
     </div>
     <dl class="facts">
@@ -149,9 +149,9 @@
     <figure class="shot" style="margin-top: 48px">
       <picture>
         <source media="(prefers-color-scheme: light)" srcset="assets/shots/map-light.png">
-        <img src="assets/shots/map-dark.png" width="1640" height="1086" loading="lazy" alt="The RotorFS window on the Map page. The Mac Studio shares the folder hub; the MacBook Pro shares Downloads, which is open on the Mac Studio. The Thunderbolt connection between them uses two links and carries about 15 to 16 GB/s while the MacBook Pro reads from hub.">
+        <img src="assets/shots/map-dark.png" width="1640" height="1139" loading="lazy" alt="The RotorFS window on the Map page, with each Mac drawn as its model. The Mac Studio shares its Downloads folder, read and write, and hub, read only; the MacBook Pro shares its own Downloads, which is open on the Mac Studio. The Thunderbolt connection between them uses two links and carries about 17 GB/s one way and 6.7 GB/s the other while the MacBook Pro reads from hub and writes into the Mac Studio’s Downloads.">
       </picture>
-      <figcaption>The Map shows this Mac, the Macs it trusts, the folders each one shares and the traffic on each link.</figcaption>
+      <figcaption>The Map shows this Mac and the Macs it trusts, each drawn as its model, with the folders each one shares and the traffic on each link.</figcaption>
     </figure>
   </div>
 </section>
@@ -210,7 +210,7 @@ export HF_HUB_OFFLINE=1</code></pre>
     <dl class="facts">
       <div><dt>Simultaneous edits</dt><dd>Two Macs that change the same file aren’t kept in step. Their writes can overwrite each other, and a Mac can keep showing an earlier version of a file that another Mac just changed, so apps must coordinate edits themselves.</dd></div>
       <div><dt>Eject before unplugging</dt><dd>A write returns before its data reaches the sharing Mac’s disk, and RotorFS saves a file’s data there when the file closes. Eject the volume before a cable comes out or a Mac shuts down.</dd></div>
-      <div><dt>One route per connection</dt><dd>A folder stays on the route it opened with. If that route goes away, a write in progress fails, and you reconnect the volume over a route that still works.</dd></div>
+      <div><dt>One route at a time</dt><dd>A folder uses one route at a time. If that route goes away while the volume is still in Finder, RotorFS can reconnect the folder over a route that still works. It tries by itself for an hour, and again whenever a cable or network comes back, unless you turn off <strong>Reconnect folders automatically</strong>; after that, or with the switch off, click <strong>Reconnect</strong> when the folder’s row offers it. A write in progress when the route goes away fails and can be left partly written, and reconnecting doesn’t resend it. When a faster route comes up while a folder is open, RotorFS moves the folder to it without ejecting it, and apps using the folder wait a few seconds while it moves. With <strong>Move folders to faster links automatically</strong> off, the folder moves only when you click <strong>Use Faster Link</strong>. A file an app has open after it was deleted, or after the other Mac moved or replaced it, works only over the connection it was opened on: RotorFS doesn’t move a folder while such a file is open, and if the folder reconnects, or moves off a cable that lost its link, the app’s next use of the file fails.</dd></div>
       <div><dt>Connecting after login</dt><dd>Saved connections don’t open on their own at login. Click <strong>Connect</strong> to open them. Folders you share are shared again as soon as you log in.</dd></div>
       <div><dt>File operations</dt><dd>A RotorFS volume doesn’t support hard links or changing file permissions. It doesn’t show the sockets, named pipes or device files in a shared folder, or volumes mounted inside it, and another Mac can’t delete or replace a folder that still holds one. An existing file whose permissions let its owner write it but not read it can’t be opened for writing from another Mac.</dd></div>
       <div><dt>A pulled cable</dt><dd>If a Thunderbolt link goes down just as a transfer starts on it, macOS can end the RotorFS process that started it, and a volume it held disappears as if ejected. The bug is reported to Apple.</dd></div>

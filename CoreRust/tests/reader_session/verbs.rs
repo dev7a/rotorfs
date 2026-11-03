@@ -45,8 +45,27 @@ unsafe extern "C" {
     fn crc32(crc: c_ulong, bytes: *const u8, length: c_uint) -> c_ulong;
 }
 pub(crate) fn checksum(bytes: &[u8]) -> u32 {
+    continued(0, bytes)
+}
+fn continued(seed: u32, bytes: &[u8]) -> u32 {
     // SAFETY: a readable range of at most a frame.
-    unsafe { crc32(0, bytes.as_ptr(), bytes.len() as c_uint) as u32 }
+    unsafe { crc32(c_ulong::from(seed), bytes.as_ptr(), bytes.len() as c_uint) as u32 }
+}
+/// A data frame's checksum: the CRC-32 of its header without the checksum,
+/// continued over its payload when the header flags it.
+pub(crate) fn data_sum(header: &[u8], payload: &[u8]) -> u32 {
+    let sum = continued(checksum(&header[..36]), &header[40..64]);
+    if u32_at(header, 40) & protocol::TLShareDataPayloadChecked as u32 != 0 {
+        continued(sum, payload)
+    } else {
+        sum
+    }
+}
+/// Flags a data header to check its payload and seals its checksum.
+pub(crate) fn seal(header: &mut [u8], payload: &[u8]) {
+    put_u32(header, 40, protocol::TLShareDataPayloadChecked as u32);
+    let sum = data_sum(header, payload);
+    put_u32(header, 36, sum);
 }
 
 /// How the route proof goes. The server's control side can send no
@@ -1034,7 +1053,11 @@ fn take_data(server: &mut Server, id: u64, frame: &[u8]) {
     assert_eq!(u64_at(frame, 24), relative);
     assert_eq!(u32_at(frame, 32) as usize, length);
     let payload = &frame[HEADER..HEADER + length];
-    assert_eq!(u32_at(frame, 36), checksum(payload), "the SEND's checksum");
+    assert_eq!(
+        u32_at(frame, 36),
+        data_sum(&frame[..HEADER], payload),
+        "the SEND's checksum"
+    );
     if sequence == 0 {
         flight.extents =
             protocol::write_extents(payload, flight.request.count, flight.request.length)
@@ -1180,8 +1203,8 @@ fn fill(server: &mut Server, request: u64, id: u64, slot: &mut [u8], first: bool
     put_u64(slot, 16, sequence);
     put_u64(slot, 24, offset);
     put_u32(slot, 32, payload as u32);
-    let crc = checksum(&slot[HEADER..]);
-    put_u32(slot, 36, crc);
+    let (head, rest) = slot.split_at_mut(HEADER);
+    seal(head, rest);
     if let Some(corrupt) = &mut server.corrupt
         && corrupt.read == ordinal
         && corrupt.sequence == sequence

@@ -4,7 +4,6 @@
 use super::*;
 use crate::protocol;
 use crate::{
-    crc::checksum as crc,
     file_hooks::{self, Call},
     ibv::fake::{self, Device},
 };
@@ -178,15 +177,15 @@ impl Fixture {
         } else {
             payload.copy_from_slice(&message(sequence - 1)[..n]);
         }
-        let mut sum = crc(payload);
+        let offset = protocol::write_data_offset(sequence);
+        let mut header = DataHeader::new(ID, sequence, offset, n as u32).sealed(payload);
         if sequence == self.corrupt_sequence {
             if self.corrupt_seen < self.corrupt_attempts {
-                sum ^= 1;
+                header.checksum ^= 1;
             }
             self.corrupt_seen += 1;
         }
-        let offset = protocol::write_data_offset(sequence);
-        DataHeader::new(ID, sequence, offset, n as u32, sum).encode(b);
+        header.encode(b);
     }
     fn context(&mut self) -> WriteContext {
         ACTIVE.with(|p| {

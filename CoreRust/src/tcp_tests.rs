@@ -1,7 +1,6 @@
 //! Transfer assertions over a scripted stream, with the fixture file's reads
 //! and writes shaped by a hook (file_hooks).
 use super::*;
-use crate::crc::checksum as crc;
 use crate::file_hooks::{self, Call};
 use errno::{Errno, set_errno};
 use std::{
@@ -216,8 +215,9 @@ impl Fixture {
                 sequence as u64,
                 OFFSET + start as u64,
                 payload.len() as u32,
-                crc(&payload),
             )
+            .checked()
+            .sealed(&payload)
             .encode(&mut h);
             self.stream.extend_from_slice(&h);
             self.stream.extend_from_slice(&payload);

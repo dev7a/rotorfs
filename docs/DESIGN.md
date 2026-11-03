@@ -173,15 +173,31 @@ the fill and the border keep their full strength, and Increase Contrast skips
 the fade (see [Color](#color)) — and its border is dashed for a Mac that is
 not trusted yet.
 
-Both Map cards share one header: the hardware glyph, then a text column whose
+Both Map cards share one header: the Mac's picture, then a text column whose
 first line carries the Mac's name with the card's trailing controls at its
 edge, and whose second line is the subtitle, spanning the column. The name may
 wrap to a second line, so it is the line that can afford to share the row; the
 subtitle, whose time must not be truncated, gets the column's full 208 pt.
 
+**A Mac's picture.** The window draws each Mac as Finder pictures its model:
+the icon macOS declares for the model code the Mac advertises (`hw.model`,
+such as `Mac15,14`), sized to where it stands. It is 44 pt on a card and in
+the details popover, 64 pt on the Trust and Request sheets, and 32 pt in the
+Network and Monitoring rows. macOS draws these icons ahead at fixed sizes,
+among them 32 pt and 128 pt, so on a Retina screen a 32 pt row and a 64 pt
+sheet each take a drawing pixel for pixel; a 34 pt row would take the
+128 pt drawing at about half size and look softer. A code this Mac's macOS
+does not declare as a Mac, such as a newer model or a model name sent in place
+of a code, draws macOS's picture of a Mac of no particular model. Where a
+view fades a Mac that is away or pending, the picture is also drawn in grey,
+so a full-color model never reads as a Mac on the link. The menu bar extra's
+rows use the family's SF Symbol on a tile: `macstudio`, `macmini`, `macbook`
+or `macpro.gen3`, else `desktopcomputer`. The extra is a menu, and the
+system's own menus draw devices as symbols.
+
 ### This Mac
 
-Header: the hardware glyph, the Mac's name from `Host.current().localizedName`
+Header: the Mac's picture, the Mac's name from `Host.current().localizedName`
 (or `This Mac` when it has none), the subtitle `This Mac`, and at the trailing
 edge a status dot and the headline. The dot and the headline sit on the name's
 line, as the other card's shield does, so the two cards' trailing groups share
@@ -316,11 +332,11 @@ is away, which the Background sharing item already says.
 
 ### A trusted Mac
 
-Header: the hardware glyph, the Mac's name, its subtitle, a green or gray
+Header: the Mac's picture, its name, its subtitle, a green or gray
 `checkmark.shield.fill`, and the ⓘ button (`info.circle`, tooltip
 `Show details`) that opens the Mac details popover.
 The shield and the button sit on the name's line, so the subtitle has the
-card's own column — 208 pt of the 264 pt of content, the glyph and the gap
+card's own column — 208 pt of the 264 pt of content, the picture and the gap
 after it taken off — and `Not connected · Last seen 9:14 AM`, which measures
 185 pt, is one line where the 130 pt beside the shield and the button made it
 two. It is still allowed two: `yesterday at 9:14 AM` and the full date are past
@@ -460,12 +476,12 @@ button as well as into its tooltip: a dimmed button whose explanation is a
 hover away leaves the reader with nothing to read. The menu bar's row writes
 it under its own `Connect…` for the same reason, and has no tooltip a reader
 would go looking for. There the caption is trailing-aligned and held to
-150 pt. Of the menu's 324 pt of content the glyph, the spacings and the name
-column leave it about 107 pt on a discovered row, so the cap binds only where
-a short name over a short state line would let a long reason run wide. A row
-that carries a reason is 16 pt taller and its name column about 42 pt
-narrower, and a name that no longer fits truncates in the middle, as every
-name in this menu does.
+150 pt, so a long reason wraps rather than running wide, and the name column
+gives up the width the caption takes. The open Trust sheet's reason wraps to
+two lines about 140 pt wide: the row is 18 pt taller, its name column about
+22 pt narrower for a short name such as `MacBook` and about 60 pt narrower
+for a long one, and a name too long for what is left truncates in the
+middle, as every name in this menu does.
 
 Two Thunderbolt cables to the same Mac are still one Mac and one card. The
 card is that Mac's usable contact on this Mac's lowest-numbered port — `en5`
@@ -554,7 +570,7 @@ status line prefers the more specific fact when it has one:
 | Row | Status line |
 | --- | --- |
 | Connect in flight | `Connecting…` |
-| Reconnect in flight | `Reconnecting…` |
+| Reconnect in flight, or RotorFS reconnecting it on its own between attempts | `Reconnecting…` |
 | Starting, stopping | `Connecting…`, `Disconnecting…` |
 | Mounted and connected | `<access>` alone, the access the volume actually carries; the location line and `Show in Finder` say that it is in Finder |
 | Mounted, the session ended | `Not connected`: the access alone would read as healthy above the line that says what happened |
@@ -619,23 +635,32 @@ line, each only when the row shows it. `Copy Path` puts the path on the
 clipboard.
 
 **The faster link.** While a link faster than the one this folder is running
-over reaches its Mac, the row adds one quiet line:
-`Thunderbolt is available. Eject it in Finder, then connect again.` while a
-current scan has the Mac on the cable and the folder is open over the network,
-and `Ethernet is available. Eject it in Finder, then connect again.` while the
-folder is running over Wi-Fi and the Mac's newest authenticated route is a
-recent Ethernet one. It is a statement, not an attention line — nothing is
-wrong with the folder and nothing is being asked — so it is drawn in
-secondary, above the orange line where there is one, and it is in the row's
-label after the eject statement. RotorFS chooses a route when a folder opens
-and never moves a running volume between routes, so an eject and a Connect are
-the whole of what would put this folder on the faster link: the line adds no
-verb and nothing moves on its own. A card whose trust is not active never says
-either sentence, since the line ends in a Connect that card does not offer, and
-neither is said over a volume waiting on its eject.
+over reaches its Mac, the row adds one quiet line: `Thunderbolt is available.`
+while a current scan has the Mac on the cable and the folder is open over the
+network, and `Ethernet is available.` while the folder is running over Wi-Fi
+and the Mac's newest authenticated route is a recent Ethernet one. It is a
+statement, not an attention line — nothing is wrong with the folder — so it is
+drawn in secondary, above the orange line where there is one, and it is in the
+row's label after the eject statement. Beside it the row offers
+`Use Faster Link`, which moves the running folder there without an eject: the
+Agent hands the volume over and a resume takes it over at once, choosing its
+route as any resume does, so an app using the folder meets a pause rather than
+an error.
+With **Move folders to faster links automatically** on, which is the default,
+the Agent makes the same move on its own a few seconds after the link comes
+up. While its status says it is about to look, the row says
+`Moving to a faster link…` with the spinner instead of the line and its
+button, and the Network row and Mac details leave that folder out of their
+sentence: a button that stood for those seconds would only offer the press the
+Agent is about to make. Where its looks end without a move — its own evidence
+did not find the link the App's did — the line and the button come back.
+A card whose trust is not active offers no press, and
+neither sentence is said over a volume waiting on its eject.
 The Mac details popover and the Network row say the same offer under the Mac,
-naming the folder where there is one — `it` there would name the link — and
-saying each folder where there are more.
+naming the folder and its button where there is one —
+`Thunderbolt is available. Click Use Faster Link on “<folder>”.`, since `it`
+there would name the link — and `Click Use Faster Link on each folder.` where
+there are more.
 
 **More links.** A folder on the cable can also be reading over fewer
 Thunderbolt links than now reach its Mac — the second cable plugged in while it
@@ -643,17 +668,22 @@ was open, or a reconnect after a pull that came back on one. With "Use multiple
 Thunderbolt links" on, the folder running over RDMA on the lanes its session
 reported, and more standalone ports to that Mac in the current scan than that
 count (up to four), the row adds the same kind of quiet line:
-`More Thunderbolt links are available. Eject it in Finder, then connect again to use them.`
-It is an offer, not a fault — the faster link's shape, as the faster link is
-one too: secondary, no code and no Copy, no verb moved, and
-the bridge never counts, since it is a link for the Map's label but never a
-lane. The Network row and the Mac details popover say the card's version as
-quietly — a note, as the faster-link sentences are there.
+`More Thunderbolt links are available.`, beside `Use Faster Link`. It is an
+offer, not a fault — the faster link's shape, as the faster link is one too:
+secondary, no code and no Copy, and the bridge never counts, since it is a link
+for the Map's label but never a lane. A volume keeps the setting it was
+mounted with through every resume, so one mounted while the setting was off
+reads over one link however it is moved: for it the line names the remedy that
+can add links,
+`More Thunderbolt links are available. Eject it in Finder, then connect again to use them.`,
+and the row offers no press. The Network row and the Mac details popover say
+the card's version as quietly — a note, as the faster-link sentences are
+there — naming the button where every such folder can use it, and the eject
+otherwise.
 
-The cable's sentence wins where both are true. One eject and one Connect is the
-whole remedy either way, and the cable is the faster of the two, so naming the
-slower link would send the reader through that remedy for less than the Mac can
-give.
+The cable's sentence wins where both are true. Use Faster Link moves the folder
+to the fastest route the resume finds either way, and the cable is the faster
+of the two, so naming the slower link would undersell the press.
 
 The two rest on different evidence, and each line says only what its own
 evidence proves. The cable's halves are the rules the route itself is read by —
@@ -697,7 +727,17 @@ to be Wi-Fi by its own proof as well — a route whose link nothing named reads
 **Trailing control.** A Connect the store started shows a mini progress
 indicator, and so does a Reconnect: a resume runs under a mounted volume, where
 the pending spinner's own rule — nothing on disk yet — would not draw it, and
-the button would stay live under the press just made. A row that offers Connect
+the button would stay live under the press just made. A Use Faster Link draws
+the same spinner, from the press until the resume that takes the volume over
+reports ready, and the status line says `Moving to a faster link…` meanwhile.
+So does a move the row did not start — the Agent's own, or a press in another
+window — for as long as the Agent's status says the folder is moving, which is
+from the moment it asks the volume to hand over until that first resume ends,
+and the button is withdrawn for as long. The seconds before the Agent's own
+move read the same, while its status says it is about to look and the row sees
+the faster link. A later attempt on a move whose resume
+failed reads `Reconnecting…`, as any reconnect does.
+A row that offers Connect
 shows `Connect`, held while the window is asking something, since the menu bar
 draws the row too. A row whose session ended under a volume RotorFS proved is
 still the one it mounted, and which the Agent says it can still resume, shows
@@ -722,7 +762,12 @@ launched at login and never activated. Nothing else sits where a switch would.
 
 `Show in Finder` gives up the trailing slot on a row that offers `Reconnect`:
 the volume it would point at is the one the button resumes, and the row's menu
-is where the design puts everything the trailing edge cannot hold.
+is where the design puts everything the trailing edge cannot hold. It gives it
+up, for the same reason, on a running row that offers `Use Faster Link`: the
+note beside the button says why it is there, and `Show in Finder` stays in the
+menu. A Use Faster Link the volume refused — it kept its session, or the
+connection stopped running — leaves the folder connected where it was, and the
+Agent's sentence is the row's attention line while the offer stands.
 
 **Two presses at once.** Every row is pressed on its own and keeps its own
 spinner, error and button; what the window holds back is the request behind
@@ -759,6 +804,8 @@ that: a resumed volume is still disconnected by ejecting it, which is why the
 row keeps the line and the long interruption sentence says so too.
 
 **The menu**, in order: the eject statement; `Show in Finder`;
+`Reconnect Now` while the row reads `Reconnecting…` between RotorFS's own
+attempts, which tries at once rather than at the next attempt;
 `Dismiss Interruption Warning` while no press can act on the interruption;
 `Dismiss Failure Warning` for a start that failed and left nothing behind;
 `Dismiss Error` while the row carries the store's own error, except a Connect
@@ -836,7 +883,8 @@ recovery. A stopped, unavailable, or removed share offers no Reconnect and
 explains why; that current explanation supersedes any previous reconnect error
 and its remedy. Once the catalog lists it as available, the row says
 `The folder is available again. Reconnect to use it.` as a secondary note and
-restores Reconnect. A previous attempt's error is labeled `Last reconnect
+restores Reconnect, unless RotorFS is still reconnecting it on its own, which
+the row goes on saying. A previous attempt's error is labeled `Last reconnect
 attempt:` so it cannot be mistaken for the peer's current availability.
 This is availability, not a claim that the volume resumed.
 The volume stays in Finder throughout; ejecting still disconnects it.
@@ -877,6 +925,7 @@ offering, so the mount outcomes read differently:
 | What RotorFS proved of the volume | Attention line | The row offers |
 | --- | --- | --- |
 | The exact mount is still there, still RotorFS's own, and the Agent can resume it | `Disconnected unexpectedly. Reconnect to use it again.` | `Reconnect` |
+| The same, while the Agent is trying to resume it on its own | `Disconnected unexpectedly. RotorFS keeps trying to reconnect it.`, under `Reconnecting…` and the spinner | `Reconnect Now` in the row's menu, to try now |
 | The exact mount is still there and no Agent can resume it | `Disconnected unexpectedly. Eject it in Finder, then connect again.` | nothing but the eject |
 | The volume is gone | `Disconnected unexpectedly. Connect to open it again.` | `Connect` |
 | RotorFS could not tell | `Disconnected unexpectedly. If it is still in Finder, eject it, then connect again.` | nothing but the eject |
@@ -888,6 +937,18 @@ a volume a restarted or crashed Agent adopted is exact, present, and not
 resumable. The Agent decides that against the live connection and carries the
 answer on every status; the row reads it rather than the mount outcome, and the
 press enforces the same answer, so the button and the refusal cannot disagree.
+Whether attempts are still coming on their own is the Agent's answer too,
+`reconnectsAutomatically` beside `resumable`: true while
+**Reconnect folders automatically** is on and the interruption's attempts run
+within their hour. Past the hour only a link that comes back starts one, which
+RotorFS cannot promise, so the row names the press again. While it is true the
+row reads `Reconnecting…` with the spinner, between attempts as during one,
+and keeps the attention line that says why, rather than asking for a press
+RotorFS is about to make. A newer catalog that lists the folder as available
+again changes none of that, since the attempts will take it; one that says the
+Mac is not serving the folder says so, as below, since no attempt can bring it
+back until it is shared again. `Reconnect Now` in the row's menu tries at once,
+for when the next attempt is minutes away late in the hour.
 
 The long form under the first — help text and accessibility — is
 `RotorFS Connection Needs Attention. The connection ended and “<name>” is still
@@ -895,7 +956,12 @@ mounted. Reconnect to use it again: the volume stays in Finder, and ejecting it
 there is still how you disconnect.`, with
 ` Some in-progress changes might not have been saved.` appended on a read-write
 volume. It keeps saying how to disconnect because Reconnect changes nothing
-about that: the volume the press resumes is the volume Finder still holds. The
+about that: the volume the press resumes is the volume Finder still holds.
+While RotorFS is trying on its own, the long form is
+`RotorFS Connection Was Interrupted. The connection ended and “<name>” is still
+mounted. RotorFS keeps trying to reconnect it: the volume stays in Finder, and
+ejecting it there is still how you disconnect.`, with the same write warning;
+it opens on `Was Interrupted` because nothing needs the reader yet. The
 second's long form is
 `RotorFS Connection Needs Attention. The connection ended and “<name>” is still
 mounted. Eject it in Finder, then connect again.`, with the same write warning,
@@ -1289,7 +1355,7 @@ its row reads `1 folder open · 1 over Ethernet`, with the faster-link line
 under it: the folder is the one thing not traveling the route the Mac is
 reached over.
 
-**A row** carries the Mac's hardware glyph, its name, one status line, its two
+**A row** carries the Mac's picture, its name, one status line, its two
 live rates and an info button, in that order.
 
 - Online, the status line is `<folders open>`, then the folders on a lesser
@@ -1310,16 +1376,16 @@ live rates and an info button, in that order.
 - One quiet note under the status line while a link faster than the one that
   Mac's folders are running over reaches it. It is the sentence
   [a folder row](#a-folder-from-another-mac) carries, said of the Mac: with
-  one such folder it names the folder,
-  `Thunderbolt is available. Eject “<folder>” in Finder, then connect it again.`
+  one such folder it names the folder and its button,
+  `Thunderbolt is available. Click Use Faster Link on “<folder>”.`
   (Ethernet likewise), because `it` under a Mac's route would name the link;
   with two or more, `it` would name neither folder, so the sentence says each
-  folder, `Thunderbolt is available. Eject each folder in Finder, then connect
-  it again.`, since ejecting one leaves the other where it was.
+  folder, `Thunderbolt is available. Click Use Faster Link on each folder.`
   The cable's line wins where both are true. One property writes all four
   forms, `RotorFSMacCardPresentation.fasterLinkLine`, so the Mac details
   popover gets the plural with nothing added to it. It is a statement and
-  never a verb: nothing in this view acts on it.
+  never a verb: nothing in this view acts on it, and the press is the
+  folder's own, on the Map and in the menu bar.
 
 **The info button** is `info.circle`, borderless, and opens the
 [Mac details popover](#mac-details) — the same popover a card's ⓘ opens, with
@@ -1391,8 +1457,9 @@ than a Mac's card, so nothing in it has to stay usable.
 With Increase Contrast on, RotorFS skips the fade for a Mac that is away or
 pending, because secondary text at 70 percent falls under the contrast
 minimum. A faded Mac's card content, the menu bar row of a Mac that is away or
-pending, the Network row's glyph and the waiting card all draw at full
-strength. The card's fill and border do not change, since they never fade. The
+pending, the Network row's picture and the waiting card all draw at full
+strength; the picture of a Mac that is away or pending stays grey. The card's
+fill and border do not change, since they never fade. The
 words still say the state: the card's subtitle or state line, and the Network
 row's `NOT CONNECTED` group. The render checks do not cover this setting (see
 [Verification](#verification)).
@@ -1402,7 +1469,7 @@ row's `NOT CONNECTED` group. The render checks do not cover this setting (see
 ### Trust
 
 560 pt wide, at least 430 pt tall and never taller than 560. The two Macs'
-glyphs either side of a solid cable, the six-character pairing code at 34 pt,
+pictures either side of a solid cable, the six-character pairing code at 34 pt,
 the instruction, what trusting does, and the fingerprints one click away behind
 `Fingerprints`.
 
@@ -1552,7 +1619,7 @@ open so Retry can finish the work.
 ### Request
 
 The same sheet on the other Mac, asking the same question. 560 pt wide and
-capped where the Trust sheet is capped: the two Macs' glyphs either side of the
+capped where the Trust sheet is capped: the two Macs' pictures either side of the
 cable, the code at 34 pt, what to do with it, what the trust lets both Macs do,
 and the two fingerprints behind `Fingerprints`.
 
@@ -1828,7 +1895,7 @@ and in the main menu — and each verb refuses by it again.
 360 pt wide, anchored to a trusted card's ⓘ button: what the card has no room
 for.
 
-- Header: the glyph, the Mac's name, and
+- Header: the Mac's picture, its name, and
   `Trusted since Mar 2, 2026 · Thunderbolt` — the day with its year, then the
   route presented for the Mac. For a Mac that is away, `Last seen 9:14 AM`
   takes the route's place, in the card's wording: the time alone for today,
@@ -1845,25 +1912,28 @@ for.
   one Mac disagree, the best-ranked link speaks, so a Mac is named once. The
   route is what the folders travel, so a cable plugged back in under a folder
   running over Ethernet renames nothing: the segment keeps reading `Ethernet`
-  above Ethernet's rate until that folder is ejected and opened again, and the
-  cable by itself names the route only while nothing is open over the network.
+  above Ethernet's rate until that folder moves, by Use Faster Link or an eject
+  and a new Connect, and the cable by itself names the route only while nothing
+  is open over the network.
   The menu bar's per-Mac route reads the same value.
 - While a link faster than the one a folder of this Mac is running over reaches
   it, one line under the route. While a current scan has the Mac on the cable
   and one folder of this Mac is open over the network, it reads
-  `Thunderbolt is available. Eject “<folder>” in Finder, then connect it again.`
+  `Thunderbolt is available. Click Use Faster Link on “<folder>”.`
   When two or more folders are, it reads
-  `Thunderbolt is available. Eject each folder in Finder, then connect it again.`
+  `Thunderbolt is available. Click Use Faster Link on each folder.`
   The Ethernet line reads the same way, for a folder running over Wi-Fi while
   a recent Ethernet route reaches the Mac. It is the offer those folders' rows
   carry, said of the Mac: under a route, `it` would name the link, so the
-  folder is named, and ejecting one of two folders leaves the other where it
-  was. The cable's wins where both are true. Quiet, with no code. The rules
-  are the rows' own, in [Rows](#a-folder-from-another-mac).
+  folder is named with the button that moves it. The cable's wins where both
+  are true. Quiet, with no code. The rules are the rows' own, in
+  [Rows](#a-folder-from-another-mac).
 - Under it, in the same quiet style, the card's more-links note while a folder
   reads over fewer Thunderbolt links than reach the Mac:
-  `More Thunderbolt links are available. Eject “<folder>” in Finder, then
-  connect it again to use them.`, or the each-folder form for two or more. The
+  `More Thunderbolt links are available. Click Use Faster Link on “<folder>”.`,
+  or the each-folder form for two or more; where a folder was mounted to read
+  over one link, `More Thunderbolt links are available. Eject “<folder>” in
+  Finder, then connect it again to use them.` and its each-folder form. The
   rules are the row's [More links](#a-folder-from-another-mac) note.
 - `Pairing code`, with a copy button that puts the canonical form on the
   clipboard.
@@ -2013,10 +2083,11 @@ would invite the reader to take them as two separate claims.
   empty, including the period before the Agent started; there is no disk log.
   Epochs and telemetry gaps break the line even after display reduction.
 - `BY MAC`, then one row per Mac the model attributes bytes to: the Mac's
-  glyph and name, its route — or `Not connected`, where the model still holds a
+  picture and name, its route — or `Not connected`, where the model still holds a
   counter for a Mac no current route reaches — its selected range against its
   own peak, its two current rates, and what it moved in the window as
-  `Read <bytes> · Written <bytes>`, summed over that Mac's own points by
+  `Read <bytes>` over `Written <bytes>`, one total to a line so two large
+  totals never cut each other short, summed over that Mac's own points by
   the Agent projection before display reduction. The
   rows print the compact rate the link and the menu bar print and the dials
   above them print `rate`'s two decimals; both are
@@ -2187,10 +2258,12 @@ after it while any request is pending.
 
 ## App shell
 
-- **Icon.** `App/AppIcon.icon` — an Icon Composer document, the rotor ring with
-  the Thunderbolt bolt: three equal arcs on one circle, cyan to violet, over a
-  navy fill with a cyan glow and a floor grid fading in at the bottom — is
-  built into both the app and the Agent, on every configuration. The Agent posts the notifications, so its banners need the
+- **Icon.** `App/AppIcon.icon` is an Icon Composer document: a glass porthole
+  on a navy fill. The rotor's three equal arcs, cyan to violet, are the lit
+  segments of its rim, and through the glass a cyan-to-indigo view holds the
+  floor grid, with the Thunderbolt bolt as its light. The dark appearance keeps
+  a deeper navy. The icon is built into both the app and the Agent, on every
+  configuration. The Agent posts the notifications, so its banners need the
   icon too. `App/Assets.xcassets` — the template menu bar glyph — is the app's
   alone.
 - **Dock icon follows the windows.** `LSUIElement` is false: macOS never
@@ -2351,6 +2424,7 @@ notification.
 | A Mac asks to trust this one | `<Mac> Wants to Trust This Mac` | `Pairing code 7K2 · F9Q`, absent when this Mac's fingerprint is unavailable | `Open RotorFS to compare the code and decide.` |
 | A connection stopped, the volume gone | `Connection Interrupted` | `“<folder>” from <Mac>` | `The volume is no longer mounted. Open RotorFS to connect again.` |
 | A connection stopped, volume still mounted and resumable | `Connection Needs Attention` | `“<folder>” from <Mac>` | `The connection ended and the volume is still mounted. Open RotorFS to reconnect it.` |
+| The same, while RotorFS is trying to reconnect it on its own | `Connection Interrupted` | `“<folder>” from <Mac>` | `The connection ended and the volume is still mounted. RotorFS keeps trying to reconnect it.` |
 | A connection stopped, volume still mounted with nothing kept to resume it | `Connection Needs Attention` | `“<folder>” from <Mac>` | `The connection ended and the volume is still mounted. Eject it in Finder, then connect again.` |
 | A connection stopped, cleanup unproved | `Connection Needs Attention` | `“<folder>” from <Mac>` | `The connection ended and RotorFS could not tell whether the volume is still mounted. Open RotorFS for details.` |
 
@@ -2373,7 +2447,8 @@ the reading keeps its own notification.
 Where the other Mac ended the session, the body says so by name: `The
 connection ended` becomes `<Mac> ended the connection`, and a volume that is
 gone reads `<Mac> ended the connection. The volume is no longer mounted. …`
-(RFS-356 to RFS-361). The subtitle names the folder and the Mac, and a Mac's
+(RFS-356 to RFS-361, and RFS-378 while RotorFS keeps trying to reconnect it).
+The subtitle names the folder and the Mac, and a Mac's
 banners share one thread, so three folders cut off at once group under that
 Mac rather than standing as three identical banners.
 
@@ -2470,6 +2545,20 @@ two panes reads that from the store's snapshot.
   it publishes; pressed above a switch somebody had turned off, the footer
   moves that switch, which is why Settings reads the preference back after the
   press.
+- **Reconnect folders automatically**, on by default, footer
+  `When a connection ends and the folder is still in Finder, RotorFS tries to reconnect it: within seconds, then less often for an hour, and again whenever a cable or network comes back. With this off, folders wait for you to click Reconnect. Changes apply from the next attempt.`
+  The switch is the preference the Agent reads at every attempt, described in
+  [Automatic reconnect](SECURITY.md#automatic-reconnect). It sits
+  outside Advanced because it decides how an interruption reads, not how fast
+  a folder is. Its footer says when RotorFS tries and what turning it off
+  leaves, which is the press.
+- **Move folders to faster links automatically**, on by default, footer
+  `When a faster way to reach a Mac comes up, such as a Thunderbolt cable, a second cable or Ethernet instead of Wi-Fi, RotorFS moves the folders connected from that Mac onto it. Apps using a folder pause for a few seconds while it moves. With this off, click Use Faster Link on the folder instead.`
+  The switch is the preference the Agent reads before every look and every
+  move.
+  It is a switch of its own, not part of the reconnect one, because it has a
+  cost of its own: apps using a folder wait while it moves, which nothing has
+  asked for. Its footer names the links, that cost, and the press it leaves.
 - While macOS has denied RotorFS notifications, the footer is replaced instead
   by `Notifications are turned off for RotorFS in System Settings.` and an
   `Open System Settings…` button that opens the Notifications pane. The
@@ -2608,7 +2697,8 @@ Every user-facing sentence cited above, quoted from the source.
 | Where | Copy | Code |
 | --- | --- | --- |
 | Connection states | `Connecting…`, `Connected`, `Disconnecting…`, `Not connected`, `Needs attention` | RFS-145 |
-| Reconnect in flight | `Reconnecting…` |  |
+| Reconnect in flight, or RotorFS reconnecting it on its own between attempts | `Reconnecting…` |  |
+| Use Faster Link in flight | `Moving to a faster link…`, from the press, or from the moment the Agent says it is about to look for a faster link the row sees, until the resume that takes the volume over reports ready |  |
 | Share states | `Sharing`, `Starting`, `Stopping`, `Not sharing`, `Needs attention` | RFS-310, RFS-145 |
 | Access | `Read only`, `Read & write` |  |
 | Mounted and connected | `Read & write` (the access alone) |  |
@@ -2617,15 +2707,19 @@ Every user-facing sentence cited above, quoted from the source.
 | Catalog says the Mac turned it off | `Not sharing`, with no note and no attention line: it was the other Mac's choice. Only a Connect the Mac refused adds a line, as described below |  |
 | Catalog says the Mac is not serving it | `Unavailable`, with the reason as a quiet note: `The other Mac is starting to share it.`, `The other Mac isn't serving it right now.`, `The other Mac is stopping sharing it.`, `The other Mac isn't sharing it right now.`, `The other Mac couldn't start sharing it.`, `Sharing isn't available on the other Mac right now.` |  |
 | Status words | drawn without a report code: codes belong to the sentences that report a problem, where Copy Report is |  |
-| Folder row buttons | `Connect`, `Reconnect`, `Show in Finder`, `Forget Connection…` |  |
+| Folder row buttons | `Connect`, `Reconnect`, `Use Faster Link`, `Show in Finder`, `Forget Connection…` |  |
 | Reconnect accessibility | label `Reconnect <name>`, hint `Opens the folder in Finder again.`, and `Reconnecting <name>` on the spinner |  |
+| Use Faster Link accessibility | label `Use a faster link for <name>`, hint `Moves the folder to the faster link without ejecting it.`, and `Moving <name> to a faster link` on the spinner |  |
 | Eject statements | `Eject in Finder to disconnect`, `If the volume is still in Finder, eject it` |  |
-| Cable there, folder on the network | `Thunderbolt is available. Eject it in Finder, then connect again.` — an offer, a quiet note with no code |  |
-| Ethernet answered last and recently, folder over Wi-Fi | `Ethernet is available. Eject it in Finder, then connect again.` — the cable's sentence wins where both are true |  |
-| The same, said of a Mac with two or more such folders | `Thunderbolt is available. Eject each folder in Finder, then connect it again.`, `Ethernet is available. Eject each folder in Finder, then connect it again.` — one `it` would name neither folder, and ejecting one leaves the other where it was |  |
-| The same, said of a Mac with one such folder (Network row, Mac details) | `Thunderbolt is available. Eject “<folder>” in Finder, then connect it again.`, and the Ethernet form — on a surface about the Mac, `it` would name the link, so the folder is named |  |
-| More standalone Thunderbolt links reach the Mac than the folder reads over | `More Thunderbolt links are available. Eject it in Finder, then connect again to use them.`; of a Mac with one such folder `More Thunderbolt links are available. Eject “<folder>” in Finder, then connect it again to use them.`; with two or more `More Thunderbolt links are available. Eject each folder in Finder, then connect it again to use them.` — the faster link's shape, a quiet note, no code |  |
+| Cable there, folder on the network | `Thunderbolt is available.`, beside `Use Faster Link` — an offer, a quiet note with no code |  |
+| Ethernet answered last and recently, folder over Wi-Fi | `Ethernet is available.`, beside `Use Faster Link` — the cable's sentence wins where both are true |  |
+| The same, said of a Mac with two or more such folders | `Thunderbolt is available. Click Use Faster Link on each folder.`, `Ethernet is available. Click Use Faster Link on each folder.` — one `it` would name neither folder |  |
+| The same, said of a Mac with one such folder (Network row, Mac details) | `Thunderbolt is available. Click Use Faster Link on “<folder>”.`, and the Ethernet form — on a surface about the Mac, `it` would name the link, so the folder is named |  |
+| More standalone Thunderbolt links reach the Mac than the folder reads over | `More Thunderbolt links are available.`, beside `Use Faster Link`; of a Mac with one such folder `More Thunderbolt links are available. Click Use Faster Link on “<folder>”.`; with two or more `More Thunderbolt links are available. Click Use Faster Link on each folder.` — the faster link's shape, a quiet note, no code |  |
+| The same, the volume mounted to read over one link | `More Thunderbolt links are available. Eject it in Finder, then connect again to use them.`, with no button; of a Mac `More Thunderbolt links are available. Eject “<folder>” in Finder, then connect it again to use them.` and `More Thunderbolt links are available. Eject each folder in Finder, then connect it again to use them.` |  |
+| Use Faster Link refused | the Agent's own sentence on the connected row, kept while the offer stands — the volume kept its session, the connection is not running, already moving or paused, a volume the Agent could not resume, a trust that is not active, a session that ended before it handed the volume over | RFS-427, RFS-428, RFS-429, RFS-430, RFS-431, RFS-432, RFS-433 |
 | Interrupted, the exact volume still there and resumable | `Disconnected unexpectedly. Reconnect to use it again.` | RFS-112 |
+| The same, while RotorFS is trying to reconnect it on its own — the switch on and its attempts within their hour | `Disconnected unexpectedly. RotorFS keeps trying to reconnect it.`, under `Reconnecting…` and the spinner; `Reconnect Now` in the row's menu tries now | RFS-166 |
 | Interrupted, the exact volume still there and no Agent can resume it | `Disconnected unexpectedly. Eject it in Finder, then connect again.` | RFS-113 |
 | Interrupted, the volume gone | `Disconnected unexpectedly. Connect to open it again.` | RFS-114 |
 | Interrupted, the volume unproved | `Disconnected unexpectedly. If it is still in Finder, eject it, then connect again.` | RFS-115 |
@@ -2633,6 +2727,7 @@ Every user-facing sentence cited above, quoted from the source.
 | RotorFS restarted, the volume gone after the eject | `RotorFS restarted while this folder was open.` | RFS-163 |
 | Interrupted, the trust removed | `Disconnected unexpectedly. Eject it in Finder; trusting <Mac> again makes its folders available.`, with `If it is still in Finder, eject it;` in place of the eject for an unproved volume, and the trust clause alone for a volume that is gone | RFS-148 |
 | Interruption warning, the exact volume still there and resumable | `RotorFS Connection Needs Attention. The connection ended and “<name>” is still mounted. Reconnect to use it again: the volume stays in Finder, and ejecting it there is still how you disconnect.` | RFS-301 |
+| The same, while RotorFS is trying to reconnect it on its own | `RotorFS Connection Was Interrupted. The connection ended and “<name>” is still mounted. RotorFS keeps trying to reconnect it: the volume stays in Finder, and ejecting it there is still how you disconnect.` | RFS-167 |
 | Interruption warning, the exact volume still there and unresumable | `RotorFS Connection Needs Attention. The connection ended and “<name>” is still mounted. Eject it in Finder, then connect again.` | RFS-302 |
 | Restart warning, the exact volume still there | `RotorFS Connection Needs Attention. RotorFS restarted and “<name>” is still mounted. Eject it in Finder, then connect again.` | RFS-164 |
 | Restart warning, the volume gone after the eject | `RotorFS Connection Was Interrupted. RotorFS restarted while “<name>” was open. Connect will choose its route again.` | RFS-165 |
@@ -2644,13 +2739,13 @@ Every user-facing sentence cited above, quoted from the source.
 | Connect or Reconnect stopped before ready | the Agent's detail, or `The connection stopped before the folder was ready.` / `Review the folder's status before connecting again.` | RFS-118 |
 | Connect or Reconnect whose session found the connection held — a previous session still ending | `The previous session for “<name>” is still ending. Wait a moment, then reconnect.` — the Agent's answer; the session mounted nothing, so nothing new is recorded, published or fenced, and a Reconnect keeps its interruption | RFS-423 |
 | Connect, the Mac unreachable | `<Mac> isn’t reachable on the cable or the network.` / `Check that <Mac> is awake and on this network, or plug the Macs together, then connect again.` — no button | RFS-119 |
-| Folder row menu | `Show in Finder`, `Dismiss Interruption Warning`, `Dismiss Failure Warning`, `Dismiss Error`, `Copy Path`, `Copy Connection ID`, `Copy Trust ID`, `Copy Report <RFS code>`, `Forget Connection…` |  |
+| Folder row menu | `Show in Finder`, `Reconnect Now`, `Dismiss Interruption Warning`, `Dismiss Failure Warning`, `Dismiss Error`, `Copy Path`, `Copy Connection ID`, `Copy Trust ID`, `Copy Report <RFS code>`, `Forget Connection…` |  |
 | Row menu button label | `Actions for <name>` |  |
 | Dropped from the catalog | `No longer shared by <Mac>.` | RFS-120 |
 | Connect refused, the Mac stopped sharing it | `<Mac> no longer shares this folder.` / `Ask <Mac> to share the folder again, or forget this saved connection.` | RFS-121 |
 | Connect refused, the catalog lists the folder as not served | the reason the other Mac's catalog gives, word for word, as the attention line and not again as the note: `The other Mac isn't sharing it.` for a folder it turned off, otherwise one of the reasons under `Unavailable` above. A saved connection's failed session says the same sentence. It lasts until the next press, its dismissal, or a newer catalog that no longer gives that reason |  |
 | The same folder, listed as shared again | `The folder is available again. Connect to use it.` — a quiet note in the refusal's place, with `Connect`, until the next press or the refusal's dismissal (`Dismiss Error`, or `Dismiss Failure Warning` for a saved connection), and only while the catalog serves the folder |  |
-| Interrupted and resumable, the catalog lists it as available again | `The folder is available again. Reconnect to use it.` — a quiet note, with `Reconnect`; an earlier refusal reads `Last reconnect attempt: <sentence>` |  |
+| Interrupted and resumable, the catalog lists it as available again | `The folder is available again. Reconnect to use it.` — a quiet note, with `Reconnect`; an earlier refusal reads `Last reconnect attempt: <sentence>`; while RotorFS is still reconnecting it on its own, the row reads `Reconnecting…` instead |  |
 | Connect without Finder integration | `RotorFS Finder integration is not enabled.` / `Open System Settings, enable RotorFS in File System Extensions, then retry.` / button `Open System Settings…` | RFS-122 |
 | Share row menu | `Show in Finder`, `Change Access…`, `Dismiss Error`, `Copy Path`, `Copy Share ID`, `Copy Report`, `Remove Share…` |  |
 | Switch help | `Share <name>`, `Stop sharing <name>`; while the service is away, `Sharing is unavailable until RotorFS’s background service is ready.` A modal reason from the window (the sheet or alert it is presenting) is shown instead of any of these while it applies |  |
@@ -2737,9 +2832,9 @@ Every user-facing sentence cited above, quoted from the source.
 | Where | Copy | Code |
 | --- | --- | --- |
 | Mac details rows | `Pairing code`, `Folders open`, `This Mac` |  |
-| Mac details, cable there and unused | `Thunderbolt is available. Eject “<folder>” in Finder, then connect it again.`, or the plural form |  |
-| Mac details, Ethernet there and unused | `Ethernet is available. Eject “<folder>” in Finder, then connect it again.`, or the plural form |  |
-| Mac details, more Thunderbolt links than a folder reads over | `More Thunderbolt links are available. Eject “<folder>” in Finder, then connect it again to use them.`, or the plural form |  |
+| Mac details, cable there and unused | `Thunderbolt is available. Click Use Faster Link on “<folder>”.`, or the plural form |  |
+| Mac details, Ethernet there and unused | `Ethernet is available. Click Use Faster Link on “<folder>”.`, or the plural form |  |
+| Mac details, more Thunderbolt links than a folder reads over | `More Thunderbolt links are available. Click Use Faster Link on “<folder>”.`, or the plural form; for a volume mounted to read over one link, `More Thunderbolt links are available. Eject “<folder>” in Finder, then connect it again to use them.`, or its plural |  |
 | Mac details header, a Mac that is away | `Trusted since Mar 2, 2026 · Last seen 9:14 AM`, or `· Not connected` when no last-seen time is known |  |
 | Mac details buttons | `Copy Pairing Code`, `Copy Trust ID`, `Remove Trust…` |  |
 | View menu | `Map` ⌘1, `Network` ⌘2, `Monitoring` ⌘3, then `Show Sidebar` |  |
@@ -2759,7 +2854,7 @@ Every user-facing sentence cited above, quoted from the source.
 | Live meaning | `Time Range` help: `Choose the range for history, totals and peak; speeds stay live`; under the rows: `Traffic that no single Mac owns counts only in the total above.` |  |
 | Loading or failed refresh | `Loading history…` / `History unavailable. Waiting for RotorFS’s background service…` |  |
 | Captions | `By Mac`, `Shared by two or more Macs`, `Sessions`, drawn in capitals (every card caption is written in sentence case and drawn with `.textCase(.uppercase)`, so VoiceOver reads words rather than letters) |  |
-| A Mac's row | its route — `Thunderbolt`, `Ethernet`, `Wi-Fi`, `Network`, or `Not connected` where the Mac has a live counter and no current route — and `Read <bytes> · Written <bytes>` |  |
+| A Mac's row | its route — `Thunderbolt`, `Ethernet`, `Wi-Fi`, `Network`, or `Not connected` where the Mac has a live counter and no current route — and `Read <bytes>` over `Written <bytes>`, one to a line |  |
 | Shared row | the folders' names, and `Serving <n> Macs` |  |
 | Sessions column heads | `Folder`, `Mac`, `Access`, `Transport` |  |
 | Sessions cells | `Read only` / `Read & write`, and `Thunderbolt RDMA` / `Authenticated TCP` |  |
@@ -2792,6 +2887,7 @@ Every user-facing sentence cited above, quoted from the source.
 | Trust request notification | `<Mac> Wants to Trust This Mac` / `Pairing code 7K2 · F9Q` / `Open RotorFS to compare the code and decide.` |  |
 | Interruption, unmounted | `Connection Interrupted` / `The volume is no longer mounted. Open RotorFS to connect again.` | RFS-304 |
 | Interruption, still mounted | `Connection Needs Attention` / `The connection ended and the volume is still mounted. Open RotorFS to reconnect it.` | RFS-303 |
+| Interruption, still mounted, RotorFS trying to reconnect it on its own | `Connection Interrupted` / `The connection ended and the volume is still mounted. RotorFS keeps trying to reconnect it.` — posted only once the first automatic attempt has failed or a minute has passed, and at once for a volume that drops again within ten minutes of coming back | RFS-377 |
 | Interruption, still mounted, nothing kept to resume it | `Connection Needs Attention` / `The connection ended and the volume is still mounted. Eject it in Finder, then connect again.` | RFS-305 |
 | Interruption, unproved | `Connection Needs Attention` / `The connection ended and RotorFS could not tell whether the volume is still mounted. Open RotorFS for details.` | RFS-306 |
 | RotorFS restarted, one volume still mounted | `Connection Needs Attention` / `RotorFS restarted and the volume is still mounted. Eject it in Finder, then connect again.` | RFS-362 |
@@ -2807,6 +2903,8 @@ Every user-facing sentence cited above, quoted from the source.
 | Settings toggles | `Open at login` / `Shared folders and connections keep running even when RotorFS isn't open.` |  |
 | | `Show in menu bar` / `With it off, RotorFS stays in the Dock.` |  |
 | | `Show notifications` / `When another Mac asks to trust this one or a connection is interrupted.` |  |
+| | `Reconnect folders automatically` (on by default) / `When a connection ends and the folder is still in Finder, RotorFS tries to reconnect it: within seconds, then less often for an hour, and again whenever a cable or network comes back. With this off, folders wait for you to click Reconnect. Changes apply from the next attempt.` |  |
+| | `Move folders to faster links automatically` (on by default) / `When a faster way to reach a Mac comes up, such as a Thunderbolt cable, a second cable or Ethernet instead of Wi-Fi, RotorFS moves the folders connected from that Mac onto it. Apps using a folder pause for a few seconds while it moves. With this off, click Use Faster Link on the folder instead.` |  |
 | Settings, macOS never asked | `macOS has not been asked to allow RotorFS notifications yet.` / `Turn On…` |  |
 | Settings, General's Advanced section | `Advanced` / `Use multiple Thunderbolt links` (on by default) / `When a Mac is connected by more than one Thunderbolt cable, folders from it read and write over up to four of them at once. Changes apply after you eject and connect again.` |  |
 | | `Use extra processor cores for shared folders` (on by default) / `When another Mac reads a folder this Mac shares, RotorFS prepares the data on up to two more processor cores for each Thunderbolt link. Reads are faster; this Mac uses more CPU. Changes apply right away.` |  |
@@ -2899,6 +2997,8 @@ route and time. Raw Agent diagnostics never enter a report.
 | RFS-163 | `RotorFS restarted while this folder was open.` | — |
 | RFS-164 | `RotorFS Connection Needs Attention. RotorFS restarted and “<name>” is still mounted. Eject it in Finder, then connect again.` | — |
 | RFS-165 | `RotorFS Connection Was Interrupted. RotorFS restarted while “<name>” was open. Connect will choose its route again.` | — |
+| RFS-166 | `Disconnected unexpectedly. RotorFS keeps trying to reconnect it.` | — |
+| RFS-167 | `RotorFS Connection Was Interrupted. The connection ended and “<name>” is still mounted. RotorFS keeps trying to reconnect it: the volume stays in Finder, and ejecting it there is still how you disconnect.` | — |
 | RFS-215 | `The Thunderbolt links could not connect to the same folder with the same access.` | `Check the Thunderbolt links, or turn off “Use multiple Thunderbolt links” in Settings → General, then connect again.` |
 | RFS-300 | `“<Folder>” is still mounted. Eject it in Finder, then forget the connection. The trust between the Macs and the remote files remain unchanged.` | — |
 | RFS-301 | `RotorFS Connection Needs Attention. The connection ended and “<name>” is still mounted. Reconnect to use it again: the volume stays in Finder, and ejecting it there is still how you disconnect.` | — |
@@ -2974,6 +3074,8 @@ route and time. Raw Agent diagnostics never enter a report.
 | RFS-374 | `RotorFS can’t read this Mac’s configuration right now.` | `Wait a few seconds for RotorFS to update, then try again.` |
 | RFS-375 | `RotorFS is finishing an update.` | `Eject RotorFS volumes in Finder. RotorFS finishes the update when they’re ejected.` |
 | RFS-376 | `RotorFS was updated.` | `Quit RotorFS and open it again.` |
+| RFS-377 | `The connection ended and the volume is still mounted. RotorFS keeps trying to reconnect it.` | — |
+| RFS-378 | `<Mac> ended the connection and the volume is still mounted. RotorFS keeps trying to reconnect it.` | — |
 | RFS-400 | `The Mac at this connection is no longer the one this code describes.` | `Click Try Again to see the new code, then compare it on both Macs.` |
 | RFS-401 | `The connection is saved, but the folder did not mount.` | `Connect again. RotorFS keeps the saved connection.` |
 | RFS-402 | `These Macs no longer trust each other.` | `Open the Mac’s details from its card to review trust before reconnecting.` |
@@ -3000,6 +3102,13 @@ route and time. Raw Agent diagnostics never enter a report.
 | RFS-424 | `“<name>” is still mounted from an earlier session. Eject it in Finder, then connect again.` | — |
 | RFS-425 | `The volume did not finish mounting in time.` | — |
 | RFS-426 | `“<name>” finished mounting after the connection stopped waiting for it. Eject it in Finder, then connect again.` | — |
+| RFS-427 | `RotorFS could not move “<name>” to a faster link right now. It stays connected as it was.` | — |
+| RFS-428 | `“<name>” is not connected right now, so there is nothing to move.` | — |
+| RFS-429 | `“<name>” is already moving to a faster link.` | — |
+| RFS-430 | `“<name>” is paused. Resume it before moving it to a faster link.` | — |
+| RFS-431 | `RotorFS cannot move “<name>” while it stays connected. Eject it in Finder, then connect again.` | — |
+| RFS-432 | `Trust with <Mac> is not active, so RotorFS cannot move “<name>”.` | — |
+| RFS-433 | `The connection to “<name>” ended before RotorFS could move it.` | — |
 
 ### Reserved report codes
 
@@ -3178,9 +3287,9 @@ own text is what VoiceOver reads.
 | `App/UI/RotorFSMonitoringView.swift` | the Monitoring view: the aggregate card — its dials, its chart with the value axis and the pointer readout, `BY MAC` and the shared row under it — and the `SESSIONS` card with its table and its states |
 | `App/UI/RotorFSThisMacCard.swift` | This Mac's column and card, the checklist and the headline that sums it up — both shared with Settings' Status pane — its remedies, the remedy button shared with the folder row, the approval banner, and the offer to turn notifications on |
 | `App/UI/RotorFSMacCard.swift` | one Mac's card, the Mac column, and the waiting placeholder |
-| `App/UI/RotorFSRows.swift` | the palette, the card chrome, the column scroller, the folder row, the share row, the destructive-confirmation alert, and `RotorFSDateText`, the short date and last-seen wording three surfaces share |
+| `App/UI/RotorFSRows.swift` | the palette, the card chrome, the column scroller, a Mac's picture and its symbol tile, the folder row, the share row, the destructive-confirmation alert, and `RotorFSDateText`, the short date and last-seen wording three surfaces share |
 | `App/UI/RotorFSLinkView.swift` | the link's state, the cable, the node with its glyph and its breath, `RotorFSRatePair` — the live pair Network and Monitoring draw too — and the segment-per-card column with its drop and elbows |
-| `App/UI/RotorFSPairingSheet.swift` | the Trust sheet with its waiting phase, the decision sheet drawn from it, the paired glyphs, and the pairing code text |
+| `App/UI/RotorFSPairingSheet.swift` | the Trust sheet with its waiting phase, the decision sheet drawn from it, the two Macs' pictures, and the pairing code text |
 | `App/UI/RotorFSShareFolderSheet.swift` | the Share a Folder sheet |
 | `App/UI/RotorFSMacDetailsPopover.swift` | the Mac details popover |
 | `App/UI/RotorFSMenuBarView.swift` | the menu bar extra, the menu bar item's glyph and its badge, the trust request line, the height measurement, and the captions and placeholders |
@@ -3191,7 +3300,7 @@ own text is what VoiceOver reads.
 | `App/UI/RotorFSActionErrorView.swift` | one failed action as the sheets report it |
 | `App/UI/RotorFSFingerprintText.swift` | the fingerprint grid and its row |
 | `App/UI/RotorFSCopyableValue.swift` | the pasteboard, the copy button, and a value that copies its canonical form |
-| `App/UI/RotorFSUIModels.swift` | the whole presentation model, Foundation-only: cards, rows, the checklist, the sheet states, the alert states, `RotorFSMacRoute` — the link a Mac is named under and the folders it carries — the Network groups, the shared-folder row, the sessions table, `RotorFSActivityTitle`, the rule Monitoring names its link by, and every sentence they carry |
+| `App/UI/RotorFSUIModels.swift` | the whole presentation model, on Foundation and UniformTypeIdentifiers alone: the Mac family a model code names, cards, rows, the checklist, the sheet states, the alert states, `RotorFSMacRoute` — the link a Mac is named under and the folders it carries — the Network groups, the shared-folder row, the sessions table, `RotorFSActivityTitle`, the rule Monitoring names its link by, and every sentence they carry |
 | `App/UI/RotorFSUIStore.swift` | the `@MainActor @Observable` truth for inventory and actions: polling, the mount observer, the modal predicate, the pending trust requests and the badge they decide, the two answers to them, the Map it asks the App for when a request arrives with no window, and every verb the surfaces call — Connect and Reconnect share one per-row task key, so a row can never have both in flight (`RotorFSPerformanceModel` is the second observable source, for the link, the sparklines and Monitoring) |
 | `App/AppIcon.icon` | the app icon, built into both the app and the Agent |
 | `App/Assets.xcassets` | the template menu bar glyph, in the app alone |
@@ -3203,9 +3312,11 @@ own text is what VoiceOver reads.
 
 `Tests/RotorFSUITests.swift` compiles `App/UI/RotorFSUIModels.swift` with four
 Shared files (the app's and peer control's wire contracts, the report code and its
-generated catalog) and nothing else — the presentation model is
-Foundation-only, so it builds without AppKit, SwiftUI or the store — and checks
-the model's rules and vocabulary directly.
+generated catalog) and nothing else — the presentation model needs only
+Foundation and UniformTypeIdentifiers, so it builds without AppKit, SwiftUI or
+the store — and checks the model's rules and vocabulary directly. The Mac
+families resolve through the types the host's macOS declares for each model
+code.
 
 `Tests/RotorFSAppLifecycleTests.swift` compiles `App/RotorFSLaunchLifecycle.swift`
 and the Settings view over the Service layer. It checks launch mode, the window
@@ -3330,8 +3441,8 @@ literals the dark artboards are drawn with, character for character.
 | ![MacDetails](design/renders/MacDetails.png) | The Mac details popover: code, folders open, both fingerprints | `MacDetails.dc.html` |
 | ![States](design/renders/States.png) | Three card states: a Mac off the cable whose rows keep their `Connect` under the footer that says what the press will do, two folders needing attention — one interrupted with its volume still in Finder, offering `Reconnect`, one refused for Finder integration with `Open System Settings…` under its line — and This Mac with an approval pending | `States.dc.html` |
 | ![Popover](design/renders/Popover.png) | The menu bar extra, per Mac | `Popover.dc.html` |
-| ![Settings](design/renders/Settings.png) | The Settings window's General pane: `Open at login`, `Show in menu bar` and `Show notifications`, without the Advanced section | `Settings.dc.html` |
-| ![Icon](design/renders/Icon.png) | The app icon: the rotor ring and the Thunderbolt bolt | `Icon.dc.html` |
+| ![Settings](design/renders/Settings.png) | The Settings window's General pane: `Open at login`, `Show in menu bar`, `Show notifications`, `Reconnect folders automatically` and `Move folders to faster links automatically`, without the Advanced section | `Settings.dc.html` |
+| ![Icon](design/renders/Icon.png) | The app icon: a glass porthole whose rim is the rotor, with the Thunderbolt bolt inside | `Icon.dc.html` |
 | ![MultiMac](design/renders/MultiMac.png) | Two Mac cards, a link segment each — solid at a rate to the trusted Mac, dashed to the one found on the cable, with the drop and the elbow that join them | `MultiMac.dc.html` |
 | ![MultiMacLive](design/renders/MultiMacLive.png) | Both Macs trusted and moving bytes, each segment with its own rates and its own sparkline, the segments scrolling with the cards they belong to | `MultiMacLive.dc.html` |
 | ![Sidebar](design/renders/Sidebar.png) | The Map with the 200 pt sidebar beside it and Map selected: the shipped window's own content, drawn by the same call, in the 920 pt pane | `Sidebar.dc.html` |
@@ -3390,8 +3501,9 @@ bridge-loop explanation remain in
 
 ### Multiple Thunderbolt links
 
-Under `Open at login`, `Show in menu bar` and `Show notifications`, General has an
-Advanced section whose first switch, `Use multiple Thunderbolt links`, is on by
+Under `Open at login`, `Show in menu bar`, `Show notifications`,
+`Reconnect folders automatically` and
+`Move folders to faster links automatically`, General has an Advanced section whose first switch, `Use multiple Thunderbolt links`, is on by
 default: one decision for reads and writes, since a person choosing it wants
 the cables used, not a read policy and a write policy. It applies when a folder
 is newly opened. Reconnect selects fresh routes under that mount’s retained

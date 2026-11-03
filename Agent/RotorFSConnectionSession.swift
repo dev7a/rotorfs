@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import OSLog
+import RotorFSCore
 
 private let connectionHealthLog = RotorFSLog.connectionHealth
 
@@ -258,6 +259,9 @@ struct RotorFSConnectionSessionHost {
     /// Read from the threads the route race runs on as well as from the
     /// session's own, so it is answerable from any of them.
     let stopRequested: @Sendable () -> Bool
+    /// Whether the session has been asked to hand its volume over since it
+    /// last looked; a session that hosts no handover answers false.
+    let takeHandoverRequest: @Sendable () -> Bool
     let report: (RotorFSConnectionSessionEvent) throws -> Void
     let diagnostic: (String) -> Void
     let discoveryDiagnostic: @Sendable (RotorFSPeerDiscoveryFailure) -> Void
@@ -266,6 +270,7 @@ struct RotorFSConnectionSessionHost {
     static func hosted(
         channelDescriptor: Int32,
         stopRequested: @escaping @Sendable () -> Bool,
+        takeHandoverRequest: @escaping @Sendable () -> Bool,
         routeProbe: TLShareRouteProbeRunner,
         diagnostic: @escaping (String) -> Void,
         discoveryDiagnostic: @escaping @Sendable (RotorFSPeerDiscoveryFailure) -> Void
@@ -274,6 +279,7 @@ struct RotorFSConnectionSessionHost {
             agentChannel: channelDescriptor,
             beginObservingStop: {},
             stopRequested: stopRequested,
+            takeHandoverRequest: takeHandoverRequest,
             report: {
                 try RotorFSConnectionSession.writeFully(
                     try RotorFSConnectionSession.encodedLine($0),
@@ -292,15 +298,32 @@ struct RotorFSHostedConnectionSessionResult: Sendable {
     let detail: String?
 }
 
+/// A resume the mounted folder's module refused for good, carrying the
+/// module's sentence. The session ends with
+/// `RotorFSSessionExitStatus.resumeRefused` on it, which is how the Agent
+/// learns that no later resume of this volume can succeed.
+struct RotorFSResumeRefused: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
 struct RotorFSConnectionSession {
     let store: TLProductStore
     let sessionHost: RotorFSConnectionSessionHost
+
+    /// How long a session waits for the mounted volume to answer a
+    /// handover: the operations it admitted before the notice run first,
+    /// and its buffered writes go out, which a slow peer can stretch.
+    static let handoverAnswerSeconds: TimeInterval = 15
 
     /// The status a failed session ends with: a runtime lease another
     /// holder has is the one failure a caller answers by waiting.
     static func exitStatus(for error: Error) -> Int32 {
         if case .busy? = error as? TLProductError {
             return RotorFSSessionExitStatus.busy
+        }
+        if error is RotorFSResumeRefused {
+            return RotorFSSessionExitStatus.resumeRefused
         }
         return RotorFSSessionExitStatus.failed
     }
@@ -317,6 +340,7 @@ struct RotorFSConnectionSession {
         resumingShardingPolicy: RotorFSConnectionShardingPolicy?,
         channelDescriptor: Int32,
         stopRequested: @escaping @Sendable () -> Bool,
+        takeHandoverRequest: @escaping @Sendable () -> Bool = { false },
         routeProbe: TLShareRouteProbeRunner,
         diagnostic: @escaping (String) -> Void,
         discoveryDiagnostic: @escaping @Sendable (RotorFSPeerDiscoveryFailure) -> Void
@@ -326,6 +350,7 @@ struct RotorFSConnectionSession {
             sessionHost: .hosted(
                 channelDescriptor: channelDescriptor,
                 stopRequested: stopRequested,
+                takeHandoverRequest: takeHandoverRequest,
                 routeProbe: routeProbe,
                 diagnostic: diagnostic,
                 discoveryDiagnostic: discoveryDiagnostic))
@@ -534,6 +559,13 @@ struct RotorFSConnectionSession {
                 selection: selected.selection,
                 resumingSessionDirectory: resumingSessionDirectory,
                 additionalReadLanes: additionalReadLanes)
+            // A link of a multi-link session that goes down from here on,
+            // before the module admits its lanes and records their links,
+            // is one this process's link watcher notes (oneLinkWentDown).
+            let lanesUpAtNanoseconds = DispatchTime.now().uptimeNanoseconds
+            if selected.selection.kind == .rdma, broker.readLaneDevices.count > 1 {
+                RotorFSLinkWatchStart()
+            }
             if resumingSessionDirectory != nil {
                 // The adoption is the claim, and it is made here because
                 // everything after it can fail: a mount table that cannot
@@ -875,6 +907,38 @@ struct RotorFSConnectionSession {
                     return
                 }
 
+                if sessionHost.takeHandoverRequest() {
+                    // The volume answers once what it admitted before the
+                    // notice has run here and its buffered writes went out,
+                    // then holds what comes next for the resume that takes
+                    // it over. That resume is the Agent's to start once
+                    // this session has ended as any interrupted one does,
+                    // keeping the directory the volume's mount names.
+                    switch broker.requestHandover(
+                        deadline: Date().addingTimeInterval(
+                            Self.handoverAnswerSeconds),
+                        stopRequested: sessionHost.stopRequested) {
+                    case .drained:
+                        pendingInterruption = ConnectionPendingInterruption(
+                            transportIsDead: true,
+                            cause: .handover,
+                            detail: "RotorFS is moving the connection to a faster link.",
+                            observedAtNanoseconds:
+                                DispatchTime.now().uptimeNanoseconds,
+                            diagnosticReason: .handover)
+                        continue
+                    case .refused, .unavailable:
+                        try sessionHost.report(RotorFSConnectionSessionEvent(
+                            event: "connection_handover_refused",
+                            connection: connection, mounted: true,
+                            mountPath: mountedPath,
+                            trustState: "pinned_unverified",
+                            runtimeTransport: selected.selection.runtimeTransport,
+                            routeClass: selected.selection.routeClass,
+                            telemetryPath: broker.telemetryPath))
+                    }
+                }
+
                 let mountInspection = TLMountSafety.inspect(
                     at: mountedPath)
                 switch TLConnectionMountMonitoringPolicy.decide(
@@ -1067,15 +1131,26 @@ struct RotorFSConnectionSession {
                     brokerDrainCompletedAfterLoss:
                         brokerDrainCompletedAfterLoss
                 ) {
+                    let observedAtNanoseconds =
+                        transportLossObservedAtNanoseconds ?? nowNanoseconds
+                    // A terminal report can be a lane's own error that beat
+                    // the link watcher's word that its cable went, so a lost
+                    // link outranks it as it outranks a plain loss.
+                    let laneLost = selected.selection.kind == .rdma &&
+                        oneLinkWentDown(
+                            devices: broker.readLaneDevices,
+                            since: lanesUpAtNanoseconds,
+                            observedAtNanoseconds: observedAtNanoseconds,
+                            stopRequested: sessionHost.stopRequested)
                     pendingInterruption = ConnectionPendingInterruption(
                         transportIsDead: transportIsDead,
-                        cause: cause,
-                        detail: cause == .serverEnded
+                        cause: laneLost ? .laneLost : cause,
+                        detail: laneLost
+                            ? "A Thunderbolt link went down. RotorFS is moving the connection to the links still up."
+                            : cause == .serverEnded
                             ? "The authenticated server ended the share session."
                             : transportLossDetail,
-                        observedAtNanoseconds:
-                            transportLossObservedAtNanoseconds ??
-                                nowNanoseconds,
+                        observedAtNanoseconds: observedAtNanoseconds,
                         diagnosticReason: cause == .serverEnded
                             ? .extensionTerminalReport
                             : transportLossDiagnosticReason ?? .relayEnded)
@@ -1118,6 +1193,35 @@ struct RotorFSConnectionSession {
                         "The fixed authenticated transport ended."
                 }
             }
+        }
+    }
+
+    /// Whether the transport this session lost went with one of the
+    /// Thunderbolt links `devices` names while another stayed up, as this
+    /// process's link watcher saw them since `since`, at the end of the
+    /// settle the module's hold waits, from the moment the loss was
+    /// observed: a lane's own error can end the session before IOKit tells
+    /// the watcher that its cable went, and a Mac that sleeps ends its
+    /// links one notification at a time. Every link gone before then ends
+    /// the wait at once.
+    private func oneLinkWentDown(
+        devices: [String], since: UInt64, observedAtNanoseconds: UInt64,
+        stopRequested: () -> Bool
+    ) -> Bool {
+        guard devices.count > 1 else { return false }
+        let deadline = TLMonotonicTimePolicy.addingSaturated(
+            UInt64(RotorFSLaneLossSettleMilliseconds) * 1_000_000,
+            to: observedAtNanoseconds)
+        while true {
+            let lost = devices.filter { RotorFSLinkLostSince($0, since) }.count
+            if lost == devices.count || stopRequested() {
+                return false
+            }
+            if DispatchTime.now().uptimeNanoseconds >= deadline {
+                return TLConnectionRelayInterruptionPolicy.laneLost(
+                    links: devices.count, lost: lost)
+            }
+            _ = Darwin.poll(nil, 0, 20)
         }
     }
 
@@ -1256,6 +1360,9 @@ struct RotorFSConnectionSession {
                 guard let refusal = report.refusalDetail else {
                     moduleReportedResumed = true
                     return
+                }
+                if report.refusesEveryResume {
+                    throw RotorFSResumeRefused(message: refusal)
                 }
                 throw TLProductError.system(refusal)
             }

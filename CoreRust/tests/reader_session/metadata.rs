@@ -15,7 +15,7 @@ use crate::{
         File, assert_peer_open, expect_request, next_request, rdma_session, response, tcp_session,
     },
     terminal::terminal_failure,
-    verbs::checksum,
+    verbs::seal,
 };
 use rotorfs_core::protocol;
 use rotorfs_core::protocol::Request;
@@ -918,7 +918,7 @@ pub(crate) fn handle_stat_refreshes_reader_bounds() {
         header[8..16].copy_from_slice(&request[16..24]);
         put_u64(&mut header, 24, 4);
         put_u32(&mut header, 32, 4);
-        put_u32(&mut header, 36, checksum(&payload));
+        seal(&mut header, &payload);
         peer.write_all(&header).unwrap();
         peer.write_all(&payload).unwrap();
         expect_end(&mut peer);

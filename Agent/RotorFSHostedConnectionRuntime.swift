@@ -28,6 +28,7 @@ final class RotorFSHostedConnectionRuntime: RotorFSHostedConnectionHandle,
     private let condition = NSCondition()
     private var thread: pthread_t?
     private var stopRequested = false
+    private var handoverRequested = false
     private var exited = false
     private var finished = false
 
@@ -92,6 +93,7 @@ final class RotorFSHostedConnectionRuntime: RotorFSHostedConnectionHandle,
             resumingShardingPolicy: request.resumingShardingPolicy,
             channelDescriptor: sessionDescriptor,
             stopRequested: { self.isStopRequested },
+            takeHandoverRequest: { self.takeHandoverRequest() },
             routeProbe: .hosted(stopRequested: { self.isStopRequested }),
             // The session's diagnostics can name a mount point.
             diagnostic: { message in
@@ -136,6 +138,23 @@ final class RotorFSHostedConnectionRuntime: RotorFSHostedConnectionHandle,
         condition.lock()
         stopRequested = true
         condition.unlock()
+    }
+
+    func requestHandover() {
+        condition.lock()
+        handoverRequested = true
+        condition.unlock()
+    }
+
+    /// Whether a handover was asked for since the session last looked:
+    /// each request is taken once.
+    private func takeHandoverRequest() -> Bool {
+        condition.lock()
+        defer {
+            handoverRequested = false
+            condition.unlock()
+        }
+        return handoverRequested
     }
 
     func waitForExit(until deadline: DispatchTime) -> Bool {

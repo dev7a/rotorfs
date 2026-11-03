@@ -5,9 +5,9 @@ Fast shared folders between Macs, over Thunderbolt 5.
 RotorFS is a Mac app that mounts a folder from another Mac, the sharing Mac,
 on your Mac as a native FSKit volume, and moves the data over RDMA on
 Thunderbolt 5. When a large file is already in the
-sharing Mac's memory, an app reading it from start to end gets about 8 GB/s
-over one cable, nearly five times as fast as macOS file sharing on the same
-cable. Two cables set up as separate links reach about 16 GB/s. Keep AI
+sharing Mac's memory, an app reading it from start to end gets about 8.5 GB/s
+over one cable, five times as fast as macOS file sharing on the same
+cable. Two cables set up as separate links reach about 17 GB/s. Keep AI
 models, datasets and other large files on one Mac and use them in place from
 your other Macs: any app reads the volume like a local disk, so nothing has to
 be copied first.
@@ -21,7 +21,7 @@ Thunderbolt 5 and macOS 27.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/lab-dark.svg">
-  <img src="docs/images/lab-light.svg" width="820" alt="A home lab connected with RotorFS, drawn as glass blocks over a lit floor. A Mac Studio shares its folders and has Thunderbolt storage on a rear port. A Mac mini, from its rear Thunderbolt 5 port, and a MacBook Pro, from a port on its left side, each connect to one of the Mac Studio's front Thunderbolt 5 ports and open its folders over RDMA, at about 8 GB/s per cable.">
+  <img src="docs/images/lab-light.svg" width="820" alt="A home lab connected with RotorFS, drawn as glass blocks over a lit floor. A Mac Studio shares its folders and has Thunderbolt storage on a rear port. A Mac mini, from its rear Thunderbolt 5 port, and a MacBook Pro, from a port on its left side, each connect to one of the Mac Studio's front Thunderbolt 5 ports and open its folders over RDMA, at about 8.5 GB/s per cable.">
 </picture>
 
 ## Why RotorFS
@@ -48,28 +48,28 @@ makes another Mac's folder fast enough to work from directly.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/performance-dark.svg">
-  <img src="docs/images/performance-light.svg" width="820" alt="Bar chart of sequential read throughput from another Mac, in GB/s. Warm cache, 1 stream: RotorFS 16.2 over two cables and 8.1 over one, SMB 1.7, NFS 0.8. Cold cache, 4 streams: RotorFS 7.9 over two cables and 5.1 to 6.0 over one, SMB 4.4, NFS 2.8.">
+  <img src="docs/images/performance-light.svg" width="820" alt="Bar chart of sequential read throughput from another Mac, in GB/s. Warm cache, 1 stream: RotorFS 16.9 over two cables and 8.6 over one, SMB 1.7, NFS 0.8. Cold cache, 4 streams: RotorFS 7.4 to 8.1 over two cables and 5.4 to 5.6 over one, SMB 4.4, NFS 2.8.">
 </picture>
 
-Sequential reads from another Mac, 50–100 GB files, in GB/s:
+Sequential reads from another Mac, about 50 GB from each 50–480 GB file, in GB/s:
 
 | | Warm cache, 1 stream | Warm cache, 4 streams | Cold cache, 1 stream | Cold cache, 4 streams |
 |---|---:|---:|---:|---:|
-| **RotorFS, two cables** | **16.2** | **15.7** | **5.7** | **7.9** |
-| **RotorFS, one cable** | **8.1** | **9.2** | **2.1–3.0** | **5.1–6.0** |
+| **RotorFS, two cables** | **16.9** | **14.6** | **4.4–5.4** | **7.4–8.1** |
+| **RotorFS, one cable** | **8.6** | **9.2** | **2.7–3.2** | **5.4–5.6** |
 | SMB (macOS file sharing), one cable | 1.7 | 6.0 | 1.1 | 4.4 |
 | NFS v3 over TCP, one cable | 0.8 | 2.6 | 0.8 | 2.8 |
 
 RotorFS's lead is widest with one stream; with four streams at once, SMB
 closes part of the gap.
 
-The **Monitoring** page shows a read like this as it happens. Here the
-MacBook Pro reads a 49 GB model file from the Mac Studio's `hub` folder over
-two cables:
+The **Monitoring** page shows reads and writes as they happen. Here, over two
+cables, the MacBook Pro reads a 32 GB model file from the Mac Studio's `hub`
+folder while it writes into the Mac Studio's `Downloads` folder:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/monitoring-dark.png">
-  <img src="docs/images/monitoring-light.png" width="820" alt="The RotorFS Monitoring page during the read. The read gauge shows about 15.6 to 16.5 GB/s of 20 GB/s, the one-minute chart holds steady near that rate, and the Sessions table lists hub, read only, used by the MacBook Pro over Thunderbolt RDMA.">
+  <img src="docs/images/monitoring-light.png" width="820" alt="The RotorFS Monitoring page during a two-cable read and write. The read gauge shows about 17 GB/s and the write gauge about 6.6 GB/s, of 20 GB/s; the one-minute chart holds both near those rates; the MacBook Pro's row shows about 1 TB read and 400 GB written in the last minute; and the Sessions table lists Downloads, read and write, and hub, read only, both used by the MacBook Pro over Thunderbolt RDMA.">
 </picture>
 
 - **Warm cache:** the file is already in the sharing Mac's memory, for example
@@ -78,8 +78,8 @@ two cables:
   cold-cache result can exceed that.
 - **1 stream** reads the file from start to end; **4 streams** each read a
   quarter of it at once. Measured with `fio` in 8 MiB blocks, bypassing your
-  Mac's cache (`F_NOCACHE`). The one-cable cold-cache figures are ranges
-  because two test files gave different results.
+  Mac's cache (`F_NOCACHE`). The cold-cache figures are ranges because
+  different files, and different parts of one file, read at different speeds.
 - SMB ran on one cable with multichannel off, since parallel cables on the
   default Thunderbolt Bridge would form a network loop. NFS used 1 MiB reads
   and writes; Finder's default of 32 KiB was slower still.
@@ -112,7 +112,7 @@ and a file system extension that macOS runs for each mounted folder.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/map-dark.png">
-  <img src="docs/images/map-light.png" width="820" alt="The RotorFS window on the Map page. The Mac Studio shares the folder hub; the MacBook Pro shares Downloads, which is open on the Mac Studio. The Thunderbolt connection between them uses two links and carries about 15 to 16 GB/s while the MacBook Pro reads from hub.">
+  <img src="docs/images/map-light.png" width="820" alt="The RotorFS window on the Map page, with each Mac drawn as its model. The Mac Studio shares its Downloads folder, read and write, and hub, read only; the MacBook Pro shares its own Downloads, which is open on the Mac Studio. The Thunderbolt connection between them uses two links and carries about 17 GB/s one way and 6.7 GB/s the other while the MacBook Pro reads from hub and writes into the Mac Studio's Downloads.">
 </picture>
 
 When your Mac mounts a folder from the sharing Mac, the extension reads and
@@ -125,7 +125,8 @@ route when you connect, trying the cable first, and
 
 Apps can list folders, read file information and free space, create, delete,
 truncate and atomically rename files, and use symbolic links. A file that's
-still open in an app keeps working after it's deleted.
+still open in an app keeps working after it's deleted, as long as the folder
+doesn't reconnect or move to another link while the file is open.
 
 The name stands for RDMA Over Thunderbolt Or Roam.
 
@@ -252,12 +253,16 @@ folder, so you can click **Connect** to open it again later. If Finder can't
 eject the volume, it names the app that still has a file open.
 
 If a connection drops, for example because the cable was unplugged, the
-volume stays in Finder and RotorFS marks the folder as needing attention. If
-RotorFS offers **Reconnect** on the folder's row, click it to bring the same
-volume back over whichever route works now, such as Wi-Fi once the cable is
-out. Otherwise, eject the volume and click **Connect**. The user guide
-explains
-[when Reconnect is offered](docs/USER_GUIDE.md#when-a-connection-is-interrupted).
+volume stays in Finder and RotorFS reconnects it by itself over whichever
+route works now, such as Wi-Fi once the cable is out, trying for up to an
+hour. When you plug the cable back in, RotorFS moves the folder back onto it
+a few seconds later, without an eject. With **Reconnect folders
+automatically** or **Move folders to faster links automatically** turned off
+in **Settings → General**, click **Reconnect** or **Use Faster Link** on the
+folder's row instead. If RotorFS doesn't offer **Reconnect**, eject the
+volume if it's still in Finder, then click **Connect**. The user guide explains
+[when a connection is interrupted](docs/USER_GUIDE.md#when-a-connection-is-interrupted)
+and [which route a folder takes](docs/USER_GUIDE.md#which-route-a-folder-takes).
 
 ### Share from Finder
 
@@ -290,10 +295,13 @@ it later. To trust it again, pair the two Macs over the cable.
 
 You can close the window: your shares and open folders keep working, and
 the menu bar item lists the same Macs and folders. **Settings** (⌘,) has
-switches for opening at login, the menu bar item and notifications, plus four
-Advanced switches that use extra cables and processor cores for speed and
-help your Mac see files that another Mac has just created. They're on by
-default, the last one from macOS 27.2. The
+switches for opening at login, the menu bar item and notifications;
+**Reconnect folders automatically** and **Move folders to faster links
+automatically**, which reconnect a folder whose connection drops and move it
+to a faster link when one comes up; and four Advanced switches that use extra
+cables and processor cores for speed and help your Mac see files that
+another Mac has just created. All but **Open at login** are on by default,
+the last Advanced one from macOS 27.2. The
 [settings table](docs/USER_GUIDE.md#settings) says what each one does and
 costs.
 
@@ -311,10 +319,24 @@ costs.
   on its next operation on the file. That's why
   [Disconnect and reconnect](#disconnect-and-reconnect) says to eject volumes
   before a cable comes out.
-- **One route per connection.** A folder stays on the route it connected
-  over. If that route goes away, RotorFS doesn't switch routes or reconnect on
-  its own. A write in progress at that moment fails and can be left partly
-  written, and clicking **Reconnect** doesn't resend it.
+- **One route at a time.** A folder uses one route at a time. If that route
+  goes away while the volume is still in Finder, RotorFS can reconnect the
+  folder over a route that works, by itself or when you click **Reconnect**, as
+  [When a connection is interrupted](docs/USER_GUIDE.md#when-a-connection-is-interrupted)
+  explains. A write in progress when the route goes away fails and can be
+  left partly written, and reconnecting doesn't resend it. When a faster
+  route appears while a folder is open, RotorFS moves the folder to it, and
+  apps using the folder wait a few seconds while it moves, unless you turned
+  off **Move folders to faster links automatically**; then it moves when you
+  click **Use Faster Link**. A file an app has open after it was deleted, or
+  after the other Mac moved or replaced it, works only over the connection it
+  was opened on: RotorFS doesn't move a folder while such a file is open, and
+  if the folder reconnects, or moves off a cable that lost its link, the app's
+  next use of the file fails. An extra
+  Thunderbolt cable joins an open folder
+  only if **Use multiple Thunderbolt links** was on when the folder opened
+  and still is; if the folder opened with it off, eject the folder in Finder
+  and click **Connect** with it on.
 - **Login.** Saved connections don't open at login or after a restart; click
   **Connect** to open them. Folders you were sharing are shared again as soon
   as you log in.
@@ -352,8 +374,9 @@ costs.
 - **What other devices can see.** Before two Macs trust each other, either
   one can see the other's name and the names and access of its shared folders
   over the Thunderbolt cable, but can't open them. So that Macs can pair, each
-  Mac announces its computer name, identity fingerprint, model, such as Mac
-  Studio (2025), and the hardware addresses of its Thunderbolt ports over
+  Mac announces its computer name, identity fingerprint, model identifier,
+  such as `Mac15,14`, which also tells its chip family, and the hardware
+  addresses of its Thunderbolt ports over
   Bonjour on its Thunderbolt connections, unencrypted, and those
   announcements stay on the cable. On Ethernet and Wi-Fi, a Mac announces
   itself only while it trusts another Mac, or is finishing the removal of one
@@ -431,6 +454,18 @@ it.
 
 That's expected: macOS turns it off whenever the app is replaced. Turn it
 back on as in step 3 of [Update](#update).
+
+### Finder integration says macOS registered a different copy
+
+macOS is using the Finder integration of another copy of RotorFS, not the
+one in Applications. Remove the other copies:
+
+- If the RotorFS disk image is still mounted, eject it.
+- If another copy is somewhere else, such as Downloads, move it to the Trash.
+
+RotorFS checks again every two seconds while it's open, so the message
+clears once macOS stops listing the other copy. If Finder integration then
+needs approval, turn it back on as in step 3 of [Update](#update).
 
 ### RotorFS says it's finishing an update
 

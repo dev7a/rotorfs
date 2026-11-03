@@ -706,7 +706,7 @@ fn decode_header_matrix() {
         (TCP, |w| {
             w[offset_of!(TLConnectionBrokerResponseWire, serverGID)] = 1
         }),
-        (WRITABLE | TCP, |w| put_u32(w, 4, 15)),
+        (WRITABLE | TCP, |w| put_u32(w, 4, 16)),
     ];
     for (index, (flags, change)) in changes.into_iter().enumerate() {
         assert_eq!(refusal(flags, change), invalid, "header change {index}");
@@ -1036,6 +1036,48 @@ fn option<T>(fd: c_int, level: c_int, name: c_int) -> T {
     // SAFETY: getsockopt filled the whole value, and the options read here
     // are plain data.
     unsafe { value.assume_init() }
+}
+
+/// The handover notice request carries its magic, the protocol version and
+/// the connection, and comes back open: the broker's notice arrives on it
+/// later, and the volume answers on the same connection before closing it.
+#[test]
+fn a_handover_notice_request_stays_open() {
+    let broker = Broker::new();
+    let (handle, requests) = broker.serve(|mut stream| {
+        let mut request = vec![0; 24];
+        stream.read_exact(&mut request).unwrap();
+        let notice = TLConnectionBrokerHandoverNotice as u32;
+        stream.write_all(&notice.to_be_bytes()).unwrap();
+        let mut answer = [0; 4];
+        stream.read_exact(&mut answer).unwrap();
+        request.extend_from_slice(&answer);
+        (request, peer_closed(&mut stream))
+    });
+    let paths = (Some(broker.socket.as_slice()), Some(broker.root.as_slice()));
+    let Ok(socket) = notice(paths.0, paths.1, pid(), &CONNECTION) else {
+        panic!("the notice request is refused");
+    };
+    let mut stream = UnixStream::from(socket);
+    stream.set_nonblocking(false).unwrap();
+    let mut word = [0; 4];
+    stream.read_exact(&mut word).unwrap();
+    assert_eq!(
+        u32::from_be_bytes(word),
+        TLConnectionBrokerHandoverNotice as u32
+    );
+    let drained = TLConnectionBrokerHandoverDrained as u32;
+    stream.write_all(&drained.to_be_bytes()).unwrap();
+    drop(stream);
+    handle.join().unwrap();
+    let (request, closed) = requests.recv().unwrap();
+    assert!(closed && magic(&request) == TLConnectionBrokerHandoverNoticeMagic as u64);
+    assert_eq!(
+        u32_at(&request, 4) as u64,
+        TLConnectionBrokerProtocolVersion as u64
+    );
+    assert_eq!(request[8..24], CONNECTION);
+    assert_eq!(u32_at(&request, 24), drained);
 }
 
 /// Each request carries its magic, the protocol version and the connection,

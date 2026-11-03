@@ -165,6 +165,9 @@ final class RotorFSUIStore {
     /// folders connect one at a time behind `connectTurn`, and the other
     /// rows stay interactive meanwhile.
     private(set) var pendingFolders: Set<RotorFSMacFolderRow.ID> = []
+    /// The rows of `pendingFolders` whose press is a Use Faster Link, so
+    /// the row can say it is moving rather than reconnecting.
+    private(set) var upgradingFolders: Set<RotorFSMacFolderRow.ID> = []
     /// The last refusal of a folder row's verb — Connect, Show in Finder,
     /// either dismissal, Forget Connection… — keyed like `pendingFolders`
     /// and shown on the row until dismissed or the row's next verb.
@@ -488,6 +491,15 @@ final class RotorFSUIStore {
             guard call.register(client) else { throw CancellationError() }
             return try client.startConnection(id: connectionID)
         }
+    /// The Agent's upgrade verb for a running connection, which answers
+    /// once the volume has answered its handover.
+    @ObservationIgnored var upgradeConnectionCall:
+        @Sendable (UUID, RotorFSCancellableClientCall) throws
+            -> RotorFSServiceReply = { connectionID, call in
+            let client = try RotorFSServiceClient()
+            guard call.register(client) else { throw CancellationError() }
+            return try client.upgradeConnection(id: connectionID)
+        }
     /// The Agent's resume verb for a connection whose session ended under
     /// a volume that is still mounted, on the same terms. It is its own
     /// verb, not a relabelled start: the Agent refuses a start in exactly
@@ -566,8 +578,9 @@ final class RotorFSUIStore {
     /// The Map's Mac column with the store's per-row Connect state.
     var macCards: [RotorFSMacCardPresentation] {
         snapshot.macCards(
-            pending: pendingFolders, errors: folderErrors,
-            refusals: catalogRefusals, now: catalogClock())
+            pending: pendingFolders, upgrading: upgradingFolders,
+            errors: folderErrors, refusals: catalogRefusals,
+            now: catalogClock())
     }
 
     /// The Network list, over the same cards the Map column draws: one
@@ -955,6 +968,13 @@ final class RotorFSUIStore {
             // stay for the life of the process.
             guard let row = rowsByID[rowID] else {
                 return pendingFolders.contains(rowID)
+            }
+            // A refused Use Faster Link says why the folder did not move
+            // for as long as the offer stands, or while the handover it
+            // began has left the folder interrupted; once the folder moved,
+            // or there is nowhere faster to move it, the sentence is history.
+            if error.step == "connection_upgrade" {
+                return row.upgradeIsAvailable || row.mount?.interruption != nil
             }
             if row.isConnected { return false }
             switch error.step {
@@ -1528,6 +1548,86 @@ final class RotorFSUIStore {
         }
     }
 
+    /// Use Faster Link on a running row: the Agent hands the volume over
+    /// and resumes it over the fastest route it finds, without an eject.
+    /// The same `folderTasks`/`pendingFolders` key and turn as Connect and
+    /// Reconnect, so one row has one press in flight, and the row is
+    /// re-derived from `macCards` for the same reason theirs is. The volume
+    /// stays in Finder throughout, so nothing is revealed when it is back.
+    func upgrade(
+        _ row: RotorFSMacFolderRow, of mac: RotorFSMacCardPresentation
+    ) {
+        guard windowModalActionReason == nil else { return }
+        guard row.macID == mac.id,
+              let current = macCards.first(where: { $0.id == mac.id })?
+                  .folders.first(where: { $0.id == row.id }),
+              current.offersUpgrade, let mount = current.mount,
+              folderTasks[current.id] == nil else { return }
+        let rowID = current.id
+        cancelBackgroundCatalogRefreshes()
+        pendingFolders.insert(rowID)
+        upgradingFolders.insert(rowID)
+        folderErrors[rowID] = nil
+        folderTasks[rowID] = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.pendingFolders.remove(rowID)
+                self.upgradingFolders.remove(rowID)
+                self.folderTasks[rowID] = nil
+            }
+            do { try await self.connectTurn.take() } catch { return }
+            defer { self.connectTurn.handOn() }
+            guard let row = self.currentRow(current), row.upgradeIsAvailable
+            else { return }
+            if let error = await self.moveConnection(
+                id: mount.id, name: row.name) {
+                self.folderErrors[rowID] = error
+            }
+            await self.holdTurnWhileStarting()
+        }
+    }
+
+    /// One row's Use Faster Link, as its task runs it: the Agent's upgrade
+    /// verb, which answers once the volume answered its handover and the
+    /// resume that takes it over has started, then the same wait for the
+    /// row to report ready that a Reconnect makes. A refusal — a volume
+    /// that kept its session, a connection that is not running — is the
+    /// Agent's own sentence on the row.
+    private func moveConnection(
+        id: UUID, name: String
+    ) async -> RotorFSActionErrorPresentation? {
+        let recovery = "Review the folder's status, then try again."
+        do {
+            let upgradeConnection = upgradeConnectionCall
+            let reply = try await cancellableClientCall {
+                try upgradeConnection(id, $0)
+            }
+            try Task.checkCancellation()
+            apply(reply, attribution: .row)
+            guard reply.success else {
+                throw RotorFSCommandError(
+                    code: "connection_upgrade_rejected",
+                    step: "connection_upgrade",
+                    message: reply.message ??
+                        "The RotorFS service rejected the request to use a faster link.",
+                    recovery: recovery)
+            }
+            guard try await waitForConnection(
+                id: id, resuming: true, revealing: false) == .ready
+            else { return nil }
+        } catch is CancellationError {
+            return nil
+        } catch {
+            record(
+                .failure,
+                "Use Faster Link for \(name) failed: \(error.localizedDescription)")
+            return actionError(
+                error, step: "connection_upgrade", recovery: recovery)
+        }
+        record(.success, "Moved \(name) to a faster link.")
+        return nil
+    }
+
     /// One row's Reconnect, as its task runs it: the Agent's resume verb,
     /// which records intent and answers at once as its start verb does,
     /// then the same wait for the row to report ready. A refusal — trust
@@ -1739,7 +1839,7 @@ final class RotorFSUIStore {
     /// connection to the normal status refresh. Observation ending is not a
     /// failed attempt or a ready folder: only the Agent can report either.
     private func waitForConnection(
-        id: UUID, resuming: Bool = false
+        id: UUID, resuming: Bool = false, revealing: Bool = true
     ) async throws -> ConnectionObservation {
         for observation in 0...30 {
             try Task.checkCancellation()
@@ -1756,7 +1856,7 @@ final class RotorFSUIStore {
                 }
                 // A mounted volume alone does not prove its session is ready.
                 if mount.canReveal, mount.state == .running {
-                    reveal(mount)
+                    if revealing { reveal(mount) }
                     return .ready
                 }
                 if mount.state == .failed {
@@ -4096,7 +4196,10 @@ final class RotorFSUIStore {
                 trust: trustByID[connection.peerTrustID] ?? .unavailable,
                 detail: item.detail,
                 interruption: item.interruption,
-                readLanes: connection.readLanes)
+                readLanes: connection.readLanes,
+                multiLink: connection.multiLink,
+                movingToFasterLink: item.movingToFasterLink,
+                awaitsFasterLinkLook: item.awaitsFasterLinkLook)
         }
         snapshot.multiLinkEnabled = RotorFSMultiLinkPreference.isEnabled()
 

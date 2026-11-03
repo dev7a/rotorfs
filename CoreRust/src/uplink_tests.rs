@@ -158,6 +158,7 @@ impl Fixture {
             stop: ptr::null(),
             control: ptr::from_ref(control.as_ref()),
             fence: &raw const device.fence,
+            posts: std::ptr::null(),
         });
         Self {
             lane: Lane::default(),

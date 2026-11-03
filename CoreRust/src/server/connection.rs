@@ -519,6 +519,7 @@ impl LaneContexts {
             stop: ptr::null(),
             control: ptr::null(),
             fence: self.queue.fence,
+            posts: std::ptr::null(),
         }
     }
 }

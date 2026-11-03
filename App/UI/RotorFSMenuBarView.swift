@@ -241,7 +241,7 @@ struct RotorFSMenuBarView: View {
                     RotorFSUIStore.pendingTrustRequestBadgeSystemImage)
                 .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(.white)
-                .frame(width: 34, height: 34)
+                .frame(width: 32, height: 32)
                 .background(
                     RotorFSPalette.accent.gradient,
                     in: RoundedRectangle(
@@ -344,6 +344,7 @@ struct RotorFSMenuBarView: View {
                 row: row, style: .menu, store: store,
                 connect: { store.connect(row, of: card) },
                 reconnect: { store.reconnect(row, of: card) },
+                upgrade: { store.upgrade(row, of: card) },
                 openWindow: { openRotorFS() })
                 .padding(.horizontal, 8)
         }
@@ -355,7 +356,7 @@ struct RotorFSMenuBarView: View {
         _ card: RotorFSMacCardPresentation
     ) -> some View {
         HStack(spacing: 10) {
-            RotorFSDeviceGlyphView(symbolName: card.glyph, size: 34)
+            RotorFSDeviceGlyphView(symbolName: card.glyph, size: 32)
             VStack(alignment: .leading, spacing: 1) {
                 Text(card.displayName)
                     .font(.body.weight(.semibold))
@@ -413,7 +414,7 @@ struct RotorFSMenuBarView: View {
     ) -> some View {
         HStack(spacing: 10) {
             HStack(spacing: 10) {
-                RotorFSDeviceGlyphView(symbolName: card.glyph, size: 34)
+                RotorFSDeviceGlyphView(symbolName: card.glyph, size: 32)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(card.displayName)
                         .font(.body.weight(.semibold))
@@ -449,7 +450,7 @@ struct RotorFSMenuBarView: View {
     ) -> some View {
         HStack(spacing: 10) {
             HStack(spacing: 10) {
-                RotorFSDeviceGlyphView(symbolName: card.glyph, size: 34)
+                RotorFSDeviceGlyphView(symbolName: card.glyph, size: 32)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(card.displayName)
                         .font(.body.weight(.semibold))
@@ -486,10 +487,10 @@ struct RotorFSMenuBarView: View {
     /// modal, so the button reads the store's reason for its disabled
     /// state, its tooltip, and the caption under it — the menu has no
     /// other place to explain a button that cannot be pressed. The caption
-    /// takes what the row has left and no more than 150 pt: of the menu's
-    /// 324 pt of content the glyph, the spacings and the name column leave
-    /// it about 107 pt on a discovered row, so the cap binds only where a
-    /// short name over a short state line would let a long reason run wide.
+    /// is held to 150 pt, so a long reason wraps rather than running wide,
+    /// and the name column gives up the width it takes: the open Trust
+    /// sheet's reason wraps to two lines about 140 pt wide, and a name too
+    /// long for what is left truncates in the middle.
     private func connectButton(
         for card: RotorFSMacCardPresentation
     ) -> some View {

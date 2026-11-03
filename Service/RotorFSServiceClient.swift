@@ -165,6 +165,12 @@ final class RotorFSServiceClient {
         }
     }
 
+    func upgradeConnection(id: UUID) throws -> RotorFSServiceReply {
+        try request { proxy, reply in
+            proxy.upgradeConnection(id: id, reply: reply)
+        }
+    }
+
     func stopConnection(id: UUID) throws -> RotorFSServiceReply {
         try request { proxy, reply in
             proxy.stopConnection(id: id, reply: reply)

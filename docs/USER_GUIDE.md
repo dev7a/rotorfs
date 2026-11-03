@@ -13,10 +13,12 @@ RotorFS has one main window, a Settings window (⌘,) and a menu bar item. The
 window's sidebar has three pages, which the View menu also lists:
 
 - **Map** (⌘1) shows this Mac on the left and the other Macs on the right,
-  with the link between them. This Mac's card holds the setup checklist
-  during setup, the folders this Mac shares, and **Share Folder…** to add
-  one. A trusted Mac's card lists the folders it shares, and the card for a
-  Mac on the cable that you don't trust yet shows the two Macs' pairing code.
+  with the link between them. Each Mac appears as its model, in the picture
+  Finder uses for it; a model this Mac's macOS doesn't know yet appears as a
+  generic Mac. This Mac's card holds the setup checklist during setup, the
+  folders this Mac shares, and **Share Folder…** to add one. A trusted Mac's
+  card lists the folders it shares, and the card for a Mac on the cable that
+  you don't trust yet shows the two Macs' pairing code.
   The link to each Mac names its route and shows the last minute of traffic.
 - **Network** (⌘2) lists the trusted Macs, grouped by the link this Mac
   reaches them over: Thunderbolt, Ethernet, Wi-Fi or another network, with the
@@ -100,6 +102,16 @@ Control-clicking the folder opens the same menu. RotorFS briefly stops that
 share and disconnects every Mac using it; Macs using your other shares stay
 connected.
 
+On a Mac that had the folder open, the change interrupts the connection, and
+the folder can come back with the access it was opened with, as it can after
+any interruption; see
+[When a connection is interrupted](#when-a-connection-is-interrupted). After
+a change to **Read Only**, a folder that was opened read and write can't come
+back that way: its row asks you to eject the folder in Finder and click
+**Connect**, and it then opens read-only. After a change to **Read & Write**,
+a folder that was opened read-only comes back still read-only; to change
+files in it, eject the folder in Finder and click **Connect**.
+
 ### Stop sharing
 
 The README's
@@ -134,10 +146,23 @@ sharing Mac at all, check that it's awake and on the same network as your
 Mac, or connect the two Macs with a cable.
 
 If a faster route becomes available while a folder is open, for example
-because you plugged the cable back in, RotorFS says so on the folder's row.
-To switch, eject the folder in Finder and click **Connect**; the README's
-[Limitations](../README.md#limitations) explain why a folder keeps its route.
-The same applies to extra cables you plug in after a folder opened.
+because you plugged the cable back in, RotorFS moves the folder to the fastest
+route that works now, without ejecting it, a few seconds after the new link
+comes up. Apps using the folder wait a few seconds while it moves rather than
+getting an error, and the folder's row says **Moving to a faster link…** from
+the moment the new link comes up. If RotorFS doesn't move it, the row says the
+faster route is available and offers **Use Faster Link**, which makes the same
+move right away. RotorFS doesn't move a folder while an app has a file open in
+it that was deleted, or that the other Mac moved or replaced, after the app
+opened it: that file works only over the connection it was opened on. Once the
+app closes the file, click **Use Faster Link**, or RotorFS moves the folder the
+next time a link comes up. To move folders only when you choose, turn off **Move folders to
+faster links automatically** in **Settings → General**. The same applies to
+extra cables you plug in after a folder opened, if **Use multiple Thunderbolt
+links** was on when the folder opened and is still on. If the folder opened
+with it off and it's on now, the row asks you to eject the folder in Finder
+and click **Connect**. While it's off, the row doesn't mention the extra
+cables.
 
 With two to four cables on standalone ports and **Use multiple Thunderbolt
 links** turned on, RotorFS reads and writes the folder over every cable whose
@@ -147,6 +172,18 @@ once went about 25% faster over two cables than over one, and a single file a
 little faster.
 [Thunderbolt connections with IPv6](THUNDERBOLT_IPV6.md) explains how to set
 up the ports.
+
+If one of those cables loses its link while the folder is open, RotorFS moves
+the folder to the cables still up at once, without a notification, even with
+**Reconnect folders automatically** turned off. The folder's row says
+**Reconnecting…** meanwhile, and apps wait a few seconds rather than getting
+an error: a read in flight runs again, and a write in flight fails. When the
+cable comes back, the folder moves back onto it as onto any faster link. A
+file an app has open after it was deleted, or after the other Mac moved or
+replaced it, can't move with the folder: the app's next use of it fails. If
+RotorFS can't move the folder, it's interrupted, as
+[When a connection is interrupted](#when-a-connection-is-interrupted)
+describes.
 
 ### When a connection is interrupted
 
@@ -164,11 +201,31 @@ RotorFS offers **Reconnect** when all of these are true:
 Clicking **Reconnect** resumes that same volume over whichever route works
 now, so a folder opened over Thunderbolt comes back over the network when the
 cable is out. The volume keeps its place in Finder, its name and its files;
-only the route under it changes.
+only the route under it changes. A file that an app has open after it was
+deleted, or after the other Mac moved or replaced it, can't come back: the
+app's next use of it fails.
 
-When RotorFS doesn't offer Reconnect, for example because its background
+With **Reconnect folders automatically** turned on in **Settings → General**,
+as it is by default, RotorFS does the same by itself. It tries within seconds,
+then less often, up to every five minutes, for an hour, and again whenever a
+cable or network comes back. Meanwhile the folder's row says **Reconnecting…**,
+between attempts too. To try right away, click the **…** button next to the
+folder and choose **Reconnect Now**. The notification waits for the first
+attempt, so a connection that comes back within seconds doesn't show one. A
+connection that drops again within ten minutes of coming back notifies you at
+once. After the hour, or with the switch off, the row asks you to click
+**Reconnect**.
+
+When RotorFS doesn't offer **Reconnect**, for example because its background
 service restarted, eject the volume if it's still in Finder, then click
 **Connect**.
+
+A reconnect, by you or by RotorFS, can find that the sharing Mac can't give
+the folder back the way it was opened: it doesn't serve the folder as the
+same share now or, for a folder you opened read and write, doesn't give write
+access to it now, for example after its access was changed to **Read Only**.
+RotorFS then stops offering **Reconnect** and stops trying by itself, and the
+folder's row asks you to eject the folder in Finder and click **Connect**.
 
 ### Forget a saved connection
 
@@ -184,7 +241,7 @@ click **Forget Connection…** on the folder's row to clear it.
 
 ## Settings
 
-Settings (⌘,) has two tabs. **General** has seven switches, the last four
+Settings (⌘,) has two tabs. **General** has nine switches, the last four
 under **Advanced**. **Status** always shows the setup checklist, which the
 **This Mac** card shows only during setup, and the identifier of the build
 that's running.
@@ -194,7 +251,9 @@ that's running.
 | **Open at login** | Off | Opens RotorFS in the menu bar, without its window, when you log in. Sharing doesn't depend on it, because the background service starts at login by itself. If macOS hasn't approved the login item, click **Open Login Items Settings…** under the switch to allow it. | — | At your next login |
 | **Show in menu bar** | On | Shows the RotorFS menu bar item. With it off, RotorFS keeps its Dock icon, so you can always get back to it. | — | Right away |
 | **Show notifications** | On | Lets RotorFS notify you when another Mac asks to trust this one or a connection is interrupted. macOS also has to allow them: the first time, click **Turn On…** on the **This Mac** card or under the switch. If macOS blocks them, for example because you declined its prompt, click **Open System Settings…** under the switch and allow RotorFS notifications there. | — | Right away |
-| **Use multiple Thunderbolt links** | On | On your Mac: when the Macs are joined by two to four cables on standalone ports, RotorFS reads and writes folders over all of them at once. | — | After you eject the folder in Finder and connect again; a folder resumed with **Reconnect** keeps the setting it opened with |
+| **Reconnect folders automatically** | On | On your Mac: when a connection ends and its volume is still in Finder, RotorFS tries to reconnect it by itself. See [When a connection is interrupted](#when-a-connection-is-interrupted). With it off, a folder waits for you to click **Reconnect**, except that a folder on several cables still moves to the others when one of them loses its link. | — | From the next attempt |
+| **Move folders to faster links automatically** | On | On your Mac: when a faster route to a folder's Mac comes up, such as the cable while the folder uses the network, another cable, or Ethernet while it uses Wi-Fi, RotorFS moves the folder to it without ejecting it. See [Which route a folder takes](#which-route-a-folder-takes). With it off, click **Use Faster Link** on the folder's row. | Apps using a folder wait a few seconds while it moves | From the next move |
+| **Use multiple Thunderbolt links** | On | On your Mac: when the Macs are joined by two to four cables on standalone ports, RotorFS reads and writes folders over all of them at once. | — | After you eject the folder in Finder and connect again: a folder that RotorFS reconnects or moves to a faster link keeps the setting it opened with, except that while the switch is off, cables you plug in don't join a folder that's open |
 | **Use extra processor cores for shared folders** | On | On the sharing Mac: uses up to two more processor cores per Thunderbolt link to speed up other Macs' reads. | More processor time on the sharing Mac, only while another Mac reads | Right away; a read already in progress finishes with the old setting |
 | **Use an extra processor core for small reads** | On | On your Mac: speeds up apps that read many small pieces of a file, by about 10%. | One more core on your Mac for each folder an app reads this way, while those reads are coming in | Right away |
 | **Recheck missing items from other Macs** | On from macOS 27.2; off and unavailable before it | On your Mac: lets an app find a file or folder within seconds when another Mac created it after the app first looked for it, except at the top level of a shared folder. See [Troubleshooting](#a-file-created-on-another-mac-cant-be-found). | A little extra work on both Macs, and the first look into a folder after a recheck takes a little longer | Right away |

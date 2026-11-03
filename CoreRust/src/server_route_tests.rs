@@ -146,6 +146,7 @@ fn prove(
         stop: ptr::null(),
         control: ptr::null(),
         fence: queue.fence,
+        posts: std::ptr::null(),
     };
     let server = Server {
         io: ChannelIo::complete(&SOCKETS).unwrap(),

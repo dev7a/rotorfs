@@ -50,6 +50,8 @@ struct RotorFSAppSettingsView: View {
         RotorFSUIStartupRegistration.state
     @State private var notificationsEnabled =
         RotorFSNotificationPreference.isEnabled()
+    @State private var autoReconnect = RotorFSAutoReconnectPreference.isEnabled()
+    @State private var autoFasterLink = RotorFSAutoFasterLinkPreference.isEnabled()
     @State private var multiLink = RotorFSMultiLinkPreference.isEnabled()
     @State private var fastReads = RotorFSFastReadsPreference.isEnabled()
     @State private var smallReads = RotorFSSmallReadsPreference.isEnabled()
@@ -131,6 +133,36 @@ struct RotorFSAppSettingsView: View {
                 }
             }
 
+            // The footer says what the switch does, when RotorFS tries, and
+            // what turning it off leaves: the press. The Agent reads it at
+            // every attempt, so the next one follows the switch.
+            Section {
+                Toggle("Reconnect folders automatically", isOn: Binding(
+                    get: { autoReconnect },
+                    set: { enabled in
+                        RotorFSAutoReconnectPreference.setEnabled(enabled)
+                        autoReconnect = RotorFSAutoReconnectPreference.isEnabled()
+                    }))
+            } footer: {
+                Text(Self.autoReconnectFooter)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            // The footer names the cost, which is why this is a switch:
+            // apps using the folder wait while it moves. The Agent reads it
+            // before every move, so the next one follows the switch.
+            Section {
+                Toggle("Move folders to faster links automatically", isOn: Binding(
+                    get: { autoFasterLink },
+                    set: { enabled in
+                        RotorFSAutoFasterLinkPreference.setEnabled(enabled)
+                        autoFasterLink = RotorFSAutoFasterLinkPreference.isEnabled()
+                    }))
+            } footer: {
+                Text(Self.autoFasterLinkFooter)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             Section {
                 Toggle("Use multiple Thunderbolt links", isOn: Binding(
                     get: { multiLink },
@@ -209,6 +241,12 @@ struct RotorFSAppSettingsView: View {
         }
     }
 
+    static let autoReconnectFooter =
+        "When a connection ends and the folder is still in Finder, RotorFS tries to reconnect it: within seconds, then less often for an hour, and again whenever a cable or network comes back. With this off, folders wait for you to click Reconnect. Changes apply from the next attempt."
+
+    static let autoFasterLinkFooter =
+        "When a faster way to reach a Mac comes up, such as a Thunderbolt cable, a second cable or Ethernet instead of Wi-Fi, RotorFS moves the folders connected from that Mac onto it. Apps using a folder pause for a few seconds while it moves. With this off, click Use Faster Link on the folder instead."
+
     /// Said in the footer of the switch it contradicts, so the two read
     /// as one statement: RotorFS would notify, and the system will not.
     static let notificationsDeniedFooter =
@@ -274,6 +312,8 @@ struct RotorFSAppSettingsView: View {
 
     private func refreshSettings() {
         registrationState = RotorFSUIStartupRegistration.state
+        autoReconnect = RotorFSAutoReconnectPreference.isEnabled()
+        autoFasterLink = RotorFSAutoFasterLinkPreference.isEnabled()
         multiLink = RotorFSMultiLinkPreference.isEnabled()
         fastReads = RotorFSFastReadsPreference.isEnabled()
         smallReads = RotorFSSmallReadsPreference.isEnabled()

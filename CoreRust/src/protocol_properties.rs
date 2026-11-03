@@ -981,8 +981,11 @@ crate::property::properties! {
     ) {
         let (request, sequence, offset, length, checksum) = fields;
         let mut bytes = [fill; HEADER + 8];
-        DataHeader::new(request, sequence, offset, length, checksum).encode(&mut bytes);
-        prop_assert!(bytes[40..HEADER].iter().all(|&b| b == 0));
+        let mut sealed = DataHeader::new(request, sequence, offset, length);
+        sealed.checksum = checksum;
+        sealed.encode(&mut bytes);
+        prop_assert_eq!(u32_at(&bytes, 40), sealed.flags);
+        prop_assert!(bytes[44..HEADER].iter().all(|&b| b == 0));
         prop_assert!(bytes[HEADER..].iter().all(|&b| b == fill));
         let header = DataHeader::decode(&bytes).unwrap();
         prop_assert_eq!(

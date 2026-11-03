@@ -28,15 +28,16 @@
 // exchange record and the read slot, depth and payload geometry, which equal
 // the share values.
 enum {
-    // Protocol 26: a bounded ReadBatch beside compact single-read frames;
+    // Protocol 27: a bounded ReadBatch beside compact single-read frames;
     // reads striped in 4 MiB, so a 16 MiB read covers both lanes evenly;
     // per-transaction RDMA read/write control on the lane QP; a batch's
     // successor sent before its predecessor's ACK; operation 16, Changes,
     // the serving Mac's folder change journal; an RDMA write that names its
-    // file ranges in a table and sends each message at its own length; and
-    // a file's creation that opens the file and answers its read-write
-    // handle.
-    TLShareProtocolVersion = 26,
+    // file ranges in a table and sends each message at its own length; a
+    // file's creation that opens the file and answers its read-write
+    // handle; and a data header whose checksum covers the header on every
+    // message and its payload on the messages it flags.
+    TLShareProtocolVersion = 27,
     TLShareReadBatchMaximum = 12,
     TLShareMaximumReadLanes = 4,
     TLShareReadStripeBytes = 4 * 1024 * 1024,
@@ -63,6 +64,13 @@ enum {
     TLShareResponseMagic = 0x544c5359,
     TLShareDirectoryMagic = 0x544c5345,
     TLShareDataMagic = 0x544c5344,
+    /* TLShareDataHeader.flags: the checksum covers the payload too. */
+    TLShareDataPayloadChecked = 1,
+    /* An RDMA sender checks every payload under
+     * TLShareDataSmallPayloadBytes and about one in TLShareDataCheckEvery of
+     * the rest; a TCP sender checks every payload. */
+    TLShareDataCheckEvery = 64,
+    TLShareDataSmallPayloadBytes = 64 * 1024,
     TLPeerProofMagic = 0x544c5052,
     TLPeerProofVersion = 1,
     TLShareRDMARouteListMagic = 0x544c524c,
@@ -376,10 +384,11 @@ typedef struct __attribute__((packed)) {
     uint64_t logicalOffset;
     uint32_t payloadBytes;
     uint32_t checksum;
-    uint8_t reserved[24];
+    uint32_t flags;
+    uint8_t reserved[20];
 } TLShareDataHeader;
 
-/* RDMA control (share protocol 26). Every lane QP in an RDMA session carries
+/* RDMA control (share protocol 27). Every lane QP in an RDMA session carries
  * its per-transaction read and write control as fixed-size SEND frames of
  * exactly TLShareControlFrameBytes: the record, then zero padding. The server
  * keeps one standing receive (U) for the next uplink frame whenever that frame
@@ -511,13 +520,17 @@ enum { TLRangeWindowMessages = TLRangeDepth * TLRangeAckEveryBatches };
 /* ---- The connection broker's protocol -------------------------------------- */
 
 enum {
-    TLConnectionBrokerProtocolVersion = 14,
+    TLConnectionBrokerProtocolVersion = 15,
     // Explicit standing-volume access; the authenticated peer still grants it.
     TLConnectionBrokerReadOnlyIntentMagic = 0x544c494f,
     TLConnectionBrokerReadWriteIntentMagic = 0x544c4957,
     TLConnectionBrokerRequestMagic = 0x544c4351,
     TLConnectionBrokerTerminalMagic = 0x544c4354,
     TLConnectionBrokerResumeReportMagic = 0x544c4352,
+    // The mounted volume's standing request to hear of a handover: the
+    // broker keeps the connection and answers it only when the session
+    // moves the volume to another route.
+    TLConnectionBrokerHandoverNoticeMagic = 0x544c4348,
     // 0x544c434e is reserved and never valid.
     TLConnectionBrokerResponseMagic = 0x544c4353,
     TLConnectionBrokerAddressBytes = 64,
@@ -542,6 +555,17 @@ enum {
     TLConnectionBrokerResumeOutcomeIdentityMismatch = 1,
     TLConnectionBrokerResumeOutcomeReadOnlyDowngrade = 2,
     TLConnectionBrokerResumeOutcomeTransportFailure = 3,
+};
+
+// A handover, one word each way on the notice connection. The broker sends
+// Notice when its session is about to move the volume to a new route; the
+// volume answers Drained once every operation admitted before it has run and
+// every buffered write has gone out on the old session, which it has then
+// let go of, or Refused when it cannot hand over.
+enum {
+    TLConnectionBrokerHandoverNotice = 1,
+    TLConnectionBrokerHandoverDrained = 0,
+    TLConnectionBrokerHandoverRefused = 1,
 };
 
 typedef struct __attribute__((packed)) {
@@ -1190,6 +1214,11 @@ int RotorFSFileRecordFailure(const RotorFSFileRecord *);
 /* ---- The share volume ------------------------------------------------------- */
 
 enum { RotorFSVolumeAdmissionSeconds = 60 };
+/* How long a session over more than one link that failed waits to learn
+ * whether one of its links went down: the module holds its volume's
+ * operations that long, and the Agent's session waits as long before it
+ * names the interruption's cause. */
+enum { RotorFSLaneLossSettleMilliseconds = 1000 };
 typedef struct RotorFSVolumeCore RotorFSVolumeCore;
 enum { RotorFSVolumeCacheNone, RotorFSVolumeCacheRead, RotorFSVolumeCacheWrite };
 /* What a kernel cache call does to an item: revoke a file the share lost, or
@@ -1389,7 +1418,10 @@ RotorFSVolumeFailure RotorFSVolumeChecked(RotorFSVolumeCore *, void *item, void 
 void RotorFSVolumeReclaimAccepted(RotorFSVolumeCore *, void *item, void *file);
 RotorFSVolumeFailure RotorFSVolumeLookup(RotorFSVolumeCore *, void *directory, RotorFSVolumeText name,
     RotorFSVolumeNameResult *);
-RotorFSVolumeFailure RotorFSVolumeGetAttributes(RotorFSVolumeCore *, void *item, RotorFSVolumeNameResult *);
+/* *lost: NULL, or the file (+1) of an item the share lost, whose revocation
+ * the adapter must start/join (RotorFSVolumeRevoke) before it replies. */
+RotorFSVolumeFailure RotorFSVolumeGetAttributes(RotorFSVolumeCore *, void *item, void **lost,
+    RotorFSVolumeNameResult *);
 RotorFSVolumeFailure RotorFSVolumeSetAttributes(RotorFSVolumeCore *, void *item, bool hasSize, uint64_t size,
     RotorFSVolumeNameResult *);
 RotorFSVolumeFailure RotorFSVolumeCreateItem(RotorFSVolumeCore *, void *directory, RotorFSVolumeText name,
@@ -1657,5 +1689,16 @@ int RotorFSRouteProbeRun(const RotorFSRouteProbeConfig *, char *failure,
 
 /* Sets a run's stop flag. Safe from any thread, and idempotent. */
 void RotorFSHelperRequestStop(atomic_int *stop);
+
+/* ---- The link watcher -------------------------------------------------------- */
+
+/* The process's link watcher (CoreRust/src/link_watch.rs), which notes each
+ * RDMA device whose Thunderbolt peer ends. Start starts it if nothing in the
+ * process has. LostSince answers whether the peer of the device named
+ * `device`, an rdma_enN name, ended at or after `since`, on the
+ * CLOCK_UPTIME_RAW clock in nanoseconds (DispatchTime's uptimeNanoseconds),
+ * as this process's watcher saw it: false for a NULL name. */
+void RotorFSLinkWatchStart(void);
+bool RotorFSLinkLostSince(const char *device, uint64_t since);
 
 #endif

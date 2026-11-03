@@ -60,7 +60,7 @@ struct RotorFSMacDetailsPopover: View {
 
     private var header: some View {
         HStack(spacing: 12) {
-            RotorFSDeviceGlyphView(symbolName: card.glyph)
+            RotorFSMacPicture(modelCode: card.hardwareModel)
             VStack(alignment: .leading, spacing: 2) {
                 Text(card.displayName)
                     .font(.title3.weight(.semibold))

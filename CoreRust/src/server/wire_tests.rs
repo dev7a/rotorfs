@@ -48,6 +48,13 @@ const SLOT: usize = protocol::TLShareSlotBytes as usize;
 const FRAME: usize = protocol::TLShareControlFrameBytes as usize;
 const PAYLOAD: usize = protocol::TLSharePayloadBytes as usize;
 const CLIENT_DATA: usize = 24 * 3 * SLOT;
+
+/// Damages a data message on the wire: a payload byte where its header
+/// checks the payload, else a header byte the checksum covers.
+fn damage(bytes: &mut [u8]) {
+    let checked = crate::frame::DataHeader::decode(bytes).is_some_and(|h| h.checks_payload());
+    bytes[if checked { 64 } else { 44 }] ^= 1;
+}
 const SERVER_DATA: usize = 2 * 3 * SLOT;
 const CLIENT: usize = 0;
 const SERVER: usize = 1;
@@ -234,14 +241,14 @@ fn deliver(w: &mut Wire, from: usize) {
             w.frames.push((request, sequence, magic));
             if w.corrupt == Some((request, sequence)) {
                 w.corrupt = None;
-                bytes[64] ^= 1;
+                damage(&mut bytes);
             }
             if let Some((nth, frame)) = w.corrupt_successor
                 && w.successors.get(nth) == Some(&request)
                 && frame == sequence
             {
                 w.corrupt_successor = None;
-                bytes[64] ^= 1;
+                damage(&mut bytes);
             }
             if w.close_at == Some(Step::First) && w.successors.contains(&request) {
                 w.close_at = None;
@@ -253,7 +260,7 @@ fn deliver(w: &mut Wire, from: usize) {
             let (request, sequence) = (u64_at(&bytes, 8), u64_at(&bytes, 16));
             if w.corrupt_write == Some((request, sequence)) {
                 w.corrupt_write = None;
-                bytes[64] ^= 1;
+                damage(&mut bytes);
             }
         } else {
             let frame = protocol::uplink(&bytes, crc).expect("a valid uplink frame");
@@ -344,7 +351,7 @@ unsafe extern "C" fn post(
                     .filter(|r| r.id != protocol::TLShareDownlinkWorkID as u64)
                     .count()
                     <= 3,
-                "the client RQ holds one group at most"
+                "the client RQ holds three data receives at most"
             );
             deliver(w, 1 - side);
         }
@@ -674,6 +681,7 @@ impl Client {
             stop: ptr::null(),
             control: ptr::from_ref(self.control.as_ref()),
             fence: std::sync::Arc::as_ptr(&self.fence),
+            posts: std::ptr::null(),
         }
     }
     fn context(&self) -> client_read::ReadContext {
@@ -770,13 +778,9 @@ impl ReadState for Client {
         // SAFETY: the client's context, live for the call.
         unsafe { verbs::ready(&self.verbs()) }
     }
-    fn post(&self, id: u64, sequence: u64, bank: u32, lengths: &[u32]) -> c_int {
+    fn post(&self, id: u64, sequence: u64, bank: u32, slot: u32, lengths: &[u32]) -> c_int {
         // SAFETY: the client's slab stays registered through the transaction.
-        unsafe { verbs::post_receives(&self.verbs(), id, sequence, bank, lengths) }
-    }
-    fn poll(&self, id: u64, sequence: u64, lengths: &[u32]) -> c_int {
-        // SAFETY: this thread is the client CQ's only consumer.
-        unsafe { verbs::poll_receives(&self.verbs(), id, sequence, lengths) }
+        unsafe { verbs::post_receives(&self.verbs(), id, sequence, bank, slot, lengths) }
     }
     fn poll_progress(
         &self,
@@ -786,8 +790,9 @@ impl ReadState for Client {
         progress: &mut verbs::ReceiveProgress,
         wait: bool,
         until: usize,
+        slack: bool,
     ) -> c_int {
-        // SAFETY: as above.
+        // SAFETY: this thread is the client CQ's only consumer.
         unsafe {
             verbs::poll_receive_progress(
                 &self.verbs(),
@@ -797,6 +802,7 @@ impl ReadState for Client {
                 progress,
                 wait,
                 until,
+                slack,
             )
         }
     }

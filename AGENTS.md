@@ -9,6 +9,8 @@ A commit that changes only Markdown files or images, such as `README.md`, the gu
 - `docs/DESIGN.md`: `script/generate_report_codes.py` generates the report catalog from its "Report codes" table. Run `python3 script/generate_report_codes.py --check`, and run the full suite if the table changes.
 - `CHANGELOG.md`: it feeds the release notes. Run `python3 -m unittest script/release/test_release.py`.
 
+A commit that changes only comments in Swift files needs no full run either: check that the diff changes no code and that `git diff --check` passes. Some tests read a source file as text and look for its code in order, so search `Tests/` for each changed file's path, for example `git grep -n 'Service/RotorFSServiceProtocol.swift' Tests`. If a test reads the part of the file where the comment changed, run the full suite. This does not cover Rust: its doc comments run as tests and Clippy checks them.
+
 ## Configuration format
 
 A change to the configuration format must ship a migration from the last released schema. The frozen schema-7 configuration in `Tests/TLProductCoreTests.swift` enforces this, and **Reset RotorFS…** covers only a configuration that can't be read. See [Configuration format changes](docs/DEVELOPMENT.md#configuration-format-changes).

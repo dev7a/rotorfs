@@ -1,5 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <g transform="translate(512 512) scale(4.266667) translate(-128 -128)">
-    <path d="M140 62l-38 74h30l-10 58 44-80h-32z" fill="#ffffff"/>
+  <defs>
+    <linearGradient id="face" x1="440" y1="300" x2="580" y2="720" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#d6f7ff"/></linearGradient>
+  </defs>
+  <g transform="translate(512 512) scale(3.413333) translate(-128 -128)">
+    <path d="M140 62l-38 74h30l-10 58 44-80h-32z" fill="url(#face)"/>
   </g>
 </svg>

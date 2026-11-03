@@ -87,9 +87,8 @@ struct RotorFSThisMacCard: View {
     /// would sit about 7 pt under that shield across the Map.
     private func header(_ checklist: RotorFSSetupChecklist) -> some View {
         HStack(spacing: 12) {
-            RotorFSDeviceGlyphView(
-                symbolName: store.snapshot.identity?.glyph
-                    ?? RotorFSDeviceGlyph.fallbackSymbolName)
+            RotorFSMacPicture(
+                modelCode: store.snapshot.identity?.hardwareModel)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 12) {
                     Text(store.snapshot.localDisplayName ?? "This Mac")

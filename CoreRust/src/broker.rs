@@ -25,7 +25,7 @@ use std::{
 };
 
 header_constants! {
-    TLConnectionBrokerProtocolVersion: c_int = 14;
+    TLConnectionBrokerProtocolVersion: c_int = 15;
     /// Explicit standing-volume access; the authenticated peer still grants
     /// it.
     TLConnectionBrokerReadOnlyIntentMagic: c_int = 0x544c494f;
@@ -33,6 +33,10 @@ header_constants! {
     TLConnectionBrokerRequestMagic: c_int = 0x544c4351;
     TLConnectionBrokerTerminalMagic: c_int = 0x544c4354;
     TLConnectionBrokerResumeReportMagic: c_int = 0x544c4352;
+    /// The mounted volume's standing request to hear of a handover: the
+    /// broker keeps the connection and answers it only when the session
+    /// moves the volume to another route (TLConnectionBrokerHandover...).
+    TLConnectionBrokerHandoverNoticeMagic: c_int = 0x544c4348;
     /// 0x544c434e is reserved; the broker refuses it.
     TLConnectionBrokerResponseMagic: c_int = 0x544c4353;
     TLConnectionBrokerAddressBytes: c_int = 64;
@@ -53,6 +57,15 @@ header_constants! {
     TLConnectionBrokerResumeOutcomeIdentityMismatch: c_int = 1;
     TLConnectionBrokerResumeOutcomeReadOnlyDowngrade: c_int = 2;
     TLConnectionBrokerResumeOutcomeTransportFailure: c_int = 3;
+    // A handover, one word each way on the notice connection. The broker
+    // sends Notice when its session is about to move the volume to a new
+    // route; the volume answers Drained once every operation admitted
+    // before it has run and every buffered write has gone out on the old
+    // session, which it has then let go of, or Refused when it cannot hand
+    // over (a session already failed, a volume stopping).
+    TLConnectionBrokerHandoverNotice: c_int = 1;
+    TLConnectionBrokerHandoverDrained: c_int = 0;
+    TLConnectionBrokerHandoverRefused: c_int = 1;
 }
 
 #[allow(non_snake_case)]
@@ -796,6 +809,28 @@ fn exchange(
     Ok(Some((decode(&response)?, socket)))
 }
 
+/// The handover notice request (operation 4) on a fresh connection, which
+/// comes back open: the broker answers it only when it hands the volume over.
+fn notice(
+    socket: Option<&[u8]>,
+    root: Option<&[u8]>,
+    pid: c_int,
+    id: &[u8; 16],
+) -> Result<OwnedFd, Outcome> {
+    let socket = connect(socket, root, pid)?;
+    let mut request = [0u8; 24];
+    put_u32(
+        &mut request,
+        0,
+        TLConnectionBrokerHandoverNoticeMagic as u32,
+    );
+    put_u32(&mut request, 4, TLConnectionBrokerProtocolVersion as u32);
+    request[8..24].copy_from_slice(id);
+    transfer(socket.as_fd(), &mut request, true)
+        .map_err(|code| fail(code, c"handover notice request failed"))?;
+    Ok(socket)
+}
+
 /// Whether `paths` names a socket a broker of this user bound in the container.
 ///
 /// # Safety
@@ -912,6 +947,17 @@ impl Client {
     /// Answers the resume the broker handed over with `outcome`.
     pub(crate) fn outcome(&self, outcome: u32) -> Result<(), Refusal> {
         self.report(3, outcome)
+    }
+    /// Asks the broker to tell this volume when its session hands it over
+    /// to a new route, on the connection this returns.
+    pub(crate) fn notice(&self) -> Result<OwnedFd, Refusal> {
+        notice(
+            self.socket.as_deref(),
+            self.root.as_deref(),
+            self.pid,
+            &self.connection,
+        )
+        .map_err(refusal)
     }
     fn report(&self, operation: u32, argument: u32) -> Result<(), Refusal> {
         exchange(

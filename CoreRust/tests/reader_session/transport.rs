@@ -9,7 +9,7 @@ use crate::{
     hooks::{
         CLOSE_WATCH, CLOSED, DESTROYS, HeldSource, JOIN_QUEUE, JOINED, JUMPED, JUMPS,
         POLL_MILLISECONDS, RESUME_QUEUE, STREAM_QUEUE, Signal, WATCH_QUEUE, WATCHES, deliver,
-        polls_scheduled, watch_on,
+        poll_pace, polls_scheduled, watch_on,
     },
     peer::{
         Control, EPOCH_STEP, File, Lane, TCP_WRITE, assert_peer_closed, assert_peer_open, config,
@@ -828,6 +828,11 @@ pub(crate) fn lost_link_fences_the_lane() {
     assert_eq!(endpoint.requests(), requests);
     assert!(reader.failed());
     assert_eq!(spy.terminal(), 0, "a lost link is no terminal end");
+    assert!(
+        eventually(2.0, || poll_pace() == 2000),
+        "a session over one link asks for its resume at the ordinary pace, not {}",
+        poll_pace()
+    );
     reader.invalidate();
     control.assert_closed();
     assert_eq!(spy.terminal(), 0);

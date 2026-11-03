@@ -14,7 +14,7 @@ mod views;
 #[path = "volume_writes.rs"]
 mod writes;
 use crate::{
-    dispatch::{self, USER_INITIATED},
+    dispatch::{self, Handlers, Source, USER_INITIATED},
     file_state::Object,
     namespace::{Facts, FileRef},
     native, protocol,
@@ -27,6 +27,7 @@ use std::{
     cell::UnsafeCell,
     collections::{BTreeMap, BTreeSet},
     ffi::{CStr, c_char, c_int, c_void},
+    os::fd::{AsRawFd, IntoRawFd, OwnedFd},
     ptr,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -48,6 +49,10 @@ pub(crate) const RotorFSVolumeWriteMemoryLimit: c_int = 2 * RotorFSVolumeFlushTh
 pub(crate) const RotorFSVolumeFlushThreshold: c_int = protocol::TLShareMaximumCoalescedWriteBytes;
 header_constants! {
     RotorFSVolumeAdmissionSeconds: c_int = 60;
+    // How long a session over more than one link that failed waits to
+    // learn whether one of its links went down, in the module's hold and
+    // in the Agent's choice of the interruption's cause (session.rs).
+    RotorFSLaneLossSettleMilliseconds: c_int = 1000;
     RotorFSVolumeCacheNone: c_int = 0;
     RotorFSVolumeCacheRead: c_int = 1;
     RotorFSVolumeCacheWrite: c_int = 2;
@@ -121,12 +126,12 @@ fn barrier_scope(scope: u32) -> u32 {
     }
 }
 /// Why an operation is refused admission: the volume is stopping (ENXIO),
-/// or `operations` already fill it (EAGAIN, which a caller waits out); zero
-/// admits it.
-fn admission(stopping: bool, operations: u64) -> c_int {
+/// or `operations` already fill it or a handover is `holding` it (EAGAIN,
+/// which a caller waits out); zero admits it.
+fn admission(stopping: bool, operations: u64, holding: bool) -> c_int {
     if stopping {
         libc::ENXIO
-    } else if operations >= RotorFSVolumeOperationLimit as u64 {
+    } else if operations >= RotorFSVolumeOperationLimit as u64 || holding {
         libc::EAGAIN
     } else {
         0
@@ -298,6 +303,21 @@ core_layout! {
 struct State {
     operations: u64,
     global: u64,
+    /// A handover holds every new operation, read and write at admission
+    /// until the session that takes the volume over has resumed it, or the
+    /// hold has lasted `HANDOVER_HOLD_SECONDS`: an app meets a pause where
+    /// an interruption would have answered EIO.
+    holding: bool,
+    /// Which hold an expiry belongs to: one that outlived its hold finds a
+    /// newer one, or none, and leaves it alone.
+    hold_generation: u64,
+    /// The hold is a lost link's (hold_for_lane_loss): the session failed
+    /// and the reads that met it wait for the one that resumes the volume.
+    lane_hold: bool,
+    /// The failure the latest lost link's hold was for (Session::lane_loss):
+    /// a failure is held once, so a resume that did not take, or a settle
+    /// the link watcher said nothing in, leaves what follows to meet it.
+    lane_hold_for: u64,
     fences: BTreeMap<u64, u64>,
     stopping: bool,
     invalidated: bool,
@@ -351,6 +371,11 @@ pub struct Core {
     /// The user's folder-updates switch, as followChanges answered it last:
     /// only the serial executor reads it (volume_changes.rs).
     follow_changes: UnsafeCell<crate::setting::Setting>,
+    /// The serial queue the handover notice is read on.
+    notice_queue: dispatch::Queue,
+    /// The source watching the broker's answer to this volume's standing
+    /// handover request, while there is one.
+    notice: Mutex<Option<Notice>>,
     /// The reader's native owner, which keeps the reader alive until every
     /// other field has gone: it is declared last, so it drops last.
     _reader_owner: native::Strong,
@@ -487,6 +512,14 @@ impl Core {
         // SAFETY: run_read_job consumes the job exactly once.
         unsafe { dispatch::submit_global(USER_INITIATED, job.cast(), run_read_job) };
     }
+    /// Whether the volume is stopping, taking the condition to look.
+    unsafe fn stopping_now(&self) -> bool {
+        let held = self.lock();
+        // SAFETY: condition held.
+        let stopping = unsafe { self.stopping() };
+        drop(held);
+        stopping
+    }
     unsafe fn stopping(&self) -> bool {
         // SAFETY: caller holds condition; only copies a value.
         unsafe { self.state(|s| s.stopping) }
@@ -523,7 +556,7 @@ impl Core {
         length: usize,
     ) -> bool {
         // SAFETY: condition held, copy fence state without retaining a borrow.
-        if unsafe { self.state(|s| s.global != 0 || s.fences.contains_key(&file)) } {
+        if unsafe { self.state(|s| s.global != 0 || s.holding || s.fences.contains_key(&file)) } {
             return true;
         }
         // SAFETY: condition held; the caller retains the record.
@@ -545,11 +578,239 @@ impl Core {
         let (count, bytes) = unsafe { self.state(|s| (s.writes.count(), s.writes.bytes)) };
         buffer_full(count, bytes, length)
     }
+    /// Asks the broker to tell this volume when its session hands it over
+    /// to another route, and watches for the answer. A volume with no
+    /// broker, or whose broker does not take the request, never hears of a
+    /// handover, and its session ends at any interruption.
+    fn listen_for_handover(&self) {
+        let Some(broker) = self.reader().broker.as_ref() else {
+            return;
+        };
+        let Ok(socket) = broker.notice() else {
+            return;
+        };
+        let descriptor = socket.into_raw_fd();
+        let handlers = Handlers {
+            context: Arc::new(NoticeEvent {
+                core: ptr::from_ref(self),
+                // SAFETY: the native volume is live while it calls into its
+                // core, and allows weak references.
+                owner: unsafe { native::Weak::new(self.native) },
+                descriptor,
+            }),
+            event: notice_event,
+            cancel: notice_cancelled,
+        };
+        let Some(source) = Source::read(descriptor, &self.notice_queue, handlers) else {
+            // SAFETY: no source took the descriptor; it is closed once, here.
+            unsafe { libc::close(descriptor) };
+            return;
+        };
+        source.resume();
+        let old = self
+            .notice
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(Notice { source, descriptor });
+        drop(old);
+    }
+    /// The notice connection `descriptor` is readable: the broker's notice,
+    /// or the connection's end. Either way the request is over: a request
+    /// hears of one handover at most, and the session that takes the volume
+    /// over is asked again once it has.
+    fn notice_readable(&self, descriptor: c_int) {
+        let mut word = [0u8; 4];
+        // SAFETY: the event's source keeps the descriptor open through its
+        // handlers; four writable bytes.
+        let count = unsafe {
+            libc::recv(
+                descriptor,
+                word.as_mut_ptr().cast(),
+                word.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if count < 0
+            && matches!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EAGAIN | libc::EINTR)
+            )
+        {
+            return;
+        }
+        let notice = count == word.len() as isize
+            && u32::from_be_bytes(word) == crate::broker::TLConnectionBrokerHandoverNotice as u32;
+        // The answer goes out on a duplicate: the source's cancel handler
+        // closes the descriptor it watched.
+        let answer = notice
+            .then(|| {
+                // SAFETY: as above.
+                unsafe { std::os::fd::BorrowedFd::borrow_raw(descriptor) }
+                    .try_clone_to_owned()
+                    .ok()
+            })
+            .flatten();
+        let mut current = self.notice.lock().unwrap_or_else(PoisonError::into_inner);
+        let old = if current.as_ref().is_some_and(|n| n.descriptor == descriptor) {
+            current.take()
+        } else {
+            None
+        };
+        drop(current);
+        drop(old);
+        if let Some(answer) = answer {
+            self.handover(answer);
+        }
+    }
+    /// Starts handing the volume over: from here every new operation waits
+    /// at admission, and the handover job runs behind every operation
+    /// admitted before it. Refused at once while the volume stops, while a
+    /// hold is already running, or once the session has failed.
+    fn handover(&self, answer: OwnedFd) {
+        let held = self.lock();
+        // SAFETY: condition held; only copies leave the state.
+        let refused = unsafe { self.state(|s| s.stopping || s.holding) } || self.failed();
+        if refused {
+            drop(held);
+            reply_to_notice(answer, crate::broker::TLConnectionBrokerHandoverRefused);
+            return;
+        }
+        let deadline =
+            Instant::now() + Duration::from_secs_f64(crate::session::HANDOVER_DRAIN_SECONDS);
+        // SAFETY: condition held, admission and scheduling ordered with
+        // every operation admitted before the hold.
+        unsafe {
+            self.state(|s| {
+                s.holding = true;
+                s.hold_generation += 1;
+            });
+            self.schedule(Kind::Handover { answer, deadline }, 0);
+        }
+        drop(held);
+    }
+    /// On the serial executor, behind every operation admitted before the
+    /// notice and the reads the job's barrier waited for: waits for the
+    /// writes still copying, sends every buffered write on the old session
+    /// and lets that session go. False when nothing was handed over: the
+    /// volume is stopping, the session failed before or during the flush,
+    /// a file open on its handle could not be opened again on the next
+    /// session (strands_open_file), or the drain outlived `deadline` or the
+    /// Agent's wait on `answer`, so the session the Agent keeps running is
+    /// the one the volume keeps.
+    unsafe fn hand_over(&self, answer: &OwnedFd, deadline: Instant) -> bool {
+        let mut held = self.lock();
+        // SAFETY: condition held at each look; no borrow crosses the wait.
+        while unsafe { self.state(|s| s.replying) } != 0 {
+            held = self.wait_retirement(held);
+        }
+        // SAFETY: condition held.
+        let stopping = unsafe { self.stopping() };
+        drop(held);
+        if stopping || self.failed() {
+            return false;
+        }
+        // SAFETY: serial flush with no condition or state borrow held.
+        unsafe { self.flush(ptr::null_mut()) };
+        let gave_up = || Instant::now() >= deadline || agent_left(answer);
+        // SAFETY: serial executor with no condition or state borrow held.
+        if unsafe { self.strands_open_file(gave_up) } || gave_up() {
+            return false;
+        }
+        let session = self.reader().session();
+        let _monitor = session.monitor();
+        session.hand_over_locked()
+    }
+    /// Ends the hold, every one or only the one of `generation`, and wakes
+    /// what it held back: the reads a lost link's hold kept run again on a
+    /// session that resumed, or meet the failed one.
+    fn release_hold(&self, generation: Option<u64>) {
+        let held = self.lock();
+        // SAFETY: condition held.
+        let parked = unsafe {
+            self.state(|s| {
+                if s.holding && generation.is_none_or(|g| g == s.hold_generation) {
+                    s.holding = false;
+                    s.lane_hold = false;
+                    std::mem::take(&mut s.reads.parked)
+                } else {
+                    Vec::new()
+                }
+            })
+        };
+        self.notify();
+        drop(held);
+        // SAFETY: no condition or state borrow held.
+        unsafe { reads::release_parked(self, parked) };
+    }
+    /// Holds every new operation, as a handover does, once the session that
+    /// failed may have lost one of its links while another stays up
+    /// (Session::lane_loss): the Agent then moves the volume to the links
+    /// still up at once, and what the hold keeps back, the reads that met
+    /// the failed session included, runs on the session that resumes it.
+    /// True while a lost link's hold holds the volume. A read that met the
+    /// failure passes the demand family it ran on (`family`), whose failure
+    /// fails the session only once its last read has retired.
+    ///
+    /// # Safety
+    /// The caller holds the condition.
+    pub(super) unsafe fn hold_for_lane_loss(
+        &self,
+        family: Option<&crate::reader::read_operations::DemandFamily>,
+    ) -> bool {
+        // SAFETY: the caller holds the condition.
+        let (holding, lane_hold, stopping) =
+            unsafe { self.state(|s| (s.holding, s.lane_hold, s.stopping)) };
+        if holding || stopping {
+            return holding && lane_hold;
+        }
+        let session = self.reader().session();
+        // A read that fails fails its family once the family's last read
+        // has retired (reads::retire): until then only the reads know.
+        // SAFETY: the caller holds the condition.
+        let failing = unsafe { self.state(|s| s.reads.failed) };
+        let family_failed = family.is_some_and(|family| {
+            (failing || family.failed()) && self.reader().is_current(&family.family)
+        });
+        if family_failed {
+            session.note_family_failure();
+        }
+        let Some(at) = session.lane_loss(family_failed) else {
+            return false;
+        };
+        // SAFETY: the caller holds the condition.
+        if unsafe { self.state(|s| s.lane_hold_for) } == at {
+            return false;
+        }
+        // SAFETY: the caller holds the condition, which orders the hold with
+        // admission and with every expiry of an older one.
+        unsafe {
+            let generation = self.state(|s| {
+                s.holding = true;
+                s.lane_hold = true;
+                s.lane_hold_for = at;
+                s.hold_generation += 1;
+                s.hold_generation
+            });
+            let settled = at + (crate::session::LANE_LOSS_SETTLE_SECONDS * 1e9) as u64;
+            self.schedule(
+                Kind::LaneLoss(generation),
+                settled.saturating_sub(monotonic()),
+            );
+        }
+        true
+    }
     /// On serial executor only. No state borrow crosses native work or replies.
     unsafe fn finish_stop(&self) {
         // SAFETY: serial executor, no condition/monitor held. Revocation callbacks
         // can reach stop outside the normal job dispatcher; workers retire alone.
         unsafe { self.wait_reads() };
+        // The reads a lost link's hold kept meet the stop.
+        let held = self.lock();
+        // SAFETY: condition held.
+        let parked = unsafe { self.state(|s| std::mem::take(&mut s.reads.parked)) };
+        drop(held);
+        // SAFETY: serial executor, no condition or state borrow held.
+        unsafe { reads::release_parked(self, parked) };
         let mut held = self.lock();
         // Every write admitted before the stop answers FSKit first. Its
         // copier never waits for the executor, and admission refuses new
@@ -574,6 +835,12 @@ impl Core {
             // granted already finds this volume stopping and is dropped.
             self.reader().session().invalidate();
             self.reader().stop_coordinating(self);
+            drop(
+                self.notice
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take(),
+            );
             self.invalidate_views();
             let held = self.lock();
             // SAFETY: state locked; only this serial executor can finalize stop.
@@ -607,6 +874,71 @@ impl Core {
         }
     }
 }
+/// The source watching a handover notice connection, cancelled on drop.
+struct Notice {
+    source: Source,
+    descriptor: c_int,
+}
+impl Drop for Notice {
+    fn drop(&mut self) {
+        self.source.cancel();
+    }
+}
+/// A notice source's context: the volume it answers for, held weakly, and
+/// the connection it watches, which its cancel handler closes.
+struct NoticeEvent {
+    core: *const Core,
+    owner: native::Weak,
+    descriptor: c_int,
+}
+// SAFETY: the core is only reached through a loaded owner, which keeps it
+// alive, and every call it takes is safe from any thread; the descriptor is
+// a plain number.
+unsafe impl Send for NoticeEvent {}
+// SAFETY: as above; the handlers only read the fields.
+unsafe impl Sync for NoticeEvent {}
+unsafe extern "C" fn notice_event(context: *mut c_void) {
+    // SAFETY: the source holds its context until its finalizer.
+    let event = unsafe { &*context.cast_const().cast::<NoticeEvent>() };
+    if let Some(_owner) = event.owner.load() {
+        // SAFETY: the loaded owner keeps the core alive through the call.
+        unsafe { &*event.core }.notice_readable(event.descriptor);
+    }
+}
+unsafe extern "C" fn notice_cancelled(context: *mut c_void) {
+    // SAFETY: as above. The cancel handler runs once, after the last event.
+    let event = unsafe { &*context.cast_const().cast::<NoticeEvent>() };
+    // SAFETY: the descriptor the source watched; nothing else closes it.
+    unsafe { libc::close(event.descriptor) };
+}
+/// Whether the Agent has closed the notice connection `answer`, as it does
+/// once it stops waiting for the volume's answer.
+fn agent_left(answer: &OwnedFd) -> bool {
+    let mut byte = [0u8; 1];
+    // SAFETY: an open descriptor and one writable byte; nothing is consumed.
+    let count = unsafe {
+        libc::recv(
+            answer.as_raw_fd(),
+            byte.as_mut_ptr().cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    count == 0
+        || (count < 0
+            && !matches!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EAGAIN | libc::EINTR)
+            ))
+}
+/// Answers a handover notice with `word`. A broker that stopped waiting
+/// reads nothing, so the answer is the volume's last word either way.
+fn reply_to_notice(answer: OwnedFd, word: c_int) {
+    let bytes = (word as u32).to_be_bytes();
+    // SAFETY: an open descriptor and four readable bytes. The socket does
+    // not raise SIGPIPE (broker.rs).
+    unsafe { libc::write(answer.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+}
 enum Kind {
     Operation {
         work: Object,
@@ -617,6 +949,19 @@ enum Kind {
     Stop(Object),
     /// A granted credential, which the job's attempt consumes.
     Resume(Option<crate::broker::Grant>),
+    /// The broker's handover notice, answered on this connection once the
+    /// operations admitted before it have run and the old session is let go,
+    /// or refused once `deadline` has passed first.
+    Handover {
+        answer: OwnedFd,
+        deadline: Instant,
+    },
+    /// The end of the hold of this generation (`State::hold_generation`).
+    HoldExpired(u64),
+    /// The end of the settle of the lost link's hold of this generation:
+    /// it goes on to its expiry once the link watcher said a link went down,
+    /// and ends otherwise.
+    LaneLoss(u64),
     Flush(bool),
     Sample,
     /// The folder-change tick of this generation (volume_changes.rs).
@@ -678,7 +1023,9 @@ unsafe fn execute(core: &Core, kind: Kind) {
     // enter active-file counts; queued operations and their own fences cannot
     // make an affected-file barrier wait on itself or on a later executor turn.
     match &kind {
-        Kind::Sample | Kind::Changes(_) => {}
+        // A hold's end touches no session: the reads still running finish
+        // on their own, and the reads it kept wait for it, not for them.
+        Kind::Sample | Kind::Changes(_) | Kind::HoldExpired(_) | Kind::LaneLoss(_) => {}
         Kind::Operation {
             keys, read_barrier, ..
         } => {
@@ -774,10 +1121,101 @@ unsafe fn execute(core: &Core, kind: Kind) {
                 }
             }
             let held = core.lock();
-            // SAFETY: balance the resume fence even when stop suppressed attempt.
-            unsafe { core.state(|s| s.global -= 1) };
+            // SAFETY: balance the resume fence even when stop suppressed
+            // attempt. A hold ends with the attempt that ends a handover or
+            // a lost link's hold, whichever way it went: what it held back
+            // runs on the session it took, or meets the failed one as at any
+            // interruption.
+            let parked = unsafe {
+                core.state(|s| {
+                    s.global -= 1;
+                    s.holding = false;
+                    s.lane_hold = false;
+                    std::mem::take(&mut s.reads.parked)
+                })
+            };
             core.notify();
             drop(held);
+            // SAFETY: serial executor, no condition or state borrow held.
+            unsafe { reads::release_parked(core, parked) };
+            // SAFETY: synchronous reader observation on this executor.
+            if resume && !core.failed() {
+                // The session that took the volume over is a new broker's,
+                // which hears nothing of the request the old one held.
+                core.listen_for_handover();
+            }
+        }
+        Kind::Handover { answer, deadline } => {
+            // SAFETY: serial executor, no condition held.
+            let handed = unsafe { core.hand_over(&answer, deadline) };
+            if handed {
+                // The resume gets its whole window from the moment the old
+                // session went, however long the drain took.
+                let held = core.lock();
+                // SAFETY: condition held; the hold this job began.
+                unsafe {
+                    let generation = core.state(|s| s.hold_generation);
+                    core.schedule(
+                        Kind::HoldExpired(generation),
+                        (crate::session::HANDOVER_HOLD_SECONDS * 1e9) as u64,
+                    );
+                }
+                drop(held);
+            } else {
+                core.release_hold(None);
+            }
+            // A volume that kept its session asks to hear of the next
+            // handover: the notice it answered was its only request.
+            // SAFETY: condition-free observations on the serial executor.
+            let keeps = !handed && !core.failed() && !unsafe { core.stopping_now() };
+            reply_to_notice(
+                answer,
+                if handed {
+                    crate::broker::TLConnectionBrokerHandoverDrained
+                } else {
+                    crate::broker::TLConnectionBrokerHandoverRefused
+                },
+            );
+            if keeps {
+                core.listen_for_handover();
+            }
+        }
+        Kind::HoldExpired(generation) => core.release_hold(Some(generation)),
+        Kind::LaneLoss(generation) => {
+            let held = core.lock();
+            // SAFETY: condition held; only copies leave the state. A family
+            // whose reads have not all retired has not yet failed the
+            // session.
+            let (current, failing) = unsafe {
+                core.state(|s| {
+                    (
+                        s.holding && s.lane_hold && s.hold_generation == generation,
+                        s.reads.failed,
+                    )
+                })
+            };
+            drop(held);
+            if current {
+                // The settle is over: a link that went down while another
+                // stayed up keeps the hold for the Agent's resume, to the
+                // handover's window from the failure; nothing said lets
+                // what it held meet the failed session.
+                match core.reader().session().lane_loss(failing) {
+                    Some(at) => {
+                        let expires = at + (crate::session::HANDOVER_HOLD_SECONDS * 1e9) as u64;
+                        let held = core.lock();
+                        // SAFETY: condition held; the expiry of this hold.
+                        unsafe {
+                            core.schedule(
+                                Kind::HoldExpired(generation),
+                                expires.saturating_sub(monotonic()),
+                            )
+                        };
+                        drop(held);
+                    }
+                    None => core.release_hold(Some(generation)),
+                }
+            }
         }
         Kind::Sample => {
             // SAFETY: admitted sampling runs serially, before stop finalization.
@@ -888,6 +1326,11 @@ pub unsafe extern "C" fn RotorFSVolumeCreate(
         namespace: UnsafeCell::new(namespace),
         state: UnsafeCell::default(),
         follow_changes: UnsafeCell::new(crate::setting::Setting::new(io.follow_changes, native)),
+        notice_queue: dispatch::Queue::serial(
+            c"com.dev7a.RotorFS.handover-notice",
+            Some(USER_INITIATED),
+        ),
+        notice: Mutex::new(None),
         // SAFETY: the caller's live reader, whose native owner is a live
         // Objective-C object, or null in the library's own tests.
         _reader_owner: unsafe { native::Strong::retain((*reader).native) },
@@ -895,6 +1338,8 @@ pub unsafe extern "C" fn RotorFSVolumeCreate(
     // From here until it stops, this volume runs the reader's resumes.
     // SAFETY: the native volume destroys the core from its deinit.
     unsafe { (*reader).coordinate_with(native, core) };
+    // SAFETY: the core just made, which the native volume now owns.
+    unsafe { (*core).listen_for_handover() };
     core
 }
 /// # Safety
@@ -935,9 +1380,12 @@ pub unsafe extern "C" fn RotorFSVolumeSubmit(
     // SAFETY: caller keeps core/work alive through this synchronous call.
     let core = unsafe { &*core };
     let mut held = core.lock();
+    // SAFETY: condition held.
+    unsafe { core.hold_for_lane_loss(None) };
     let deadline = core.deadline();
     // SAFETY: condition held at each inspection, no borrow across wait.
-    while unsafe { core.state(|s| admission(s.stopping, s.operations)) } == libc::EAGAIN {
+    while unsafe { core.state(|s| admission(s.stopping, s.operations, s.holding)) } == libc::EAGAIN
+    {
         let (again, signalled) = core.wait(held, deadline);
         held = again;
         if !signalled {
@@ -945,7 +1393,7 @@ pub unsafe extern "C" fn RotorFSVolumeSubmit(
         }
     }
     // SAFETY: locked snapshot.
-    let error = unsafe { core.state(|s| admission(s.stopping, s.operations)) };
+    let error = unsafe { core.state(|s| admission(s.stopping, s.operations, s.holding)) };
     if error != 0 {
         drop(held);
         // SAFETY: borrowed work live, rejection may reenter after unlocking.
@@ -1057,6 +1505,8 @@ pub unsafe extern "C" fn RotorFSVolumeWrite(
     } else {
         None
     };
+    // SAFETY: condition held.
+    unsafe { core.hold_for_lane_loss(None) };
     let deadline = core.deadline();
     while error.is_none()
         // SAFETY: each observation made under condition; no state reference crosses wait.

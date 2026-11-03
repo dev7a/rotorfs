@@ -991,6 +991,14 @@ if ! swift_has 'reduceMotion ? .held : .pulsing' "$APP_UI/RotorFSLinkView.swift"
   echo "The App's views lost a hookup: Reduce Motion, the notification switch, Settings…, a dismissal's error, the rows' modal gate, or Show in Finder" >&2
   exit 1
 fi
+# The window draws each Mac as its model's picture; only the menu bar
+# extra's rows, where macOS tints, keep the family's symbol tile.
+GLYPH_TILE_FILES="$({ /usr/bin/grep -l -F 'RotorFSDeviceGlyphView(' \
+  "$APP_UI"/*.swift || true; } | /usr/bin/sed 's|.*/||' | /usr/bin/tr '\n' ' ')"
+if [[ "$GLYPH_TILE_FILES" != "RotorFSMenuBarView.swift RotorFSRows.swift " ]]; then
+  echo "A window view draws a Mac's symbol tile instead of its model's picture" >&2
+  exit 1
+fi
 # Trust-and-connect checks its stop flag again inside the mount save's
 # commit; the service client ends the Agent connection when its task is
 # cancelled, and gives the two connect verbs the long timeout.
@@ -1062,6 +1070,19 @@ if ! /usr/bin/grep -Fq 'RotorFSAppPollRecord.trustNotificationChannel(' \
    [[ "$(/usr/bin/grep -c 'noteAppClientPoll()' \
       "$ROOT_DIR/Agent/RotorFSAgentMain.swift")" != 3 ]]; then
   echo "The Agent does not leave an arriving trust request to a running app" >&2
+  exit 1
+fi
+
+# A notification response opens the installed app by its place. Launch
+# Services answers a bundle identifier with whichever copy it prefers, and
+# a copy outside the installed place refuses to start, so the Agent looks
+# up no app by its bundle identifier.
+if /usr/bin/grep -R -q -E --include='*.swift' \
+      'withBundleIdentifier|ForBundleIdentifier' "$ROOT_DIR/Agent" ||
+   ! swift_has 'NSWorkspace.shared.openApplication(
+        at: URL(fileURLWithPath: rotorFSInstalledApplicationPath,' \
+      "$ROOT_DIR/Agent/RotorFSTrustNotificationPublisher.swift"; then
+  echo "The Agent does not open the installed app for a notification response" >&2
   exit 1
 fi
 
@@ -1313,6 +1334,9 @@ done
 BUILD_DIR="$ROOT_DIR/build/tools"
 mkdir -p "$BUILD_DIR"
 NATIVE_TEST="$ROOT_DIR/script/run_native_test.sh"
+# swiftc runs one frontend at a time unless -j says otherwise, so each compile
+# below runs one per CPU.
+SWIFT_JOBS="$(/usr/sbin/sysctl -n hw.ncpu)"
 "$ROOT_DIR/script/build_rust_core.sh"
 RUST_CORE_LIBRARY="$ROOT_DIR/build/rust-core/release/librotorfs_core.a"
 
@@ -1340,7 +1364,7 @@ VOLUME_SOURCES=(
   "$ROOT_DIR/Extension/RotorFSBrokerClient.swift"
   "$ROOT_DIR/Shared/RotorFSLog.swift"
 )
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -parse-as-library \
   -swift-version 5 \
   -strict-concurrency=complete \
@@ -1363,7 +1387,7 @@ xcrun swiftc \
 # identity, a file and an item live exactly as long as what holds them, and a
 # file's Rust record is freed exactly once, with its file, which this
 # executable's own free(3) counts.
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -parse-as-library \
   -swift-version 5 \
   -strict-concurrency=complete \
@@ -1389,7 +1413,7 @@ if /usr/bin/grep -Eq 'implicit-dynamic|dynamic-replacement|ENABLE_PREVIEWS = YES
   echo "No Xcode configuration may compile Swift for dynamic replacement" >&2
   exit 1
 fi
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -parse-as-library \
   -swift-version 5 \
   -strict-concurrency=complete \
@@ -1422,7 +1446,7 @@ target_swiftc() {
   while IFS= read -r source; do
     sources+=("$source")
   done <<<"$listing"
-  xcrun swiftc \
+  xcrun swiftc -j "$SWIFT_JOBS" \
     -parse-as-library \
     -swift-version 5 \
     -strict-concurrency=complete \
@@ -1434,7 +1458,7 @@ target_swiftc() {
 
 # The enumeration error mapping and the synthetic volume over its Rust core,
 # through FSKit's handlers, with real read buffers.
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -parse-as-library \
   -swift-version 5 \
   -strict-concurrency=complete \
@@ -1500,7 +1524,7 @@ printf 'module RotorFSTestVerbs [system] {\n    header "%s"\n    export *\n}\n' 
 # as Swift imports it, against the literals CoreRust/src/layout.rs holds
 # Rust's mirrors to: each size, stride, alignment and member offset. Rust unit
 # tests keep each pair of literal lists equal.
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -parse-as-library \
   -swift-version 5 \
   -strict-concurrency=complete \
@@ -1553,7 +1577,7 @@ READ_BENCH="$("$ROOT_DIR/script/build_benchmark.sh")"
 # and broker root it spells for Rust, the credential and control descriptor
 # a granted exchange becomes, and the NSError a refusal becomes. Rust's own
 # tests hold the socket-path check, the exchange and the decoder.
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -parse-as-library \
   -swift-version 5 \
   -strict-concurrency=complete \
@@ -1578,7 +1602,7 @@ xcrun swiftc \
 # (Tests/RotorFSVolumeConcurrencyHooks.swift) and the volume's condition and
 # executor (Tests/RotorFSVolumeStateHooks.swift), and their broker runs in the
 # process.
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -parse-as-library \
   -swift-version 5 \
   -strict-concurrency=complete \
@@ -1613,7 +1637,7 @@ xcrun swiftc \
 # broker socket check and the reader's invalidation with
 # @_dynamicReplacement, so this compile alone makes every function
 # replaceable, and the packaging scripts refuse its binary.
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -parse-as-library \
   -swift-version 5 \
   -strict-concurrency=complete \
@@ -1655,7 +1679,7 @@ fi
 # Network framework's TCP options, accept failures injected through an
 # accept(2) of the test's own, and real EMFILE under a lowered descriptor
 # limit.
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -I "$ROOT_DIR/Core" \
   -parse-as-library \
   -swift-version 5 \
@@ -1688,7 +1712,7 @@ xcrun swiftc \
 
 "$NATIVE_TEST" "$BUILD_DIR/RotorFSTLSTests"
 
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -parse-as-library \
   -swift-version 5 \
   -strict-concurrency=complete \
@@ -1701,7 +1725,7 @@ xcrun swiftc \
 
 # The product core and both peer-control suites: their sources nest, so they
 # build as one binary.
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -I "$ROOT_DIR/Core" \
   -parse-as-library \
   -swift-version 5 \
@@ -1739,7 +1763,7 @@ xcrun swiftc \
 
 "$NATIVE_TEST" "$BUILD_DIR/RotorFSProductTests"
 
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -parse-as-library \
   -swift-version 5 \
   -strict-concurrency=complete \
@@ -1757,7 +1781,7 @@ xcrun swiftc \
 # takes what macOS answered about notifications, which is the App's own
 # RotorFSNotificationAuthorization, so the models file joins the launch
 # lifecycle's sources.
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -parse-as-library \
   -swift-version 5 \
   -strict-concurrency=complete \
@@ -1783,7 +1807,7 @@ xcrun swiftc \
 
 "$NATIVE_TEST" "$BUILD_DIR/RotorFSAppLifecycleTests"
 
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -parse-as-library \
   -swift-version 5 \
   -strict-concurrency=complete \
@@ -1798,7 +1822,7 @@ xcrun swiftc \
 
 "$NATIVE_TEST" "$BUILD_DIR/RotorFSUITests"
 
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -parse-as-library \
   -swift-version 5 \
   -strict-concurrency=complete \
@@ -1822,7 +1846,7 @@ xcrun swiftc \
 
 # The App's entry point is compiled by no test binary (each has a main of its
 # own), so the gate typechecks it with the rest of the App target's Swift.
-xcrun swiftc -typecheck -j 4 \
+xcrun swiftc -typecheck -j "$SWIFT_JOBS" \
   -parse-as-library \
   -swift-version 5 \
   -strict-concurrency=complete \
@@ -1832,7 +1856,7 @@ xcrun swiftc -typecheck -j 4 \
   "$ROOT_DIR"/App/UI/*.swift \
   "$ROOT_DIR"/Service/*.swift
 
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -parse-as-library \
   -swift-version 5 \
   -strict-concurrency=complete \
@@ -1849,7 +1873,7 @@ xcrun swiftc \
 "$NATIVE_TEST" "$BUILD_DIR/RotorFSPerformanceTests"
 
 # The Agent's counter reader over the Rust reader it imports from RotorFSCore.
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -I "$ROOT_DIR/Core" \
   -parse-as-library \
   -swift-version 5 \
@@ -1862,7 +1886,7 @@ xcrun swiftc \
 
 "$NATIVE_TEST" "$BUILD_DIR/RotorFSPerformanceCounterReaderTests"
 
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -parse-as-library \
   -swift-version 5 \
   -strict-concurrency=complete \
@@ -1883,7 +1907,7 @@ xcrun swiftc \
 
 "$NATIVE_TEST" "$BUILD_DIR/RotorFSPerformanceViewTests"
 
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -I "$ROOT_DIR/Core" \
   -D ROTORFS_SERVICE_TESTING \
   -parse-as-library \
@@ -1961,7 +1985,7 @@ target_swiftc RotorFSFileSystem -O -wmo -module-name RotorFSFileSystem \
 # The trust and catalog services, the FSKit mounter and the connection
 # session the Agent hosts, through the trust workflow, built from the product
 # sources the Agent runs them from.
-xcrun swiftc \
+xcrun swiftc -j "$SWIFT_JOBS" \
   -I "$ROOT_DIR/Core" \
   "$RUST_CORE_LIBRARY" \
   -parse-as-library \

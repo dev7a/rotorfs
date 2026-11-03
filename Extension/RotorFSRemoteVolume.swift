@@ -264,8 +264,13 @@ final class RotorFSRemoteVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteH
             rejected: { reply(nil, $0.error) }
         ) { [self] in
             var value = RotorFSVolumeNameResult()
-            let failure = RotorFSVolumeGetAttributes(core, Self.pointer(item), &value)
+            var lost: UnsafeMutableRawPointer?
+            let failure = RotorFSVolumeGetAttributes(core, Self.pointer(item), &lost, &value)
             defer { RotorFSVolumeNameResultRelease(&value) }
+            if let lost {
+                revoke(item, lost) { reply(nil, $0.error) }
+                return nil
+            }
             let result =
                 failure.code != 0
                 ? nil : FSGetAttributesResult(attributes: Self.attributes(value.file))
@@ -589,19 +594,27 @@ final class RotorFSRemoteVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteH
     ) -> (() -> Void)? {
         var file: UnsafeMutableRawPointer?
         var failure = RotorFSVolumeFailure()
-        let revoke = RotorFSVolumePrepare(core, Self.pointer(item), write, &file, &failure)
-        let record = file.map { Unmanaged<AnyObject>.fromOpaque($0).takeRetainedValue() }
-        if revoke {
-            let waiter = FailureReply { failure in
-                withExtendedLifetime(record) { completion(file, failure) }
-            }
-            withExtendedLifetime(waiter) {
-                RotorFSVolumeRevoke(
-                    core, Self.pointer(item), file, Unmanaged.passUnretained(waiter).toOpaque())
-            }
+        if RotorFSVolumePrepare(core, Self.pointer(item), write, &file, &failure) {
+            revoke(item, file!) { completion(file, $0) }
             return nil
         }
+        let record = file.map { Unmanaged<AnyObject>.fromOpaque($0).takeRetainedValue() }
         return { withExtendedLifetime(record) { completion(file, failure) } }
+    }
+
+    /// Starts or joins the revocation of `item`, whose file the share lost,
+    /// from the kernel's cache; `reply` gets its failure, ENOENT, once the
+    /// kernel's revoke returned, while `file`, whose +1 this takes, is live.
+    private func revoke(
+        _ item: FSItem, _ file: UnsafeMutableRawPointer,
+        _ reply: @escaping (RotorFSVolumeFailure) -> Void
+    ) {
+        let record = Unmanaged<AnyObject>.fromOpaque(file).takeRetainedValue()
+        let waiter = FailureReply { failure in withExtendedLifetime(record) { reply(failure) } }
+        withExtendedLifetime(waiter) {
+            RotorFSVolumeRevoke(
+                core, Self.pointer(item), file, Unmanaged.passUnretained(waiter).toOpaque())
+        }
     }
 
     /// The kernel cache coherency `file` is granted for `mode`.

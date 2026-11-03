@@ -33,6 +33,9 @@ struct Mock {
     fail_post: usize,
     empty_polls: u32,
     found: c_int,
+    /// Report at most the poll's limit, as a CQ does; otherwise `found`, so
+    /// a test can make the provider over-report.
+    capped: bool,
     check_error: c_int,
     last_limit: c_int,
     pending: bool,
@@ -99,6 +102,7 @@ impl Fixture {
             stop: &self.stop,
             control: ptr::from_ref(self.control.as_ref()),
             fence: &raw const self.device.fence,
+            posts: std::ptr::null(),
         }
     }
 }
@@ -169,7 +173,11 @@ unsafe extern "C" fn poll(queue: *mut c_void, limit: c_int, out: *mut c_void) ->
                     );
                 }
             }
-            m.found
+            if m.capped {
+                m.found.min(limit)
+            } else {
+                m.found
+            }
         })
     }
 }
@@ -223,6 +231,23 @@ const CONTROL_IO: Peer = Peer {
     poll: control_poll,
     duplicate,
 };
+/// A wait for a whole group, without slack: a lane's wait for its last frame.
+unsafe fn poll_receives(context: *const Context, id: u64, sequence: u64, lengths: &[u32]) -> c_int {
+    let mut progress = ReceiveProgress::default();
+    // SAFETY: the caller's live fixture context.
+    unsafe {
+        poll_receive_progress(
+            context,
+            id,
+            sequence,
+            lengths,
+            &mut progress,
+            true,
+            lengths.len(),
+            false,
+        )
+    }
+}
 fn record(opcode: u32, length: u32, id: u64) -> Record {
     Record {
         status: ibv::IBV_WC_SUCCESS,
@@ -240,7 +265,7 @@ fn posting_bounds_keep_prior_dma_owned_on_partial_failure() {
     // SAFETY: stable disjoint slab/record storage, fixture owns all simulated DMA.
     unsafe {
         assert_eq!(
-            post_receives(&context, id, u64::MAX, banks - 1, &[32; 3]),
+            post_receives(&context, id, u64::MAX, banks - 1, 0, &[32; 3]),
             0
         );
         f.state(|m| {
@@ -259,12 +284,26 @@ fn posting_bounds_keep_prior_dma_owned_on_partial_failure() {
             fail_post: 2,
             ..Mock::default()
         });
-        assert_eq!(post_receives(&context, id, 4, 0, &[32; 3]), libc::ENOMEM);
+        assert_eq!(post_receives(&context, id, 4, 0, 0, &[32; 3]), libc::ENOMEM);
         assert_eq!(f.state(|m| m.posts.len()), 2);
         f.reset(Mock::default());
-        assert_eq!(post_receives(&context, id, 0, 0, &[32; 4]), libc::EINVAL);
-        assert_eq!(post_receives(&context, id, 0, banks, &[32]), libc::EINVAL);
-        assert_eq!(post_receives(&context, id, 0, u32::MAX, &[]), 0);
+        assert_eq!(post_receives(&context, id, 0, 0, 0, &[32; 4]), libc::EINVAL);
+        assert_eq!(
+            post_receives(&context, id, 0, banks, 0, &[32]),
+            libc::EINVAL
+        );
+        assert_eq!(post_receives(&context, id, 0, u32::MAX, 0, &[]), 0);
+        // A bank's later slots, one message at a time; never past its last.
+        assert_eq!(post_receives(&context, id, 7, 1, 2, &[32]), 0);
+        f.state(|m| {
+            let p = m.posts[0];
+            let slot = protocol::TLRangeDepth as usize + 2;
+            assert_eq!(p.bytes, context.slab.add(slot * 32));
+            assert_eq!(p.id, id.wrapping_shl(32) ^ 7);
+        });
+        f.reset(Mock::default());
+        assert_eq!(post_receives(&context, id, 7, 1, 2, &[32; 2]), libc::EINVAL);
+        assert_eq!(post_receives(&context, id, 7, 1, 3, &[32]), libc::EINVAL);
         assert_eq!(
             post_send(&context, protocol::TLShareWriteSendSlots as u32, id, 0, 32),
             libc::EINVAL
@@ -298,7 +337,7 @@ fn posting_bounds_keep_prior_dma_owned_on_partial_failure() {
         assert_eq!(f.state(|m| m.posts.len()), 1);
         f.reset(Mock::default());
         context.data = 31;
-        assert_eq!(post_receives(&context, id, 0, 0, &[32]), libc::EINVAL);
+        assert_eq!(post_receives(&context, id, 0, 0, 0, &[32]), libc::EINVAL);
         assert_eq!(post_send(&context, 0, id, 0, 32), libc::EINVAL);
         context.data = f.slab.len() - FRAME;
         assert_eq!(post_downlink(&context), libc::EINVAL);
@@ -324,7 +363,7 @@ fn compact_receive_posts_match_frames_without_changing_registered_stride() {
         f.reset(Mock::default());
         assert_eq!(
             // SAFETY: live registered fixture; no real DMA borrows the slot.
-            unsafe { post_receives(&context, id, 11, 1, &[length]) },
+            unsafe { post_receives(&context, id, 11, 1, 0, &[length]) },
             0
         );
         f.state(|m| {
@@ -340,7 +379,7 @@ fn compact_receive_posts_match_frames_without_changing_registered_stride() {
     let lengths = [1048640, 1048640, 81];
     assert_eq!(
         // SAFETY: second bank remains wholly inside the registered data region.
-        unsafe { post_receives(&context, id, 12, 1, &lengths) },
+        unsafe { post_receives(&context, id, 12, 1, 0, &lengths) },
         0
     );
     f.state(|m| {
@@ -354,7 +393,7 @@ fn compact_receive_posts_match_frames_without_changing_registered_stride() {
     for invalid in [0, context.slot + 1] {
         assert_eq!(
             // SAFETY: live fixture; malformed sizes must not reach the provider.
-            unsafe { post_receives(&context, id, 0, 0, &[65, invalid]) },
+            unsafe { post_receives(&context, id, 0, 0, 0, &[65, invalid]) },
             libc::EINVAL
         );
         assert!(f.state(|m| m.posts.is_empty()));
@@ -363,7 +402,7 @@ fn compact_receive_posts_match_frames_without_changing_registered_stride() {
     // message goes at its own length, inside its slot.
     // SAFETY: live first bank, no outstanding real DMA.
     unsafe {
-        assert_eq!(post_receives(&context, id, 0, 0, &[context.slot]), 0);
+        assert_eq!(post_receives(&context, id, 0, 0, 0, &[context.slot]), 0);
         assert_eq!(post_send(&context, 1, id, 0, 16448), 0);
     }
     f.state(|m| {
@@ -373,6 +412,67 @@ fn compact_receive_posts_match_frames_without_changing_registered_stride() {
             (16448, context.slab as usize + slot)
         );
     });
+}
+/// A wait reads its group's post from the lane's log, through any context
+/// of the lane: a successor's group is posted in one turn and waited for in
+/// the next.
+#[test]
+fn a_receive_wait_learns_when_its_group_was_posted() {
+    let mut f = Fixture::new(protocol::TLRangeDepth as usize * 32 + 2 * FRAME);
+    let posts = Posts::default();
+    let id = 41_u64;
+    let before = Instant::now();
+    {
+        let mut context = f.context();
+        context.posts = &raw const posts;
+        // SAFETY: live registered fixture; no real DMA borrows the slots.
+        assert_eq!(unsafe { post_receives(&context, id, 0, 0, 0, &[32; 3]) }, 0);
+    }
+    let after = Instant::now();
+    let mut context = f.context();
+    context.posts = &raw const posts;
+    f.reset(Mock {
+        found: 3,
+        records: std::array::from_fn(|i| record(ibv::IBV_WC_RECV, 32, id << 32 ^ i as u64)),
+        ..Mock::default()
+    });
+    let mut progress = ReceiveProgress::default();
+    // SAFETY: this fixture polls only; context/SDK output storage stay live.
+    let error =
+        unsafe { poll_receive_progress(&context, id, 0, &[32; 3], &mut progress, true, 3, false) };
+    assert_eq!(error, 0);
+    assert!(
+        progress
+            .posted
+            .is_some_and(|at| before <= at && at <= after)
+    );
+    // A lane without a log, or another request, learns nothing.
+    for (log, request) in [(ptr::null(), id), (&raw const posts, id + 1)] {
+        context.posts = log;
+        f.reset(Mock {
+            found: 3,
+            records: std::array::from_fn(|i| {
+                record(ibv::IBV_WC_RECV, 32, request << 32 ^ i as u64)
+            }),
+            ..Mock::default()
+        });
+        let mut progress = ReceiveProgress::default();
+        // SAFETY: as above.
+        let error = unsafe {
+            poll_receive_progress(
+                &context,
+                request,
+                0,
+                &[32; 3],
+                &mut progress,
+                true,
+                3,
+                false,
+            )
+        };
+        assert_eq!(error, 0);
+        assert_eq!(progress.posted, None);
+    }
 }
 #[test]
 fn completions_enforce_counts_fields_deadlines_and_control_precedence() {
@@ -387,6 +487,13 @@ fn completions_enforce_counts_fields_deadlines_and_control_precedence() {
     unsafe {
         assert_eq!(poll_receives(&context, 0, 0, &[32; 3]), 0);
         f.state(|m| assert!(m.polls == 1 && m.last_limit == 3));
+        // A poll takes no more than the group's receives: a later group's
+        // completion stays in the CQ.
+        f.state(|m| m.capped = true);
+        assert_eq!(poll_receives(&context, 0, 0, &[32; 2]), 0);
+        f.state(|m| assert_eq!(m.last_limit, 2));
+        // A provider that reports more than the limit fails the poll.
+        f.state(|m| m.capped = false);
         assert_eq!(poll_receives(&context, 0, 0, &[32; 2]), libc::EIO);
         assert_eq!(poll_receives(&context, 0, 0, &[32; 4]), libc::EINVAL);
         for fault in 0..3 {
@@ -578,6 +685,7 @@ fn uplink_frames_and_proof_preserve_integrity_and_unwritten_outputs() {
             let short = Context {
                 data,
                 slab_bytes: bytes,
+                posts: std::ptr::null(),
                 ..context
             };
             f.reset(Mock::default());
@@ -674,6 +782,7 @@ fn uplink_waits_end_with_the_control_channel() {
                     &mut ReceiveProgress::default(),
                     true,
                     3,
+                    false,
                 ),
                 1 => send_uplink(context, &frame),
                 2 => match poll_send(context, 1) {
@@ -758,7 +867,8 @@ fn uplink_waits_end_with_the_control_channel() {
                 &[32; 3],
                 &mut ReceiveProgress::default(),
                 false,
-                3
+                3,
+                false
             ),
             0
         );
@@ -906,7 +1016,7 @@ fn receive_progress_is_one_poll_and_preserves_partial_out_of_order_ownership() {
     // SAFETY: private CQ fixture initializes only its returned SDK records.
     unsafe {
         assert_eq!(
-            poll_receive_progress(&context, id, 4, &lengths, &mut progress, false, 3),
+            poll_receive_progress(&context, id, 4, &lengths, &mut progress, false, 3, false),
             0
         );
         assert_eq!(progress.completed, 0);
@@ -916,7 +1026,7 @@ fn receive_progress_is_one_poll_and_preserves_partial_out_of_order_ownership() {
             m.records[0] = record(ibv::IBV_WC_RECV, 17, id << 32 ^ 6);
         });
         assert_eq!(
-            poll_receive_progress(&context, id, 4, &lengths, &mut progress, false, 3),
+            poll_receive_progress(&context, id, 4, &lengths, &mut progress, false, 3, false),
             0
         );
         assert_eq!(progress.seen, [false, false, true]);
@@ -925,7 +1035,7 @@ fn receive_progress_is_one_poll_and_preserves_partial_out_of_order_ownership() {
             m.records[0] = record(ibv::IBV_WC_RECV, 32, id << 32 ^ 4);
         });
         assert_eq!(
-            poll_receive_progress(&context, id, 4, &lengths, &mut progress, false, 3),
+            poll_receive_progress(&context, id, 4, &lengths, &mut progress, false, 3, false),
             0
         );
         assert_eq!(progress.seen, [true, false, true]);
@@ -934,7 +1044,7 @@ fn receive_progress_is_one_poll_and_preserves_partial_out_of_order_ownership() {
             m.records[0] = record(ibv::IBV_WC_RECV, 24, id << 32 ^ 5);
         });
         assert_eq!(
-            poll_receive_progress(&context, id, 4, &lengths, &mut progress, true, 3),
+            poll_receive_progress(&context, id, 4, &lengths, &mut progress, true, 3, false),
             0
         );
         assert_eq!(progress.completed, 3);
@@ -957,13 +1067,13 @@ fn waiting_progress_returns_once_the_first_receives_landed() {
             m.records[0] = record(ibv::IBV_WC_RECV, 24, id << 32 ^ 5);
         });
         assert_eq!(
-            poll_receive_progress(&context, id, 4, &lengths, &mut progress, false, 3),
+            poll_receive_progress(&context, id, 4, &lengths, &mut progress, false, 3, false),
             0
         );
         assert_eq!(progress.seen, [false, true, false]);
         f.state(|m| m.records[0] = record(ibv::IBV_WC_RECV, 32, id << 32 ^ 4));
         assert_eq!(
-            poll_receive_progress(&context, id, 4, &lengths, &mut progress, true, 1),
+            poll_receive_progress(&context, id, 4, &lengths, &mut progress, true, 1, false),
             0
         );
         // A wait for frame 0 returns once it landed, frame 2 still to come.
@@ -975,16 +1085,24 @@ fn waiting_progress_returns_once_the_first_receives_landed() {
         let polls = f.state(|m| m.polls);
         assert_eq!(polls, 2);
         assert_eq!(
-            poll_receive_progress(&context, id, 4, &lengths, &mut progress, true, 2),
+            poll_receive_progress(&context, id, 4, &lengths, &mut progress, true, 2, false),
             0
         );
         f.state(|m| assert_eq!(m.polls, polls));
-        f.state(|m| m.records[0] = record(ibv::IBV_WC_RECV, 17, id << 32 ^ 6));
+        // The next group's first frame waits behind frame 2 in the CQ: the
+        // poll asks for frame 2 alone and leaves it there.
+        f.state(|m| {
+            m.found = 2;
+            m.capped = true;
+            m.records[0] = record(ibv::IBV_WC_RECV, 17, id << 32 ^ 6);
+            m.records[1] = record(ibv::IBV_WC_RECV, 32, id << 32 ^ 7);
+        });
         assert_eq!(
-            poll_receive_progress(&context, id, 4, &lengths, &mut progress, true, 3),
+            poll_receive_progress(&context, id, 4, &lengths, &mut progress, true, 3, false),
             0
         );
         assert_eq!(progress.completed, 3);
+        f.state(|m| assert_eq!(m.last_limit, 1));
         // `until` names one to all of the group's receives.
         for until in [0, 4] {
             assert_eq!(
@@ -995,7 +1113,8 @@ fn waiting_progress_returns_once_the_first_receives_landed() {
                     &lengths,
                     &mut ReceiveProgress::default(),
                     true,
-                    until
+                    until,
+                    false
                 ),
                 libc::EINVAL
             );
@@ -1016,7 +1135,7 @@ fn receive_progress_rejects_duplicate_invalid_and_cancelled_partial_completions(
         // SAFETY: fixture owns CQ and all stack progress for both calls.
         unsafe {
             assert_eq!(
-                poll_receive_progress(&context, 0, 0, &[32; 3], &mut progress, false, 3),
+                poll_receive_progress(&context, 0, 0, &[32; 3], &mut progress, false, 3, false),
                 0
             );
             assert_eq!(progress.seen, [false, false, true]);
@@ -1031,7 +1150,7 @@ fn receive_progress_rejects_duplicate_invalid_and_cancelled_partial_completions(
                 _ => f.stop.store(true, Ordering::Release),
             });
             assert_eq!(
-                poll_receive_progress(&context, 0, 0, &[32; 3], &mut progress, false, 3),
+                poll_receive_progress(&context, 0, 0, &[32; 3], &mut progress, false, 3, false),
                 libc::EIO
             );
             assert_eq!(progress.completed, 1);
@@ -1053,7 +1172,7 @@ fn early_partial_progress_does_not_spend_post_response_receive_timeout() {
     // delay; no real sleeping or native transport is involved.
     unsafe {
         assert_eq!(
-            poll_receive_progress(&context, 0, 0, &[32; 3], &mut progress, false, 3),
+            poll_receive_progress(&context, 0, 0, &[32; 3], &mut progress, false, 3, false),
             0
         );
         assert_eq!(progress.seen, [false, false, true]);
@@ -1070,7 +1189,7 @@ fn early_partial_progress_does_not_spend_post_response_receive_timeout() {
             m.found = 0;
         });
         assert_eq!(
-            poll_receive_progress(&context, 0, 0, &[32; 3], &mut progress, false, 3),
+            poll_receive_progress(&context, 0, 0, &[32; 3], &mut progress, false, 3, false),
             0
         );
         assert!(progress.deadline.is_none());
@@ -1081,7 +1200,7 @@ fn early_partial_progress_does_not_spend_post_response_receive_timeout() {
             m.records[1] = record(ibv::IBV_WC_RECV, 32, 0);
         });
         assert_eq!(
-            poll_receive_progress(&context, 0, 0, &[32; 3], &mut progress, true, 3),
+            poll_receive_progress(&context, 0, 0, &[32; 3], &mut progress, true, 3, false),
             0
         );
         assert_eq!(progress.completed, 3);
@@ -1160,12 +1279,13 @@ fn client_posts_and_polls_reach_the_owners_queue_pair_unchanged() {
         stop: &stop,
         control: ptr::null(),
         fence: &raw const device.fence,
+        posts: std::ptr::null(),
     };
     let qp = &raw mut device.qp;
     // SAFETY: the device, view and slab outlive every call; the provider
     // retains nothing.
     unsafe {
-        assert_eq!(post_receives(&context, 5, 9, 0, &[32, 17]), 0);
+        assert_eq!(post_receives(&context, 5, 9, 0, 0, &[32, 17]), 0);
         assert_eq!(post_send(&context, 1, 5, 9, 24), 0);
         device.mr.lkey = 0x78;
         assert_eq!(post_downlink(&context), 0);
@@ -1191,18 +1311,18 @@ fn client_posts_and_polls_reach_the_owners_queue_pair_unchanged() {
         for result in [-1, libc::ENOMEM, 12345] {
             PROVIDER.with_borrow_mut(|p| p.result = result);
             assert_eq!(post_send(&context, 0, 5, 1, 32), result);
-            assert_eq!(post_receives(&context, 5, 1, 0, &[32; 3]), result);
+            assert_eq!(post_receives(&context, 5, 1, 0, 0, &[32; 3]), result);
         }
         PROVIDER.with_borrow_mut(|p| *p = Provider::default());
         let mut progress = ReceiveProgress::default();
         assert_eq!(
-            poll_receive_progress(&context, 5, 9, &[32; 3], &mut progress, false, 3),
+            poll_receive_progress(&context, 5, 9, &[32; 3], &mut progress, false, 3, false),
             0
         );
         for found in [-1, protocol::TLRangeDepth + 1] {
             PROVIDER.with_borrow_mut(|p| p.found = found);
             assert_eq!(
-                poll_receive_progress(&context, 5, 9, &[32; 3], &mut progress, false, 3),
+                poll_receive_progress(&context, 5, 9, &[32; 3], &mut progress, false, 3, false),
                 libc::EIO
             );
         }
@@ -1225,7 +1345,10 @@ fn a_fenced_lane_posts_nothing() {
     f.device.fence.set();
     // SAFETY: the fixture owns the slab, both CQs and the control.
     unsafe {
-        assert_eq!(post_receives(&context, 7, 0, 0, &[32; 3]), libc::ENOTCONN);
+        assert_eq!(
+            post_receives(&context, 7, 0, 0, 0, &[32; 3]),
+            libc::ENOTCONN
+        );
         assert_eq!(errno().0, libc::ENOTCONN);
         assert_eq!(post_send(&context, 0, 7, 0, 32), libc::ENOTCONN);
         assert_eq!(post_downlink(&context), libc::ENOTCONN);
@@ -1236,7 +1359,7 @@ fn a_fenced_lane_posts_nothing() {
     // Unfenced, the same lane posts again.
     f.reset(Mock::default());
     // SAFETY: as above.
-    assert_eq!(unsafe { post_receives(&context, 7, 0, 0, &[32; 3]) }, 0);
+    assert_eq!(unsafe { post_receives(&context, 7, 0, 0, 0, &[32; 3]) }, 0);
     f.state(|m| assert_eq!(m.posts.len(), 3));
 }
 
@@ -1276,7 +1399,7 @@ fn error_completions_and_failed_polls_fence_the_lane() {
                 if fenced {
                     // Nothing posts once fenced, whatever the path.
                     let posts = f.state(|m| m.posts.len());
-                    assert_eq!(post_receives(&context, id, 0, 0, &[32]), libc::ENOTCONN);
+                    assert_eq!(post_receives(&context, id, 0, 0, 0, &[32]), libc::ENOTCONN);
                     assert_eq!(f.state(|m| m.posts.len()), posts);
                 }
             }
@@ -1357,7 +1480,10 @@ fn a_lane_whose_peer_interface_ends_posts_nothing() {
     // SAFETY: the fixture owns the slab, both CQs and the control.
     unsafe {
         assert_eq!(ready(&context), libc::ENOTCONN);
-        assert_eq!(post_receives(&context, 7, 0, 0, &[32; 3]), libc::ENOTCONN);
+        assert_eq!(
+            post_receives(&context, 7, 0, 0, 0, &[32; 3]),
+            libc::ENOTCONN
+        );
         assert_eq!(post_send(&context, 0, 7, 0, 32), libc::ENOTCONN);
         assert_eq!(post_downlink(&context), libc::ENOTCONN);
         assert_eq!(send_uplink(&context, &frame), libc::ENOTCONN);
@@ -1366,6 +1492,94 @@ fn a_lane_whose_peer_interface_ends_posts_nothing() {
     // The other device's lane posts.
     context.fence = std::sync::Arc::as_ptr(&other);
     // SAFETY: as above.
-    assert_eq!(unsafe { post_receives(&context, 7, 0, 0, &[32; 3]) }, 0);
+    assert_eq!(unsafe { post_receives(&context, 7, 0, 0, 0, &[32; 3]) }, 0);
     f.state(|m| assert_eq!(m.posts.len(), 3));
+}
+
+/// A receive wait's sleep bound starts at its group's first receive post,
+/// and once a poll saw a frame land after an earlier poll, at that earlier
+/// poll too, covering the frames up to the awaited one that have not landed.
+#[test]
+fn receive_waits_bound_their_sleep_by_the_frames_still_to_cross() {
+    let lengths = [64 + (1 << 20); 3];
+    let mut progress = ReceiveProgress::default();
+    let start = Instant::now();
+    // The first poll of a wait saw a frame land: no earlier poll bounds it.
+    progress.seen[0] = true;
+    progress.paced(start, true);
+    assert_eq!(progress.crossed(&lengths, 3), None);
+    let empty = start + std::time::Duration::from_micros(5);
+    progress.paced(empty, false);
+    assert_eq!(progress.crossed(&lengths, 3), None);
+    // A later poll saw frame 1: frames 1 and 2 crossed after `empty`.
+    progress.seen[1] = true;
+    progress.paced(empty + std::time::Duration::from_micros(5), true);
+    let one = u64::from(lengths[2]);
+    assert_eq!(
+        progress.crossed(&lengths, 3),
+        Some(pace::crossed(empty, one))
+    );
+    assert_eq!(progress.crossed(&lengths, 2), None);
+    // The lane's next group lands after frame 1 too: its first frame, after
+    // `empty`, with nothing of its own seen or posted.
+    let next = progress.following();
+    assert_eq!((next.seen, next.completed), ([false; 3], 0));
+    assert_eq!(
+        next.crossed(&lengths, 1),
+        Some(pace::crossed(empty, u64::from(lengths[0])))
+    );
+    // A frame seen out of order follows those before it: none is left, even
+    // past the frames the wait waits for.
+    let mut progress = ReceiveProgress::default();
+    progress.paced(start, false);
+    progress.seen[2] = true;
+    progress.paced(empty, true);
+    assert_eq!(progress.crossed(&lengths, 3), None);
+    assert_eq!(progress.crossed(&lengths, 1), None);
+    // Before any frame landed, the group's post bounds every frame: all of
+    // them crossed after it.
+    let mut progress = ReceiveProgress {
+        posted: Some(start),
+        ..ReceiveProgress::default()
+    };
+    let all = lengths.iter().map(|&length| u64::from(length)).sum();
+    assert_eq!(
+        progress.crossed(&lengths, 1),
+        Some(pace::crossed(start, u64::from(lengths[0])))
+    );
+    assert_eq!(
+        progress.crossed(&lengths, 3),
+        Some(pace::crossed(start, all))
+    );
+    // Once a frame landed, the later of the two bounds holds.
+    progress.paced(start, false);
+    progress.seen[0] = true;
+    progress.paced(empty, true);
+    assert_eq!(
+        progress.crossed(&lengths, 3),
+        Some(pace::crossed(start, all).max(pace::crossed(start, 2 * one)))
+    );
+}
+
+/// A lane's post log answers the latest post that holds a frame's receive,
+/// and forgets the oldest once it is full.
+#[test]
+fn the_post_log_answers_the_latest_post_of_a_frame() {
+    let posts = Posts::default();
+    let start = Instant::now();
+    let later = start + std::time::Duration::from_micros(7);
+    posts.record(5, 0, 3, start);
+    assert_eq!(posts.posted(5, 0), Some(start));
+    assert_eq!(posts.posted(5, 2), Some(start));
+    assert_eq!(posts.posted(5, 3), None);
+    assert_eq!(posts.posted(6, 0), None);
+    // A retry posts the frame again: the later post bounds it.
+    posts.record(5, 2, 1, later);
+    assert_eq!(posts.posted(5, 2), Some(later));
+    assert_eq!(posts.posted(5, 1), Some(start));
+    for index in 0..POSTS as u64 {
+        posts.record(9, index, 1, later);
+    }
+    assert_eq!(posts.posted(5, 1), None);
+    assert_eq!(posts.posted(9, 0), Some(later));
 }

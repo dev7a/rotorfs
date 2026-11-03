@@ -55,6 +55,9 @@ pub struct Worker {
     /// lane's posts and polls and the link watcher, which also marks it
     /// lost; lifted only by a restart.
     fence: Arc<Fence>,
+    /// When the lane posted its latest receives (verbs::Posts): its
+    /// transactions' waits, a successor's included, read it in a later turn.
+    posts: crate::verbs::Posts,
     /// The executor serves a session: from creation and each joined restart
     /// until cleanup takes the transport back.
     attached: AtomicBool,
@@ -261,6 +264,7 @@ pub(crate) fn create(native: *mut c_void) -> Arc<Worker> {
         condition,
         stopped: AtomicBool::new(false),
         fence: Arc::new(Fence::new()),
+        posts: crate::verbs::Posts::default(),
         attached: AtomicBool::new(true),
         demands: Mutex::new(Vec::with_capacity(8)),
         speculating: AtomicBool::new(false),
@@ -309,6 +313,14 @@ pub(crate) unsafe fn stop_flag(worker: *const Worker) -> *const AtomicBool {
 pub(crate) unsafe fn fence(worker: *const Worker) -> *const Fence {
     // SAFETY: native retains owner, whose Arc keeps the fence.
     Arc::as_ptr(unsafe { &(*worker).fence })
+}
+/// The lane's post log, as its verbs context names it.
+///
+/// # Safety
+/// Live owner, retained until the final read.
+pub(crate) unsafe fn posts(worker: *const Worker) -> *const crate::verbs::Posts {
+    // SAFETY: native retains owner, which holds the log.
+    unsafe { &raw const (*worker).posts }
 }
 /// # Safety
 /// Live owner under its condition.

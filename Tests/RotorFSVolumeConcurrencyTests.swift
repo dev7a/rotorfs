@@ -612,16 +612,29 @@ private func metadataCompletedFamilyCannotFailRebind(sibling: Bool) {
         watchLifetime(child, childRetired)
         child.failCompletion = true
     }
-    let old = output(4096)
     let gate = f.gate
+    // A read the old session completed on lane zero, whose reply holds its
+    // family until the case lets it go.
+    let completed = output(4096)
+    let completedEntered = DispatchSemaphore(value: 0)
+    concurrentRead(f, 0, completed) { result, error in
+        check(result != nil && error == nil, "the old session completes a read")
+        completedEntered.signal()
+        // The completed request still holds its family.
+        awaitSignal(releaseReply, "the case releases the old reply")
+    }
+    f.gate.waitForArrivals(1, lane: 0)
+    f.gate.releaseNext(0)
+    awaitSignal(completedEntered)
+    // The read that fails the session waits out the hold a two-lane failure
+    // starts, a second with no link gone, and then meets the failure.
+    let old = output(4096)
     concurrentRead(f, stripeBytes, old) { result, error in
         check(
             result == nil && error != nil && reader.sessionFailed,
             "the old read fails with its session")
         check(gate.controlRetirements.count == 2, "both old controls retired")
         entered.signal()
-        // The old request still holds its family.
-        awaitSignal(releaseReply, "the case releases the old reply")
     }
     f.gate.waitForArrivals(1, lane: 1)
     f.gate.releaseLane(1)
@@ -687,7 +700,8 @@ private func metadataCompletedFamilyCannotFailRebind(sibling: Bool) {
         next.verify(f.source, offset: 0)
         copied.signal()
     }
-    f.gate.waitForArrivals(1, lane: 0)
+    // Lane zero's second arrival: the completed read was its first.
+    f.gate.waitForArrivals(2, lane: 0)
     if let newChannel {
         guard let record = watchRecord(reader.queue(.metadataWatch)) else {
             fail("the new sibling's watch")
