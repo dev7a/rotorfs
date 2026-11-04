@@ -39,15 +39,15 @@
 - **Confinement.** The app, the Agent and the FSKit extension run in the App
   Sandbox. RotorFS installs no root daemon and no privileged helper. It mounts
   a folder only when someone selects Connect. With **Reconnect folders
-  automatically** and **Move folders to faster links automatically**, both on
-  by default, the Agent also starts a new session on a folder that is still
-  mounted, with no press: it resumes one whose connection ended, and moves a
-  running one to a faster link. Whatever those switches say, it also resumes
-  a multi-link folder once when one of its Thunderbolt links goes down while
-  another stays up. Each of those sessions is a resume, under the same checks
-  as a Reconnect
+  automatically** and **Upgrade connections automatically**, both on by
+  default, the Agent also starts a new session on a folder that is still
+  mounted, with no press: it resumes one whose connection ended, and upgrades
+  the connection of a running one to a faster link. Whatever those two
+  switches say, it also resumes a multi-link folder once when one of its
+  Thunderbolt links goes down while another stays up. Each of those sessions
+  is a resume, under the same checks as a Reconnect
   ([Automatic reconnect](#automatic-reconnect),
-  [Faster-link moves](#faster-link-moves)). It cannot unmount a
+  [Upgrading a connection](#upgrading-a-connection)). It cannot unmount a
   volume, so a person disconnects one by ejecting it in Finder. A connected
   Mac reaches only what is inside the shared folder.
 - **Reset.** **Reset RotorFS…** appears only when RotorFS can't read its
@@ -435,9 +435,9 @@ session, and there is no failover. After transport loss only a resume begins
 a new session on the volume: one a person presses for, one the Agent starts
 under [Automatic reconnect](#automatic-reconnect), or the one it starts when
 one of a multi-link session's Thunderbolt links goes down while another stays
-up. Without transport loss, only a
-[faster-link move](#faster-link-moves) ends a live session and begins a new
-one, through the same resume.
+up. Without transport loss, only
+[upgrading a connection](#upgrading-a-connection) ends a live session and
+begins a new one, through the same resume.
 
 The control walk that reaches a trusted Mac, for a catalog, a trust verb or a
 revocation, races its own candidates in the same order and validates each one
@@ -454,12 +454,12 @@ that, or not at all.
 
 ### Reconnect
 
-A Reconnect begins a new session on the same volume. It, and the faster-link
-move built on it, are the only things that can change the transport under a
-mount. A person starts one by pressing Reconnect or Reconnect Now; the Agent
-starts the same one on its own under
+A Reconnect begins a new session on the same volume. It, and the connection
+upgrade built on it, are the only things that can change the transport under
+a mount. A person starts one by pressing Reconnect or Reconnect Now; the
+Agent starts the same one on its own under
 [Automatic reconnect](#automatic-reconnect), after every
-[faster-link move](#faster-link-moves), and when one of a multi-link
+[faster-link handover](#upgrading-a-connection), and when one of a multi-link
 session's Thunderbolt links goes down while another stays up.
 
 The credential broker that a connection keeps across an interruption starts
@@ -470,7 +470,7 @@ from the unarmed state, so no caller can arm a broker a second time once it
 is serving a credential or has served one. A later press adopts the directory
 into a new unarmed broker of its own. A resume therefore takes one arm, and
 one arm buys one session: a press arms it, an automatic attempt does, or the
-resume that follows a faster-link move does.
+resume that follows a faster-link handover does.
 
 The kept session directory is verified again before it is reused: a broker's
 own name shape, this user's ownership and mode 0700. So reusing a path cannot
@@ -529,26 +529,26 @@ resume. The broker socket is in the App Group container, and the module's
 of those windows. Attempts are bounded in time: a ladder of waits from 2
 seconds to 5 minutes for an hour, then only on an interface change. Between
 Macs a person paired and trusts, that is a trade the switch lets them make.
-**Move folders to faster links automatically** arms the broker without a
-press too, whatever this switch says, as
-[Faster-link moves](#faster-link-moves) describes. So does the first resume
-after one of a multi-link session's Thunderbolt links goes down while another
-stays up, whatever either switch says. With both switches off, that resume is
-the only one that gets a credential without a press.
+**Upgrade connections automatically** arms the broker without a press too,
+whatever **Reconnect folders automatically** says, as
+[Upgrading a connection](#upgrading-a-connection) describes. So does the
+first resume after one of a multi-link session's Thunderbolt links goes down
+while another stays up, whatever either switch says. With both switches off,
+that resume is the only one that gets a credential without a press.
 
-### Faster-link moves
+### Upgrading a connection
 
-**Use Faster Link** moves a running folder to a faster route without an
-eject, and **Move folders to faster links automatically** in Settings, on by
-default, lets the Agent make the same move on its own. A move is a handover
-followed by a resume. It changes when a resume starts, not what the resume
-is allowed to do, and it never mounts a volume.
+**Use Faster Link** upgrades the connection of a running folder to a faster
+route without an eject, and **Upgrade connections automatically** in
+Settings, on by default, lets the Agent do the same on its own. A connection
+upgrade is a handover followed by a resume. It changes when a resume starts,
+not what the resume is allowed to do, and it never mounts a volume.
 
-A move starts only where it can end in a resume: an active trust epoch; a
+A handover starts only where it can end in a resume: an active trust epoch; a
 mounted, running and unpaused connection with no interruption and no resume
 under way; and the broker directory and sharding policy the mount was made
 with, still kept. The Agent checks the same conditions for a press and for a
-move it starts on its own.
+handover it starts on its own.
 
 The mounted volume keeps a standing handover-notice request open on its
 broker socket. That request passes the same checks as every other broker
@@ -562,7 +562,8 @@ buffered writes on the old session, lets that session go and answers
 while a hold is already running, once its session has failed, while a file
 open on this Mac could not be opened again on the next session, such as one
 deleted while open, or when the drain takes longer than 10 seconds or the
-Agent stops waiting, which it does after 15 seconds. A refused move leaves the folder on its route.
+Agent stops waiting, which it does after 15 seconds. A refused handover leaves
+the folder on its route.
 
 After `Drained`, the Agent starts the same single-arm resume as a Reconnect:
 the same kept-directory checks, pinned handshake, route walk and
@@ -576,8 +577,8 @@ attempts, if it fails, follow that switch.
 The Agent looks for a faster route 5, 15 and 45 seconds after a network
 interface changes. Each look runs one Thunderbolt scan and, for a folder on
 Wi-Fi whose Mac the scan did not find on the cable, a browse of that trusted
-Mac: the same pinned control walk as a catalog request. The Agent moves a
-folder on its own at most once for each interface change.
+Mac: the same pinned control walk as a catalog request. The Agent upgrades a
+folder's connection on its own at most once for each interface change.
 
 ### Multiple links
 

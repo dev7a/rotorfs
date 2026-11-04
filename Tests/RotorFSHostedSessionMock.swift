@@ -610,8 +610,9 @@ private enum RotorFSHostedSessionMock {
                 return
             }
             // A test may hold the drained answer to look at the folder
-            // while it is moving: the marker says the hold began, and the
-            // file the environment names ends it.
+            // while RotorFS upgrades its connection to a faster link: the
+            // marker says the hold began, and the file the environment
+            // names ends it.
             if let holdPath = environment[
                     "ROTORFS_TEST_SERVICE_CONNECTION_HANDOVER_HOLD"] {
                 FileManager.default.createFile(
@@ -625,7 +626,7 @@ private enum RotorFSHostedSessionMock {
                 eventID: UUID(), connectionID: connectionID,
                 occurredAt: Date(), previousTransport: readyTransport,
                 cause: .handover, mountOutcome: .exactPresent,
-                detail: "RotorFS is moving the connection to a faster link. The volume is still mounted.",
+                detail: "RotorFS is upgrading the connection to a faster link. The volume is still mounted.",
                 resumable: false, diagnosticReason: .handover)
             try? emitDocument(connectionEvent(
                 event: "connection_interrupted",

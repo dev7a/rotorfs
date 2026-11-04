@@ -428,10 +428,11 @@ pub(crate) fn stripe_assembly_and_failure() {
 
 /// A family that loses one lane's link while another stays up fails as a
 /// lost connection, with no terminal report, and asks for its resume at the
-/// handover's pace (0.1 s), past the settle as well, since the Agent moves
-/// it to the links still up at once. A family whose lane fails with no link
-/// gone asks at that pace only while the link watcher may still speak, one
-/// second, and at the ordinary pace (2 s) after.
+/// handover's pace (0.1 s), past the settle as well, since the Agent
+/// downgrades the connection to the links still up at once. A family whose
+/// lane fails with no link gone asks at that pace only while the link
+/// watcher may still speak, one second, and at the ordinary pace (2 s)
+/// after.
 pub(crate) fn lost_lane_link_polls_at_the_handover_pace() {
     crate::iokit_hooks::interface(b"rdma_en8", 8);
     for link in [true, false] {

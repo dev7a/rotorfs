@@ -642,20 +642,19 @@ and the Mac's newest authenticated route is a recent Ethernet one. It is a
 statement, not an attention line — nothing is wrong with the folder — so it is
 drawn in secondary, above the orange line where there is one, and it is in the
 row's label after the eject statement. Beside it the row offers
-`Use Faster Link`, which moves the running folder there without an eject: the
-Agent hands the volume over and a resume takes it over at once, choosing its
-route as any resume does, so an app using the folder meets a pause rather than
-an error.
-With **Move folders to faster links automatically** on, which is the default,
-the Agent makes the same move on its own a few seconds after the link comes
-up. While its status says it is about to look, the row says
-`Moving to a faster link…` with the spinner instead of the line and its
-button, and the Network row and Mac details leave that folder out of their
+`Use Faster Link`, which upgrades the running folder's connection to that link
+without an eject: the Agent hands the volume over and a resume takes it over at
+once, choosing its route as any resume does, so an app using the folder meets a
+pause rather than an error. With **Upgrade connections automatically** on, which
+is the default, the Agent upgrades the connection the same way on its own a few
+seconds after the link comes up. While its status says it is about to look, the
+row says `Upgrading the connection…` with the spinner instead of the line and
+its button, and the Network row and Mac details leave that folder out of their
 sentence: a button that stood for those seconds would only offer the press the
-Agent is about to make. Where its looks end without a move — its own evidence
-did not find the link the App's did — the line and the button come back.
-A card whose trust is not active offers no press, and
-neither sentence is said over a volume waiting on its eject.
+Agent is about to make. Where its looks end without an upgrade — its own
+evidence did not find the link the App's did — the line and the button come
+back. A card whose trust is not active offers no press, and neither sentence is
+said over a volume waiting on its eject.
 The Mac details popover and the Network row say the same offer under the Mac,
 naming the folder and its button where there is one —
 `Thunderbolt is available. Click Use Faster Link on “<folder>”.`, since `it`
@@ -673,17 +672,17 @@ offer, not a fault — the faster link's shape, as the faster link is one too:
 secondary, no code and no Copy, and the bridge never counts, since it is a link
 for the Map's label but never a lane. A volume keeps the setting it was
 mounted with through every resume, so one mounted while the setting was off
-reads over one link however it is moved: for it the line names the remedy that
-can add links,
+reads over one link however RotorFS reconnects it or upgrades its connection:
+for it the line names the remedy that can add links,
 `More Thunderbolt links are available. Eject it in Finder, then connect again to use them.`,
 and the row offers no press. The Network row and the Mac details popover say
 the card's version as quietly — a note, as the faster-link sentences are
 there — naming the button where every such folder can use it, and the eject
 otherwise.
 
-The cable's sentence wins where both are true. Use Faster Link moves the folder
-to the fastest route the resume finds either way, and the cable is the faster
-of the two, so naming the slower link would undersell the press.
+The cable's sentence wins where both are true. Use Faster Link upgrades the
+connection to the fastest route the resume finds either way, and the cable is
+the faster of the two, so naming the slower link would undersell the press.
 
 The two rest on different evidence, and each line says only what its own
 evidence proves. The cable's halves are the rules the route itself is read by —
@@ -729,14 +728,14 @@ indicator, and so does a Reconnect: a resume runs under a mounted volume, where
 the pending spinner's own rule — nothing on disk yet — would not draw it, and
 the button would stay live under the press just made. A Use Faster Link draws
 the same spinner, from the press until the resume that takes the volume over
-reports ready, and the status line says `Moving to a faster link…` meanwhile.
-So does a move the row did not start — the Agent's own, or a press in another
-window — for as long as the Agent's status says the folder is moving, which is
-from the moment it asks the volume to hand over until that first resume ends,
-and the button is withdrawn for as long. The seconds before the Agent's own
-move read the same, while its status says it is about to look and the row sees
-the faster link. A later attempt on a move whose resume
-failed reads `Reconnecting…`, as any reconnect does.
+reports ready, and the status line says `Upgrading the connection…` meanwhile.
+So does an upgrade the row did not start — the Agent's own, or a press in
+another window — for as long as the Agent's status says it is upgrading the
+folder's connection, which is from the moment it asks the volume to hand over
+until that first resume ends, and the button is withdrawn for as long. The
+seconds before the Agent's own upgrade read the same, while its status says it
+is about to look and the row sees the faster link. A later attempt on an upgrade
+whose resume failed reads `Reconnecting…`, as any reconnect does.
 A row that offers Connect
 shows `Connect`, held while the window is asking something, since the menu bar
 draws the row too. A row whose session ended under a volume RotorFS proved is
@@ -1345,15 +1344,16 @@ The caption is the route's own title in capitals — `THUNDERBOLT`, `ETHERNET`,
 `NOT CONNECTED`, which is the sentence their own cards use and the one string
 both surfaces read.
 
-A route is chosen when a folder opens and does not move afterwards, so a Mac
-with the cable in can sit under `ETHERNET`. That is the claim
-[the link](#the-link) already makes: the label names the route the folders
-travel, not the fastest one that exists. A session counts as the Mac's route
-the way it counts for its segment, so a Mac reading a folder here over the
-cable while its own folder is open over Ethernet sits under `THUNDERBOLT` and
-its row reads `1 folder open · 1 over Ethernet`, with the faster-link line
-under it: the folder is the one thing not traveling the route the Mac is
-reached over.
+A route is chosen when a folder opens and stays until RotorFS upgrades the
+folder's connection to a faster link, so a Mac with the cable in can sit under
+`ETHERNET`.
+That is the claim [the link](#the-link) already makes: the label names the route
+the folders travel, not the fastest one that exists. A session counts as the
+Mac's route the way it counts for its segment, so a Mac reading a folder here
+over the cable while its own folder is open over Ethernet sits under
+`THUNDERBOLT` and its row reads `1 folder open · 1 over Ethernet`, with the
+faster-link line under it: the folder is the one thing not traveling the route
+the Mac is reached over.
 
 **A row** carries the Mac's picture, its name, one status line, its two
 live rates and an info button, in that order.
@@ -1912,9 +1912,10 @@ for.
   one Mac disagree, the best-ranked link speaks, so a Mac is named once. The
   route is what the folders travel, so a cable plugged back in under a folder
   running over Ethernet renames nothing: the segment keeps reading `Ethernet`
-  above Ethernet's rate until that folder moves, by Use Faster Link or an eject
-  and a new Connect, and the cable by itself names the route only while nothing
-  is open over the network.
+  above Ethernet's rate until that folder's connection is upgraded to the
+  cable, by the Agent on its own or by Use Faster Link, or until an eject and
+  a new Connect, and the cable by itself names the route only while nothing is
+  open over the network.
   The menu bar's per-Mac route reads the same value.
 - While a link faster than the one a folder of this Mac is running over reaches
   it, one line under the route. While a current scan has the Mac on the cable
@@ -1925,9 +1926,9 @@ for.
   The Ethernet line reads the same way, for a folder running over Wi-Fi while
   a recent Ethernet route reaches the Mac. It is the offer those folders' rows
   carry, said of the Mac: under a route, `it` would name the link, so the
-  folder is named with the button that moves it. The cable's wins where both
-  are true. Quiet, with no code. The rules are the rows' own, in
-  [Rows](#a-folder-from-another-mac).
+  folder is named with the button that upgrades its connection. The cable's
+  wins where both are true. Quiet, with no code. The rules are the rows'
+  own, in [Rows](#a-folder-from-another-mac).
 - Under it, in the same quiet style, the card's more-links note while a folder
   reads over fewer Thunderbolt links than reach the Mac:
   `More Thunderbolt links are available. Click Use Faster Link on “<folder>”.`,
@@ -2552,13 +2553,13 @@ two panes reads that from the store's snapshot.
   outside Advanced because it decides how an interruption reads, not how fast
   a folder is. Its footer says when RotorFS tries and what turning it off
   leaves, which is the press.
-- **Move folders to faster links automatically**, on by default, footer
-  `When a faster way to reach a Mac comes up, such as a Thunderbolt cable, a second cable or Ethernet instead of Wi-Fi, RotorFS moves the folders connected from that Mac onto it. Apps using a folder pause for a few seconds while it moves. With this off, click Use Faster Link on the folder instead.`
-  The switch is the preference the Agent reads before every look and every
-  move.
-  It is a switch of its own, not part of the reconnect one, because it has a
-  cost of its own: apps using a folder wait while it moves, which nothing has
-  asked for. Its footer names the links, that cost, and the press it leaves.
+- **Upgrade connections automatically**, on by default, footer
+  `When a faster way to reach a Mac comes up, such as a Thunderbolt cable, a second cable or Ethernet instead of Wi-Fi, RotorFS upgrades the connection to each folder from that Mac. Apps using a folder pause for a few seconds while RotorFS upgrades its connection. With this off, click Use Faster Link on the folder instead.`
+  The switch is the preference the Agent reads before every look and again
+  before it upgrades a folder's connection. It is a switch of its own, not part
+  of the reconnect one, because it has a cost of its own: apps using a folder
+  wait while RotorFS upgrades its connection, which nothing has asked for. Its
+  footer names the links, that cost, and the press it leaves.
 - While macOS has denied RotorFS notifications, the footer is replaced instead
   by `Notifications are turned off for RotorFS in System Settings.` and an
   `Open System Settings…` button that opens the Notifications pane. The
@@ -2698,7 +2699,7 @@ Every user-facing sentence cited above, quoted from the source.
 | --- | --- | --- |
 | Connection states | `Connecting…`, `Connected`, `Disconnecting…`, `Not connected`, `Needs attention` | RFS-145 |
 | Reconnect in flight, or RotorFS reconnecting it on its own between attempts | `Reconnecting…` |  |
-| Use Faster Link in flight | `Moving to a faster link…`, from the press, or from the moment the Agent says it is about to look for a faster link the row sees, until the resume that takes the volume over reports ready |  |
+| Use Faster Link in flight | `Upgrading the connection…`, from the press, or from the moment the Agent says it is about to look for a faster link the row sees, until the resume that takes the volume over reports ready |  |
 | Share states | `Sharing`, `Starting`, `Stopping`, `Not sharing`, `Needs attention` | RFS-310, RFS-145 |
 | Access | `Read only`, `Read & write` |  |
 | Mounted and connected | `Read & write` (the access alone) |  |
@@ -2709,7 +2710,7 @@ Every user-facing sentence cited above, quoted from the source.
 | Status words | drawn without a report code: codes belong to the sentences that report a problem, where Copy Report is |  |
 | Folder row buttons | `Connect`, `Reconnect`, `Use Faster Link`, `Show in Finder`, `Forget Connection…` |  |
 | Reconnect accessibility | label `Reconnect <name>`, hint `Opens the folder in Finder again.`, and `Reconnecting <name>` on the spinner |  |
-| Use Faster Link accessibility | label `Use a faster link for <name>`, hint `Moves the folder to the faster link without ejecting it.`, and `Moving <name> to a faster link` on the spinner |  |
+| Use Faster Link accessibility | label `Use a faster link for <name>`, hint `Upgrades the connection to the faster link without ejecting the folder.`, and `Upgrading the connection to <name>` on the spinner |  |
 | Eject statements | `Eject in Finder to disconnect`, `If the volume is still in Finder, eject it` |  |
 | Cable there, folder on the network | `Thunderbolt is available.`, beside `Use Faster Link` — an offer, a quiet note with no code |  |
 | Ethernet answered last and recently, folder over Wi-Fi | `Ethernet is available.`, beside `Use Faster Link` — the cable's sentence wins where both are true |  |
@@ -2717,7 +2718,7 @@ Every user-facing sentence cited above, quoted from the source.
 | The same, said of a Mac with one such folder (Network row, Mac details) | `Thunderbolt is available. Click Use Faster Link on “<folder>”.`, and the Ethernet form — on a surface about the Mac, `it` would name the link, so the folder is named |  |
 | More standalone Thunderbolt links reach the Mac than the folder reads over | `More Thunderbolt links are available.`, beside `Use Faster Link`; of a Mac with one such folder `More Thunderbolt links are available. Click Use Faster Link on “<folder>”.`; with two or more `More Thunderbolt links are available. Click Use Faster Link on each folder.` — the faster link's shape, a quiet note, no code |  |
 | The same, the volume mounted to read over one link | `More Thunderbolt links are available. Eject it in Finder, then connect again to use them.`, with no button; of a Mac `More Thunderbolt links are available. Eject “<folder>” in Finder, then connect it again to use them.` and `More Thunderbolt links are available. Eject each folder in Finder, then connect it again to use them.` |  |
-| Use Faster Link refused | the Agent's own sentence on the connected row, kept while the offer stands — the volume kept its session, the connection is not running, already moving or paused, a volume the Agent could not resume, a trust that is not active, a session that ended before it handed the volume over | RFS-427, RFS-428, RFS-429, RFS-430, RFS-431, RFS-432, RFS-433 |
+| Use Faster Link refused | the Agent's own sentence on the connected row, kept while the offer stands — the volume kept its session, the connection is not running, already being upgraded or paused, a volume the Agent could not resume, a trust that is not active, a session that ended before it handed the volume over | RFS-427, RFS-428, RFS-429, RFS-430, RFS-431, RFS-432, RFS-433 |
 | Interrupted, the exact volume still there and resumable | `Disconnected unexpectedly. Reconnect to use it again.` | RFS-112 |
 | The same, while RotorFS is trying to reconnect it on its own — the switch on and its attempts within their hour | `Disconnected unexpectedly. RotorFS keeps trying to reconnect it.`, under `Reconnecting…` and the spinner; `Reconnect Now` in the row's menu tries now | RFS-166 |
 | Interrupted, the exact volume still there and no Agent can resume it | `Disconnected unexpectedly. Eject it in Finder, then connect again.` | RFS-113 |
@@ -2904,7 +2905,7 @@ Every user-facing sentence cited above, quoted from the source.
 | | `Show in menu bar` / `With it off, RotorFS stays in the Dock.` |  |
 | | `Show notifications` / `When another Mac asks to trust this one or a connection is interrupted.` |  |
 | | `Reconnect folders automatically` (on by default) / `When a connection ends and the folder is still in Finder, RotorFS tries to reconnect it: within seconds, then less often for an hour, and again whenever a cable or network comes back. With this off, folders wait for you to click Reconnect. Changes apply from the next attempt.` |  |
-| | `Move folders to faster links automatically` (on by default) / `When a faster way to reach a Mac comes up, such as a Thunderbolt cable, a second cable or Ethernet instead of Wi-Fi, RotorFS moves the folders connected from that Mac onto it. Apps using a folder pause for a few seconds while it moves. With this off, click Use Faster Link on the folder instead.` |  |
+| | `Upgrade connections automatically` (on by default) / `When a faster way to reach a Mac comes up, such as a Thunderbolt cable, a second cable or Ethernet instead of Wi-Fi, RotorFS upgrades the connection to each folder from that Mac. Apps using a folder pause for a few seconds while RotorFS upgrades its connection. With this off, click Use Faster Link on the folder instead.` |  |
 | Settings, macOS never asked | `macOS has not been asked to allow RotorFS notifications yet.` / `Turn On…` |  |
 | Settings, General's Advanced section | `Advanced` / `Use multiple Thunderbolt links` (on by default) / `When a Mac is connected by more than one Thunderbolt cable, folders from it read and write over up to four of them at once. Changes apply after you eject and connect again.` |  |
 | | `Use extra processor cores for shared folders` (on by default) / `When another Mac reads a folder this Mac shares, RotorFS prepares the data on up to two more processor cores for each Thunderbolt link. Reads are faster; this Mac uses more CPU. Changes apply right away.` |  |
@@ -3102,13 +3103,13 @@ route and time. Raw Agent diagnostics never enter a report.
 | RFS-424 | `“<name>” is still mounted from an earlier session. Eject it in Finder, then connect again.` | — |
 | RFS-425 | `The volume did not finish mounting in time.` | — |
 | RFS-426 | `“<name>” finished mounting after the connection stopped waiting for it. Eject it in Finder, then connect again.` | — |
-| RFS-427 | `RotorFS could not move “<name>” to a faster link right now. It stays connected as it was.` | — |
-| RFS-428 | `“<name>” is not connected right now, so there is nothing to move.` | — |
-| RFS-429 | `“<name>” is already moving to a faster link.` | — |
-| RFS-430 | `“<name>” is paused. Resume it before moving it to a faster link.` | — |
-| RFS-431 | `RotorFS cannot move “<name>” while it stays connected. Eject it in Finder, then connect again.` | — |
-| RFS-432 | `Trust with <Mac> is not active, so RotorFS cannot move “<name>”.` | — |
-| RFS-433 | `The connection to “<name>” ended before RotorFS could move it.` | — |
+| RFS-427 | `RotorFS could not upgrade the connection to “<name>” right now. The folder stays connected as it was.` | — |
+| RFS-428 | `“<name>” is not connected right now, so there is no connection to upgrade.` | — |
+| RFS-429 | `RotorFS is already upgrading the connection to “<name>”.` | — |
+| RFS-430 | `“<name>” is paused. Resume it before upgrading its connection.` | — |
+| RFS-431 | `RotorFS cannot upgrade the connection to “<name>” while the folder stays connected. Eject it in Finder, then connect again.` | — |
+| RFS-432 | `Trust with <Mac> is not active, so RotorFS cannot upgrade the connection to “<name>”.` | — |
+| RFS-433 | `The connection to “<name>” ended before RotorFS could upgrade it.` | — |
 
 ### Reserved report codes
 
@@ -3441,7 +3442,7 @@ literals the dark artboards are drawn with, character for character.
 | ![MacDetails](design/renders/MacDetails.png) | The Mac details popover: code, folders open, both fingerprints | `MacDetails.dc.html` |
 | ![States](design/renders/States.png) | Three card states: a Mac off the cable whose rows keep their `Connect` under the footer that says what the press will do, two folders needing attention — one interrupted with its volume still in Finder, offering `Reconnect`, one refused for Finder integration with `Open System Settings…` under its line — and This Mac with an approval pending | `States.dc.html` |
 | ![Popover](design/renders/Popover.png) | The menu bar extra, per Mac | `Popover.dc.html` |
-| ![Settings](design/renders/Settings.png) | The Settings window's General pane: `Open at login`, `Show in menu bar`, `Show notifications`, `Reconnect folders automatically` and `Move folders to faster links automatically`, without the Advanced section | `Settings.dc.html` |
+| ![Settings](design/renders/Settings.png) | The Settings window's General pane: `Open at login`, `Show in menu bar`, `Show notifications`, `Reconnect folders automatically` and `Upgrade connections automatically`, without the Advanced section | `Settings.dc.html` |
 | ![Icon](design/renders/Icon.png) | The app icon: a glass porthole whose rim is the rotor, with the Thunderbolt bolt inside | `Icon.dc.html` |
 | ![MultiMac](design/renders/MultiMac.png) | Two Mac cards, a link segment each — solid at a rate to the trusted Mac, dashed to the one found on the cable, with the drop and the elbow that join them | `MultiMac.dc.html` |
 | ![MultiMacLive](design/renders/MultiMacLive.png) | Both Macs trusted and moving bytes, each segment with its own rates and its own sparkline, the segments scrolling with the cards they belong to | `MultiMacLive.dc.html` |
@@ -3503,15 +3504,16 @@ bridge-loop explanation remain in
 
 Under `Open at login`, `Show in menu bar`, `Show notifications`,
 `Reconnect folders automatically` and
-`Move folders to faster links automatically`, General has an Advanced section whose first switch, `Use multiple Thunderbolt links`, is on by
-default: one decision for reads and writes, since a person choosing it wants
-the cables used, not a read policy and a write policy. It applies when a folder
-is newly opened. Reconnect selects fresh routes under that mount’s retained
-single-link or multi-link policy; a changed setting takes effect after Finder
-eject and a new Connect. It does not change a healthy running session. The
-setting allows using several links rather than requiring it: Connect and
-Reconnect carry reads and writes over every distinct Thunderbolt link that
-proves, up to four, one included, and with none take the ordinary route walk, network included.
+`Upgrade connections automatically`, General has an Advanced section whose
+first switch, `Use multiple Thunderbolt links`, is on by default: one decision
+for reads and writes, since a person choosing it wants the cables used, not a
+read policy and a write policy. It applies when a folder is newly opened.
+Reconnect selects fresh routes under that mount’s retained single-link or
+multi-link policy; a changed setting takes effect after Finder eject and a new
+Connect. It does not change a healthy running session. The setting allows
+using several links rather than requiring it: Connect and Reconnect carry
+reads and writes over every distinct Thunderbolt link that proves, up to four,
+one included, and with none take the ordinary route walk, network included.
 Losing a cable therefore reconnects over the links that remain. A volume takes
 the share's own grant, on one link as on four, and keeps it across Reconnect.
 Links that prove but disagree about the folder or its access still refuse

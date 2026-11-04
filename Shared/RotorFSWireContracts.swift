@@ -120,12 +120,13 @@ enum RotorFSConnectionInterruptionCause:
     /// A replacement Agent found the volume still mounted from the Agent
     /// before it: a crash or a restart, which nothing can tell apart.
     case agentRestarted = "agent_restarted"
-    /// The session handed its volume over so that a resume can move it to
-    /// a faster route: nothing failed, and the resume follows at once.
+    /// The session handed its volume over so that a resume can upgrade the
+    /// connection to a faster route: nothing failed, and the resume follows
+    /// at once.
     case handover
     /// One of the session's Thunderbolt links went down while another stayed
-    /// up: the volume holds what apps ask of it, and a resume moves it to
-    /// the links still up at once.
+    /// up: the volume holds what apps ask of it, and a resume downgrades the
+    /// connection to the links still up at once.
     case laneLost = "lane_lost"
 }
 
@@ -834,8 +835,9 @@ struct RotorFSConnectionRecord: Codable, Equatable, Sendable {
     var readLanes: Int? = nil
     /// Whether the mounted volume reads across more than one Thunderbolt
     /// link — "Use multiple Thunderbolt links" as it was when the volume
-    /// mounted, which every resume of it keeps — so whether moving it to a
-    /// faster link can add links; nil while nothing is mounted.
+    /// mounted, which every resume of it keeps — so whether upgrading its
+    /// connection to a faster link can add links; nil while nothing is
+    /// mounted.
     var multiLink: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {

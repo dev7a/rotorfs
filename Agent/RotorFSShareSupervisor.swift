@@ -834,8 +834,9 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         /// back makes no later interruption a flapping one.
         var upgrade = false
         /// The session generation of a handover's first resume, once it
-        /// has started: while that session runs, the folder is still
-        /// moving. A later attempt is a session of another generation.
+        /// has started: while that session runs, RotorFS is still upgrading
+        /// the folder's connection. A later attempt is a session of another
+        /// generation.
         var upgradeResumeGeneration: Int?
         /// Set on the ladder of a lost link's interruption: one of the
         /// session's Thunderbolt links went down while another stayed up,
@@ -843,7 +844,8 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         /// banner is held whatever the switch says, its first attempt starts
         /// the moment the session has ended, and a resume it brings back
         /// makes no later interruption a flapping one; the folder is
-        /// reconnecting, not moving to a faster link.
+        /// reconnecting: RotorFS is downgrading its connection, not
+        /// upgrading it.
         var laneLost = false
 
         init(
@@ -945,16 +947,20 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         /// while one is asked for.
         var connectionHandoverCompletion: (@Sendable (RotorFSServiceReply) -> Void)?
         var connectionHandoverRequested = false
-        /// The interface-change count at which this folder last started a
-        /// move, by a press or on its own: it is not moved again on its own
-        /// until another change, whether the move landed on a faster
-        /// route, the same one, or was refused.
+        /// The interface-change count at which an upgrade of this folder's
+        /// connection last started, by a press or on its own: the Agent
+        /// does not upgrade it again on its own until another change,
+        /// whether that upgrade landed on a faster route, the same one, or
+        /// was refused.
         var fasterLinkMovedGeneration: Int?
-        /// The last move the Agent started on its own and the volume took,
-        /// as the look saw it. A look that would start the same move from
-        /// the same route on the same evidence starts nothing: the last one
-        /// landed where it began. A Connect, which opens a new volume,
-        /// clears it.
+        /// The last upgrade the Agent started on its own and the volume
+        /// took, as the look saw it. A look that would start the same
+        /// upgrade from the same route on the same evidence starts nothing:
+        /// the last one landed where it began. A Connect, which opens a new
+        /// volume, clears it, and so does a route that goes away by
+        /// anything but a handover, or an interface change while an upgrade
+        /// is on its way: the connection lands where whatever works then
+        /// takes it, and the same upgrade from there is a new one.
         var fasterLinkLastMove: FasterLinkMove?
         var pauseToken: String?
         var restartFailureStops = false
@@ -1075,20 +1081,21 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
     /// an attempt is most likely to take, and a link coming up is the
     /// moment a faster route may have appeared.
     private var interfaceChangeWatcher: (any RotorFSInterfaceChangeWatching)?
-    /// "Move folders to faster links automatically", read before each look
-    /// and again before each move.
+    /// "Upgrade connections automatically", read before each look and
+    /// again before each upgrade.
     private let automaticFasterLinkEnabled: @Sendable () -> Bool
     private let automaticFasterLinkSchedule:
         RotorFSAutomaticFasterLinkSchedule
     /// Counts interface changes. A look that comes due after a newer change
-    /// does nothing, and a folder the Agent moved on its own is not moved
-    /// again until the count has moved on.
+    /// does nothing, and a connection the Agent upgraded on its own is not
+    /// upgraded again until the count has moved on.
     private var fasterLinkGeneration = 0
     /// The looks the newest change scheduled that have not finished, and
     /// the switch as the change or a look last read it. While looks are
-    /// still to come with the switch on, a folder that could move says so
-    /// on the status, and the App says it is moving rather than offering
-    /// the press the Agent is about to make.
+    /// still to come with the switch on, a folder whose connection could
+    /// be upgraded says so on the status, and the App says RotorFS is
+    /// upgrading the connection rather than offering the press the Agent
+    /// is about to make.
     private var fasterLinkLooksOutstanding = 0
     private var fasterLinkSwitchOn = false
     private var items: [ItemKey: ManagedItem] = [:]
@@ -1283,7 +1290,7 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
     }
 
     /// Off in the service tests unless a test turns it on, so a test that
-    /// changes an interface sees only the moves it asks for.
+    /// changes an interface sees only the upgrades it asks for.
     static func defaultAutomaticFasterLinkEnabled() -> @Sendable () -> Bool {
 #if ROTORFS_SERVICE_TESTING
         return { false }
@@ -1796,14 +1803,14 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         }
     }
 
-    /// Moves a running connection's mounted volume to the fastest route its
-    /// Mac has now: more Thunderbolt links, the cable instead of a network,
-    /// Ethernet instead of Wi-Fi. The session hands the volume over — what
+    /// Upgrades a running connection to the fastest route its Mac has now:
+    /// more Thunderbolt links, the cable instead of a network, Ethernet
+    /// instead of Wi-Fi. The session hands its mounted volume over — what
     /// it admitted runs, its buffered writes go out, and what comes next
     /// waits — and a resume takes it over at once, choosing its route as
     /// any resume does, so an app sees a pause rather than an error. The
-    /// reply comes once the volume has answered: refused, the folder stays
-    /// on its route; handed over, the resume is on its way, and the
+    /// reply comes once the volume has answered: refused, the connection
+    /// stays on its route; handed over, the resume is on its way, and the
     /// connection's ready event says where it landed.
     func upgradeConnection(id: UUID) -> RotorFSServiceReply {
         let semaphore = DispatchSemaphore(value: 0)
@@ -1820,7 +1827,7 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             let snapshot = status()
             return RotorFSServiceReply(
                 success: false,
-                message: "RotorFS did not finish moving the folder before the service deadline.",
+                message: "RotorFS did not finish upgrading the folder's connection before the service deadline.",
                 status: snapshot.status)
         }
         return reply
@@ -1853,42 +1860,42 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         }
         managed.connectionHandoverRequested = true
         managed.connectionHandoverCompletion = completion
-        // A press counts as this change's move, so a look that comes due
-        // after it does not move the folder a second time.
+        // A press counts as this change's upgrade, so a look that comes
+        // due after it does not upgrade the connection a second time.
         managed.fasterLinkMovedGeneration = fasterLinkGeneration
         managed.hostedConnection?.handle?.requestHandover()
         RotorFSLog.connection.notice(
             "connection \(id.uuidString.lowercased(), privacy: .public) event=upgrade_requested")
     }
 
-    /// Why a connection cannot be moved to another route now, or nil. Only
-    /// a running session over a mounted volume can hand it over, and only
-    /// one the Agent could resume: the directory its mount names is known,
-    /// the trust is active, and nothing else is moving or pausing it.
+    /// Why a connection cannot be upgraded now, or nil. Only a running
+    /// session over a mounted volume can hand it over, and only one the
+    /// Agent could resume: the directory its mount names is known, the
+    /// trust is active, and nothing else is upgrading or pausing it.
     private func connectionUpgradeRefusalLocked(
         _ managed: ManagedItem, connection: RotorFSConnectionRecord
     ) -> String? {
         let name = managed.item.displayName
         if managed.pauseToken != nil {
-            return "\u{201C}\(name)\u{201D} is paused. Resume it before moving it to a faster link."
+            return "\u{201C}\(name)\u{201D} is paused. Resume it before upgrading its connection."
         }
         if managed.connectionHandoverRequested {
-            return "\u{201C}\(name)\u{201D} is already moving to a faster link."
+            return "RotorFS is already upgrading the connection to \u{201C}\(name)\u{201D}."
         }
         guard connection.mounted, managed.state == .running,
               managed.interruption == nil,
               !managed.connectionResumeInFlight,
               managed.hostedConnection?.handle != nil else {
-            return "\u{201C}\(name)\u{201D} is not connected right now, so there is nothing to move."
+            return "\u{201C}\(name)\u{201D} is not connected right now, so there is no connection to upgrade."
         }
         guard managed.connectionSessionDirectory != nil,
               managed.connectionShardingPolicy != nil else {
-            return "RotorFS cannot move \u{201C}\(name)\u{201D} while it stays connected. Eject it in Finder, then connect again."
+            return "RotorFS cannot upgrade the connection to \u{201C}\(name)\u{201D} while the folder stays connected. Eject it in Finder, then connect again."
         }
         guard let peer = trustedPeers?.first(where: {
             $0.id == connection.peerTrustID
         }), peer.state == .active else {
-            return "Trust with \(connection.cachedPeerName) is not active, so RotorFS cannot move \u{201C}\(name)\u{201D}."
+            return "Trust with \(connection.cachedPeerName) is not active, so RotorFS cannot upgrade the connection to \u{201C}\(name)\u{201D}."
         }
         return nil
     }
@@ -4755,7 +4762,7 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             // whose resume could not start.
             finishConnectionUpgradeLocked(
                 managed,
-                refusal: "The connection to \u{201C}\(managed.item.displayName)\u{201D} ended before RotorFS could move it.")
+                refusal: "The connection to \u{201C}\(managed.item.displayName)\u{201D} ended before RotorFS could upgrade it.")
         }
         var unreportedEnd: RotorFSConnectionRecord?
         // A session that ended busy mounted nothing, so it leaves the fence
@@ -5380,7 +5387,7 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             }
             finishConnectionUpgradeLocked(
                 managed,
-                refusal: "RotorFS could not move \u{201C}\(eventConnection.cachedShareName)\u{201D} to a faster link right now. It stays connected as it was.")
+                refusal: "RotorFS could not upgrade the connection to \u{201C}\(eventConnection.cachedShareName)\u{201D} right now. The folder stays connected as it was.")
 
         case "connection_interrupted":
             let expectedPreviousTransport = connection.runtimeTransport
@@ -5450,6 +5457,9 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             let shouldPublish = managed.interruption?.eventID !=
                 interruption.eventID
             managed.interruption = interruption
+            if interruption.cause != .handover {
+                managed.fasterLinkLastMove = nil
+            }
             managed.state = exactMountAbsent
                 ? (managed.hasProcess ? .stopping : .stopped) : .failed
             managed.detail = !exactMountAbsent
@@ -5463,14 +5473,14 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
                 exactMountPresent &&
                 managed.connectionSessionDirectory != nil
             // A lost link's volume is holding what apps ask of it for the
-            // resume that moves it to the links still up.
+            // resume that downgrades its connection to the links still up.
             let laneLost = interruption.cause == .laneLost &&
                 exactMountPresent &&
                 managed.connectionSessionDirectory != nil
             if !handedOver, managed.connectionHandoverRequested {
                 finishConnectionUpgradeLocked(
                     managed,
-                    refusal: "The connection to \u{201C}\(eventConnection.cachedShareName)\u{201D} ended before RotorFS could move it.")
+                    refusal: "The connection to \u{201C}\(eventConnection.cachedShareName)\u{201D} ended before RotorFS could upgrade it.")
             }
             if shouldPublish {
                 // A volume that stayed mounted gets a ladder. A link that
@@ -5597,6 +5607,8 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             Self.releaseRetainedSessionDirectoryLocked(managed)
         }
         managed.interruption = interruption
+        // No handover ends this way.
+        managed.fasterLinkLastMove = nil
         managed.state = exactMountAbsent
             ? (managed.hasProcess ? .stopping : .stopped) : .failed
         managed.detail = exactMountAbsent
@@ -6100,11 +6112,19 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
     /// Every interruption that can still be resumed starts its ladder
     /// again, and one whose attempt is running starts again once that
     /// attempt ends. The folders that run are looked at for a faster route
-    /// once the interfaces have been quiet.
+    /// once the interfaces have been quiet. An upgrade still on its way
+    /// lands where this change leaves it, so where it lands says nothing
+    /// about the evidence it began on.
     private func networkInterfacesChangedLocked() {
         scheduleFasterLinkLooksLocked()
         for managed in items.values {
             guard case .connection = managed.item else { continue }
+            if managed.connectionHandoverRequested ||
+                (managed.automaticReconnect?.upgrade == true &&
+                 managed.automaticReconnect?.eventID ==
+                    managed.interruption?.eventID) {
+                managed.fasterLinkLastMove = nil
+            }
             if managed.hasProcess {
                 if managed.connectionResumeInFlight {
                     restartAutomaticReconnectLadderLocked(managed)
@@ -6131,9 +6151,9 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         case ethernet
     }
 
-    /// One automatic move as the look that started it saw it: what it
-    /// found faster, the standalone links the scan counted to the Mac, and
-    /// the route the folder was on.
+    /// One automatic upgrade of a folder's connection as the look that
+    /// started it saw it: what it found faster, the standalone links the
+    /// scan counted to the Mac, and the route the connection was on.
     private struct FasterLinkMove: Equatable {
         let reason: FasterLinkReason
         let links: Int
@@ -6142,10 +6162,11 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         let lanes: Int?
     }
 
-    /// A folder a look could move: it runs over a route something faster
-    /// could replace, could be moved now, and has not been moved on its own
-    /// since the last interface change. `fingerprint` is its Mac's, which
-    /// the scan names that Mac by.
+    /// A folder whose connection a look could upgrade: the connection runs
+    /// over a route something faster could replace, could be upgraded now,
+    /// and has not been upgraded on its own since the last interface
+    /// change. `fingerprint` is its Mac's, which the scan names that Mac
+    /// by.
     private struct FasterLinkCandidate {
         let managed: ManagedItem
         let connection: RotorFSConnectionRecord
@@ -6173,7 +6194,8 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
     /// The running folders a faster route could replace now: one over the
     /// network, which the cable or Ethernet could carry instead, and one
     /// that reads across fewer Thunderbolt links than a multi-link session
-    /// could use. Whether it can be moved is the press's own answer.
+    /// could use. Whether its connection can be upgraded is the press's own
+    /// answer.
     private func fasterLinkCandidatesLocked(
         generation: Int
     ) -> [FasterLinkCandidate] {
@@ -6214,8 +6236,9 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
 
     /// The Agent is about to look for a faster route for `managed`: the
     /// newest change's looks are still to come, the switch is on, and the
-    /// folder could move and has not this change. Read from the values the
-    /// looks keep, so a status reads no preference.
+    /// folder's connection could be upgraded and has not been this change.
+    /// Read from the values the looks keep, so a status reads no
+    /// preference.
     private func connectionAwaitsFasterLinkLookLocked(
         _ managed: ManagedItem
     ) -> Bool {
@@ -6234,12 +6257,13 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
     /// A multi-link session reads across at most this many links.
     private static let maximumReadLanes = 4
 
-    /// Looks for a faster route to the folders that could move, off the
-    /// supervisor queue: one Thunderbolt scan, which finds the cable and
-    /// its links, and a browse of each Mac a folder reaches over Wi-Fi
-    /// that the scan has not found on the cable, since a browse walks the
-    /// wired routes before the wireless ones and records the one that
-    /// answered. Nothing runs while no folder could move.
+    /// Looks for a faster route for the connections that could be
+    /// upgraded, off the supervisor queue: one Thunderbolt scan, which
+    /// finds the cable and its links, and a browse of each Mac a folder
+    /// reaches over Wi-Fi that the scan has not found on the cable, since a
+    /// browse walks the wired routes before the wireless ones and records
+    /// the one that answered. Nothing runs while no connection could be
+    /// upgraded.
     private func lookForFasterLinksLocked(generation: Int) {
         fasterLinkSwitchOn = automaticFasterLinkEnabled()
         let candidates = !shuttingDown && fasterLinkSwitchOn
@@ -6289,10 +6313,10 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         queue.sync { !shuttingDown && fasterLinkGeneration == generation }
     }
 
-    /// Starts the move of each folder the look found a faster route to,
-    /// asked again of the folder as it is now: the same handover a Use
-    /// Faster Link press starts, with nothing to answer but the log. A
-    /// look a newer interface change overtook moves nothing; that
+    /// Starts the upgrade of each connection the look found a faster route
+    /// for, asked again of the folder as it is now: the same handover a
+    /// Use Faster Link press starts, with nothing to answer but the log. A
+    /// look a newer interface change overtook upgrades nothing; that
     /// change's own looks will.
     private func moveToFasterLinksLocked(
         generation: Int, scan: RotorFSPeerDiscoveryResult?,
@@ -6322,8 +6346,9 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             let itemKey = managed.item.key
             RotorFSLog.connection.notice(
                 "connection \(connectionID, privacy: .public) event=auto_upgrade reason=\(reason.rawValue, privacy: .public)")
-            // The completion runs on this queue. A move the volume refused
-            // did not land anywhere, so the next change may try it again.
+            // The completion runs on this queue. An upgrade the volume
+            // refused did not land anywhere, so the next change may try it
+            // again.
             beginConnectionUpgradeLocked(id: connection.id) {
                 [weak self] reply in
                 guard !reply.success else { return }
@@ -6387,9 +6412,9 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         }
     }
 
-    /// A move is running on `managed`: its volume has been asked to hand
-    /// over, or the session running now is the resume that took the
-    /// handed-over volume and it has not ended.
+    /// An upgrade of `managed`'s connection is running: its volume has been
+    /// asked to hand over, or the session running now is the resume that
+    /// took the handed-over volume and it has not ended.
     private func connectionMovingToFasterLinkLocked(
         _ managed: ManagedItem
     ) -> Bool {

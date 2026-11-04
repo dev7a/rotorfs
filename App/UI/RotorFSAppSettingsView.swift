@@ -149,10 +149,11 @@ struct RotorFSAppSettingsView: View {
             }
 
             // The footer names the cost, which is why this is a switch:
-            // apps using the folder wait while it moves. The Agent reads it
-            // before every move, so the next one follows the switch.
+            // apps using the folder wait while RotorFS upgrades its
+            // connection. The Agent reads the switch before every upgrade,
+            // so the next one follows it.
             Section {
-                Toggle("Move folders to faster links automatically", isOn: Binding(
+                Toggle("Upgrade connections automatically", isOn: Binding(
                     get: { autoFasterLink },
                     set: { enabled in
                         RotorFSAutoFasterLinkPreference.setEnabled(enabled)
@@ -245,7 +246,7 @@ struct RotorFSAppSettingsView: View {
         "When a connection ends and the folder is still in Finder, RotorFS tries to reconnect it: within seconds, then less often for an hour, and again whenever a cable or network comes back. With this off, folders wait for you to click Reconnect. Changes apply from the next attempt."
 
     static let autoFasterLinkFooter =
-        "When a faster way to reach a Mac comes up, such as a Thunderbolt cable, a second cable or Ethernet instead of Wi-Fi, RotorFS moves the folders connected from that Mac onto it. Apps using a folder pause for a few seconds while it moves. With this off, click Use Faster Link on the folder instead."
+        "When a faster way to reach a Mac comes up, such as a Thunderbolt cable, a second cable or Ethernet instead of Wi-Fi, RotorFS upgrades the connection to each folder from that Mac. Apps using a folder pause for a few seconds while RotorFS upgrades its connection. With this off, click Use Faster Link on the folder instead."
 
     /// Said in the footer of the switch it contradicts, so the two read
     /// as one statement: RotorFS would notify, and the system will not.

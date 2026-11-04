@@ -1479,7 +1479,7 @@ private final class RotorFSTestAutomaticReconnectFixture:
     }
 }
 
-/// "Move folders to faster links automatically" and what the Agent looks
+/// "Upgrade connections automatically" and what the Agent looks
 /// through, as a test drives them: the switch, which counts its reads so a
 /// test knows a look has run even where it found nothing to do; the
 /// Thunderbolt scan's answer; and the link a browse of the trust records
@@ -9939,14 +9939,14 @@ private enum RotorFSServiceTests {
         try Data().write(to: logURL)
     }
 
-    /// Upgrade moves a running connection's mounted volume to the route a
+    /// `upgradeConnection` upgrades a running connection to the route a
     /// resume chooses now, without an eject. The session hands the volume
-    /// over and the resume starts the moment it has ended, with automatic
-    /// reconnect off as well as on, and no banner goes out: nothing failed.
-    /// A volume that keeps its session answers the press with the refusal
-    /// and the connection runs on as it was; a press with nothing running
-    /// to move, or a session that claims a handover nobody asked for, is
-    /// refused.
+    /// over and the resume starts the moment it has ended, with
+    /// automatic reconnect off as well as on, and no banner goes out:
+    /// nothing failed. A volume that keeps its session answers the press
+    /// with the refusal and the connection runs on as it was; a press with
+    /// no running connection to upgrade, or a session that claims a
+    /// handover nobody asked for, is refused.
     private static func verifyConnectionUpgradeMovesTheRunningVolume(
         mockURL: URL, connection: RotorFSConnectionRecord,
         connectionsURL: URL, logURL: URL
@@ -10034,7 +10034,7 @@ private enum RotorFSServiceTests {
             supervisor.status().status.connections[0]
         }
 
-        // Nothing running, nothing to move.
+        // Nothing running, nothing to upgrade.
         let idle = supervisor.upgradeConnection(id: connection.id)
         try check(
             !idle.success && idle.message.flatMap(
@@ -10042,7 +10042,7 @@ private enum RotorFSServiceTests {
             "a press with no running session is refused: \(idle.message ?? "nil")")
 
         try check(supervisor.startConnection(id: connection.id).success,
-                  "connect the volume to move")
+                  "connect the volume to upgrade its connection")
         try waitUntil("the volume is connected over the cable") {
             let status = current()
             return status.state == .running && status.connection.mounted &&
@@ -10099,9 +10099,9 @@ private enum RotorFSServiceTests {
                "handover", 1)
         setenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL", "true", 1)
         try check(connectionLauncher.ejectSession(for: connection.id),
-                  "eject the moved volume")
+                  "eject the volume whose connection was upgraded")
         inspection.set(.absent)
-        try waitUntil("the moved volume settles ejected") {
+        try waitUntil("the volume whose connection was upgraded settles ejected") {
             let status = current()
             return status.state == .stopped && !status.connection.mounted &&
                 status.processIdentifier == nil
@@ -10125,7 +10125,8 @@ private enum RotorFSServiceTests {
     /// ended, with "Reconnect folders automatically" off as well as on and
     /// a ladder whose first rung is ten minutes away, and posts no banner.
     /// The status then carries the lane count the resumed session reads
-    /// over, which is what a later move to more links reads.
+    /// over, which is what a later upgrade of the connection to more links
+    /// reads.
     private static func verifyLostLinkResumesAtOnce(
         mockURL: URL, connection: RotorFSConnectionRecord,
         connectionsURL: URL, logURL: URL
@@ -10253,20 +10254,22 @@ private enum RotorFSServiceTests {
             "the status carries the lane count the resumed session reads over")
         try check(
             current().movingToFasterLink == false,
-            "the folder is not moving to a faster link")
+            "the folder is not upgrading its connection to a faster link")
     }
 
-    /// With "Move folders to faster links automatically" on, an interface
-    /// change makes the Agent look for a faster route once the interfaces
-    /// are quiet, and move each running folder it finds one for with the
-    /// handover a press starts: more standalone links than a multi-link
-    /// folder reads across, the cable for a folder over the network, and
-    /// Ethernet for one over Wi-Fi, which a browse proves. The status says
-    /// the folder is moving while the volume hands over, and no banner goes
-    /// out. A folder is moved on its own once per interface change, a move
-    /// that landed where it began is not started again on the same
-    /// evidence, a scan or browse that finds nothing faster moves nothing,
-    /// and with the switch off the Agent neither scans nor moves.
+    /// With "Upgrade connections automatically" on, an interface change
+    /// makes the Agent look for a faster route once the interfaces are
+    /// quiet, and upgrade the connection of each running folder it finds
+    /// one for with the handover a press starts: more standalone links than
+    /// a multi-link folder reads across, the cable for a folder over the
+    /// network, and Ethernet for one over Wi-Fi, which a browse proves. The
+    /// status says the folder is upgrading its connection while the volume
+    /// hands over, and no banner goes out. A folder's connection is
+    /// upgraded on its own once per interface change, an upgrade that
+    /// landed where it began is not started again on the same evidence
+    /// until the folder's route goes away and it comes back, a scan or
+    /// browse that finds nothing faster upgrades nothing, and with the
+    /// switch off the Agent neither scans nor upgrades.
     private static func verifyAutomaticFasterLinkMovesTheRunningVolume(
         mockURL: URL, connection: RotorFSConnectionRecord,
         connectionsURL: URL, logURL: URL,
@@ -10326,15 +10329,16 @@ private enum RotorFSServiceTests {
         let inspection = RotorFSTestExactMountInspectionFixture(
             .present("/Volumes/Test"))
         let automatic = RotorFSTestAutomaticReconnectFixture()
-        // Off: a move's resume is the move's own, not the ladder's.
+        // Off: an upgrade's resume is the upgrade's own, not the ladder's.
         automatic.setEnabled(false)
         let links = RotorFSTestFasterLinkFixture(
             trust: peer, peersURL: peersURL)
+        let connectionLauncher = RotorFSTestHostedConnectionLauncher(
+            mockURL: mockURL)
         let supervisor = RotorFSShareSupervisor(
             hostedShareLauncher: RotorFSTestHostedShareLauncher(
                 mockURL: mockURL),
-            hostedConnectionLauncher: RotorFSTestHostedConnectionLauncher(
-                mockURL: mockURL),
+            hostedConnectionLauncher: connectionLauncher,
             hostedPeerControlLauncher: RotorFSTestHostedPeerControlLauncher(),
             inventoryProvider: RotorFSTestInventoryProvider(),
             peerCatalogProvider: links,
@@ -10374,10 +10378,10 @@ private enum RotorFSServiceTests {
         // Changes an interface and waits until the change and the looks it
         // schedules have read the switch `reads` times between them: the
         // change reads it once, a look reads it before it scans, and the
-        // move that follows the scan reads it again. A move a look started
-        // has asked for its handover by the
-        // time its read is counted and the status after it is taken, so a
-        // look that wrongly moved shows as moving.
+        // upgrade that follows the scan reads it again. An upgrade a look
+        // started has asked for its handover by the time its read is
+        // counted and the status after it is taken, so a look that wrongly
+        // started an upgrade shows as upgrading.
         func changeInterface(_ label: String, reads: Int) throws {
             let before = links.switchReads
             try check(automatic.interfaceChanged(),
@@ -10387,7 +10391,7 @@ private enum RotorFSServiceTests {
         }
 
         try check(supervisor.startConnection(id: connection.id).success,
-                  "connect the volume to move")
+                  "connect the volume to upgrade its connection")
         try waitUntil("the volume is connected over one cable") {
             let status = current()
             return status.state == .running && status.connection.mounted &&
@@ -10396,7 +10400,7 @@ private enum RotorFSServiceTests {
         }
 
         // The cable reaches the Mac over the one link the folder reads
-        // across: nothing is faster, so both looks scan and move nothing.
+        // across: nothing is faster, so both looks scan and upgrade nothing.
         // While they are still to come the status says the folder is about
         // to be looked at, and once they are done it stops saying so.
         links.setStandaloneLinks(1)
@@ -10417,67 +10421,68 @@ private enum RotorFSServiceTests {
                 !current().movingToFasterLink &&
                 !current().awaitsFasterLinkLook &&
                 current().connection.runtimeTransport == "rdma",
-            "a scan with no more links moves nothing, and the status stops saying a look is coming")
+            "a scan with no more links upgrades nothing, and the status stops saying a look is coming")
 
-        // A second cable: the folder moves with no press, and says so while
-        // the volume hands over.
+        // A second cable: the folder's connection is upgraded to more links
+        // with no press, and the status says so while the volume hands over.
         links.setStandaloneLinks(2)
         try check(automatic.interfaceChanged(),
                   "report the second cable")
-        try waitUntil("the move asks the volume to hand over") {
+        try waitUntil("the upgrade asks the volume to hand over") {
             FileManager.default.fileExists(atPath: handoverHeld.path)
         }
         try check(
             current().movingToFasterLink && current().state == .running,
-            "the status says the folder is moving while the volume hands over")
+            "the status says the folder is upgrading its connection while the volume hands over")
         try check(
             FileManager.default.createFile(
                 atPath: handoverHold.path, contents: Data()),
             "let the volume hand over")
-        try waitUntil("the folder is moved over the new links") {
+        try waitUntil("the folder's connection is upgraded to the new links") {
             settled(1, transport: "authenticated_tcp")
         }
-        // The look after the move belongs to the same change: the folder
-        // is not moved again on its own until another one.
+        // The look after the upgrade belongs to the same change: the
+        // folder's connection is not upgraded again on its own until
+        // another one.
         try waitUntil("the second look of the change runs") {
             links.scanCount >= 3 && links.switchReads >= 9
         }
         try check((try moves()) == 1 && !current().movingToFasterLink,
-                  "a folder is moved once per interface change")
+                  "a folder's connection is upgraded once per interface change")
 
         // Now over Wi-Fi with the cable there: the cable wins, and needs
         // no browse.
         try changeInterface("the looks find the cable", reads: 4)
-        try waitUntil("the folder is moved to the cable") {
+        try waitUntil("the folder's connection is upgraded to the cable") {
             settled(2, transport: "authenticated_tcp")
         }
         try check(links.browseCount == 0,
                   "a Mac the scan has on the cable is not browsed")
 
-        // No cable, and the browse authenticates Ethernet: the folder over
-        // Wi-Fi moves.
+        // No cable, and the browse authenticates Ethernet: the connection
+        // of the folder over Wi-Fi is upgraded.
         links.setStandaloneLinks(nil)
         links.setBrowsedLink(.ethernet)
         try changeInterface("the looks find Ethernet", reads: 4)
-        try waitUntil("the folder is moved to Ethernet") {
+        try waitUntil("the folder's connection is upgraded to Ethernet") {
             settled(3, transport: "authenticated_tcp")
         }
         try check(links.browseCount >= 1,
                   "the folder over Wi-Fi had its Mac browsed")
 
-        // The move landed on Wi-Fi again: on the same evidence from the
+        // The upgrade landed on Wi-Fi again: on the same evidence from the
         // same route, the next change does not start it again.
         try changeInterface("the looks find Ethernet again", reads: 5)
         try check((try moves()) == 3 && !current().movingToFasterLink,
-                  "a move that landed where it began is not repeated")
+                  "an upgrade that landed where it began is not repeated")
 
         // A browse that answers over Wi-Fi proves nothing faster.
         links.setBrowsedLink(.wifi)
         try changeInterface("the looks find only Wi-Fi", reads: 5)
         try check((try moves()) == 3 && !current().movingToFasterLink,
-                  "a browse over Wi-Fi moves nothing")
+                  "a browse over Wi-Fi upgrades nothing")
 
-        // With the switch off a look neither scans nor moves.
+        // With the switch off a look neither scans nor upgrades.
         links.setEnabled(false)
         links.setStandaloneLinks(2)
         let scans = links.scanCount
@@ -10486,9 +10491,111 @@ private enum RotorFSServiceTests {
             links.scanCount == scans && (try moves()) == 3 &&
                 !current().movingToFasterLink &&
                 !current().awaitsFasterLinkLook,
-            "with the switch off the Agent neither scans nor moves")
+            "with the switch off the Agent neither scans nor upgrades")
         try check(interruptions.snapshot.isEmpty,
-                  "a move posts no banner")
+                  "a connection upgrade posts no banner")
+
+        // The route goes away and the folder comes back over Wi-Fi: the
+        // upgrade that landed where it began says nothing about the route
+        // now, so the next change starts it again. A press upgrades the
+        // folder's connection, and the session it lands on drops at once,
+        // as one whose cable went away does.
+        links.setEnabled(true)
+        links.setStandaloneLinks(nil)
+        links.setBrowsedLink(.ethernet)
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL", "true", 1)
+        setenv(
+            "ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_MOUNT_OUTCOME",
+            "exact_present", 1)
+        defer {
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
+            unsetenv(
+                "ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_MOUNT_OUTCOME")
+        }
+        try check(supervisor.upgradeConnection(id: connection.id).success,
+                  "a press upgrades the folder's connection")
+        try waitUntil("the route the folder landed on goes away") {
+            let status = current()
+            return status.state == .failed && status.connection.mounted &&
+                status.processIdentifier == nil &&
+                status.interruption?.cause == .serverEnded &&
+                status.interruption?.mountOutcome == .exactPresent &&
+                status.interruption?.resumable == true
+        }
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
+        guard let drop = current().interruption else {
+            throw TestFailure(
+                description: "the dropped folder exposes its interruption")
+        }
+        let dropped = try moves()
+        try check(
+            supervisor.reconnectConnection(
+                id: connection.id, eventID: drop.eventID).success,
+            "reconnect the folder")
+        try waitUntil("the folder is back over Wi-Fi") {
+            settled(dropped + 1, transport: "authenticated_tcp")
+        }
+        try changeInterface("the looks find Ethernet after the drop", reads: 4)
+        try waitUntil("the folder's connection is upgraded to Ethernet again") {
+            settled(dropped + 2, transport: "authenticated_tcp")
+        }
+
+        // A session that ends without a report says the same: the Agent
+        // records the interruption from the mount table.
+        try check(connectionLauncher.killSession(for: connection.id),
+                  "end the session without a report")
+        try waitUntil("the folder whose session ended is interrupted") {
+            let status = current()
+            return status.state == .failed && status.connection.mounted &&
+                status.processIdentifier == nil &&
+                status.interruption?.mountOutcome == .exactPresent &&
+                status.interruption?.resumable == true
+        }
+        guard let ended = current().interruption else {
+            throw TestFailure(
+                description: "the folder whose session ended exposes its interruption")
+        }
+        let killed = try moves()
+        try check(
+            supervisor.reconnectConnection(
+                id: connection.id, eventID: ended.eventID).success,
+            "reconnect the folder whose session ended")
+        try waitUntil("the folder whose session ended is back over Wi-Fi") {
+            settled(killed + 1, transport: "authenticated_tcp")
+        }
+        try changeInterface(
+            "the looks find Ethernet after the session ended", reads: 4)
+        try waitUntil("the connection of the folder whose session ended is upgraded to Ethernet") {
+            settled(killed + 2, transport: "authenticated_tcp")
+        }
+
+        // A link that changes while an upgrade is on its way: the folder
+        // lands where that change leaves it, back on Wi-Fi here, so the
+        // same upgrade is started again.
+        links.setStandaloneLinks(2)
+        try? FileManager.default.removeItem(at: handoverHold)
+        try? FileManager.default.removeItem(at: handoverHeld)
+        let raced = try moves()
+        try check(automatic.interfaceChanged(), "report the cable")
+        try waitUntil("the upgrade to the cable asks the volume to hand over") {
+            FileManager.default.fileExists(atPath: handoverHeld.path)
+        }
+        try check(automatic.interfaceChanged(),
+                  "a link changes while the folder's connection is being upgraded")
+        try check(
+            FileManager.default.createFile(
+                atPath: handoverHold.path, contents: Data()),
+            "let the volume hand over")
+        try waitUntil("the upgrade lands back on Wi-Fi") {
+            let status = current()
+            return (try? moves()) ?? 0 >= raced + 1 &&
+                status.state == .running && status.interruption == nil &&
+                !status.movingToFasterLink
+        }
+        try changeInterface("the looks find the cable after the upgrade", reads: 4)
+        try waitUntil("the folder's connection is upgraded to the cable again") {
+            settled(raced + 2, transport: "authenticated_tcp")
+        }
     }
 
     /// Past its window a ladder starts an attempt only when a link comes

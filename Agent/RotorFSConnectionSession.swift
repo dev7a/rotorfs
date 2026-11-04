@@ -922,7 +922,7 @@ struct RotorFSConnectionSession {
                         pendingInterruption = ConnectionPendingInterruption(
                             transportIsDead: true,
                             cause: .handover,
-                            detail: "RotorFS is moving the connection to a faster link.",
+                            detail: "RotorFS is upgrading the connection to a faster link.",
                             observedAtNanoseconds:
                                 DispatchTime.now().uptimeNanoseconds,
                             diagnosticReason: .handover)
@@ -1146,7 +1146,7 @@ struct RotorFSConnectionSession {
                         transportIsDead: transportIsDead,
                         cause: laneLost ? .laneLost : cause,
                         detail: laneLost
-                            ? "A Thunderbolt link went down. RotorFS is moving the connection to the links still up."
+                            ? "A Thunderbolt link went down. RotorFS is downgrading the connection to the links still up."
                             : cause == .serverEnded
                             ? "The authenticated server ended the share session."
                             : transportLossDetail,

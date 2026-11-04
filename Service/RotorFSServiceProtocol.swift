@@ -135,14 +135,14 @@ enum RotorFSAutoReconnectPreference {
     }
 }
 
-/// "Move folders to faster links automatically": when a network interface
-/// changes and a faster route to a running folder's Mac appears — the
-/// cable while it reads over the network, Ethernet while it reads over
-/// Wi-Fi, or more Thunderbolt links than it reads across — the Agent
-/// starts the same move a Use Faster Link press starts. On unless the user
+/// "Upgrade connections automatically": when a network interface changes
+/// and a faster route to a running folder's Mac appears — the cable while
+/// it reads over the network, Ethernet while it reads over Wi-Fi, or more
+/// Thunderbolt links than it reads across — the Agent starts the same
+/// connection upgrade a Use Faster Link press starts. On unless the user
 /// turned it off. The App writes it from Settings and the Agent reads it
-/// through the App Group suite before each look and each move, so turning
-/// it off stops the next one.
+/// through the App Group suite before each look and each upgrade, so
+/// turning it off stops the next one.
 enum RotorFSAutoFasterLinkPreference {
     static let key = "autoFasterLink"
     static func isEnabled(in defaults: UserDefaults? = RotorFSNotificationPreference.sharedDefaults()) -> Bool {
@@ -341,18 +341,18 @@ struct RotorFSServiceConnectionStatus: Codable, Equatable, Sendable {
     let processIdentifier: Int32?
     let detail: String?
     let interruption: RotorFSConnectionInterruption?
-    /// Whether the Agent is moving this folder to a faster link right now:
-    /// from the moment a move asks the volume to hand over — a press or
-    /// the Agent's own — until the resume that takes it over is ready or
-    /// has failed. A later attempt on a move whose resume failed is a
-    /// reconnect like any other.
+    /// Whether the Agent is upgrading this folder's connection to a faster
+    /// link right now: from the moment an upgrade asks the volume to hand
+    /// over — a press or the Agent's own — until the resume that takes it
+    /// over is ready or has failed. A later attempt on an upgrade whose
+    /// resume failed is a reconnect like any other.
     let movingToFasterLink: Bool
     /// Whether the Agent is about to look for a faster route for this
     /// running folder on its own: an interface change's looks are still to
-    /// come, **Move folders to faster links automatically** is on, and the
-    /// folder could move. The App says the folder is moving, rather than
-    /// offering Use Faster Link, while its own evidence finds the faster
-    /// link too.
+    /// come, **Upgrade connections automatically** is on, and the folder's
+    /// connection could be upgraded. The App says RotorFS is upgrading the
+    /// connection, rather than offering Use Faster Link, while its own
+    /// evidence finds the faster link too.
     let awaitsFasterLinkLook: Bool
 
     init(
@@ -645,8 +645,8 @@ struct RotorFSServiceMessage: Codable, Equatable, Sendable {
     /// ready the way a Connect's does.
     func reconnectConnection(
         id: UUID, eventID: UUID, reply: @escaping (Data) -> Void)
-    /// Moves the running connection `id` to the fastest route its Mac has
-    /// now without ejecting its volume. The reply comes once the volume
+    /// Upgrades the running connection `id` to the fastest route its Mac
+    /// has now without ejecting its volume. The reply comes once the volume
     /// answered the handover; the resume that takes it over reaches ready
     /// the way a Reconnect's does.
     func upgradeConnection(id: UUID, reply: @escaping (Data) -> Void)

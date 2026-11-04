@@ -168,13 +168,13 @@ extension RotorFSReportCode {
     static let rfs424 = Self(code: "RFS-424", message: "“<name>” is still mounted from an earlier session. Eject it in Finder, then connect again.", recovery: "")
     static let rfs425 = Self(code: "RFS-425", message: "The volume did not finish mounting in time.", recovery: "")
     static let rfs426 = Self(code: "RFS-426", message: "“<name>” finished mounting after the connection stopped waiting for it. Eject it in Finder, then connect again.", recovery: "")
-    static let rfs427 = Self(code: "RFS-427", message: "RotorFS could not move “<name>” to a faster link right now. It stays connected as it was.", recovery: "")
-    static let rfs428 = Self(code: "RFS-428", message: "“<name>” is not connected right now, so there is nothing to move.", recovery: "")
-    static let rfs429 = Self(code: "RFS-429", message: "“<name>” is already moving to a faster link.", recovery: "")
-    static let rfs430 = Self(code: "RFS-430", message: "“<name>” is paused. Resume it before moving it to a faster link.", recovery: "")
-    static let rfs431 = Self(code: "RFS-431", message: "RotorFS cannot move “<name>” while it stays connected. Eject it in Finder, then connect again.", recovery: "")
-    static let rfs432 = Self(code: "RFS-432", message: "Trust with <Mac> is not active, so RotorFS cannot move “<name>”.", recovery: "")
-    static let rfs433 = Self(code: "RFS-433", message: "The connection to “<name>” ended before RotorFS could move it.", recovery: "")
+    static let rfs427 = Self(code: "RFS-427", message: "RotorFS could not upgrade the connection to “<name>” right now. The folder stays connected as it was.", recovery: "")
+    static let rfs428 = Self(code: "RFS-428", message: "“<name>” is not connected right now, so there is no connection to upgrade.", recovery: "")
+    static let rfs429 = Self(code: "RFS-429", message: "RotorFS is already upgrading the connection to “<name>”.", recovery: "")
+    static let rfs430 = Self(code: "RFS-430", message: "“<name>” is paused. Resume it before upgrading its connection.", recovery: "")
+    static let rfs431 = Self(code: "RFS-431", message: "RotorFS cannot upgrade the connection to “<name>” while the folder stays connected. Eject it in Finder, then connect again.", recovery: "")
+    static let rfs432 = Self(code: "RFS-432", message: "Trust with <Mac> is not active, so RotorFS cannot upgrade the connection to “<name>”.", recovery: "")
+    static let rfs433 = Self(code: "RFS-433", message: "The connection to “<name>” ended before RotorFS could upgrade it.", recovery: "")
 
     static let catalog: [Self] = [
         rfs101,

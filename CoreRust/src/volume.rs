@@ -744,9 +744,10 @@ impl Core {
     }
     /// Holds every new operation, as a handover does, once the session that
     /// failed may have lost one of its links while another stays up
-    /// (Session::lane_loss): the Agent then moves the volume to the links
-    /// still up at once, and what the hold keeps back, the reads that met
-    /// the failed session included, runs on the session that resumes it.
+    /// (Session::lane_loss): the Agent then downgrades the folder's
+    /// connection to the links still up at once, and what the hold keeps
+    /// back, the reads that met the failed session included, runs on the
+    /// session that resumes the volume.
     /// True while a lost link's hold holds the volume. A read that met the
     /// failure passes the demand family it ran on (`family`), whose failure
     /// fails the session only once its last read has retired.

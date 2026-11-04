@@ -166,7 +166,8 @@ final class RotorFSUIStore {
     /// rows stay interactive meanwhile.
     private(set) var pendingFolders: Set<RotorFSMacFolderRow.ID> = []
     /// The rows of `pendingFolders` whose press is a Use Faster Link, so
-    /// the row can say it is moving rather than reconnecting.
+    /// the row can say RotorFS is upgrading the connection rather than
+    /// reconnecting.
     private(set) var upgradingFolders: Set<RotorFSMacFolderRow.ID> = []
     /// The last refusal of a folder row's verb — Connect, Show in Finder,
     /// either dismissal, Forget Connection… — keyed like `pendingFolders`
@@ -969,10 +970,11 @@ final class RotorFSUIStore {
             guard let row = rowsByID[rowID] else {
                 return pendingFolders.contains(rowID)
             }
-            // A refused Use Faster Link says why the folder did not move
-            // for as long as the offer stands, or while the handover it
-            // began has left the folder interrupted; once the folder moved,
-            // or there is nowhere faster to move it, the sentence is history.
+            // A refused Use Faster Link says why RotorFS did not upgrade
+            // the folder's connection for as long as the offer stands, or
+            // while the handover it began has left the folder interrupted;
+            // once the connection is upgraded, or there is nothing faster
+            // to upgrade it to, the sentence is history.
             if error.step == "connection_upgrade" {
                 return row.upgradeIsAvailable || row.mount?.interruption != nil
             }
@@ -1624,7 +1626,7 @@ final class RotorFSUIStore {
             return actionError(
                 error, step: "connection_upgrade", recovery: recovery)
         }
-        record(.success, "Moved \(name) to a faster link.")
+        record(.success, "Upgraded the connection to \(name).")
         return nil
     }
 

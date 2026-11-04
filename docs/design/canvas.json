@@ -61,7 +61,7 @@
       "x": 1600,
       "y": 1600,
       "w": 480,
-      "h": 548,
+      "h": 562,
       "title": "Settings"
     },
     {
@@ -246,7 +246,7 @@
       "x": 1600,
       "y": 1500,
       "w": 480,
-      "text": "Settings (\u2318,): Open at login, Show in menu bar, Show notifications, Reconnect folders automatically, Move folders to faster links automatically, and Advanced: Use multiple Thunderbolt links, Use extra processor cores for shared folders, Use an extra processor core for small reads and Recheck missing items from other Macs (not drawn here). Everything else the app needs it asks for in place."
+      "text": "Settings (\u2318,): Open at login, Show in menu bar, Show notifications, Reconnect folders automatically, Upgrade connections automatically, and Advanced: Use multiple Thunderbolt links, Use extra processor cores for shared folders, Use an extra processor core for small reads and Recheck missing items from other Macs (not drawn here). Everything else the app needs it asks for in place."
     },
     {
       "id": "note-icon",
@@ -295,7 +295,7 @@
       "x": 1240,
       "y": 3100,
       "w": 560,
-      "text": "Network lists the trusted Macs by the link this Mac reaches them over, best link first, each group under the link's own name and a Mac nothing reaches last. A route is chosen when a folder opens and stays until a faster link takes over: with Move folders to faster links automatically on, the Agent moves the folder a few seconds after that link comes up; with it off, as drawn here, the reader clicks Use Faster Link. That is why the Sound Booth sits under ETHERNET with the cable in: its row carries the line a folder row carries in the Map \u2014 Thunderbolt is available \u2014 and, since two of its folders run over the network, tells the reader to click Use Faster Link on each folder, where a row with one such folder names it. A row carries the Mac, how many of its folders are open, when it was trusted, its current rates, and an info button that opens the Mac details popover. Nothing here connects or disconnects: the footer says where that is done. This board and Monitoring draw four trusted Macs where the Map board draws the two its own fixture has; the Map drawn from this one would carry a card for each, Edit Bay faded."
+      "text": "Network lists the trusted Macs by the link this Mac reaches them over, best link first, each group under the link's own name and a Mac nothing reaches last. A route is chosen when a folder opens and stays until a faster link takes over: with Upgrade connections automatically on, the Agent upgrades the folder's connection to that link a few seconds after it comes up; with it off, as drawn here, the reader clicks Use Faster Link. That is why the Sound Booth sits under ETHERNET with the cable in: its row carries the line a folder row carries in the Map \u2014 Thunderbolt is available \u2014 and, since two of its folders run over the network, tells the reader to click Use Faster Link on each folder, where a row with one such folder names it. A row carries the Mac, how many of its folders are open, when it was trusted, its current rates, and an info button that opens the Mac details popover. Nothing here connects or disconnects: the footer says where that is done. This board and Monitoring draw four trusted Macs where the Map board draws the two its own fixture has; the Map drawn from this one would carry a card for each, Edit Bay faded."
     },
     {
       "id": "note-monitoring",

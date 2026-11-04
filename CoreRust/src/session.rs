@@ -259,10 +259,11 @@ impl Session {
         self.note_failure();
     }
     /// When this failed session over more than one link failed, while its
-    /// volume holds what apps ask for the resume that moves it to the links
-    /// still up: for `LANE_LOSS_SETTLE_SECONDS` while the link watcher may
-    /// not have spoken yet, and to `HANDOVER_HOLD_SECONDS` once it said one
-    /// of the family's links went down while another did not. None
+    /// volume holds what apps ask for the resume that downgrades the
+    /// folder's connection to the links still up: for
+    /// `LANE_LOSS_SETTLE_SECONDS` while the link watcher may not have
+    /// spoken yet, and to `HANDOVER_HOLD_SECONDS` once it said one of the
+    /// family's links went down while another did not. None
     /// otherwise. Only a primary records its family's links. A caller that
     /// saw its current family fail (`family_failed`) does not wait for this
     /// session's own failure, which follows the family's last read.
