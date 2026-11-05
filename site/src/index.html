@@ -12,147 +12,324 @@
 
 <section class="hero" aria-labelledby="hero-title">
   <div class="wrap hero-copy">
-    <h1 id="hero-title">Keep it on one Mac. Use it from all of them.</h1>
+    <div class="hero-lead">
+      <p class="eyebrow">Shared folders for Macs, over Thunderbolt 5</p>
+      <h1 id="hero-title">Keep it on one Mac. Use it from all of them.</h1>
+    </div>
     <div class="hero-intro">
-    <p class="lede">RotorFS opens a folder from another Mac as a native volume on yours, and moves its data over RDMA on Thunderbolt 5. A file the sharing Mac already has in memory reads at about 8.5 GB/s over one cable and 17 GB/s over two. Keep AI models, datasets and other large files in one place, and open them from any app on any of your Macs, without copying them first.</p>
-    <div class="actions">
-      <a class="button" href="https://github.com/dev7a/rotorfs/releases">Download RotorFS</a>
-      <a class="button button-quiet" href="get-started/">Get started</a>
-    </div>
-    <p class="fine">Free and open source. For Macs with Thunderbolt 5 and macOS 27.</p>
-    </div>
-  </div>
-  <div class="hero-art" id="hero-art">
-<!-- build:lab -->
-    <div class="wrap art-foot">
-      <p class="art-caption" aria-hidden="true">A Mac Studio shares its folders, with Thunderbolt storage on a rear port. A Mac mini and a MacBook Pro each open them over a Thunderbolt 5 cable of their own, at about 8.5 GB/s.</p>
-      <button class="pause" type="button" data-pause="hero-art" hidden>Pause animation</button>
+      <p class="lede">RotorFS opens a folder from another Mac as a native volume on yours, and moves its data over RDMA on Thunderbolt 5. A file the sharing Mac already has in memory reads at about 8.5 GB/s over one cable and 17 GB/s over two. Keep AI models, datasets and other large files in one place, and open them from any app on any of your Macs, without copying them first.</p>
+      <div class="actions">
+        <a class="button" href="https://github.com/dev7a/rotorfs/releases">Download RotorFS</a>
+        <a class="button button-quiet" href="get-started/">Get started</a>
+      </div>
+      <p class="fine">Free and open source. For Macs with Thunderbolt 5 and macOS 27.</p>
     </div>
   </div>
 </section>
 
-<section class="section" aria-labelledby="why">
-  <div class="wrap">
-    <div class="section-head">
-      <h2 id="why">Work from big files where they are.</h2>
-      <p>Model weights and datasets run to tens or hundreds of gigabytes. Copying them to every Mac costs disk space on each one, and time. Network file sharing avoids the copies, but one app reading one file gets a fraction of the cable’s speed. RotorFS makes another Mac’s folder fast enough to work from directly.</p>
+<!-- The drawing and the Map tour share one stage. With JavaScript, enough room and no Reduce Motion,
+     site.js pins the stage while the page scrolls: the view dives into the MacBook Pro's screen, which
+     becomes the Map screenshot, and then moves from stop to stop on it. Otherwise everything here is
+     an ordinary drawing, list and pair of screenshots. -->
+<div class="see">
+  <div class="see-pin">
+    <div class="see-art" id="hero-art">
+      <div class="lab-zoom">
+        <div class="lab-sweep" aria-hidden="true"><span></span></div>
+<!-- build:lab -->
+        <svg class="lab-pulses" viewBox="0 0 1200 700" aria-hidden="true" focusable="false">
+          <!-- Everywhere but the drawing's three label boxes, which its cables pass under (check.py). -->
+          <clipPath id="pulse-clip"><path clip-rule="evenodd" d="M0 0 H1200 V700 H0 Z M325.5 264.5 h147 v25 h-147 Z M480.5 329.5 h147 v25 h-147 Z M716.5 143.5 h109 v25 h-109 Z"></path></clipPath>
+          <g clip-path="url(#pulse-clip)">
+            <g class="pulse-in">
+              <path class="pulse-glow" stroke-width="16" stroke-opacity=".021" pathLength="100" d="M684.2 206.6 L842.6 115.1 Q848.7 111.6 854.8 115.1 L867.9 122.7"></path>
+              <path class="pulse-glow" stroke-width="14.6" stroke-opacity=".017" pathLength="100" d="M684.2 206.6 L842.6 115.1 Q848.7 111.6 854.8 115.1 L867.9 122.7"></path>
+              <path class="pulse-glow" stroke-width="13.2" stroke-opacity=".026" pathLength="100" d="M684.2 206.6 L842.6 115.1 Q848.7 111.6 854.8 115.1 L867.9 122.7"></path>
+              <path class="pulse-glow" stroke-width="11.8" stroke-opacity=".038" pathLength="100" d="M684.2 206.6 L842.6 115.1 Q848.7 111.6 854.8 115.1 L867.9 122.7"></path>
+              <path class="pulse-glow" stroke-width="10.4" stroke-opacity=".05" pathLength="100" d="M684.2 206.6 L842.6 115.1 Q848.7 111.6 854.8 115.1 L867.9 122.7"></path>
+              <path class="pulse-glow" stroke-width="9" stroke-opacity=".062" pathLength="100" d="M684.2 206.6 L842.6 115.1 Q848.7 111.6 854.8 115.1 L867.9 122.7"></path>
+              <path class="pulse-glow" stroke-width="7.6" stroke-opacity=".071" pathLength="100" d="M684.2 206.6 L842.6 115.1 Q848.7 111.6 854.8 115.1 L867.9 122.7"></path>
+              <path class="pulse-glow" stroke-width="6.2" stroke-opacity=".074" pathLength="100" d="M684.2 206.6 L842.6 115.1 Q848.7 111.6 854.8 115.1 L867.9 122.7"></path>
+              <path class="pulse-glow" stroke-width="4.8" stroke-opacity=".071" pathLength="100" d="M684.2 206.6 L842.6 115.1 Q848.7 111.6 854.8 115.1 L867.9 122.7"></path>
+              <path class="pulse-glow" stroke-width="3.4" stroke-opacity=".053" pathLength="100" d="M684.2 206.6 L842.6 115.1 Q848.7 111.6 854.8 115.1 L867.9 122.7"></path>
+              <path class="pulse-core" pathLength="100" d="M684.2 206.6 L842.6 115.1 Q848.7 111.6 854.8 115.1 L867.9 122.7"></path>
+            </g>
+            <g class="pulse-out">
+              <path class="pulse-glow" stroke-width="16" stroke-opacity=".021" pathLength="100" d="M520.4 271.2 L482.4 293.1 Q476.3 296.6 482.4 300.1 L632.4 386.7"></path>
+              <path class="pulse-glow" stroke-width="14.6" stroke-opacity=".017" pathLength="100" d="M520.4 271.2 L482.4 293.1 Q476.3 296.6 482.4 300.1 L632.4 386.7"></path>
+              <path class="pulse-glow" stroke-width="13.2" stroke-opacity=".026" pathLength="100" d="M520.4 271.2 L482.4 293.1 Q476.3 296.6 482.4 300.1 L632.4 386.7"></path>
+              <path class="pulse-glow" stroke-width="11.8" stroke-opacity=".038" pathLength="100" d="M520.4 271.2 L482.4 293.1 Q476.3 296.6 482.4 300.1 L632.4 386.7"></path>
+              <path class="pulse-glow" stroke-width="10.4" stroke-opacity=".05" pathLength="100" d="M520.4 271.2 L482.4 293.1 Q476.3 296.6 482.4 300.1 L632.4 386.7"></path>
+              <path class="pulse-glow" stroke-width="9" stroke-opacity=".062" pathLength="100" d="M520.4 271.2 L482.4 293.1 Q476.3 296.6 482.4 300.1 L632.4 386.7"></path>
+              <path class="pulse-glow" stroke-width="7.6" stroke-opacity=".071" pathLength="100" d="M520.4 271.2 L482.4 293.1 Q476.3 296.6 482.4 300.1 L632.4 386.7"></path>
+              <path class="pulse-glow" stroke-width="6.2" stroke-opacity=".074" pathLength="100" d="M520.4 271.2 L482.4 293.1 Q476.3 296.6 482.4 300.1 L632.4 386.7"></path>
+              <path class="pulse-glow" stroke-width="4.8" stroke-opacity=".071" pathLength="100" d="M520.4 271.2 L482.4 293.1 Q476.3 296.6 482.4 300.1 L632.4 386.7"></path>
+              <path class="pulse-glow" stroke-width="3.4" stroke-opacity=".053" pathLength="100" d="M520.4 271.2 L482.4 293.1 Q476.3 296.6 482.4 300.1 L632.4 386.7"></path>
+              <path class="pulse-core" pathLength="100" d="M520.4 271.2 L482.4 293.1 Q476.3 296.6 482.4 300.1 L632.4 386.7"></path>
+            </g>
+            <g class="pulse-out" style="--pulse-delay: -0.7s">
+              <path class="pulse-glow" stroke-width="16" stroke-opacity=".021" pathLength="100" d="M473.6 234.2 L357.7 301.1 Q351.6 304.6 345.5 301.1 L270.1 257.5"></path>
+              <path class="pulse-glow" stroke-width="14.6" stroke-opacity=".017" pathLength="100" d="M473.6 234.2 L357.7 301.1 Q351.6 304.6 345.5 301.1 L270.1 257.5"></path>
+              <path class="pulse-glow" stroke-width="13.2" stroke-opacity=".026" pathLength="100" d="M473.6 234.2 L357.7 301.1 Q351.6 304.6 345.5 301.1 L270.1 257.5"></path>
+              <path class="pulse-glow" stroke-width="11.8" stroke-opacity=".038" pathLength="100" d="M473.6 234.2 L357.7 301.1 Q351.6 304.6 345.5 301.1 L270.1 257.5"></path>
+              <path class="pulse-glow" stroke-width="10.4" stroke-opacity=".05" pathLength="100" d="M473.6 234.2 L357.7 301.1 Q351.6 304.6 345.5 301.1 L270.1 257.5"></path>
+              <path class="pulse-glow" stroke-width="9" stroke-opacity=".062" pathLength="100" d="M473.6 234.2 L357.7 301.1 Q351.6 304.6 345.5 301.1 L270.1 257.5"></path>
+              <path class="pulse-glow" stroke-width="7.6" stroke-opacity=".071" pathLength="100" d="M473.6 234.2 L357.7 301.1 Q351.6 304.6 345.5 301.1 L270.1 257.5"></path>
+              <path class="pulse-glow" stroke-width="6.2" stroke-opacity=".074" pathLength="100" d="M473.6 234.2 L357.7 301.1 Q351.6 304.6 345.5 301.1 L270.1 257.5"></path>
+              <path class="pulse-glow" stroke-width="4.8" stroke-opacity=".071" pathLength="100" d="M473.6 234.2 L357.7 301.1 Q351.6 304.6 345.5 301.1 L270.1 257.5"></path>
+              <path class="pulse-glow" stroke-width="3.4" stroke-opacity=".053" pathLength="100" d="M473.6 234.2 L357.7 301.1 Q351.6 304.6 345.5 301.1 L270.1 257.5"></path>
+              <path class="pulse-core" pathLength="100" d="M473.6 234.2 L357.7 301.1 Q351.6 304.6 345.5 301.1 L270.1 257.5"></path>
+            </g>
+          </g>
+        </svg>
+      </div>
+      <div class="wrap art-foot">
+        <p class="art-caption" aria-hidden="true">A Mac Studio shares its folders, with Thunderbolt storage on a rear port. A Mac mini and a MacBook Pro each open them over a Thunderbolt 5 cable of their own, at about 8.5 GB/s.</p>
+        <button class="pause" type="button" data-pause="hero-art" hidden>Pause animation</button>
+      </div>
     </div>
+
+    <section class="wrap see-grid" aria-labelledby="see">
+      <div class="see-text">
+        <p class="eyebrow">See it</p>
+        <h2 id="see">Every Mac, folder and link, on one map.</h2>
+        <ol class="see-steps">
+          <li><h3>Share</h3><div class="see-step-text"><p>Share a folder from the Mac that has it, <strong>Read Only</strong> or <strong>Read &amp; Write</strong>.</p></div></li>
+          <li><h3>Pair</h3><div class="see-step-text"><p>Plug in a Thunderbolt cable, and check that both Macs show the same pairing code before you trust the other Mac. You pair two Macs once.</p></div></li>
+          <li><h3>Open</h3><div class="see-step-text"><p>Click <strong>Connect</strong> on a folder another Mac shares. It opens in Finder as a volume that every app can use.</p></div></li>
+          <li><h3>Watch</h3><div class="see-step-text"><p>Each link shows its traffic as it happens: here about 17 GB/s one way and 7 GB/s the other, over two cables.</p></div></li>
+          <li><h3>Measure</h3><div class="see-step-text"><p>The Monitoring page adds it up: the rates, the totals over a time range you choose, from a minute to an hour, and which Macs use which folders.</p></div></li>
+        </ol>
+      </div>
+      <div class="see-frame">
+        <div class="see-screen">
+          <figure class="shot see-shot">
+            <picture>
+              <source media="(prefers-color-scheme: light)" srcset="assets/shots/tour-map-light.png">
+              <img src="assets/shots/tour-map-dark.png" width="1640" height="1139" loading="lazy" alt="The MacBook Pro’s RotorFS window on the Map page, with each Mac drawn as its model. The MacBook Pro, this Mac, shares its Downloads folder, read and write. The Mac Studio, which it trusts, shares Downloads, read and write, and hub, read only, and both are open on the MacBook Pro at /Volumes/Downloads and /Volumes/hub. The pairing code for the two Macs is 4XY · GCT. The Thunderbolt connection between them uses two links and carries about 17 GB/s one way and 7 GB/s the other while the MacBook Pro reads from hub and writes into the Mac Studio’s Downloads.">
+            </picture>
+            <figcaption>The Map on the MacBook Pro. It shows the Mac you’re using and the Macs it trusts, each drawn as its model, with the folders each one shares and the traffic on each link.</figcaption>
+          </figure>
+          <figure class="shot see-shot">
+            <picture>
+              <source media="(prefers-color-scheme: light)" srcset="assets/shots/tour-monitoring-light.png">
+              <img src="assets/shots/tour-monitoring-dark.png" width="1640" height="1139" loading="lazy" alt="The MacBook Pro’s RotorFS Monitoring page during a two-cable read and write. The read gauge shows about 17 GB/s and the write gauge about 6.5 GB/s, of 20 GB/s; the one-minute chart stays near those rates, with brief dips; the Mac Studio’s row shows about 1 TB read and 390 GB written in the last minute; and the Sessions table lists the MacBook Pro’s Downloads, read and write, used by the Mac Studio over Thunderbolt RDMA.">
+            </picture>
+            <figcaption>The Monitoring page on the MacBook Pro as it reads a 32 GB model file from the Mac Studio’s <code>hub</code> folder and writes into the Mac Studio’s <code>Downloads</code> folder at the same time, over two cables.</figcaption>
+          </figure>
+          <div class="see-spot" aria-hidden="true"></div>
+          <p class="see-chip" aria-hidden="true"></p>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<section class="section race" id="race" aria-labelledby="speed">
+  <div class="wrap">
+    <div class="race-head">
+      <div class="section-head">
+        <p class="eyebrow">Speed</p>
+        <h2 id="speed">Read a 32 GB model in 1.9 seconds.</h2>
+        <p>RDMA moves file data straight between the two Macs’ memory, without the network stack in between, and a second cable can double the speed of reads. Here is how long one app takes to read a 32 GB file from another Mac, at the speed measured for each way of sharing it.</p>
+      </div>
+      <div class="race-controls" hidden>
+        <p class="race-clock"><span class="race-clock-label">Elapsed</span><span class="race-clock-value">0.0 s</span></p>
+        <div class="race-buttons">
+          <div class="segmented" role="group" aria-label="Where the file is">
+            <button type="button" aria-pressed="true">In memory</button>
+            <button type="button" aria-pressed="false">On disk</button>
+          </div>
+          <button type="button" class="race-replay" aria-label="Replay the race">Replay</button>
+        </div>
+      </div>
+    </div>
+    <div class="race-groups">
+      <figure class="race-group" data-mode="warm" data-end="4" style="--end: 4">
+        <figcaption>File already in the sharing Mac’s memory <span>One app reading from start to end: the first 4 seconds</span></figcaption>
+        <ol class="lanes">
+          <li class="lane strong" style="--rate: 16.9"><span class="lane-name">RotorFS, two cables <span class="lane-rate">16.9 GB/s</span></span><span class="lane-track" aria-hidden="true"><span class="lane-fill"></span></span><span class="lane-result"><span class="lane-big" data-time="1.9 s">1.9 s</span><span class="lane-small">32 GB read</span></span></li>
+          <li class="lane soft" style="--rate: 8.6"><span class="lane-name">RotorFS, one cable <span class="lane-rate">8.6 GB/s</span></span><span class="lane-track" aria-hidden="true"><span class="lane-fill"></span></span><span class="lane-result"><span class="lane-big" data-time="3.7 s">3.7 s</span><span class="lane-small">32 GB read</span></span></li>
+          <li class="lane" style="--rate: 1.7"><span class="lane-name">SMB, one cable <span class="lane-rate">1.7 GB/s</span></span><span class="lane-track" aria-hidden="true"><span class="lane-fill"></span></span><span class="lane-result"><span class="lane-big" data-time="19 s">6.8 GB</span><span class="lane-small">19 s for all 32 GB</span></span></li>
+          <li class="lane" style="--rate: 0.8"><span class="lane-name">NFS, one cable <span class="lane-rate">0.8 GB/s</span></span><span class="lane-track" aria-hidden="true"><span class="lane-fill"></span></span><span class="lane-result"><span class="lane-big" data-time="40 s">3.2 GB</span><span class="lane-small">40 s for all 32 GB</span></span></li>
+        </ol>
+      </figure>
+      <figure class="race-group" data-mode="cold" data-end="12" data-speed="3" style="--end: 12">
+        <figcaption>File read from the sharing Mac’s disk <span>Four streams at once: the first 12 seconds</span></figcaption>
+        <ol class="lanes">
+          <li class="lane strong" style="--rate: 7.4"><span class="lane-name">RotorFS, two cables <span class="lane-rate">7.4–8.1 GB/s</span></span><span class="lane-track" aria-hidden="true"><span class="lane-fill"></span></span><span class="lane-result"><span class="lane-big" data-time="4.0–4.3 s">4.0–4.3 s</span><span class="lane-small">32 GB read</span></span></li>
+          <li class="lane soft" style="--rate: 5.4"><span class="lane-name">RotorFS, one cable <span class="lane-rate">5.4–5.6 GB/s</span></span><span class="lane-track" aria-hidden="true"><span class="lane-fill"></span></span><span class="lane-result"><span class="lane-big" data-time="5.7–5.9 s">5.7–5.9 s</span><span class="lane-small">32 GB read</span></span></li>
+          <li class="lane" style="--rate: 4.4"><span class="lane-name">SMB, one cable <span class="lane-rate">4.4 GB/s</span></span><span class="lane-track" aria-hidden="true"><span class="lane-fill"></span></span><span class="lane-result"><span class="lane-big" data-time="7.3 s">7.3 s</span><span class="lane-small">32 GB read</span></span></li>
+          <li class="lane" style="--rate: 2.8"><span class="lane-name">NFS, one cable <span class="lane-rate">2.8 GB/s</span></span><span class="lane-track" aria-hidden="true"><span class="lane-fill"></span></span><span class="lane-result"><span class="lane-big" data-time="11 s">11 s</span><span class="lane-small">32 GB read</span></span></li>
+        </ol>
+      </figure>
+    </div>
+    <p class="race-foot">Each time is 32 GB divided by the speed measured with a MacBook Pro with M5 Max reading from a Mac Studio with M3 Ultra, both on macOS 27.2. From disk, the files came from a RAID that reads 8.7 GB/s locally, and each bar uses the low end of its range.</p>
+
+    <details class="results">
+      <summary>See all results</summary>
+      <div class="results-body">
+        <p>Sequential reads of about 50 GB from 50 to 480 GB files on another Mac, and sequential writes, in GB/s.</p>
+        <div class="tables">
+          <div class="table-scroll" role="region" tabindex="0" aria-labelledby="table-reads-in-gb-s">
+            <table class="data">
+              <caption id="table-reads-in-gb-s">Reads, in GB/s</caption>
+              <thead>
+                <tr><th scope="col">Method</th><th scope="col">Warm, 1 stream</th><th scope="col">Warm, 4 streams</th><th scope="col">Cold, 1 stream</th><th scope="col">Cold, 4 streams</th></tr>
+              </thead>
+              <tbody>
+                <tr class="ours"><th scope="row">RotorFS, two cables</th><td>16.9</td><td>14.6</td><td>4.4–5.4</td><td>7.4–8.1</td></tr>
+                <tr class="ours"><th scope="row">RotorFS, one cable</th><td>8.6</td><td>9.2</td><td>2.7–3.2</td><td>5.4–5.6</td></tr>
+                <tr><th scope="row">SMB, one cable</th><td>1.7</td><td>6.0</td><td>1.1</td><td>4.4</td></tr>
+                <tr><th scope="row">NFS v3, one cable</th><td>0.8</td><td>2.6</td><td>0.8</td><td>2.8</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="table-scroll" role="region" tabindex="0" aria-labelledby="table-writes-in-gb-s">
+            <table class="data">
+              <caption id="table-writes-in-gb-s">Writes, in GB/s</caption>
+              <thead>
+                <tr><th scope="col">Method</th><th scope="col">1 stream</th><th scope="col">4 streams</th></tr>
+              </thead>
+              <tbody>
+                <tr class="ours"><th scope="row">RotorFS, two cables</th><td>6.0</td><td>6.5</td></tr>
+                <tr><th scope="row">SMB, one cable</th><td>0.9</td><td>1.0</td></tr>
+                <tr><th scope="row">NFS v3, one cable</th><td>1.8</td><td>3.2</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <ul class="notes">
+          <li>With a warm cache the file is already in the sharing Mac’s memory. With a cold cache it comes from the sharing Mac’s disk, here a RAID that reads 8.7 GB/s locally, so no cold result can go faster. The cold results are ranges because different files, and different parts of one file, read at different speeds.</li>
+          <li>One stream reads a file from start to end; four streams each read a quarter of it at once. Measured with <code>fio</code> in 8 MiB blocks, bypassing the reading Mac’s cache. SMB ran with multichannel off and NFS with 1 MiB reads and writes.</li>
+          <li>The writes went to the Mac Studio’s internal SSD, which writes 6.5 GB/s locally, so RotorFS wrote as fast as that disk allows. Writing the other way, into the MacBook Pro’s faster SSD, RotorFS reached about 7.4 GB/s over one cable, and 9.3 GB/s over two with four streams.</li>
+        </ul>
+      </div>
+    </details>
+  </div>
+</section>
+
+<section class="section roam" aria-labelledby="how">
+  <div class="wrap roam-grid">
+    <div class="section-head">
+      <p class="eyebrow">Routes</p>
+      <h2 id="how"><span class="initial">R</span>DMA <span class="initial">O</span>ver <span class="initial">T</span>hunderbolt <span class="initial">O</span>r <span class="initial">R</span>oam.</h2>
+      <p>RotorFS runs on every Mac you use with it: any Mac can share folders, and any Mac can open the folders the others share. When you click <strong>Connect</strong>, RotorFS tries RDMA over each Thunderbolt cable first, and reads and writes over up to four cables at once. If no RDMA route answers, it uses TCP: on the cable, then over Ethernet, then over Wi-Fi.</p>
+    </div>
+    <div class="roam-stage" data-state="0" aria-hidden="true">
+      <div class="roam-diagram">
+        <div class="roam-mac">
+          <svg viewBox="0 0 72 44" width="72" height="44"><rect x="4" y="10" width="64" height="26" rx="6"></rect><path d="M14 28 H26"></path><circle cx="56" cy="28" r="1.6"></circle></svg>
+          <p><b>Mac Studio</b>shares a folder</p>
+        </div>
+        <div class="roam-lanes">
+          <div class="roam-lane" data-lane="tb1">
+            <p class="roam-label"><span class="if-on">Cable 1 · RDMA</span><span class="if-off">Cable 1 · unplugged</span></p>
+            <svg class="roam-wire" viewBox="0 0 100 8" preserveAspectRatio="none"><path class="wire" d="M0 4 H100"></path><path class="flow" pathLength="100" d="M0 4 H100"></path></svg>
+          </div>
+          <div class="roam-lane" data-lane="tb2">
+            <p class="roam-label"><span class="if-on">Cable 2 · RDMA</span><span class="if-off">Cable 2 · unplugged</span></p>
+            <svg class="roam-wire" viewBox="0 0 100 8" preserveAspectRatio="none"><path class="wire" d="M0 4 H100"></path><path class="flow" pathLength="100" d="M0 4 H100" style="animation-delay: -0.45s"></path></svg>
+          </div>
+          <div class="roam-lane" data-lane="net">
+            <p class="roam-label"><span class="if-on">Ethernet or Wi-Fi · TLS 1.3</span><span class="if-off">Ethernet or Wi-Fi · not in use</span></p>
+            <svg class="roam-wire" viewBox="0 0 100 8" preserveAspectRatio="none"><path class="wire" d="M0 4 H100"></path><path class="flow" pathLength="100" d="M0 4 H100"></path></svg>
+          </div>
+        </div>
+        <div class="roam-mac">
+          <svg viewBox="0 0 72 44" width="72" height="44"><rect x="13" y="5" width="46" height="30" rx="3"></rect><path d="M4 39 H68"></path></svg>
+          <p><b>MacBook Pro</b>opens it</p>
+        </div>
+      </div>
+      <div class="roam-readout">
+        <p class="roam-route"><span data-s="0 3">Thunderbolt RDMA · 2 links</span><span data-s="1">Thunderbolt RDMA · 1 link</span><span data-s="2">TCP over Ethernet or Wi-Fi</span></p>
+        <p class="roam-big"><span data-s="0 3">About 17 GB/s</span><span data-s="1">About 8.5 GB/s</span><span data-s="2">Still in Finder</span></p>
+        <div class="roam-volume">
+          <svg viewBox="0 0 34 28" width="34" height="28"><path d="M2 6 a3 3 0 0 1 3 -3 h8 l3 3 h13 a3 3 0 0 1 3 3 v14 a3 3 0 0 1 -3 3 h-24 a3 3 0 0 1 -3 -3 z"></path></svg>
+          <p><span class="roam-vol-name"><b>hub</b> /Volumes/hub</span><span class="roam-status" data-s="1">Reconnecting…</span><span class="roam-status" data-s="3">Upgrading the connection…</span></p>
+        </div>
+      </div>
+    </div>
+    <ol class="roam-steps">
+      <li class="is-active"><h3>Two cables</h3><p>RotorFS reads and writes over every cable whose RDMA route answers. A file the other Mac has in memory reads at about 17 GB/s.</p></li>
+      <li><h3>One comes out</h3><p>RotorFS downgrades the connection to the cable still up, at once. The folder’s row says <strong>Reconnecting…</strong>, and apps wait a few seconds rather than getting an error: a read in flight runs again, and a write in flight fails.</p></li>
+      <li><h3>Both come out</h3><p>The volume stays in Finder, and RotorFS reconnects it by itself within seconds, over Ethernet or Wi-Fi inside TLS 1.3. A write in progress when the last cable came out fails.</p></li>
+      <li><h3>Plugged back in</h3><p>A few seconds after the link comes up, RotorFS upgrades the connection back to RDMA, without an eject. The row says <strong>Upgrading the connection…</strong> meanwhile, and apps wait a few seconds.</p></li>
+    </ol>
+    <p class="fine">To reconnect and upgrade only when you choose, turn off <strong>Reconnect folders automatically</strong> and <strong>Upgrade connections automatically</strong> in <strong>Settings → General</strong>. Losing one of several cables still downgrades the connection at once.</p>
+  </div>
+</section>
+
+<section class="section pair" aria-labelledby="trust">
+  <div class="wrap pair-grid">
+    <div class="section-head">
+      <p class="eyebrow">Trust</p>
+      <h2 id="trust">Paired once, by sight.</h2>
+      <p>Two Macs pair over the cable, once, after you check that both show the same six-character code. On every connection after that, each Mac checks the other’s identity with mutual TLS 1.3. A Mac’s name or address never grants access.</p>
+    </div>
+    <div class="pair-scene">
+      <div class="pair-macs" aria-hidden="true">
+        <div class="pair-mac">
+          <div class="pair-screen">
+            <span class="pair-label">Pairing code</span>
+            <span class="pair-code">
+              <span class="tile"><span class="reel" style="--i: 0"><span>K</span><span>9</span><span>R</span><span>2</span><span>F</span><span>M</span><span>4</span></span></span>
+              <span class="tile"><span class="reel" style="--i: 1"><span>7</span><span>C</span><span>P</span><span>3</span><span>W</span><span>H</span><span>X</span></span></span>
+              <span class="tile"><span class="reel" style="--i: 2"><span>Q</span><span>5</span><span>J</span><span>8</span><span>T</span><span>L</span><span>Y</span></span></span>
+              <span class="pair-dot"></span>
+              <span class="tile"><span class="reel" style="--i: 3"><span>3</span><span>Z</span><span>B</span><span>6</span><span>N</span><span>V</span><span>G</span></span></span>
+              <span class="tile"><span class="reel" style="--i: 4"><span>M</span><span>8</span><span>E</span><span>2</span><span>R</span><span>K</span><span>C</span></span></span>
+              <span class="tile"><span class="reel" style="--i: 5"><span>H</span><span>4</span><span>W</span><span>9</span><span>D</span><span>P</span><span>T</span></span></span>
+            </span>
+          </div>
+          <p><b>Mac Studio</b></p>
+        </div>
+        <div class="pair-cable">
+          <svg viewBox="0 0 100 8" preserveAspectRatio="none"><path class="wire" d="M0 4 H100"></path><path class="lit" d="M0 4 H100"></path><path class="flow" pathLength="100" d="M0 4 H100"></path></svg>
+          <span class="pair-check"><svg viewBox="0 0 14 14" width="14" height="14"><path d="M2.5 7.5 L5.5 10.5 L11.5 3.5"></path></svg></span>
+        </div>
+        <div class="pair-mac">
+          <div class="pair-screen">
+            <span class="pair-label">Pairing code</span>
+            <span class="pair-code">
+              <span class="tile"><span class="reel" style="--i: 0"><span>K</span><span>9</span><span>R</span><span>2</span><span>F</span><span>M</span><span>4</span></span></span>
+              <span class="tile"><span class="reel" style="--i: 1"><span>7</span><span>C</span><span>P</span><span>3</span><span>W</span><span>H</span><span>X</span></span></span>
+              <span class="tile"><span class="reel" style="--i: 2"><span>Q</span><span>5</span><span>J</span><span>8</span><span>T</span><span>L</span><span>Y</span></span></span>
+              <span class="pair-dot"></span>
+              <span class="tile"><span class="reel" style="--i: 3"><span>3</span><span>Z</span><span>B</span><span>6</span><span>N</span><span>V</span><span>G</span></span></span>
+              <span class="tile"><span class="reel" style="--i: 4"><span>M</span><span>8</span><span>E</span><span>2</span><span>R</span><span>K</span><span>C</span></span></span>
+              <span class="tile"><span class="reel" style="--i: 5"><span>H</span><span>4</span><span>W</span><span>9</span><span>D</span><span>P</span><span>T</span></span></span>
+            </span>
+          </div>
+          <p><b>MacBook Pro</b></p>
+        </div>
+      </div>
+      <div class="pair-foot">
+        <p class="pair-match"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M3 8.5 L6.5 12 L13 4.5"></path></svg>Both Macs show the code 4XY · GCT</p>
+        <button type="button" class="pair-replay" aria-label="Replay the pairing codes" hidden>Replay</button>
+      </div>
+    </div>
+  </div>
+  <div class="wrap">
     <div class="points">
       <div>
-        <h3>Fast</h3>
-        <p>RDMA moves file data straight between the two Macs’ memory, without the network stack in between. A second cable can double the speed of reads.</p>
+        <h3>No account, no server, nothing collected</h3>
+        <p>RotorFS connects only to your other Macs, and it has no analytics, crash reporting or update check. To let your Macs find each other, each Mac announces itself over Bonjour: by name on the Thunderbolt cable, and on Ethernet and Wi-Fi only with a random tag, while it trusts another Mac. The <a href="privacy/">privacy policy</a> lists everything RotorFS announces, sends and stores.</p>
       </div>
       <div>
-        <h3>Works with any app</h3>
-        <p>The folder shows up in Finder like a disk. Apps read and write it through the usual file system, with no plug-in or SDK.</p>
+        <h3>Confined</h3>
+        <p>The app, the background service and the file system extension run in the App Sandbox, and RotorFS installs no privileged helper. A connected Mac reaches only what is inside the folder you shared.</p>
       </div>
       <div>
-        <h3>Paired once, by sight</h3>
-        <p>Two Macs pair over the cable when you check that both screens show the same code. There are no accounts, passwords or servers to set up.</p>
+        <h3>Encrypted off the cable</h3>
+        <p>Over Ethernet, Wi-Fi or TCP on the cable, every connection runs inside TLS 1.3.</p>
       </div>
       <div>
-        <h3>Off the cable, too</h3>
-        <p>Once two Macs trust each other, they can also connect over Ethernet or Wi-Fi, through mutually authenticated TLS 1.3.</p>
+        <h3>Direct on the cable</h3>
+        <p>File data, the read and write requests that carry it, and the file details a finished write returns are not encrypted when they move over RDMA on the Thunderbolt cable. RotorFS relies on the direct cable between your Macs, so someone who can observe that cable can read that traffic.</p>
       </div>
     </div>
-  </div>
-</section>
-
-<section class="section" aria-labelledby="speed">
-  <div class="wrap">
-    <div class="section-head">
-      <h2 id="speed">About 8.5 GB/s on one cable, 17 on two.</h2>
-      <p>Sequential reads of about 50 GB from 50 to 480 GB files on another Mac, in GB/s. A MacBook Pro with M5 Max read from a Mac Studio with M3 Ultra, both on macOS 27.2.</p>
-    </div>
-    <div class="chart">
-      <figure>
-        <figcaption>File already in the sharing Mac’s memory <span>Warm cache, one app reading from start to end</span></figcaption>
-        <ul class="bars">
-          <li class="strong"><span class="label">RotorFS, two cables</span><span class="track"><span class="bar" style="--v: 16.9"></span><span class="value">16.9</span></span></li>
-          <li class="soft"><span class="label">RotorFS, one cable</span><span class="track"><span class="bar" style="--v: 8.6"></span><span class="value">8.6</span></span></li>
-          <li><span class="label">SMB, one cable</span><span class="track"><span class="bar" style="--v: 1.7"></span><span class="value">1.7</span></span></li>
-          <li><span class="label">NFS, one cable</span><span class="track"><span class="bar" style="--v: 0.8"></span><span class="value">0.8</span></span></li>
-        </ul>
-      </figure>
-      <figure>
-        <figcaption>File read from the sharing Mac’s disk <span>Cold cache, four streams at once</span></figcaption>
-        <ul class="bars">
-          <li class="strong"><span class="label">RotorFS, two cables</span><span class="track"><span class="bar" style="--v: 8.1"></span><span class="value">7.4–8.1</span></span></li>
-          <li class="soft"><span class="label">RotorFS, one cable</span><span class="track"><span class="bar" style="--v: 5.6"></span><span class="value">5.4–5.6</span></span></li>
-          <li><span class="label">SMB, one cable</span><span class="track"><span class="bar" style="--v: 4.4"></span><span class="value">4.4</span></span></li>
-          <li><span class="label">NFS, one cable</span><span class="track"><span class="bar" style="--v: 2.8"></span><span class="value">2.8</span></span></li>
-        </ul>
-      </figure>
-    </div>
-
-    <div class="tables">
-      <div class="table-scroll" role="region" tabindex="0" aria-labelledby="table-reads-in-gb-s">
-        <table class="data">
-          <caption id="table-reads-in-gb-s">Reads, in GB/s</caption>
-          <thead>
-            <tr><th scope="col">Method</th><th scope="col">Warm, 1 stream</th><th scope="col">Warm, 4 streams</th><th scope="col">Cold, 1 stream</th><th scope="col">Cold, 4 streams</th></tr>
-          </thead>
-          <tbody>
-            <tr class="ours"><th scope="row">RotorFS, two cables</th><td>16.9</td><td>14.6</td><td>4.4–5.4</td><td>7.4–8.1</td></tr>
-            <tr class="ours"><th scope="row">RotorFS, one cable</th><td>8.6</td><td>9.2</td><td>2.7–3.2</td><td>5.4–5.6</td></tr>
-            <tr><th scope="row">SMB, one cable</th><td>1.7</td><td>6.0</td><td>1.1</td><td>4.4</td></tr>
-            <tr><th scope="row">NFS v3, one cable</th><td>0.8</td><td>2.6</td><td>0.8</td><td>2.8</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <div class="table-scroll" role="region" tabindex="0" aria-labelledby="table-writes-in-gb-s">
-        <table class="data">
-          <caption id="table-writes-in-gb-s">Writes, in GB/s</caption>
-          <thead>
-            <tr><th scope="col">Method</th><th scope="col">1 stream</th><th scope="col">4 streams</th></tr>
-          </thead>
-          <tbody>
-            <tr class="ours"><th scope="row">RotorFS, two cables</th><td>6.0</td><td>6.5</td></tr>
-            <tr><th scope="row">SMB, one cable</th><td>0.9</td><td>1.0</td></tr>
-            <tr><th scope="row">NFS v3, one cable</th><td>1.8</td><td>3.2</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
-
-    <ul class="notes">
-      <li>With a warm cache the file is already in the sharing Mac’s memory. With a cold cache it comes from the sharing Mac’s disk, here a RAID that reads 8.7 GB/s locally, so no cold result can go faster. The cold results are ranges because different files, and different parts of one file, read at different speeds.</li>
-      <li>One stream reads a file from start to end; four streams each read a quarter of it at once. Measured with <code>fio</code> in 8 MiB blocks, bypassing the reading Mac’s cache. SMB ran with multichannel off and NFS with 1 MiB reads and writes.</li>
-      <li>The writes went to the Mac Studio’s internal SSD, which writes 6.5 GB/s locally, so RotorFS wrote as fast as that disk allows. Writing the other way, into the MacBook Pro’s faster SSD, RotorFS reached about 7.4 GB/s over one cable, and 9.3 GB/s over two with four streams.</li>
-    </ul>
-
-    <figure class="shot" style="margin-top: 48px">
-      <picture>
-        <source media="(prefers-color-scheme: light)" srcset="assets/shots/monitoring-light.png">
-        <img src="assets/shots/monitoring-dark.png" width="1640" height="1139" loading="lazy" alt="The RotorFS Monitoring page during a two-cable read and write. The read gauge shows about 17 GB/s and the write gauge about 6.6 GB/s, of 20 GB/s; the one-minute chart holds both near those rates; the MacBook Pro’s row shows about 1 TB read and 400 GB written in the last minute; and the Sessions table lists Downloads, read and write, and hub, read only, both used by the MacBook Pro over Thunderbolt RDMA.">
-      </picture>
-      <figcaption>The Monitoring page as the MacBook Pro reads a 32 GB model file from the Mac Studio’s <code>hub</code> folder and writes into its <code>Downloads</code> folder at the same time, over two cables.</figcaption>
-    </figure>
-  </div>
-</section>
-
-<section class="section" aria-labelledby="how">
-  <div class="wrap split">
-    <div class="prose">
-      <h2 id="how">A volume in Finder, with RDMA underneath.</h2>
-      <p>RotorFS runs on every Mac you use with it. Any Mac can share folders, and any Mac can open the folders the others share.</p>
-      <p>When you click <strong>Connect</strong>, RotorFS tries RDMA over each Thunderbolt cable first, and reads and writes over up to four cables at once. If no RDMA route answers, it uses TCP: on the cable, then over Ethernet, then over Wi-Fi. If a faster route comes up while a folder is open, for example when you plug the cable back in, RotorFS upgrades the folder’s connection to the fastest one a few seconds later without an eject, and apps using the folder wait a few seconds rather than getting an error. If the folder’s route goes away while its volume is still in Finder, RotorFS reconnects it by itself over whichever route works now. You can turn off either one in <strong>Settings → General</strong>.</p>
-      <p>The name stands for RDMA Over Thunderbolt Or Roam.</p>
-    </div>
-    <dl class="facts">
-      <div><dt>The app</dt><dd>The window and the menu bar item, where you share folders, pair Macs and open folders. Everything keeps working when you close it.</dd></div>
-      <div><dt>The background service</dt><dd>Shares your folders, keeps connections open, finds your other Macs and handles trust. It starts when you log in and stops when you log out.</dd></div>
-      <div><dt>The file system extension</dt><dd>Gives Finder and every other app each folder you open from another Mac, as a volume that macOS runs in its own process.</dd></div>
-    </dl>
-  </div>
-  <div class="wrap">
-    <figure class="shot" style="margin-top: 48px">
-      <picture>
-        <source media="(prefers-color-scheme: light)" srcset="assets/shots/map-light.png">
-        <img src="assets/shots/map-dark.png" width="1640" height="1139" loading="lazy" alt="The RotorFS window on the Map page, with each Mac drawn as its model. The Mac Studio shares its Downloads folder, read and write, and hub, read only; the MacBook Pro shares its own Downloads, which is open on the Mac Studio. The Thunderbolt connection between them uses two links and carries about 17 GB/s one way and 6.7 GB/s the other while the MacBook Pro reads from hub and writes into the Mac Studio’s Downloads.">
-      </picture>
-      <figcaption>The Map shows this Mac and the Macs it trusts, each drawn as its model, with the folders each one shares and the traffic on each link.</figcaption>
-    </figure>
+    <p class="fine" style="margin-top: 32px">The <a href="https://github.com/dev7a/rotorfs/blob/main/docs/SECURITY.md">security model</a> describes pairing, identities and encryption in full.</p>
   </div>
 </section>
 
@@ -169,34 +346,6 @@
 export HF_HUB_OFFLINE=1</code></pre>
       <p>The first line points the Hugging Face libraries at the shared cache. The second keeps them from trying to download into a read-only share; leave it out to download models into a read-and-write share.</p>
     </div>
-  </div>
-</section>
-
-<section class="section" aria-labelledby="trust">
-  <div class="wrap">
-    <div class="section-head">
-      <h2 id="trust">No account, no server, nothing collected.</h2>
-      <p>RotorFS connects only to your other Macs, and it has no analytics, crash reporting or update check. To let your Macs find each other, each Mac announces itself over Bonjour: by name on the Thunderbolt cable, and on Ethernet and Wi-Fi only with a random tag, while it trusts another Mac. The <a href="privacy/">privacy policy</a> lists everything RotorFS announces, sends and stores.</p>
-    </div>
-    <div class="points">
-      <div>
-        <h3>Trust you can check</h3>
-        <p>Two Macs pair over the cable, once, after you check that both show the same six-character code. On every connection after that, each Mac checks the other’s identity with mutual TLS 1.3. A Mac’s name or address never grants access.</p>
-      </div>
-      <div>
-        <h3>Confined</h3>
-        <p>The app, the background service and the file system extension run in the App Sandbox, and RotorFS installs no privileged helper. A connected Mac reaches only what is inside the folder you shared.</p>
-      </div>
-      <div>
-        <h3>Encrypted off the cable</h3>
-        <p>Over Ethernet, Wi-Fi or TCP on the cable, every connection runs inside TLS 1.3.</p>
-      </div>
-      <div>
-        <h3>Direct on the cable</h3>
-        <p>File data, the read and write requests that carry it, and the file details a finished write returns are not encrypted when they move over RDMA on the Thunderbolt cable. RotorFS relies on the direct cable between your Macs, so someone who can observe that cable can read that traffic.</p>
-      </div>
-    </div>
-    <p class="fine" style="margin-top: 32px">The <a href="https://github.com/dev7a/rotorfs/blob/main/docs/SECURITY.md">security model</a> describes pairing, identities and encryption in full.</p>
   </div>
 </section>
 

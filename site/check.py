@@ -22,6 +22,11 @@ Exits 1 with one line per problem unless all of these hold:
 - sitemap.xml lists every page but 404.html, and og:image is a 1200 × 630 PNG.
 - Every fill and stroke color in the home page's drawing has a light-mode rule in styles.css, every
   such rule names a color the drawing uses, and the gradients the light-mode rules recolor exist.
+- Every class that the drawing's own <style> animates is one that styles.css holds still for the Pause
+  button and the dive, and the drawing animates nothing but classes.
+- The pulses on the drawing follow paths it draws, their clip leaves out exactly its label boxes, and
+  the MacBook Pro screen that site.js maps the Map screenshot onto (SCREEN and LIFT) is the one the
+  drawing draws.
 Standard library only.
 """
 import html.parser
@@ -271,6 +276,54 @@ def check_lab():
     for gradient in sorted(set(LIGHT_GRADIENT.findall(css))):
         if f'id="{gradient}"' not in drawing.group(0):
             problem(f"styles.css recolors #{gradient}, which the drawing doesn't define")
+
+    # Pause and the dive hold the drawing's animations by the classes that its own <style> animates.
+    hold = re.search(r"\.see-art:is\(\.is-paused, \.is-diving\) :is\(([^)]*)\) \{ animation-play-state: paused", css)
+    held = set(re.findall(r"\.([\w-]+)", hold.group(1))) if hold else set()
+    if not hold:
+        problem("styles.css has no rule that holds the drawing's animations for Pause and the dive")
+    for style in re.findall(r"<style[^>]*>(.*?)</style>", drawing.group(0), re.S):
+        for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", style):
+            if not re.search(r"animation(?:-name)?\s*:\s*(?!none\b)", body):
+                continue
+            for selector in selectors.split(","):
+                name = re.fullmatch(r"\s*\.([\w-]+)\s*", selector)
+                if not name:
+                    problem(f"the drawing animates '{selector.strip()}', which styles.css can only hold by a class")
+                elif hold and name.group(1) not in held:
+                    problem(f"styles.css doesn't hold the drawing's animated class .{name.group(1)} for Pause and "
+                            "the dive")
+
+    # The home page's motion is drawn over the drawing, so it has to match it.
+    art = drawing.group(0)
+    pulses = re.search(r'<svg class="lab-pulses".*?</svg>', page, re.S)
+    if not pulses:
+        problem('index.html has no pulses (<svg class="lab-pulses">)')
+    else:
+        for path in sorted(set(re.findall(r'<path class="pulse-[a-z]+"[^>]* d="([^"]+)"', pulses.group(0)))):
+            if f' d="{path}"' not in art:
+                problem(f"index.html has a pulse on a path the drawing doesn't draw: {path}")
+        # The clip is the whole drawing with a hole at each label box, out to the outer edge of its 1px border.
+        clip = re.search(r'<clipPath id="pulse-clip"><path clip-rule="evenodd" d="M0 0 H1200 V700 H0 Z((?: M[^"Z]+Z)*)"',
+                         pulses.group(0))
+        holes = re.findall(r" M([\d.]+) ([\d.]+) h([\d.]+) v([\d.]+) h-\3 Z", clip.group(1)) if clip else []
+        boxes = re.findall(r'<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)" rx="3" fill="#04070e"', art)
+        drawn = sorted((float(x), float(y), float(w), float(h)) for x, y, w, h in boxes)
+        cut = sorted((float(x) + .5, float(y) + .5, float(w) - 1, float(h) - 1) for x, y, w, h in holes)
+        if not clip or not drawn or drawn != cut:
+            problem("index.html's pulse clip (#pulse-clip) doesn't leave out exactly the drawing's label boxes")
+        if 'clip-path="url(#pulse-clip)"' not in pulses.group(0):
+            problem("index.html's pulses don't use their clip (#pulse-clip)")
+    script = (DIST / "site.js").read_text(encoding="utf-8")
+    screen = re.search(r"var SCREEN = \[\[([\d.]+), ([\d.]+)\], \[([\d.]+), ([\d.]+)\], \[([\d.]+), ([\d.]+)\]\], "
+                       r"LIFT = (-?[\d.]+);", script)
+    if not screen:
+        problem("site.js has no SCREEN and LIFT for the drawing's MacBook Pro screen")
+    else:
+        x0, y0, x1, y1, x2, y2, lift = (re.escape(value) for value in screen.groups())
+        if not re.search(rf'<g transform="translate\(0,{lift}\)">(?:(?!</g>).)*? d="M{x0} {y0} L{x1} {y1} '
+                         rf'L[\d.]+ [\d.]+ L{x2} {y2} Z"', art, re.S):
+            problem("site.js's SCREEN and LIFT aren't the MacBook Pro's screen in the drawing")
 
 
 def png_size(path):
