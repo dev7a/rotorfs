@@ -15,9 +15,10 @@ Everything in src is copied as it is, except dotfiles and src/_partials. On the 
 - the header link to the current page, if the header has one, gets aria-current="page";
 - a page with <!-- build:toc --> gets a list of links to its <h2 id> headings;
 - index.html gets the home-lab drawing from docs/images/lab-dark.svg where it says <!-- build:lab -->,
-  without its backdrop, frame and caption, which the page draws itself (styles.css recolors it for
-  light mode);
-- the screenshots in IMAGES are copied from docs/images into dist/assets/shots;
+  without its backdrop, frame and caption, which the page draws itself, and without the light sweep
+  across its floor, which styles.css draws (.lab-sweep); styles.css also recolors the drawing for light
+  mode;
+- the screenshots in IMAGES, which the guide shows, are copied from docs/images into dist/assets/shots;
 - dist/sitemap.xml lists every page but 404.html.
 SITE_URL is the one place the site's address is written; moving the site to its own domain means
 changing it here. Standard library only, and the same input always gives byte-identical output.
@@ -34,7 +35,7 @@ SRC = SITE / "src"
 DIST = SITE / "dist"
 PARTIALS = SRC / "_partials"
 LAB = REPO / "docs/images/lab-dark.svg"
-IMAGES = ["map-dark.png", "map-light.png", "monitoring-dark.png", "monitoring-light.png"]
+IMAGES = ["map-dark.png", "map-light.png"]
 
 PLACEHOLDER = re.compile(r"<!-- build:([a-z-]+) -->")
 TITLE = re.compile(r"<title>([^<]+)</title>")
@@ -70,6 +71,31 @@ def lab_drawing():
         (r'<g>\n<text x="48" y="610".*?</g>\n', "drawing caption"),
     ]:
         svg = svg.replace(one(pattern, svg, what, re.S).group(0), "", 1)
+    # The floor drops its mask, which Safari draws again for every frame of anything that moves over it and
+    # at each new scale of the dive. The grid fades out by a gradient stroke with the mask's numbers, and the
+    # light sweep across the floor leaves the drawing for styles.css (.lab-sweep), which copies these numbers:
+    # a drawing that changes them stops the build until styles.css and these patterns follow it.
+    for pattern, what in [
+        (r"@keyframes b-sweep\{0%\{transform:translateX\(-520px\)\}100%\{transform:translateX\(1320px\)\}\}\n",
+         "sweep's keyframes"),
+        (r"\.b-sweep\{animation:b-sweep 9s linear infinite\}\n", "sweep's animation"),
+        (r'<mask id="b-floor-mask"><rect width="1200" height="700" fill="url\(#b-fade\)"></rect></mask>\n',
+         "floor's mask"),
+        (r'<linearGradient id="b-band" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#4de3ff" '
+         r'stop-opacity="0"></stop><stop offset="0.5" stop-color="#4de3ff" stop-opacity="0.18"></stop><stop '
+         r'offset="1" stop-color="#4de3ff" stop-opacity="0"></stop></linearGradient>\n', "sweep's band"),
+        (r'<g class="b-sweep"><rect x="0" y="-100" width="420" height="900" fill="url\(#b-band\)" '
+         r'transform="skewX\(-30\)"></rect></g>\n', "sweep"),
+    ]:
+        svg = svg.replace(one(pattern, svg, what).group(0), "", 1)
+    fade = (r'<radialGradient id="b-fade" cx="600" cy="330" r="470" gradientUnits="userSpaceOnUse"><stop offset="0" '
+            r'stop-color="#fff"></stop><stop offset="0.7" stop-color="#fff" stop-opacity="0.45"></stop><stop '
+            r'offset="1" stop-color="#fff" stop-opacity="0"></stop></radialGradient>')
+    fade = one(fade, svg, "floor's fade").group(0)
+    svg = svg.replace(fade, fade.replace('id="b-fade"', 'id="b-grid"').replace("#fff", "#4de3ff"), 1)
+    grid = one(r'<g mask="url\(#b-floor-mask\)" aria-hidden="true">\n(<path d="M603 -89[^"]*" fill="none" '
+               r'stroke=)"#4de3ff"( stroke-opacity="0.16" stroke-width="1"></path>\n</g>)', svg, "floor's grid")
+    svg = svg.replace(grid.group(0), f'<g aria-hidden="true">\n{grid.group(1)}"url(#b-grid)"{grid.group(2)}', 1)
     return svg.strip()
 
 
