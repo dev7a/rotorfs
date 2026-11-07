@@ -90,10 +90,11 @@ settings:
   may sign a release tag.
 
 The two macOS jobs run on `xcode-27`, GitHub's macOS 27 image, which carries
-several Xcodes. Both select Xcode 27.0 (build 27A266a) by its path,
-`/Applications/Xcode_27.app`, and check its build. An image update that changes
-the default Xcode doesn't change a release, and one that removes Xcode 27.0
-stops a release until `release.yml` names another.
+several Xcodes. Both select Xcode 27.2 (build 27B52) by its path,
+`/Applications/Xcode_27.2.app`, and check its version and build. An image
+update that changes the default Xcode doesn't change a release, and one that
+removes Xcode 27.2 build 27B52 stops a release until `release.yml` names
+another.
 
 ## Cutting a release
 

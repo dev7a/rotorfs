@@ -1433,7 +1433,11 @@ private final class RotorFSTestReplyBox: @unchecked Sendable {
 }
 
 /// "Reconnect folders automatically" and the interface watcher, as a test
-/// drives them: the switch it flips, and the link it brings up.
+/// drives them: the switch it flips, which counts its reads so a test
+/// knows a rung has come due even where it started nothing, and the link
+/// it brings up. The Agent reads the switch as each rung's attempt comes
+/// due, as an interruption begins its ladder, and for each status or
+/// banner while a ladder's window is open.
 private final class RotorFSTestAutomaticReconnectFixture:
     @unchecked Sendable
 {
@@ -1443,12 +1447,20 @@ private final class RotorFSTestAutomaticReconnectFixture:
 
     private let lock = NSLock()
     private var enabled = true
+    private var reads = 0
     private var changed: (@Sendable () -> Void)?
 
     var isEnabled: Bool {
         lock.lock()
         defer { lock.unlock() }
+        reads += 1
         return enabled
+    }
+
+    var switchReads: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return reads
     }
 
     func setEnabled(_ value: Bool) {
@@ -9511,6 +9523,7 @@ private enum RotorFSServiceTests {
         defer {
             unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
             unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_HOLD")
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_RELEASE")
             unsetenv(
                 "ROTORFS_TEST_SERVICE_CONNECTION_MOUNT_TABLE_UNREADABLE")
             unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_FAIL")
@@ -9820,11 +9833,42 @@ private enum RotorFSServiceTests {
 
         // With the switch off the banner goes out at once and nothing
         // reconnects on its own: not the ladder's first two rungs, and not
-        // a link coming up.
+        // a link coming up. The session lingers after its report until the
+        // test lets it end, and the ladder's rungs are scheduled only once
+        // it has, so the count of the switch's reads starts before any
+        // rung can come due.
         automatic.setEnabled(false)
+        let switchOffRelease = container
+            .appendingPathComponent("switch-off-release")
+        try? FileManager.default.removeItem(at: switchOffRelease)
+        // A failed check must not leave the interrupted session waiting on
+        // its release.
+        defer {
+            _ = FileManager.default.createFile(
+                atPath: switchOffRelease.path, contents: Data())
+        }
+        setenv(
+            "ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_RELEASE",
+            switchOffRelease.path, 1)
         let manual = try interrupt("with the switch off")
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_INTERRUPTION_RELEASE")
         try waitUntil("the banner goes out at once with the switch off") {
             interruptions.snapshot.count == 5
+        }
+        try check(
+            supervisor.status().status.connections[0]
+                .processIdentifier != nil,
+            "the session interrupted with the switch off waits to end")
+        // Each rung reads the switch once as it comes due. Nothing else
+        // reads it until the next status: the banner has gone out, so no
+        // held one is left to post.
+        let readsBeforeRungs = automatic.switchReads
+        try check(
+            FileManager.default.createFile(
+                atPath: switchOffRelease.path, contents: Data()),
+            "let the session interrupted with the switch off end")
+        try waitUntil("the ladder's first two rungs find the switch off") {
+            automatic.switchReads >= readsBeforeRungs + 2
         }
         try waitForTheSessionToEnd("interrupted with the switch off")
         let offStatus = supervisor.status().status.connections[0].interruption
@@ -9833,12 +9877,18 @@ private enum RotorFSServiceTests {
                 offStatus?.resumable == true &&
                 offStatus?.reconnectsAutomatically == false,
             "with the switch off the banner and the row name the press")
-        usleep(3_000_000)
+        try check(
+            try launches("reconnect") == 7 &&
+                offStatus?.eventID == manual.eventID,
+            "the ladder's first two rungs reconnect nothing with the switch off")
+        // The settle wait and the next 1.5 s rung both read the switch off,
+        // which leaves the ladder on its ten-minute rung.
+        let readsBeforeChange = automatic.switchReads
         try check(automatic.interfaceChanged(),
                   "the watcher runs with the switch off")
-        // The settle wait and the next 1.5 s rung both pass with the switch
-        // off, which leaves the ladder on its ten-minute rung.
-        usleep(2_500_000)
+        try waitUntil("the link's settle wait and the next rung find the switch off") {
+            automatic.switchReads >= readsBeforeChange + 2
+        }
         try check(
             try launches("reconnect") == 7 &&
                 supervisor.status().status.connections[0].interruption?
@@ -9858,7 +9908,6 @@ private enum RotorFSServiceTests {
         setenv(
             "ROTORFS_TEST_SERVICE_CONNECTION_RESUME_REFUSAL_FINAL", "true", 1)
         automatic.setEnabled(true)
-        usleep(500_000)
         try check(try launches("reconnect") == 7,
                   "the switch alone starts nothing before the ladder's next rung")
         try check(automatic.interfaceChanged(),
@@ -10571,27 +10620,49 @@ private enum RotorFSServiceTests {
 
         // A link that changes while an upgrade is on its way: the folder
         // lands where that change leaves it, back on Wi-Fi here, so the
-        // same upgrade is started again.
+        // next change starts the same upgrade again. The cable's first
+        // look is held in its scan until its second has looked, so the
+        // first starts the upgrade and the second finds it on its way.
         links.setStandaloneLinks(2)
         try? FileManager.default.removeItem(at: handoverHold)
         try? FileManager.default.removeItem(at: handoverHeld)
         let raced = try moves()
+        links.holdScans(true)
+        let readsBeforeCable = links.switchReads
+        let scansBeforeCable = links.scanCount
         try check(automatic.interfaceChanged(), "report the cable")
-        try waitUntil("the upgrade to the cable asks the volume to hand over") {
-            FileManager.default.fileExists(atPath: handoverHeld.path)
+        try waitUntil("both looks of the cable's change have looked") {
+            links.scanCount == scansBeforeCable + 1 &&
+                links.switchReads >= readsBeforeCable + 3
         }
-        try check(automatic.interfaceChanged(),
-                  "a link changes while the folder's connection is being upgraded")
+        links.holdScans(false)
+        try waitUntil("the upgrade to the cable asks the volume to hand over") {
+            FileManager.default.fileExists(atPath: handoverHeld.path) &&
+                links.switchReads >= readsBeforeCable + 5
+        }
+        // Both looks of a change made while the volume still hands over
+        // find the folder upgrading: they neither scan nor upgrade, and
+        // the change forgets the upgrade it interrupted.
+        let scansDuringUpgrade = links.scanCount
+        try changeInterface(
+            "a link changes while the folder's connection is being upgraded",
+            reads: 3)
+        try check(
+            links.scanCount == scansDuringUpgrade &&
+                (try moves()) == raced && current().movingToFasterLink &&
+                !current().awaitsFasterLinkLook,
+            "a look while the upgrade is on its way starts nothing")
         try check(
             FileManager.default.createFile(
                 atPath: handoverHold.path, contents: Data()),
             "let the volume hand over")
+        // Both looks of that change are done, so nothing starts after the
+        // landing and the count of reconnects holds still.
         try waitUntil("the upgrade lands back on Wi-Fi") {
-            let status = current()
-            return (try? moves()) ?? 0 >= raced + 1 &&
-                status.state == .running && status.interruption == nil &&
-                !status.movingToFasterLink
+            settled(raced + 1, transport: "authenticated_tcp")
         }
+        try check(!current().awaitsFasterLinkLook,
+                  "no look of the change made during the upgrade is left to come")
         try changeInterface("the looks find the cable after the upgrade", reads: 4)
         try waitUntil("the folder's connection is upgraded to the cable again") {
             settled(raced + 2, transport: "authenticated_tcp")

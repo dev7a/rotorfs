@@ -20,7 +20,7 @@ crate-type = ["rlib", "staticlib"]
 [dependencies]
 errno = { version = "=0.3.14", default-features = false, features = ["std"] }
 libc = { version = "=0.2.190", default-features = false }
-rustix = { version = "=1.1.5", default-features = false, features = ["std", "event", "fs", "net", "process"] }
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "event", "fs", "net", "process"] }
 
 # Property tests only: proptest and the crates it pulls in never enter the
 # static library. Without its default features it neither forks nor times out

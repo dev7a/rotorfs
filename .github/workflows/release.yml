@@ -136,10 +136,10 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 90
     # The image carries several Xcodes, and its default moves when GitHub
-    # updates it. Both macOS jobs use Xcode 27.0, the one the release is
+    # updates it. Both macOS jobs use Xcode 27.2, the one the release is
     # validated with, by its own path.
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     permissions:
       contents: read
     steps:
@@ -159,7 +159,7 @@ jobs:
           sw_vers
           xcode_version="$(xcodebuild -version)"
           printf '%s\n' "$xcode_version"
-          [[ "$xcode_version" == *"Build version 27A266a"* ]] || exit 1
+          [[ "$xcode_version" == $'Xcode 27.2\nBuild version 27B52' ]] || exit 1
           # GitHub's image has its own Rust. Install the toolchain
           # rust-toolchain.toml pins, checked against
           # script/rust-toolchain.sha256; the gate itself never installs one,
@@ -190,9 +190,9 @@ jobs:
     # create, move or delete a tag is what keeps the secrets from anyone
     # else (script/release/README.md).
     environment: release
-    # Xcode 27.0 by its own path, as in the test job.
+    # Xcode 27.2 by its own path, as in the test job.
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     outputs:
       artifact_name: ${{ steps.artifact.outputs.name }}
     permissions:
@@ -205,7 +205,8 @@ jobs:
           persist-credentials: false
       - name: Show and pin the toolchain
         # A release is built with the Xcode it was validated with, exactly: an
-        # image without Xcode 27.0 at that path stops the release here rather
+        # image without Xcode 27.2 build 27B52 at that path, such as one that
+        # still has a release candidate there, stops the release here rather
         # than shipping a build from a compiler nobody chose. As in the test
         # job, every [[ ]] check ends in || exit 1 for /bin/bash 3.2.
         run: |
@@ -214,7 +215,7 @@ jobs:
           sw_vers
           xcode_version="$(xcodebuild -version)"
           printf '%s\n' "$xcode_version"
-          [[ "$xcode_version" == *"Build version 27A266a"* ]] || exit 1
+          [[ "$xcode_version" == $'Xcode 27.2\nBuild version 27B52' ]] || exit 1
           # GitHub's image has its own Rust. Install the toolchain
           # rust-toolchain.toml pins, checked against
           # script/rust-toolchain.sha256, before any secret is decoded; the

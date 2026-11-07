@@ -220,9 +220,9 @@ dependencies = [
 ]
 [[package]]
 name = "rustix"
-version = "1.1.5"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags",
  "errno",
@@ -295,7 +295,7 @@ dependencies = [
  "syn",
 ]
 EOF
-  echo "CoreRust/Cargo.lock must be exactly the lockfile script/test.sh holds: the core and bitflags 2.13.2, errno 0.3.14, libc 0.2.190, linux-raw-sys 0.12.1, rustix 1.1.5, windows-link 0.2.1 and windows-sys 0.61.2, and the test-only proptest 1.11.0 and its crates, from crates.io, and nothing else" >&2
+  echo "CoreRust/Cargo.lock must be exactly the lockfile script/test.sh holds: the core and bitflags 2.13.2, errno 0.3.14, libc 0.2.190, linux-raw-sys 0.12.1, rustix 1.1.6, windows-link 0.2.1 and windows-sys 0.61.2, and the test-only proptest 1.11.0 and its crates, from crates.io, and nothing else" >&2
   exit 1
 fi
 # Cargo also reads a .cargo folder in its working directory or any folder
