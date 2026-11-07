@@ -40,7 +40,7 @@ class ReceiptTests(unittest.TestCase):
                    BUNDLE_IDENTIFIER='com.dev7a.RotorFS', MINIMUM_MACOS='27.0',
                    NOTARY_APP_JSON=str(root / 'notary-app.json'),
                    NOTARY_IMAGE_JSON=str(root / 'notary-image.json'),
-                   XCODE_VERSION='Xcode 27.0\nBuild version 27A266a')
+                   XCODE_VERSION='Xcode 27.2\nBuild version 27B52')
         result = subprocess.run(['bash', str(SCRIPT), str(assets), name],
                                 env=env, capture_output=True, text=True)
         return result, assets, name
@@ -65,7 +65,7 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(set(receipt['notarization']), {'app', 'image'})
         self.assertEqual(receipt['notarization']['app']['id'], 'app-submission')
         self.assertEqual(receipt['notarization']['image']['id'], 'image-submission')
-        self.assertIn('27A266a', receipt['xcode'])
+        self.assertIn('27B52', receipt['xcode'])
 
     def test_a_beta_names_its_image_and_keeps_the_version(self):
         result, assets, name = self.run_receipt(tag='v0.4.2-beta.3',

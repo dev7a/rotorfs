@@ -1,8 +1,8 @@
 # actionlint only knows GitHub's generally available runner labels, so the
 # other labels a workflow may use are listed here to be recognized. Nothing
 # about how GitHub schedules a job changes.
-# - `xcode-27` is GitHub's preview macOS 27 image, which carries Xcode 27.0
-#   (27A266a) among others; it is not a self-hosted runner.
+# - `xcode-27` is GitHub's preview macOS 27 image, which carries Xcode 27.2
+#   (27B52) among others; it is not a self-hosted runner.
 # - `self-hosted-macos-27` is the capability label of a self-hosted macOS 27
 #   runner.
 self-hosted-runner:
