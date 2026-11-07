@@ -54,8 +54,8 @@ getsockopt(LOCAL_PEERPID), stay `libc` calls.
 
 | | |
 | --- | --- |
-| Crate | [`rustix`](https://crates.io/crates/rustix) 1.1.5, published 2026-09-16, pinned exactly in `CoreRust/Cargo.toml` with `default-features = false` and the features `std`, `event`, `fs`, `net` and `process` |
-| Source | [bytecodealliance/rustix](https://github.com/bytecodealliance/rustix), from crates.io; `CoreRust/Cargo.lock` records its SHA-256, `891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d` |
+| Crate | [`rustix`](https://crates.io/crates/rustix) 1.1.6, published 2026-10-27, pinned exactly in `CoreRust/Cargo.toml` with `default-features = false` and the features `std`, `event`, `fs`, `net` and `process` |
+| Source | [bytecodealliance/rustix](https://github.com/bytecodealliance/rustix), from crates.io; `CoreRust/Cargo.lock` records its SHA-256, `e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa` |
 | Fetched | As for `libc`. |
 | License | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT; RotorFS uses it under MIT. Its MIT text names no copyright holder, so `ThirdParty/rustix-LICENSE.txt` gives the sentence of its `COPYRIGHT` file that does, then the text. The file is in the app and extension bundles. |
 | Build script | Reviewed statically. On macOS, `build.rs` reads cargo's environment and checks whether one of its own source files exists. To learn which language features the compiler has, it runs `$RUSTC` (through `RUSTC_WRAPPER` when one is set) twice with `--emit=metadata` on a one-line program from its standard input, writing a probe file in `OUT_DIR` that it removes when it is done, and prints `cargo:` configuration lines. The probes only choose `cfg` flags for compiler features, which point 3 of the policy below allows: they probe nothing of the system but the compiler, and the build compiles no C and reads no network. |
