@@ -2,9 +2,11 @@ import Accessibility
 import Charts
 import SwiftUI
 
-/// The link's activity: the aggregate with the split it aggregates under
-/// it, then what this Mac's folders are serving. It declares no toolbar
-/// item; the sidebar and the View menu reach it.
+/// The link's activity: the aggregate, the split it aggregates under it,
+/// then what this Mac's folders are serving. Its toolbar carries the time
+/// range, the one control that is this page's alone, before the Share
+/// Folder… every page carries; the sidebar and the View menu reach the
+/// page itself.
 ///
 /// The page promises no sum. The aggregate is the link's and the BY MAC
 /// rows are what each Mac owns; a folder two or more Macs have open at
@@ -55,12 +57,12 @@ struct RotorFSMonitoringView: View {
     @Bindable var store: RotorFSUIStore
     /// The link these numbers describe, by `RotorFSActivityTitle`'s rule.
     let title: String
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ScrollView(.vertical) {
             VStack(spacing: 16) {
                 activityCard
+                byMacCard
                 sessionsCard
             }
             .padding(.top, 26)
@@ -68,8 +70,11 @@ struct RotorFSMonitoringView: View {
             .padding(.bottom, 18)
         }
         .scrollIndicators(.automatic)
-        .frame(minWidth: 920, minHeight: 600)
-        .background(RotorFSPalette.ground(colorScheme))
+        .background(.background)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) { rangePicker }
+            RotorFSShareFolderToolbarItem(store: store)
+        }
         .accessibilityIdentifier("monitoring-page")
         .onAppear { model.monitoringSeconds = UInt64(seconds) }
         .onDisappear { model.monitoringSeconds = 60 }
@@ -78,9 +83,9 @@ struct RotorFSMonitoringView: View {
 
     // MARK: The aggregate, and the Macs it is made of
 
-    /// The whole and its parts in one card. Two cards would put the whole
-    /// above the parts with a gap between them and invite the reader to
-    /// take them as two separate claims.
+    /// The whole: the link's two dials, its chart, and the range's totals.
+    /// The parts are the card under it, which says what of the whole no
+    /// row claims, so the two read as one claim and its split.
     private var activityCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
@@ -110,6 +115,14 @@ struct RotorFSMonitoringView: View {
             }
             .frame(height: Self.chartHeight)
             rangeFooter
+        }
+        .rotorFSCard(width: nil)
+    }
+
+    /// The parts: a row per Mac, the folders no one Mac owns, and the
+    /// sentence that ties them to the total above.
+    private var byMacCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
             RotorFSCardCaption("By Mac")
             VStack(spacing: 0) {
                 ForEach(Array(macRows.enumerated()), id: \.element.card.id) {
@@ -131,16 +144,41 @@ struct RotorFSMonitoringView: View {
         .rotorFSCard(width: nil)
     }
 
-    private var rangePicker: some View {
-        Picker("Time Range", selection: $seconds) {
-            Text("1 minute").tag(60)
-            Text("5 minutes").tag(300)
-            Text("10 minutes").tag(600)
-            Text("30 minutes").tag(1800)
-            Text("1 hour").tag(3600)
+    /// The ranges the Time Range menu offers, in seconds.
+    private static let ranges = [60, 300, 600, 1800, 3600]
+
+    /// A range as the menu names it: "1 minute", "10 minutes", "1 hour".
+    private static func rangeTitle(_ seconds: Int) -> LocalizedStringKey {
+        switch seconds {
+        case ...60: "1 minute"
+        case 3600...: "1 hour"
+        default: "\(seconds / 60) minutes"
         }
-        .pickerStyle(.menu)
+    }
+
+    /// A menu and not a pop-up picker, so its label can carry a clock
+    /// beside the range, as Share Folder… carries its plus: in the toolbar
+    /// "1 hour" alone does not say what it is the range of. The picker
+    /// inside checks the selected range.
+    private var rangePicker: some View {
+        Menu {
+            Picker("Time Range", selection: $seconds) {
+                ForEach(Self.ranges, id: \.self) { range in
+                    Text(Self.rangeTitle(range)).tag(range)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: {
+            // The toolbar's glass fits the label closely; 4 pt a side
+            // gives the clock and the range room in their capsule.
+            Label(Self.rangeTitle(seconds), systemImage: "clock")
+                .labelStyle(.titleAndIcon)
+                .padding(.horizontal, 4)
+        }
         .fixedSize()
+        .accessibilityLabel("Time Range")
+        .accessibilityValue(Text(Self.rangeTitle(seconds)))
         .accessibilityIdentifier("monitoring-time-range")
         .help("Choose the range for history, totals and peak; speeds stay live")
     }
@@ -179,29 +217,30 @@ struct RotorFSMonitoringView: View {
         .accessibilityIdentifier("monitoring-range-summary")
     }
 
-    /// The card's title and the link's state line under it, so the range
-    /// picker can take the header's trailing edge and the chart needs no
-    /// caption row over it.
+    /// The card's title and the link's state line under it, so the chart
+    /// needs no caption row over it. The range it is drawn over is the
+    /// toolbar's.
     private var header: some View {
-        let linkTitle = model.linkTitle(named: title)
-        return HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Activity")
-                    .font(.headline)
-                    .accessibilityAddTraits(.isHeader)
-                HStack(spacing: 6) {
-                    RotorFSCardStatusDot(tint: model.state.tint)
-                    Text(linkTitle)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("\(linkTitle). \(model.state.shortTitle)")
-                .accessibilityIdentifier("monitoring-link")
+        let resuming = model.resumeWord(
+            RotorFSActivityTitle.resumeTitle(cards: store.macCards))
+        let linkTitle = model.linkTitle(named: title, resuming: resuming)
+        return VStack(alignment: .leading, spacing: 3) {
+            Text("Activity")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            HStack(spacing: 6) {
+                RotorFSCardStatusDot(tint: model.state.tint)
+                Text(linkTitle)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            Spacer()
-            rangePicker
+            .accessibilityElement(children: .combine)
+            // A resume's words are the state: "Disconnected" after
+            // "Reconnecting…" would contradict them.
+            .accessibilityLabel(resuming == nil
+                ? "\(linkTitle). \(model.state.shortTitle)" : linkTitle)
+            .accessibilityIdentifier("monitoring-link")
         }
     }
 

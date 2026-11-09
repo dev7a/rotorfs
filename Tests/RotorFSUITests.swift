@@ -4740,6 +4740,55 @@ private enum RotorFSUITests {
                 RotorFSActivityTitle.of(cards: cards) == laptop.displayName &&
                 RotorFSActivityTitle.of(cards: []) == "RotorFS",
             "Monitoring names its link by the trusted Macs online")
+
+        // A folder whose session ended under a volume still in Finder is on
+        // its way back while RotorFS resumes it. With both cables out
+        // nothing reaches its Mac, but the link keeps that Mac's name and
+        // says what the folder's row says. A folder waiting for a press is
+        // not on its way back, and the link is RotorFS's again.
+        func resuming(
+            state: RotorFSRunState, interrupted: Bool = true,
+            movingToFasterLink: Bool = false
+        ) -> [RotorFSMacCardPresentation] {
+            var resume = offline
+            resume.trustedMacs = [fixture.mac]
+            resume.mounts = [mount(
+                73, share: projects, state: state, mounted: true,
+                transport: .rdma,
+                interruption: interrupted ? RotorFSConnectionInterruption(
+                    eventID: uuid(81), connectionID: uuid(73),
+                    occurredAt: Date(timeIntervalSince1970: 1_700_000_400),
+                    previousTransport: "rdma", cause: .serverEnded,
+                    mountOutcome: .exactPresent,
+                    detail: "The session ended.", resumable: true,
+                    diagnosticReason: .extensionTerminalReport,
+                    reconnectsAutomatically: false) : nil,
+                movingToFasterLink: movingToFasterLink)]
+            return resume.macCards()
+        }
+        let reconnecting = resuming(state: .starting)
+        let upgrading = resuming(
+            state: .starting, interrupted: false, movingToFasterLink: true)
+        let waiting = resuming(state: .failed)
+        check(
+            reconnecting.count == 1 && !reconnecting[0].isOnline &&
+                reconnecting[0].resumeTitle ==
+                    RotorFSMacFolderRow.reconnectingTitle &&
+                RotorFSActivityTitle.of(cards: reconnecting) ==
+                    fixture.mac.displayName &&
+                RotorFSActivityTitle.resumeTitle(cards: reconnecting) ==
+                    RotorFSMacFolderRow.reconnectingTitle &&
+                RotorFSActivityTitle.of(cards: upgrading) ==
+                    fixture.mac.displayName &&
+                RotorFSActivityTitle.resumeTitle(cards: upgrading) ==
+                    RotorFSMacFolderRow.upgradingTitle &&
+                RotorFSActivityTitle.resumeTitle(
+                    cards: upgrading + reconnecting) ==
+                    RotorFSMacFolderRow.reconnectingTitle &&
+                !waiting[0].isOnline && waiting[0].resumeTitle == nil &&
+                RotorFSActivityTitle.of(cards: waiting) == "RotorFS" &&
+                RotorFSActivityTitle.resumeTitle(cards: waiting) == nil,
+            "a Mac whose folder is resuming names the link, which says the row's words")
     }
 
     /// Use Faster Link: offered on a folder that runs, mounted, on a route

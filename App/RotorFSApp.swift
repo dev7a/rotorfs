@@ -234,6 +234,9 @@ private final class RotorFSHostDelegate: NSObject, NSApplicationDelegate {
             // "Show in menu bar" turned off keeps the Dock icon; the
             // recompute reads the preference.
             UserDefaults.didChangeNotification,
+            // A scene's root view tagged its window, which can happen after
+            // the window is already on screen.
+            RotorFSAppWindows.didTagWindow,
         ] {
             windowObservers.append(center.addObserver(
                 forName: name, object: nil, queue: .main
@@ -251,7 +254,8 @@ private final class RotorFSHostDelegate: NSObject, NSApplicationDelegate {
     /// several notifications one window open sends cost one call.
     private func updatePresence() {
         let hasVisibleAppWindow = NSApp.windows.contains { window in
-            window.isVisible && !window.isMiniaturized && isAppWindow(window)
+            window.isVisible && !window.isMiniaturized &&
+                RotorFSAppWindows.kind(of: window) != nil
         }
         // The RotorFS window, which the store's trust request sheet is
         // presented on and which a scene's `onAppear` cannot answer for: a
@@ -260,8 +264,7 @@ private final class RotorFSHostDelegate: NSObject, NSApplicationDelegate {
         // transitions.
         let hasVisibleRotorFSWindow = NSApp.windows.contains { window in
             window.isVisible && !window.isMiniaturized &&
-                RotorFSAppWindows.isRotorFSWindow(
-                    identifier: window.identifier?.rawValue)
+                RotorFSAppWindows.kind(of: window) == .management
         }
         // A window a launch, a reopen or a trust request asked for counts
         // as on screen until it is: a recompute before SwiftUI orders it in
@@ -283,6 +286,11 @@ private final class RotorFSHostDelegate: NSObject, NSApplicationDelegate {
         // launch already established the regular activation policy.
         defer {
             activatePendingServiceWindow(isVisible: hasVisibleRotorFSWindow)
+        }
+        // Every pass, not only a change: the window a reopen asks for can be
+        // tagged after the policy has already turned regular.
+        defer {
+            if presence == .regular { RotorFSAppWindows.allowFullScreen() }
         }
         // Told before the policy's own early return: Settings on screen
         // holds the policy at `.regular` while the window opens and closes
@@ -320,15 +328,6 @@ private final class RotorFSHostDelegate: NSObject, NSApplicationDelegate {
               NSWorkspace.shared.frontmostApplication?.bundleIdentifier ==
                 "com.apple.finder" else { return }
         NSApp.activate()
-    }
-
-    /// The identifier alone, since the Settings window's title is the
-    /// name of the tab in front rather than the app's: see
-    /// `RotorFSAppWindows.settingsWindowIdentifier`.
-    private func isAppWindow(_ window: NSWindow) -> Bool {
-        guard !(window is NSPanel) else { return false }
-        return RotorFSAppWindows.isAppWindow(
-            identifier: window.identifier?.rawValue)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -497,24 +496,31 @@ private struct RotorFSHost: App {
 
         Settings {
             RotorFSSettingsContent(store: appDelegate.store)
+                .background { RotorFSWindowTag(kind: .settings) }
         }
 
         // The scene keeps RotorFS as its own name: that is what the Window
         // menu lists and what `openWindow(id:)` targets, while the title
         // bar names the view the sidebar has selected. Nothing keys off
-        // the title — every window rule matches the scene identifier — so
-        // the activation sweep and the visibility signal survive a title
-        // that follows the selection.
+        // the title — every window rule reads the tag the root view puts
+        // on its window — so the activation sweep and the visibility
+        // signal survive a title that follows the selection.
         Window("RotorFS", id: RotorFSSceneID.management) {
             RotorFSWindowView(
                 store: appDelegate.store,
                 performance: appDelegate.performance)
+                .background { RotorFSWindowTag(kind: .management) }
         }
-        // 200 pt of sidebar and the 920 pt the Map has always taken.
-        .defaultSize(width: 1120, height: 640)
+        // 200 pt of sidebar and the 920 pt the Map has always taken, and
+        // 640 pt of page under the 52 pt toolbar.
+        .defaultSize(width: 1120, height: 692)
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
         .windowResizability(.contentMinSize)
+        // The app's main window, which goes full screen and into a
+        // full-screen tile. Without the role, SwiftUI makes a window the
+        // menu bar label opens a full-screen auxiliary, with a Zoom button.
+        .windowManagerRole(.principal)
         .commands {
             CommandGroup(replacing: .appInfo) {
                 Button("About RotorFS") {

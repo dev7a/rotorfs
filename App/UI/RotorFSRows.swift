@@ -6,12 +6,10 @@ import UniformTypeIdentifiers
 
 /// The colours the Map draws with, in one place.
 ///
-/// A card has to read lighter than the ground it sits on, and macOS gives
-/// no one pair of colours that does it in both appearances: in dark the
-/// window is `.background` and the level above it is `.background`'s
-/// secondary, while in aqua every background the system offers a window or
-/// a page is white or nine steps from it. So each appearance names its own
-/// two surfaces, and dark keeps the system pair.
+/// The surfaces are not here: a page is the window's own `.background`
+/// and a card the level above it, `.background.secondary`, in both
+/// appearances — the pair a grouped `Form` draws its sections on, so the
+/// Network list and the Map's cards are one surface.
 enum RotorFSPalette {
     /// Tiles, cable and node. The accent is the user's theme colour and
     /// nothing else: RotorFS declares no accent of its own (no
@@ -48,32 +46,6 @@ enum RotorFSPalette {
         default: return accent
         }
     }
-
-    /// What the Map's columns sit on: the window's own background in dark;
-    /// in light a grey named outright, since macOS has none to borrow.
-    /// `windowBackgroundColor` and `controlBackgroundColor` are both
-    /// #FFFFFF in aqua, and `underPageBackgroundColor` is #F6F6F6 — two
-    /// steps from the #F4F4F4 a card's hairline lands on, so ground,
-    /// hairline and card all read as one white surface. #EFEFEF tells the
-    /// three apart, and stands the white card off its ground the way the
-    /// dark card stands off the dark window.
-    static func ground(_ scheme: ColorScheme) -> AnyShapeStyle {
-        scheme == .dark
-            ? AnyShapeStyle(.background)
-            : AnyShapeStyle(Color(white: 0.937))
-    }
-
-    /// A card's fill, the lighter of the two surfaces either way: the
-    /// secondary background level in dark, the control background — white
-    /// — in light. The secondary level in aqua is #F9F9F9 whatever the
-    /// Map paints under it, a shade off the white a list or a grouped row
-    /// takes there, so the light fill names the control background
-    /// outright rather than taking a level.
-    static func card(_ scheme: ColorScheme) -> AnyShapeStyle {
-        scheme == .dark
-            ? AnyShapeStyle(.background.secondary)
-            : AnyShapeStyle(Color(nsColor: .controlBackgroundColor))
-    }
 }
 
 /// Where a shared row draws: inside a 300 pt card on the Map, or in the
@@ -88,50 +60,50 @@ enum RotorFSRowStyle: Equatable, Sendable {
 
 // MARK: - Card chrome
 
-/// The Map's card: 300 pt wide, 14 pt corners, 18 pt sides. Faded for a
-/// Mac that is pending or offline; dashed for one that is not trusted yet.
+/// The Map's card: 300 pt wide, 20 pt corners, 18 pt sides, dashed for a
+/// Mac that is not trusted yet. A card never fades its words: secondary
+/// text at 70 per cent falls under the contrast minimum, so a Mac that is
+/// pending or away says so with its grey, faded picture, its secondary
+/// name, its rows' grey tiles and its state line.
+///
+/// A card is told from the page by its fill alone, as a grouped form's
+/// section is; only the dashed card draws an edge, since the dash is what
+/// says the Mac is not trusted yet. The card is also the container shape
+/// of what it holds, so a surface inside it, such as the setup banner,
+/// draws its corners concentric with the card's.
 struct RotorFSCardChrome: ViewModifier {
-    var isFaded = false
+    static let cornerRadius: CGFloat = 20
+
     var isDashed = false
     /// How wide the card draws: the Map's 300 pt column, or nil for a
     /// page's card, which is as wide as the page it sits on. The fill,
     /// the corners and the padding are the same either way, so a card is
     /// one drawing wherever RotorFS puts one.
     var width: CGFloat? = 300
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
 
     func body(content: Content) -> some View {
-        // Increase Contrast keeps a faded card's text at full strength:
-        // secondary text at 70 per cent falls under the contrast minimum.
-        // The fade is on the content alone. The fill and the border are
-        // what make a card a card, and a border faded with everything else
-        // all but disappears in light, which reads as a disabled card
-        // rather than a Mac that is away.
+        let shape = RoundedRectangle(
+            cornerRadius: Self.cornerRadius, style: .continuous)
         content
-            .opacity(isFaded && contrast != .increased ? 0.7 : 1)
             .padding(EdgeInsets(top: 18, leading: 18, bottom: 16, trailing: 18))
             .frame(
                 minWidth: width, maxWidth: width ?? .infinity,
                 alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(RotorFSPalette.card(colorScheme)))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(
-                        .separator.opacity(isDashed ? 0.9 : 0.45),
-                        style: StrokeStyle(
-                            lineWidth: 1, dash: isDashed ? [4, 4] : [])))
+            .background(.background.secondary, in: shape)
+            .overlay {
+                if isDashed {
+                    shape.strokeBorder(
+                        .separator.opacity(0.9),
+                        style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                }
+            }
+            .containerShape(shape)
     }
 }
 
 extension View {
-    func rotorFSCard(
-        isFaded: Bool = false, isDashed: Bool = false, width: CGFloat? = 300
-    ) -> some View {
-        modifier(RotorFSCardChrome(
-            isFaded: isFaded, isDashed: isDashed, width: width))
+    func rotorFSCard(isDashed: Bool = false, width: CGFloat? = 300) -> some View {
+        modifier(RotorFSCardChrome(isDashed: isDashed, width: width))
     }
 
     /// One column of the Map: the card, or the stack of them, in a 300 pt
@@ -315,9 +287,9 @@ struct RotorFSCardRowDetails: View {
 /// a row. macOS draws these icons ahead at 32 pt and 128 pt, among others,
 /// so a 32 pt row and a 64 pt sheet take a drawing pixel for pixel on a
 /// Retina screen; a size a little over, such as 34 pt, takes the 128 pt
-/// one at about half size, which is softer. Where the view fades a Mac
-/// that is away, `isDimmed` draws the picture in grey under that fade, so
-/// a full-color model never reads as a Mac on the link.
+/// one at about half size, which is softer. For a Mac that is away,
+/// `isDimmed` draws the picture in grey, so a full-color model never reads
+/// as a Mac on the link.
 struct RotorFSMacPicture: View {
     let modelCode: String?
     var size: CGFloat = 44
@@ -409,10 +381,7 @@ struct RotorFSCardConfirmationAlert: ViewModifier {
     func body(content: Content) -> some View {
         content.alert(
             store.destructiveConfirmation?.title ?? "",
-            isPresented: Binding(
-                get: { store.destructiveConfirmation != nil },
-                set: { if !$0 { store.cancelDestructiveConfirmation() } }),
-            presenting: store.destructiveConfirmation
+            item: $store.presentedDestructiveConfirmation
         ) { confirmation in
             // With nothing destructive to offer, the alert is a statement
             // and its one button dismisses it, on Return. With something
@@ -441,6 +410,15 @@ struct RotorFSCardConfirmationAlert: ViewModifier {
         } message: { confirmation in
             Text(RotorFSReportCode.display(confirmation.message))
         }
+    }
+}
+
+extension RotorFSUIStore {
+    /// The confirmation's presentation: a dismissal asks the store to close
+    /// it rather than writing nil past it, as the window's alerts do.
+    fileprivate var presentedDestructiveConfirmation: RotorFSDestructiveConfirmation? {
+        get { destructiveConfirmation }
+        set { if newValue == nil { cancelDestructiveConfirmation() } }
     }
 }
 
@@ -566,7 +544,8 @@ struct RotorFSFolderRowView: View {
             Image(systemName: "ellipsis.circle")
                 .font(.system(size: 13))
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.borderless)
         .menuIndicator(.hidden)
         .frame(width: 18)
         .focused($menuIsFocused)
@@ -834,7 +813,8 @@ struct RotorFSShareRowView: View {
             Image(systemName: "ellipsis.circle")
                 .font(.system(size: 13))
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.borderless)
         .menuIndicator(.hidden)
         .frame(width: 18)
         .focused($menuIsFocused)

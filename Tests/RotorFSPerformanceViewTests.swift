@@ -320,11 +320,13 @@ private enum RotorFSPerformanceViewTests {
                 pinned(600, 620, 600, [point(at: 603, readRate: 2)]) == nil &&
                 followed(600, 620, 600, [point(at: 603, readRate: 2)]) == 600,
             "a pin whose sample or bin has left the projection holds its instant rather than moving to a newer one")
-        check(
-            RotorFSPerformanceHistoryGeometry.accessibilityValue(
-                for: [point(at: 1, readRate: 2_000_000)]) ==
-                "Read 2.00 MB/s; write 0 B/s",
-            "the chart and the sparkline announce the latest rates the same way")
+        RotorFSPerformanceUnits.$locale.withValue(Locale(identifier: "en_US")) {
+            check(
+                RotorFSPerformanceHistoryGeometry.accessibilityValue(
+                    for: [point(at: 1, readRate: 2_000_000)]) ==
+                    "Read 2.00 MB/s; write 0 B/s",
+                "the chart and the sparkline announce the latest rates the same way")
+        }
         check(
             model.peakBytesPerSecond == 1_000_000_000,
             "the peak is the highest rate in the window")
@@ -508,6 +510,25 @@ private enum RotorFSPerformanceViewTests {
                 model.linkTitle(named: "mac-laptop") ==
                     "mac-laptop · Thunderbolt",
             "the state line says Not connected only once the link is known to be down")
+        // A resume ends the session before the next one is up: the sample
+        // that reports the ended session's last checkpoint has no link,
+        // and the line says what the folder's row says rather than Not
+        // connected. A link that carries anything, and telemetry that
+        // cannot say, keep their own words.
+        let reconnecting = "Reconnecting…"
+        check(
+            isolatedModel.linkTitle(named: "Studio", resuming: reconnecting) ==
+                "Studio · Reconnecting…" &&
+                isolatedModel.resumeWord(reconnecting) == reconnecting &&
+                isolatedModel.resumeWord(nil) == nil &&
+                model.linkTitle(named: "Studio", resuming: reconnecting) ==
+                    "Studio · Thunderbolt" &&
+                model.resumeWord(reconnecting) == nil &&
+                loadingModel.linkTitle(named: "Studio", resuming: reconnecting) ==
+                    "Studio · Loading…" &&
+                staleModel.linkTitle(named: "Studio", resuming: reconnecting) ==
+                    "Studio · Unavailable",
+            "a resume replaces Not connected and nothing else")
 
         // One Mac's own minute, from the same points its sparkline is
         // drawn from: the Analytics row prints these bytes beside that

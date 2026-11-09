@@ -24,10 +24,12 @@ private struct RotorFSMenuChromeHeightKey: PreferenceKey {
 
 private extension View {
     func measuringMenuChrome() -> some View {
-        background(GeometryReader { proxy in
-            Color.clear.preference(
-                key: RotorFSMenuChromeHeightKey.self, value: proxy.size.height)
-        })
+        background {
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: RotorFSMenuChromeHeightKey.self, value: proxy.size.height)
+            }
+        }
     }
 }
 
@@ -78,9 +80,10 @@ struct RotorFSMenuBarView: View {
     let performance: RotorFSPerformanceModel
     @Environment(\.openWindow) private var openWindow
     @Environment(\.colorSchemeContrast) private var contrast
-    /// A row that is away or pending fades its glyph and words, never its
-    /// button — a faded Connect… would read as disabled — and not at all
-    /// with Increase Contrast on.
+    /// A row that is away or pending fades its glyph alone, and not at all
+    /// with Increase Contrast on. Its name goes secondary instead: words at
+    /// 70 per cent fall under the contrast minimum, and a faded Connect…
+    /// would read as disabled.
     private func fade(_ isFaded: Bool) -> Double {
         isFaded && contrast != .increased ? 0.7 : 1
     }
@@ -208,10 +211,12 @@ struct RotorFSMenuBarView: View {
             }
             sharingSection
         }
-        .background(GeometryReader { proxy in
-            Color.clear.preference(
-                key: RotorFSInventoryHeightKey.self, value: proxy.size.height)
-        })
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: RotorFSInventoryHeightKey.self, value: proxy.size.height)
+            }
+        }
         .onPreferenceChange(RotorFSInventoryHeightKey.self) { height in
             inventoryContentHeight = height
         }
@@ -229,6 +234,7 @@ struct RotorFSMenuBarView: View {
     ) -> some View {
         let identifier = request.trustID.uuidString.lowercased()
         let code = RotorFSPairingCode.display(request.code)
+        let spokenCode = RotorFSPairingCode.spoken(request.code)
         // The sentence the two lines make between them, for a reader who
         // hears the row rather than seeing it: nothing truncates there.
         let title = "\(request.displayName) wants to trust this Mac"
@@ -269,6 +275,7 @@ struct RotorFSMenuBarView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .accessibilityLabel(Text("Pairing code \(spokenCode)"))
             }
             Spacer(minLength: 8)
             Button("Trust…") {
@@ -292,7 +299,7 @@ struct RotorFSMenuBarView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(title), pairing code \(code)")
+        .accessibilityLabel(Text("\(title), pairing code \(spokenCode)"))
         .accessibilityIdentifier("menu-pending-trust-\(identifier)")
     }
 
@@ -415,9 +422,11 @@ struct RotorFSMenuBarView: View {
         HStack(spacing: 10) {
             HStack(spacing: 10) {
                 RotorFSDeviceGlyphView(symbolName: card.glyph, size: 32)
+                    .opacity(fade(card.isFaded))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(card.displayName)
                         .font(.body.weight(.semibold))
+                        .foregroundStyle(card.isFaded ? .secondary : .primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Text(card.isOnline
@@ -428,14 +437,13 @@ struct RotorFSMenuBarView: View {
                         .lineLimit(1)
                 }
             }
-            .opacity(fade(card.isFaded))
             Spacer(minLength: 8)
             connectButton(for: card)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(card.accessibilitySummary)
+        .accessibilityLabel(card.spokenSummary)
         .accessibilityIdentifier("menu-mac-\(card.id)")
     }
 
@@ -451,9 +459,11 @@ struct RotorFSMenuBarView: View {
         HStack(spacing: 10) {
             HStack(spacing: 10) {
                 RotorFSDeviceGlyphView(symbolName: card.glyph, size: 32)
+                    .opacity(fade(true))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(card.displayName)
                         .font(.body.weight(.semibold))
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     RotorFSReportText(sentence: card.pendingStateLine, mac: card.displayName,
@@ -463,7 +473,6 @@ struct RotorFSMenuBarView: View {
                         .lineLimit(1)
                 }
             }
-            .opacity(fade(true))
             Spacer(minLength: 8)
             if card.offersTrustResume {
                 connectButton(for: card)
@@ -477,7 +486,7 @@ struct RotorFSMenuBarView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(card.accessibilitySummary)
+        .accessibilityLabel(card.spokenSummary)
         .accessibilityIdentifier("menu-mac-\(card.id)")
     }
 

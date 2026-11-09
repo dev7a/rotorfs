@@ -2,8 +2,8 @@ import SwiftUI
 
 /// The Map's left column: this Mac's card, scrolling once its SHARING list
 /// outgrows the window. Without the scroller a Mac sharing enough folders
-/// pushes its lower rows and Share Folder… past the bottom of a 600 pt
-/// window, where nothing can reach them.
+/// pushes its lower rows past the bottom of a 600 pt window, where nothing
+/// can reach them.
 struct RotorFSThisMacColumn: View {
     @Bindable var store: RotorFSUIStore
 
@@ -19,6 +19,8 @@ struct RotorFSThisMacColumn: View {
 /// the checklist; once a folder is shared the SHARING list takes over and
 /// anything still missing becomes a banner above it. The card grows with
 /// its list; `RotorFSThisMacColumn` is what keeps it inside the window.
+/// Share Folder… is not on the card: it is the window's toolbar item, on
+/// every page, as ⌘N is.
 ///
 /// It is also where the window says the service is in trouble. The Map has
 /// no notice of its own — service trouble belongs in the checklist and its
@@ -67,7 +69,6 @@ struct RotorFSThisMacCard: View {
                 Divider()
                 RotorFSNotificationsOfferRow(store: store)
             }
-            shareFolderButton
         }
         .rotorFSCard()
         .accessibilityElement(children: .contain)
@@ -93,6 +94,7 @@ struct RotorFSThisMacCard: View {
                 HStack(spacing: 12) {
                     Text(store.snapshot.localDisplayName ?? "This Mac")
                         .font(.title3.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
                         // Two lines rather than a truncation, as on a
                         // Mac's card: the default name ends in the model.
                         .lineLimit(2)
@@ -105,25 +107,6 @@ struct RotorFSThisMacCard: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
-        }
-    }
-
-    /// Share Folder…, live once the service and this Mac's identity are
-    /// there; while the identity is still missing the button says so.
-    @ViewBuilder
-    private var shareFolderButton: some View {
-        let button = Button {
-            store.beginShareFolder()
-        } label: {
-            Label("Share Folder…", systemImage: "plus")
-        }
-        .controlSize(.small)
-        .disabled(!store.canBeginShareFolder)
-        .accessibilityIdentifier("share-folder-button")
-        if let reason = store.shareFolderDisabledReason {
-            button.help(reason)
-        } else {
-            button
         }
     }
 
@@ -400,16 +383,19 @@ struct RotorFSSetupBannerView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(tint.opacity(0.14)))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(tint.opacity(0.35), lineWidth: 1))
+        .background(tint.opacity(0.14), in: Self.shape)
+        // A concentric shape cannot be inset, so its edge is stroked on
+        // the outline: half a point over the fill and half outside it.
+        .overlay { Self.shape.stroke(tint.opacity(0.35), lineWidth: 1) }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(banner.title). \(banner.message)")
         .accessibilityIdentifier("setup-banner")
     }
+
+    /// Concentric with the card it sits in, and never tighter than 10 pt:
+    /// at the card's 18 pt inset the concentric radius alone would be 2.
+    private static let shape = ConcentricRectangle(
+        corners: .concentric(minimum: .fixed(10)), isUniform: true)
 
     /// Orange for an alarm; blue for an update RotorFS is finishing, the
     /// colour the menu's notice gives news.

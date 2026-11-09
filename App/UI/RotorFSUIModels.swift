@@ -2677,6 +2677,24 @@ struct RotorFSMacCardPresentation: Identifiable, Equatable, Sendable {
     /// that is not on the link. A discovered card's own dim, dashed
     /// treatment follows `kind`, not this.
     var isFaded: Bool { kind == .pending || !isOnline }
+    /// What this card's folder rows say while RotorFS resumes a
+    /// connection under a volume still in Finder: `Reconnecting…` where a
+    /// row says it, else `Upgrading the connection…` where a row says
+    /// that, and nil while no row is resuming. A reconnect on one row
+    /// outranks an upgrade on another, since something was lost. The
+    /// session has ended meanwhile, so the Mac can be offline by
+    /// `isOnline` while its folder is on its way back.
+    var resumeTitle: String? {
+        var upgrading = false
+        for row in folders {
+            if row.isUpgrading {
+                upgrading = true
+            } else if row.isReconnecting {
+                return RotorFSMacFolderRow.reconnectingTitle
+            }
+        }
+        return upgrading ? RotorFSMacFolderRow.upgradingTitle : nil
+    }
     /// How many volumes of this Mac are still in Finder: every mounted
     /// row on the card, the rows a revoked trust's saved connections add
     /// included, and with no live gate at all. That is the question the
@@ -2830,15 +2848,14 @@ struct RotorFSMacCardPresentation: Identifiable, Equatable, Sendable {
             : "No folders known yet."
     }
 
+    /// The card's name, state and folders, read as one line; the views'
+    /// `spokenSummary` adds the pairing code, spelled out.
     var accessibilitySummary: String {
         var parts = [displayName]
         switch kind {
         case .trusted: parts.append(isOnline ? "Trusted" : "Not connected")
         case .pending: parts.append(pendingStateLine)
         case .discovered: parts.append("Found on Thunderbolt, not trusted yet")
-        }
-        if let pairingCodeDisplay {
-            parts.append("pairing code \(pairingCodeDisplay)")
         }
         if kind == .trusted {
             parts.append(folders.count == 1
@@ -2848,17 +2865,31 @@ struct RotorFSMacCardPresentation: Identifiable, Equatable, Sendable {
     }
 }
 
-/// What the link's numbers are named after: the one online trusted Mac
-/// where there is exactly one, `RotorFS` while none is, else how many.
-/// The window hands it to the Monitoring page, which names its link by it.
+/// What the link's numbers are named after: the one trusted Mac on the
+/// link where there is exactly one, `RotorFS` while none is, else how
+/// many. A trusted Mac is on the link while it is online or one of its
+/// folders is resuming, so a reconnect over another route keeps the Mac's
+/// name rather than the app's. The window hands it to the Monitoring
+/// page, which names its link by it.
 enum RotorFSActivityTitle {
     static func of(cards: [RotorFSMacCardPresentation]) -> String {
-        let online = cards.filter { $0.isTrusted && $0.isOnline }
-        switch online.count {
-        case 0: return "RotorFS"
-        case 1: return online[0].displayName
-        default: return "\(online.count) Macs"
+        let named = cards.filter {
+            $0.isTrusted && ($0.isOnline || $0.resumeTitle != nil)
         }
+        switch named.count {
+        case 0: return "RotorFS"
+        case 1: return named[0].displayName
+        default: return "\(named.count) Macs"
+        }
+    }
+
+    /// The words the link's state line says in place of `Not connected`
+    /// while a trusted Mac's folder is resuming: its row's own words, and
+    /// `Reconnecting…` where one Mac reconnects and another upgrades.
+    static func resumeTitle(cards: [RotorFSMacCardPresentation]) -> String? {
+        let titles = cards.filter(\.isTrusted).compactMap(\.resumeTitle)
+        return titles.contains(RotorFSMacFolderRow.reconnectingTitle)
+            ? RotorFSMacFolderRow.reconnectingTitle : titles.first
     }
 }
 
@@ -2869,8 +2900,8 @@ enum RotorFSActivityTitle {
 struct RotorFSNetworkGroup: Identifiable, Equatable, Sendable {
     /// The link this group is named by; nil for the Macs nothing reaches.
     let link: RotorFSLinkClass?
-    /// The caption, which is the link's own name in capitals, or the
-    /// words an unreachable Mac's own card uses.
+    /// The section's header: the link's own name, or the words an
+    /// unreachable Mac's own card uses.
     let title: String
     let macs: [RotorFSMacCardPresentation]
 

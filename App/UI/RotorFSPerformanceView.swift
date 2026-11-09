@@ -30,15 +30,32 @@ extension RotorFSPerformanceDisplayState {
 
 extension RotorFSPerformanceModel {
     /// "<title> · <link>" while the link's state is known — the transport
-    /// when connected, "Not connected" otherwise — and the state itself
-    /// while telemetry is loading, unavailable, or stale. The Monitoring
-    /// card's state line.
-    func linkTitle(named title: String) -> String {
+    /// when connected, `resuming` while nothing is connected and a folder's
+    /// connection is being resumed, "Not connected" otherwise — and the
+    /// state itself while telemetry is loading, unavailable, or stale. The
+    /// Monitoring card's state line.
+    func linkTitle(named title: String, resuming: String? = nil) -> String {
+        if let resuming = resumeWord(resuming) {
+            return "\(title) · \(resuming)"
+        }
         switch state {
         case .active, .idle, .disconnected:
             return "\(title) · \(transportShortTitle)"
         case .loading, .unavailable, .stale:
             return "\(title) · \(state.shortTitle)"
+        }
+    }
+
+    /// `resuming` where the state line would otherwise say "Not
+    /// connected": a resume ends the session before the next one is up,
+    /// and the link is coming back, as the folder's row says, rather than
+    /// down. nil while the link carries anything, or while telemetry is
+    /// loading, unavailable, or stale and the line names that instead.
+    func resumeWord(_ resuming: String?) -> String? {
+        guard transports.isEmpty else { return nil }
+        switch state {
+        case .active, .idle, .disconnected: return resuming
+        case .loading, .unavailable, .stale: return nil
         }
     }
 }

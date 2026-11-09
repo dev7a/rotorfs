@@ -2884,7 +2884,7 @@ final class RotorFSUIStore {
     /// integration gates connecting, not creating a share, and the Login
     /// Items approval counts only as the service's availability, so the
     /// button stays live through the checklist once the identity exists,
-    /// as on first run. The card's button, the Cmd-N command
+    /// as on first run. The toolbar's button, the Cmd-N command
     /// and `beginShareFolder()` read this one predicate.
     var canBeginShareFolder: Bool {
         snapshot.serviceAvailable && hasShareFolderIdentity && !windowIsModal
@@ -2896,7 +2896,7 @@ final class RotorFSUIStore {
     /// Identity item offers Retry. The menu bar's Share Folder… is
     /// clickable while the window is modal and carries no other
     /// explanation, so it reads the modal sentence the way Connect… does;
-    /// the card's button is behind that modal but says the same thing.
+    /// the toolbar's button is behind that modal but says the same thing.
     /// Nil while the button is live, and nil while the service itself is
     /// away, which the checklist says on its own.
     var shareFolderDisabledReason: String? {

@@ -1106,57 +1106,70 @@ private enum RotorFSPerformanceTests {
                 collidingNamespaces.writeBytesPerSecond == 60,
             "share and connection UUID namespaces retain separate baselines")
 
-        check(
-            RotorFSPerformanceUnits.rate(1_000_000_000) == "1.00 GB/s" &&
-                RotorFSPerformanceUnits.rate(1_000_000) == "1.00 MB/s" &&
-                RotorFSPerformanceUnits.bytes(1_000_000_000) == "1.00 GB",
-            "display units use defined decimal SI bytes")
-        check(
-            RotorFSPerformanceUnits.sharedScale(maximum: 7_260_000_000) ==
-                10_000_000_000,
-            "read and write share one rounded gauge scale")
-        check(
-            RotorFSPerformanceUnits.rateParts(7_190_000_000) == ("7.19", "GB/s") &&
-                RotorFSPerformanceUnits.rateParts(203_400_000) == ("203.40", "MB/s") &&
-                RotorFSPerformanceUnits.rateParts(512) == ("512", "B/s") &&
-                RotorFSPerformanceUnits.rate(203_400_000) == "203.40 MB/s" &&
-                RotorFSPerformanceUnits.compactRate(118_000_000) == "118 MB/s" &&
-                RotorFSPerformanceUnits.compactRate(512) == "512 B/s",
-            "a rate splits into the number and the unit the dial sets under it")
-        check(
-            RotorFSPerformanceUnits.compactRate(5_630_000_000) == "5.63 GB/s" &&
-                RotorFSPerformanceUnits.compactRate(12_400) == "12.4 kB/s" &&
-                RotorFSPerformanceUnits.rate(5_630_000_000) == "5.63 GB/s",
-            "the link and the menu share one compact rate of three significant digits; the gauges keep two decimals")
-        check(
-            [0, 999, 1_000, 999_999, 1_000_000, 999_999_999, 1_000_000_000].map(
-                RotorFSPerformanceUnits.rate) ==
-                ["0 B/s", "999 B/s", "1.00 kB/s", "1000.00 kB/s", "1.00 MB/s",
-                 "1000.00 MB/s", "1.00 GB/s"] &&
+        // Figures follow the person's locale; these checks pin the United
+        // States' so they read the same on any Mac.
+        RotorFSPerformanceUnits.$locale.withValue(Locale(identifier: "en_US")) {
+            check(
+                RotorFSPerformanceUnits.rate(1_000_000_000) == "1.00 GB/s" &&
+                    RotorFSPerformanceUnits.rate(1_000_000) == "1.00 MB/s" &&
+                    RotorFSPerformanceUnits.bytes(1_000_000_000) == "1.00 GB",
+                "display units use defined decimal SI bytes")
+            check(
+                RotorFSPerformanceUnits.sharedScale(maximum: 7_260_000_000) ==
+                    10_000_000_000,
+                "read and write share one rounded gauge scale")
+            check(
+                RotorFSPerformanceUnits.rateParts(7_190_000_000) == ("7.19", "GB/s") &&
+                    RotorFSPerformanceUnits.rateParts(203_400_000) == ("203.40", "MB/s") &&
+                    RotorFSPerformanceUnits.rateParts(512) == ("512", "B/s") &&
+                    RotorFSPerformanceUnits.rate(203_400_000) == "203.40 MB/s" &&
+                    RotorFSPerformanceUnits.compactRate(118_000_000) == "118 MB/s" &&
+                    RotorFSPerformanceUnits.compactRate(512) == "512 B/s",
+                "a rate splits into the number and the unit the dial sets under it")
+            check(
+                RotorFSPerformanceUnits.compactRate(5_630_000_000) == "5.63 GB/s" &&
+                    RotorFSPerformanceUnits.compactRate(12_400) == "12.4 kB/s" &&
+                    RotorFSPerformanceUnits.rate(5_630_000_000) == "5.63 GB/s",
+                "the link and the menu share one compact rate of three significant digits; the gauges keep two decimals")
+            check(
                 [0, 999, 1_000, 999_999, 1_000_000, 999_999_999, 1_000_000_000].map(
-                    RotorFSPerformanceUnits.compactRate) ==
-                    ["0 B/s", "999 B/s", "1.00 kB/s", "1000 kB/s", "1.00 MB/s",
-                     "1000 MB/s", "1.00 GB/s"],
-            "each rate form changes unit at the same boundaries it always has")
-        check(
-            RotorFSPerformanceUnits.axisTicks(scale: 10_000_000_000) ==
-                [0, 2_500_000_000, 5_000_000_000, 7_500_000_000, 10_000_000_000] &&
-                RotorFSPerformanceUnits.axisTicks(scale: 2_000_000_000) ==
-                    [0, 500_000_000, 1_000_000_000, 1_500_000_000, 2_000_000_000] &&
-                RotorFSPerformanceUnits.axisTicks(scale: 5_000_000) ==
-                    [0, 1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000] &&
-                RotorFSPerformanceUnits.axisTicks(scale: 1_000_000) ==
-                    [0, 250_000, 500_000, 750_000, 1_000_000],
-            "the value axis cuts every shared scale into round ticks")
-        check(
-            RotorFSPerformanceUnits.axisTicks(scale: 10_000_000_000).map(
-                RotorFSPerformanceUnits.axisRate) ==
-                ["0", "2.5 GB/s", "5 GB/s", "7.5 GB/s", "10 GB/s"] &&
-                RotorFSPerformanceUnits.axisTicks(scale: 2_000_000_000).map(
+                    RotorFSPerformanceUnits.rate) ==
+                    ["0 B/s", "999 B/s", "1.00 kB/s", "1,000.00 kB/s", "1.00 MB/s",
+                     "1,000.00 MB/s", "1.00 GB/s"] &&
+                    [0, 999, 1_000, 999_999, 1_000_000, 999_999_999, 1_000_000_000].map(
+                        RotorFSPerformanceUnits.compactRate) ==
+                        ["0 B/s", "999 B/s", "1.00 kB/s", "1,000 kB/s", "1.00 MB/s",
+                         "1,000 MB/s", "1.00 GB/s"],
+                "each rate form changes unit at the same boundaries it always has")
+            check(
+                RotorFSPerformanceUnits.axisTicks(scale: 10_000_000_000) ==
+                    [0, 2_500_000_000, 5_000_000_000, 7_500_000_000, 10_000_000_000] &&
+                    RotorFSPerformanceUnits.axisTicks(scale: 2_000_000_000) ==
+                        [0, 500_000_000, 1_000_000_000, 1_500_000_000, 2_000_000_000] &&
+                    RotorFSPerformanceUnits.axisTicks(scale: 5_000_000) ==
+                        [0, 1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000] &&
+                    RotorFSPerformanceUnits.axisTicks(scale: 1_000_000) ==
+                        [0, 250_000, 500_000, 750_000, 1_000_000],
+                "the value axis cuts every shared scale into round ticks")
+            check(
+                RotorFSPerformanceUnits.axisTicks(scale: 10_000_000_000).map(
                     RotorFSPerformanceUnits.axisRate) ==
-                    ["0", "500 MB/s", "1 GB/s", "1.5 GB/s", "2 GB/s"] &&
-                RotorFSPerformanceUnits.axisRate(250_000) == "250 kB/s",
-            "an axis tick prints its rate without trailing zeros")
+                    ["0", "2.5 GB/s", "5 GB/s", "7.5 GB/s", "10 GB/s"] &&
+                    RotorFSPerformanceUnits.axisTicks(scale: 2_000_000_000).map(
+                        RotorFSPerformanceUnits.axisRate) ==
+                        ["0", "500 MB/s", "1 GB/s", "1.5 GB/s", "2 GB/s"] &&
+                    RotorFSPerformanceUnits.axisRate(250_000) == "250 kB/s",
+                "an axis tick prints its rate without trailing zeros")
+        }
+        RotorFSPerformanceUnits.$locale.withValue(Locale(identifier: "en_DE")) {
+            check(
+                RotorFSPerformanceUnits.rateParts(7_190_000_000) == ("7,19", "GB/s") &&
+                    RotorFSPerformanceUnits.compactRate(12_400) == "12,4 kB/s" &&
+                    RotorFSPerformanceUnits.rate(999_999) == "1.000,00 kB/s" &&
+                    RotorFSPerformanceUnits.axisRate(2_500_000_000) == "2,5 GB/s" &&
+                    RotorFSPerformanceUnits.bytes(5_891_930_000_000) == "5,89 TB",
+                "rates and sizes take the locale's decimal and grouping separators")
+        }
 
         let perTrust = RotorFSPerformanceModel()
         perTrust.consume(sample(
@@ -2609,8 +2622,10 @@ private enum RotorFSPerformanceTests {
         check(recorder.projection(seconds: 42).seconds == 60,
             "unsupported wire ranges use the default minute")
 
-        check(RotorFSPerformanceUnits.bytes(5_891_930_000_000) == "5.89 TB",
-            "hour-scale totals use compact decimal terabytes")
+        RotorFSPerformanceUnits.$locale.withValue(Locale(identifier: "en_US")) {
+            check(RotorFSPerformanceUnits.bytes(5_891_930_000_000) == "5.89 TB",
+                "hour-scale totals use compact decimal terabytes")
+        }
         var reply = RotorFSServicePerformanceSnapshot(
             sampledAtNanoseconds: 4605_000_000_000, state: .available,
             counters: [], transports: ["rdma"], detail: nil)

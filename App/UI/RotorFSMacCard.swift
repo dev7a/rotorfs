@@ -11,6 +11,7 @@ struct RotorFSMacCard: View {
     @Bindable var store: RotorFSUIStore
     /// The Mac details popover, anchored to the card's info button.
     @State private var showsDetails = false
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -78,9 +79,9 @@ struct RotorFSMacCard: View {
                 }
             }
         }
-        .rotorFSCard(isFaded: card.isFaded, isDashed: card.kind == .discovered)
+        .rotorFSCard(isDashed: card.kind == .discovered)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(card.accessibilitySummary)
+        .accessibilityLabel(card.spokenSummary)
         .accessibilityIdentifier("mac-card-\(card.id)")
     }
 
@@ -102,12 +103,17 @@ struct RotorFSMacCard: View {
     /// rather than lose the date to a truncation.
     private var header: some View {
         HStack(spacing: 12) {
+            // A Mac that is away fades its picture, never its words, as
+            // its Network row does.
             RotorFSMacPicture(
                 modelCode: card.hardwareModel, isDimmed: card.isFaded)
+                .opacity(card.isFaded && contrast != .increased ? 0.7 : 1)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 12) {
                     Text(card.displayName)
                         .font(.title3.weight(.semibold))
+                        .foregroundStyle(card.isFaded ? .secondary : .primary)
+                        .accessibilityAddTraits(.isHeader)
                         // Two lines rather than a truncation: a Mac's
                         // default name ends in its model, which is what
                         // tells two of one person's Macs apart.
@@ -294,10 +300,11 @@ struct RotorFSMacCard: View {
     /// other Mac can check it against this line at any time.
     @ViewBuilder
     private var pairingCodeLine: some View {
-        if let code = card.pairingCodeDisplay {
-            Text("Pairing code \(code)")
+        if let code = card.pairingCode {
+            Text("Pairing code \(RotorFSPairingCode.display(code))")
                 .font(.subheadline.monospacedDigit())
                 .foregroundStyle(.secondary)
+                .accessibilityLabel(Text("Pairing code \(RotorFSPairingCode.spoken(code))"))
                 .accessibilityIdentifier("pairing-code-\(card.id)")
         }
     }
@@ -332,7 +339,6 @@ struct RotorFSMacColumn: View {
 
 /// The dashed card that holds the column's place until a Mac appears.
 struct RotorFSMacColumnPlaceholder: View {
-    @Environment(\.colorSchemeContrast) private var contrast
     /// What the list of trusted Macs — where the cards come from — says of
     /// itself when the Agent could not describe it, from the same model
     /// rule the menu's placeholder row reads. With it nil the card is the
@@ -401,14 +407,20 @@ struct RotorFSMacColumnPlaceholder: View {
         }
         .padding(EdgeInsets(top: 18, leading: 6, bottom: 10, trailing: 6))
         .frame(maxWidth: .infinity)
-        // The waiting card fades whole, chrome and all. `isFaded` means a
-        // Mac that is away, whose card a reader still works from, so it
-        // keeps its fill and border at full strength; this is a slot with
-        // no Mac in it, and it recedes entire — the strength the dark Map
-        // uses for an empty slot.
+        // A slot with no Mac in it: dashed, and with no picture, which is
+        // what makes it recede. Its words are what a first run reads, so
+        // they keep their contrast rather than fade.
         .rotorFSCard(isDashed: true)
-        .opacity(contrast == .increased ? 1 : 0.7)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("mac-column-placeholder")
+    }
+}
+
+extension RotorFSMacCardPresentation {
+    /// `accessibilitySummary` as VoiceOver reads a card or a menu row,
+    /// ending in the pairing code, spelled out, where the Mac has one.
+    var spokenSummary: Text {
+        guard let pairingCode else { return Text(accessibilitySummary) }
+        return Text("\(Text(accessibilitySummary)), pairing code \(RotorFSPairingCode.spoken(pairingCode))")
     }
 }
