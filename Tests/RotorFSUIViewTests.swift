@@ -73,6 +73,7 @@ private enum RotorFSUIViewTests {
         try testNetworkListsTheMacsByTheirLink()
         try testMoreThunderboltLinksHint()
         try testWindowSidebarAndPagesRender()
+        testSidebarFitsTheWindowWidth()
         testMonitoringRowTotalsFitTheirColumn()
         try testWindowPresentsAFlowRaisedOnAnyPage()
         try testMenuBarRenders()
@@ -85,6 +86,7 @@ private enum RotorFSUIViewTests {
         try testServiceUpdateIsNotAnError()
         try await testStrayAgentNoteReregisters()
         try testSourceGuards()
+        testWindowTags()
         print("RotorFS UI view tests passed")
     }
 
@@ -236,12 +238,15 @@ private enum RotorFSUIViewTests {
         saveCapture(sheetImage, as: "report-code-sheet", "coded refusal sheet renders")
     }
 
+    /// `appearance` is the one `bitmap` was captured in, nil for the
+    /// session's, as `capture` takes it.
     private static func checkVisibleReport(
-        _ bitmap: NSBitmapImageRep?, code: String, sentence: String, requiresCopy: Bool = false
+        _ bitmap: NSBitmapImageRep?, code: String, sentence: String, requiresCopy: Bool = false,
+        appearance: NSAppearance.Name? = nil
     ) throws {
         guard sessionHasGraphicAccess else { return }
         guard let image = bitmap?.cgImage else { fail("the coded surface must draw") }
-        guard let text = try recognizedText(image) else { return }
+        guard let text = try recognizedText(image, appearance: appearance) else { return }
         if requiresCopy { check(text.contains("Copy"), "the coded surface visibly offers Copy: \(text)") }
         check(text.contains(code), "rendered surface visibly draws \(code): \(text)")
         check(text.contains(sentence), "rendered surface keeps the sentence beside its code: \(text)")
@@ -255,7 +260,7 @@ private enum RotorFSUIViewTests {
     ) throws {
         guard sessionHasGraphicAccess else { return }
         guard let image = bitmap?.cgImage else { fail("the offer's surface must draw") }
-        guard let text = try recognizedText(image) else { return }
+        guard let text = try recognizedText(image, appearance: nil) else { return }
         check(text.contains(opening) && text.contains(folder),
               "rendered surface draws the offer naming its folder: \(text)")
         check(!text.contains("RFS-"), "rendered surface draws no report code for an offer: \(text)")
@@ -266,12 +271,23 @@ private enum RotorFSUIViewTests {
     /// hardware accurate recognition needs, and every request there fails
     /// without an error. The visible-text checks then report a skip, as the
     /// rendering checks do without graphic access; a real Mac always reads.
-    private static func recognizedText(_ image: CGImage) throws -> String? {
+    ///
+    /// A capture holds its drawing over a ground it does not paint, and
+    /// Vision drops the alpha, which puts every pixel on black: the light
+    /// appearance's black text then reads as nothing at all. So the
+    /// capture is read on the window ground of `appearance`, the one it
+    /// was taken in (nil for the session's), which is the ground the
+    /// surface sits on in the App.
+    private static func recognizedText(
+        _ image: CGImage, appearance: NSAppearance.Name?
+    ) throws -> String? {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = false
         do {
-            try VNImageRequestHandler(cgImage: image).perform([request])
+            try VNImageRequestHandler(
+                cgImage: onWindowGround(image, appearance: appearance)
+            ).perform([request])
         } catch where runsInVirtualMachine {
             if !textChecksSkipped {
                 textChecksSkipped = true
@@ -281,6 +297,35 @@ private enum RotorFSUIViewTests {
         }
         return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
             .joined(separator: " ")
+    }
+
+    /// `image` drawn over an opaque window background, resolved in
+    /// `appearance` or, for nil, in the session's, which is the one a
+    /// capture window without an appearance of its own inherits. The
+    /// result keeps the capture's pixel size.
+    private static func onWindowGround(
+        _ image: CGImage, appearance: NSAppearance.Name?
+    ) -> CGImage {
+        let resolved = appearance.flatMap(NSAppearance.init(named:))
+            ?? NSApplication.shared.effectiveAppearance
+        var ground = CGColor(gray: 0, alpha: 1)
+        resolved.performAsCurrentDrawingAppearance {
+            ground = NSColor.windowBackgroundColor.cgColor
+        }
+        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                data: nil, width: image.width, height: image.height,
+                bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { fail("a capture can be laid on its window ground") }
+        context.setFillColor(ground)
+        context.fill(bounds)
+        context.draw(image, in: bounds)
+        guard let opaque = context.makeImage() else {
+            fail("a capture can be laid on its window ground")
+        }
+        return opaque
     }
 
     private static func testFileSystemExtensionSettingsRoutes() {
@@ -4338,7 +4383,7 @@ private enum RotorFSUIViewTests {
         check(store.canBeginShareFolder &&
                 store.shareFolderDisabledReason == nil &&
                 store.setupChecklist.mode == .checklist,
-              "a configured identity lets Share Folder begin from the checklist, Finder integration pending or not")
+              "a configured identity lets Share Folder begin while the checklist still shows, Finder integration pending or not")
 
         for state in [RotorFSIdentityState.notConfigured, .inaccessible,
                       .unavailable] {
@@ -4538,7 +4583,7 @@ private enum RotorFSUIViewTests {
 
     /// One modal flow at a time on the window, in both directions. The
     /// Trust sheet, the Share a Folder sheet and the window's alerts each
-    /// hold Share Folder… — the This Mac card's button, the menu's, and
+    /// hold Share Folder… — the toolbar's button, the menu's, and
     /// Cmd-N all read `canBeginShareFolder` — and each holds Connect…,
     /// whose reason the card and the menu show; the menu's Connect… is
     /// reachable while the window is modal, so it must be disabled by that
@@ -7070,11 +7115,12 @@ private enum RotorFSUIViewTests {
 
     /// This Mac's card grows with its SHARING list, so at the window's
     /// 920x600 minimum a Mac sharing fourteen folders would push its lower
-    /// rows and Share Folder… below the footer, out of reach. Its column
-    /// scrolls the card instead: the Map still renders, and the band under
-    /// the footer text stays one flat window background, which a card
-    /// spilling out of its column — its fill and its two side borders —
-    /// could not leave uniform.
+    /// rows below the window, out of reach. Its column scrolls the card
+    /// instead, under the footer's bar: the Map still renders, and the
+    /// column, whose card is taller than the window, takes less height than
+    /// the window has, which only a scroller can. A capture cannot show the
+    /// scroll: the bar's soft edge is the window's to draw, and off screen
+    /// a card cut by the bar looks the same as one spilling past it.
     private static func testMapColumnsScroll() throws {
         guard sessionHasGraphicAccess else {
             print("SKIP: Map rendering needs a session with graphic access")
@@ -7085,8 +7131,10 @@ private enum RotorFSUIViewTests {
         check(crowded.setupChecklist.mode == .ready &&
                 crowded.macCards.isEmpty,
               "a ready Mac sharing fourteen folders is the SHARING list alone")
-        // In both appearances: the Map's ground is one flat colour, so a
-        // card that reached the footer would show as a second one there.
+        check(scrollsPastTheWindow(
+            RotorFSThisMacColumn(store: crowded),
+            width: RotorFSMapLinkColumn.cardWidth),
+              "This Mac's column scrolls a card taller than the window")
         for (appearance, name) in appearances {
             let crowdedMap = capture(
                 RotorFSMapView(store: crowded, performance: performance),
@@ -7094,12 +7142,6 @@ private enum RotorFSUIViewTests {
             saveCapture(
                 crowdedMap, as: "map-crowded-\(name)",
                 "the \(name) Map with fourteen shares captures at its minimum size")
-            guard let crowdedMap else {
-                fail("the \(name) Map with fourteen shares captures")
-            }
-            check(distinctColorCount(
-                inBottom: 12, of: crowdedMap, height: 600) == 1,
-                  "This Mac's column scrolls its card instead of reaching the \(name) footer")
         }
     }
 
@@ -7485,7 +7527,7 @@ private enum RotorFSUIViewTests {
                     link: .trusted(openFolders: 1, toEject: 0),
                     performance: RotorFSPerformanceModel(),
                     cableInset: inset)
-                    .background(RotorFSPalette.ground(.dark)),
+                    .background(.background),
                 width: RotorFSLinkView.width, height: 140,
                 appearance: .darkAqua)
         }
@@ -7521,7 +7563,7 @@ private enum RotorFSUIViewTests {
                     trustID: trustID,
                     macName: trustID == nil ? nil : "Studio Mac",
                     route: routeTitle.map(labelRoute))
-                    .background(RotorFSPalette.ground(.dark)),
+                    .background(.background),
                 width: RotorFSLinkView.width, height: 140,
                 appearance: .darkAqua)
         }
@@ -7564,7 +7606,7 @@ private enum RotorFSUIViewTests {
                 RotorFSLinkView(
                     link: .live, performance: performance,
                     route: routeTitle.map(labelRoute))
-                    .background(RotorFSPalette.ground(.dark)),
+                    .background(.background),
                 width: RotorFSLinkView.width, height: 240,
                 appearance: .darkAqua)
         }
@@ -7624,7 +7666,7 @@ private enum RotorFSUIViewTests {
                 .padding(.top, 26)
                 .frame(maxWidth: .infinity, maxHeight: .infinity,
                        alignment: .topLeading)
-                .background(RotorFSPalette.ground(.dark))
+                .background(.background)
         }
         let segmentWidth =
             RotorFSLinkView.width + RotorFSMapLinkColumn.cardWidth
@@ -7822,9 +7864,11 @@ private enum RotorFSUIViewTests {
             as: "map-multi-mac-live",
             "the two-connected-Macs Map captures for comparison against the MultiMacLive artboard")
 
-        // The segments scroll with their cards rather than reaching the
-        // footer: three cards at the window's minimum height leave the
-        // band under the footer text one flat colour.
+        // The segments scroll with their cards under the footer's bar.
+        check(scrollsPastTheWindow(
+            RotorFSMapLinkColumn(store: three, performance: liveModel),
+            width: RotorFSLinkView.width + RotorFSMapLinkColumn.cardWidth),
+              "the segments scroll with three cards taller than the window")
         for (appearance, name) in appearances {
             let crowded = capture(
                 RotorFSMapView(store: three, performance: liveModel),
@@ -7832,12 +7876,6 @@ private enum RotorFSUIViewTests {
             saveCapture(
                 crowded, as: "map-multi-mac-crowded-\(name)",
                 "the \(name) Map with three Macs captures at its minimum size")
-            guard let crowded else {
-                fail("the \(name) Map with three Macs captures")
-            }
-            check(distinctColorCount(
-                inBottom: 12, of: crowded, height: 600) == 1,
-                  "the segments scroll with their cards instead of reaching the \(name) footer")
         }
     }
 
@@ -8064,10 +8102,17 @@ private enum RotorFSUIViewTests {
         guard let card = discovered.macCards.first else {
             fail("the discovered fixture is one card")
         }
+        // VoiceOver hears the code spelled out, group by group, never its
+        // display form, whose separator it would read and whose "7K2" it
+        // would read as a number.
+        check(RotorFSPairingCode.spoken("7K2F9Q") ==
+                Text("\(Text(verbatim: "7K2").speechSpellsOutCharacters()), \(Text(verbatim: "F9Q").speechSpellsOutCharacters())"),
+              "a pairing code is spoken character by character, group by group")
         check(card.kind == .discovered && card.pairingCode != nil &&
-                card.accessibilitySummary.contains(
-                    "pairing code \(RotorFSPairingCode.display(card.pairingCode!))"),
-              "the discovered card has a code, and says it once as a card")
+                !card.accessibilitySummary.contains("pairing code") &&
+                card.spokenSummary == Text(
+                    "\(Text(card.accessibilitySummary)), pairing code \(RotorFSPairingCode.spoken(card.pairingCode!))"),
+              "the discovered card has a code, and says it once as a card, spelled out")
 
         // A Mac whose own identity has no fingerprint derives no code, so
         // the card draws no plate rather than a large dash nothing on the
@@ -8243,10 +8288,11 @@ private enum RotorFSUIViewTests {
     }
 
     /// The Map in both appearances, measured rather than merely rendered.
-    /// A card reads lighter than the ground it sits on in each: in dark
-    /// that is the approved look, and in light the one a card that took
-    /// the same level in both appearances had backwards. An offline card
-    /// fades what it says while its fill and border stay at full strength.
+    /// A card stands off the ground it sits on by its fill alone, the
+    /// pair a grouped form's sections take: the window's background under
+    /// the level above it, which is lighter in dark and darker in light.
+    /// An offline card fades its picture alone, never its words, and its
+    /// fill stays at full strength.
     private static func testMapSurfacesFollowTheAppearance() throws {
         guard sessionHasGraphicAccess else {
             print("SKIP: appearance rendering needs a session with graphic access")
@@ -8314,19 +8360,20 @@ private enum RotorFSUIViewTests {
             grounds[name] = luminance(ground)
             check(ground.alphaComponent == 1,
                   "the \(name) Map paints its own ground rather than leaving the window to it")
-            check(luminance(card) > luminance(ground) + 0.005,
-                  "a card reads lighter than the \(name) Map it sits on")
+            check(standsOff(card, ground, appearance: appearance),
+                  "a card stands off the \(name) Map it sits on the way a grouped form's section does")
 
             // The same two points on the offline Map, plus the faded Mac
             // card in the right column, which starts 570 pt in. Its fill
-            // is the unfaded card's: only the content fades.
+            // is the online card's: only its picture fades.
             let fadedCard = color(of: offlineMap, x: 700, y: 32, width: 920)
             let unfadedCard = color(of: offlineMap, x: 200, y: 32, width: 920)
-            check(luminance(unfadedCard) >
-                    luminance(color(of: offlineMap, x: 20, y: 32, width: 920)) + 0.005,
-                  "the \(name) offline Map keeps its cards lighter than its ground")
+            check(standsOff(
+                unfadedCard, color(of: offlineMap, x: 20, y: 32, width: 920),
+                appearance: appearance),
+                  "the \(name) offline Map keeps its cards off its ground")
             check(abs(luminance(fadedCard) - luminance(unfadedCard)) < 0.004,
-                  "an offline card fades its content, never its \(name) fill")
+                  "an offline card keeps its \(name) fill")
         }
 
         // Every check above compares a capture with itself, so all of them
@@ -8643,20 +8690,23 @@ private enum RotorFSUIViewTests {
             height: RotorFSTrustRequestSheet.maximumHeight,
             "the decision sheet renders its refusal under the code")
 
+        // At the width a form sheet takes on macOS 27, about 470 pt: the
+        // system sizes the sheet, so the test lays it out at what it gets.
+        let shareSheetWidth: CGFloat = 470
         let sharing = readyStore()
         sharing.shareFolderSheet = RotorFSShareFolderSheetState(
             folder: RotorFSShareFolderSelection(
                 path: "/Users/test/notes", name: "notes", grant: Data([1])),
             access: .readWrite)
         checkLaysOut(shareFolderSheet(sharing),
-                     width: 560,
+                     width: shareSheetWidth,
                      "the Share a Folder sheet lays out with its folder")
         sharing.setShareFolderAccess(.readOnly)
         check(sharing.shareFolderSheet?.access == .readOnly,
               "the sheet's Access picker writes through the store")
         sharing.shareFolderSheet = RotorFSShareFolderSheetState()
         checkLaysOut(shareFolderSheet(sharing),
-                     width: 560,
+                     width: shareSheetWidth,
                      "the Share a Folder sheet lays out before a folder is chosen")
         sharing.shareFolderSheet = RotorFSShareFolderSheetState(
             folder: RotorFSShareFolderSelection(
@@ -8665,9 +8715,11 @@ private enum RotorFSUIViewTests {
                 code: "share_exists", step: "share_creation",
                 message: "A share already uses this folder.",
                 recovery: "Resolve the issue and retry sharing the folder.")))
+        // Tall enough for the error under the form, which the fitted
+        // sheet grows to hold.
         checkRenders(shareFolderSheet(sharing),
-                     width: 560, height: 290,
-                     "the Share a Folder sheet renders its failure and Try Again")
+                     width: shareSheetWidth, height: 360,
+                     "the Share a Folder sheet renders its failure")
         sharing.setShareFolderAccess(.readWrite)
         check(sharing.shareFolderSheet?.access == .readOnly,
               "a failed sheet keeps its access until Try Again")
@@ -9821,7 +9873,7 @@ private enum RotorFSUIViewTests {
                 .size().width
         }
         // Each just short of the next unit, which from kB up prints as
-        // 1000.00 of this one, and an hour at well past the link's speed
+        // 1,000.00 of this one in the United States, and an hour at well past the link's speed
         // in TB.
         let widest: [UInt64] = [
             999, 999_999, 999_999_999, 999_999_999_999, 99_990_000_000_000,
@@ -9835,11 +9887,80 @@ private enum RotorFSUIViewTests {
         }
     }
 
+    /// The window narrower than the sidebar and a page side by side hides
+    /// the sidebar, and widening it shows the sidebar again, so a page is
+    /// never drawn narrower than its 920 pt, which is the window's floor.
+    /// The window is on screen, as the rule runs in a real one, and
+    /// transparent, so nothing shows. Hiding and showing the sidebar by
+    /// hand reach the rule only in an active app, which this suite is not,
+    /// so those are checked in an installed build.
+    private static func testSidebarFitsTheWindowWidth() {
+        guard sessionHasGraphicAccess else {
+            print("SKIP: the window's sidebar needs a session with graphic access")
+            return
+        }
+        _ = applicationConfigured
+        guard let screen = NSScreen.main?.visibleFrame else {
+            print("SKIP: the window's sidebar needs a screen")
+            return
+        }
+        let controller = NSHostingController(rootView: RotorFSWindowView(
+            store: readyStore(), performance: RotorFSPerformanceModel(),
+            page: .map))
+        let window = NSWindow(contentViewController: controller)
+        window.styleMask = [.titled, .resizable, .fullSizeContentView]
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.setContentSize(NSSize(width: 1120, height: 692))
+        window.setFrameOrigin(NSPoint(x: screen.minX, y: screen.minY))
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+
+        func splitViewController(_ view: NSView) -> NSSplitViewController? {
+            if let split = view as? NSSplitView,
+               let controller = split.delegate as? NSSplitViewController {
+                return controller
+            }
+            return view.subviews.lazy.compactMap(splitViewController).first
+        }
+        func sidebarHidden() -> Bool? {
+            window.contentView.flatMap(splitViewController)?
+                .splitViewItems.first?.isCollapsed
+        }
+        func settles(_ condition: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(5)
+            while !condition(), Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            return condition()
+        }
+        func resize(_ width: CGFloat) {
+            window.setContentSize(NSSize(width: width, height: 692))
+        }
+
+        check(settles { sidebarHidden() == false } &&
+                window.contentMinSize.width == RotorFSWindowView.pageWidth,
+              "the window opens with its sidebar and narrows to the page's 920 pt")
+        resize(1000)
+        check(settles { sidebarHidden() == true },
+              "a window narrower than the sidebar and the page hides the sidebar")
+        resize(1200)
+        check(settles { sidebarHidden() == false },
+              "widening the window shows the sidebar it hid")
+        resize(1119)
+        check(settles { sidebarHidden() == true },
+              "one point short of the sidebar and the page hides it again")
+        resize(800)
+        check(settles { window.frame.width == RotorFSWindowView.pageWidth },
+              "the window stops at the page's 920 pt")
+    }
+
     /// The shell and its two new pages draw, in both appearances, and each
     /// capture is the appearance it is named for: the sidebar is its own
-    /// surface beside the page's ground in both, and each page paints that
-    /// ground with a card lighter than it. Which of the two reads lighter
-    /// is the direction the Sidebar and SidebarLight artboards take, and it
+    /// surface beside the page's ground in both, and each page's cards
+    /// stand off that ground as a grouped form's sections do. Which of the
+    /// sidebar and the page reads lighter is the direction the Sidebar and
+    /// SidebarLight artboards take, and it
     /// is checked by eye against those renders rather than pinned here —
     /// the reason is with the checks themselves.
     private static func testWindowSidebarAndPagesRender() throws {
@@ -9959,16 +10080,22 @@ private enum RotorFSUIViewTests {
             guard let network, let analytics else {
                 fail("the \(name) pages capture")
             }
-            // The page's own ground beside the card, and the card's fill
-            // 6 pt below its top edge, where its 18 pt of padding leaves
-            // nothing but the fill. The card starts 40 pt in.
-            for (page, drawn) in [("Network", network), ("Monitoring", analytics)] {
+            // The page's own ground beside the surface, and the surface's
+            // fill where nothing is drawn on it: Monitoring's Activity
+            // card 6 pt below its top edge, which starts 26 pt down and
+            // 40 pt in; on Network the first section's box 10 pt below its
+            // top, under its header and between a row's words and its
+            // rates. The form centres its sections, so x = 20 is ground.
+            for (page, drawn, cardY) in [
+                ("Network", network, CGFloat(56)),
+                ("Monitoring", analytics, CGFloat(32)),
+            ] {
                 let ground = color(of: drawn, x: 20, y: 32, width: 920)
-                let card = color(of: drawn, x: 460, y: 32, width: 920)
+                let card = color(of: drawn, x: 460, y: cardY, width: 920)
                 check(ground.alphaComponent == 1,
                       "the \(name) \(page) page paints its own ground rather than leaving the window to it")
-                check(luminance(card) > luminance(ground) + 0.005,
-                      "a card reads lighter than the \(name) \(page) page it sits on")
+                check(standsOff(card, ground, appearance: appearance),
+                      "a card stands off the \(name) \(page) page the way a grouped form's section does")
             }
             grounds[name] = luminance(
                 color(of: network, x: 20, y: 32, width: 920))
@@ -9984,7 +10111,7 @@ private enum RotorFSUIViewTests {
         // list: one line stands where the rows would be.
         // A page holding one sentence draws few enough colours to pass a
         // floor of its own, as the menu bar's one small glyph does: the
-        // ground, the card, its hairline and the two lines of words.
+        // ground, the section's box and the two lines of words.
         let emptyPageFloor = 5
         captureForReview(
             RotorFSNetworkView(
@@ -10025,7 +10152,8 @@ private enum RotorFSUIViewTests {
                 title: "3 Macs"),
             width: 920, height: scrolledHeight, appearance: .darkAqua)
         try checkVisibleReport(stale, code: "RFS-142",
-            sentence: RotorFSUISnapshot.sessionsUnavailablePlaceholder)
+            sentence: RotorFSUISnapshot.sessionsUnavailablePlaceholder,
+            appearance: .darkAqua)
         saveCapture(stale, as: "monitoring-sessions-stale",
                     "Monitoring captures the line that stands in for its rows")
     }
@@ -11037,6 +11165,54 @@ private enum RotorFSUIViewTests {
         check(interval == 60, "the retry interval is a minute")
     }
 
+    /// RotorFS knows its own windows by the tag each scene's root view puts
+    /// on the window it is in, not by SwiftUI's identifiers: the RotorFS
+    /// window and Settings are told apart from each other and from any
+    /// window no scene tagged, which is every menu bar panel. Full screen
+    /// goes to the RotorFS window alone: each window here starts with none,
+    /// as SwiftUI leaves a window it opens while RotorFS lives in the menu
+    /// bar alone.
+    private static func testWindowTags() {
+        guard sessionHasGraphicAccess else {
+            print("SKIP: window tags need a session with graphic access")
+            return
+        }
+        _ = applicationConfigured
+        func window(_ kind: RotorFSAppWindows.Kind?) -> NSWindow {
+            let bounds = NSRect(x: 0, y: 0, width: 80, height: 60)
+            let window = NSWindow(
+                contentRect: bounds, styleMask: [.titled, .resizable],
+                backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.collectionBehavior = [.fullScreenNone]
+            let content = Color.clear.background {
+                if let kind { RotorFSWindowTag(kind: kind) }
+            }
+            window.contentView = NSHostingView(rootView: content)
+            window.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
+            window.orderFront(nil)
+            window.contentView?.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            return window
+        }
+        let management = window(.management)
+        let settings = window(.settings)
+        let panel = window(nil)
+        defer { [management, settings, panel].forEach { $0.orderOut(nil) } }
+        check(RotorFSAppWindows.kind(of: management) == .management &&
+                RotorFSAppWindows.kind(of: settings) == .settings &&
+                RotorFSAppWindows.kind(of: panel) == nil,
+              "each scene's window carries its kind, and an untagged window is not RotorFS's")
+        RotorFSAppWindows.allowFullScreen()
+        check(management.collectionBehavior.contains(.fullScreenPrimary) &&
+                management.collectionBehavior.isDisjoint(
+                    with: [.fullScreenAuxiliary, .fullScreenNone]),
+              "the RotorFS window goes full screen and into a full-screen tile as the app's main window")
+        check(settings.collectionBehavior == [.fullScreenNone] &&
+                panel.collectionBehavior == [.fullScreenNone],
+              "Settings and the menu bar's panels keep the full-screen behavior SwiftUI gave them")
+    }
+
     /// What only the source can say. Each guard here is a property of how
     /// the App is wired rather than of anything a state draws, so no store
     /// check or capture can see it go: a Return that trusts a Mac or
@@ -11073,6 +11249,24 @@ private enum RotorFSUIViewTests {
         // Reset RotorFS erases this Mac's shares, connections and trusts,
         // so its alert has no default button either: Cancel is Escape
         // through its role, and Reset RotorFS is destructive.
+        // Each scene's root view tags its window, which is how the host
+        // tells RotorFS's windows from the menu bar's: a scene without its
+        // tag would take the Dock icon away while it shows, or, for the
+        // RotorFS window, never raise a trust request.
+        let entry = unspaced(try source("App/RotorFSApp.swift"))
+        check(entry.contains(
+                "Settings{RotorFSSettingsContent(store:appDelegate.store).background{RotorFSWindowTag(kind:.settings)}}") &&
+                entry.contains(
+                    "Window(\"RotorFS\",id:RotorFSSceneID.management){RotorFSWindowView(store:appDelegate.store,performance:appDelegate.performance).background{RotorFSWindowTag(kind:.management)}}"),
+              "Settings and the RotorFS window each tag the window their root view is in")
+        // SwiftUI's own updates and the host's both give the RotorFS window
+        // full screen while RotorFS is regular (RotorFSAppWindows.allowFullScreen).
+        check(entry.contains(
+                ".windowManagerRole(.principal).commands{CommandGroup(replacing:.appInfo)") &&
+                entry.contains(
+                    "defer{ifpresence==.regular{RotorFSAppWindows.allowFullScreen()}}"),
+              "the RotorFS window is the app's principal window, and every presence pass of a regular app gives it full screen")
+
         let window = unspaced(try source("App/UI/RotorFSWindowView.swift"))
         let resetAlert = window.components(
             separatedBy: ".alert(RotorFSConfigurationResetState.alertTitle,")
@@ -11758,29 +11952,6 @@ private enum RotorFSUIViewTests {
         return nil
     }
 
-    /// Counts the distinct colors of the band `points` points tall at the
-    /// bottom of a capture. The Map's footer sits above that band, so one
-    /// color there is the window's own background and nothing else.
-    private static func distinctColorCount(
-        inBottom points: CGFloat, of rep: NSBitmapImageRep, height: CGFloat
-    ) -> Int {
-        let scale = CGFloat(rep.pixelsHigh) / height
-        let first = max(0, Int((height - points) * scale))
-        var colors = Set<UInt32>()
-        for y in Swift.stride(from: first, to: rep.pixelsHigh, by: 2) {
-            for x in Swift.stride(from: 0, to: rep.pixelsWide, by: 2) {
-                guard let color = rep.colorAt(x: x, y: y)?
-                    .usingColorSpace(.deviceRGB) else { continue }
-                colors.insert(
-                    channel(color.redComponent) << 24 |
-                        channel(color.greenComponent) << 16 |
-                        channel(color.blueComponent) << 8 |
-                        channel(color.alphaComponent))
-            }
-        }
-        return colors.count
-    }
-
     /// Whether two captures of the same view at the same size draw the
     /// same thing from `fromX` on. Two segments differ only in what their
     /// elbow hides, so everything past it has to match pixel for pixel —
@@ -11860,8 +12031,34 @@ private enum RotorFSUIViewTests {
         return color
     }
 
-    /// Perceived brightness, which is what "lighter than" means for a card
-    /// on its ground.
+    /// Whether `view`, at `width`, holds more than the window's 600 pt
+    /// minimum height and still takes less than that: its ideal height is
+    /// all of its rows, and what it answers a proposal of one point tall is
+    /// the least it takes. A scroller takes the one point; a stack of rows
+    /// insists on all of them.
+    private static func scrollsPastTheWindow<V: View>(
+        _ view: V, width: CGFloat
+    ) -> Bool {
+        let controller = NSHostingController(rootView: view)
+        let ideal = controller.sizeThatFits(
+            in: CGSize(width: width, height: .infinity)).height
+        let least = controller.sizeThatFits(
+            in: CGSize(width: width, height: 1)).height
+        return ideal > 600 && least < 600
+    }
+
+    /// Whether a card's fill stands off the page under it as a grouped
+    /// form's section does: the background's next level, a step lighter
+    /// in dark and a step darker in light.
+    private static func standsOff(
+        _ card: NSColor, _ page: NSColor, appearance: NSAppearance.Name
+    ) -> Bool {
+        let step = luminance(card) - luminance(page)
+        return appearance == .darkAqua ? step > 0.005 : step < -0.005
+    }
+
+    /// Perceived brightness, which is how a card and its ground are
+    /// compared.
     private static func luminance(_ color: NSColor) -> CGFloat {
         0.2126 * color.redComponent + 0.7152 * color.greenComponent +
             0.0722 * color.blueComponent

@@ -57,11 +57,16 @@ struct RotorFSCopyableValue: View {
     private let displayed: String
     private let canonical: String
     private let copyTitle: String
+    private let spoken: Text?
 
-    init(_ displayed: String, canonical: String? = nil, copy copyTitle: String) {
+    /// `spoken` is what VoiceOver reads for the value, where its display
+    /// form would be read wrong, as a pairing code's would.
+    init(_ displayed: String, canonical: String? = nil, copy copyTitle: String,
+         spoken: Text? = nil) {
         self.displayed = displayed
         self.canonical = canonical ?? displayed
         self.copyTitle = copyTitle
+        self.spoken = spoken
     }
 
     var body: some View {
@@ -70,12 +75,14 @@ struct RotorFSCopyableValue: View {
                 Text(displayed)
                     .font(.callout.monospaced())
                     .textSelection(.enabled)
+                    .accessibilityLabel(spoken ?? Text(displayed))
             } else {
                 // Selecting a transformed display form would copy it
                 // verbatim; only the button and menu produce the
                 // canonical value, so ordinary selection stays off.
                 Text(displayed)
                     .font(.callout.monospaced())
+                    .accessibilityLabel(spoken ?? Text(displayed))
             }
             RotorFSCopyButton(copyTitle, value: canonical)
         }

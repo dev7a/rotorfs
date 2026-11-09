@@ -76,45 +76,6 @@ final class RotorFSAppLifecycle {
     }
 }
 
-/// The App's own windows, told apart from the menu bar's panels and the
-/// status item by their identifier alone so the rule stays pure.
-///
-/// `managementSceneID` must equal `RotorFSSceneID.management` in
-/// App/UI/RotorFSUIModels.swift. This file stays Foundation-only, so it
-/// spells the id itself; Tests/RotorFSAppLifecycleTests.swift compiles both
-/// files and checks that the two are equal.
-enum RotorFSAppWindows {
-    static let managementSceneID = "management"
-
-    /// SwiftUI names the Settings scene's window; the identifier is the
-    /// one in the installed SwiftUI framework, and it is the whole rule.
-    /// The window's title is not a second one to fall back on: a Settings
-    /// window of tabs is titled after the tab in front — "General", then
-    /// "Status" — so a title check would answer for the pane somebody
-    /// last chose, and would spell the tabs' own words in a file that
-    /// knows nothing about them.
-    static let settingsWindowIdentifier = "com_apple_SwiftUI_Settings_window"
-
-    /// True for the RotorFS window alone, whichever of its pages is
-    /// selected. The trust request sheet is presented on that window and
-    /// nowhere else, so whether there is one on screen is a narrower
-    /// question than the activation policy's.
-    static func isRotorFSWindow(identifier: String?) -> Bool {
-        guard let identifier, !identifier.isEmpty else { return false }
-        // SwiftUI numbers a scene's windows after its id.
-        return identifier == managementSceneID ||
-            identifier.hasPrefix("\(managementSceneID)-")
-    }
-
-    /// True for the RotorFS window and for Settings; false for anything
-    /// unnamed, which is every menu bar panel and the status item itself.
-    static func isAppWindow(identifier: String?) -> Bool {
-        guard let identifier, !identifier.isEmpty else { return false }
-        return identifier == settingsWindowIdentifier ||
-            isRotorFSWindow(identifier: identifier)
-    }
-}
-
 /// RotorFS is a regular app — Dock icon and main menu — exactly while one
 /// of its own windows is on screen or asked for and not yet shown
 /// (RotorFSAppLifecycle.awaitsManagementWindow), and lives in the menu bar

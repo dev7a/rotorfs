@@ -612,8 +612,8 @@ pub(crate) fn changes_poll_protocol() {
                 };
                 let mut payload = vec![0; 16 * entries as usize];
                 match fault {
-                    // An entry flag besides Subtree.
-                    5 => payload[11] = 2,
+                    // An entry flag besides Subtree and Gone.
+                    5 => payload[11] = 4,
                     // A subtree named "..".
                     6 => {
                         payload[11] = protocol::TLShareChangeSubtree as u8;

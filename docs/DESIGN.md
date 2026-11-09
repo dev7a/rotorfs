@@ -22,8 +22,9 @@ right column, and the Thunderbolt link runs between them. A Mac's folders are
 its rows, so there is no separate page for connections and no separate page
 for trust. Network is the same trusted Macs as a list, grouped by the link
 this Mac reaches them over. Monitoring is the link's activity: the aggregate,
-the split per Mac, and the sessions. No view carries a toolbar item; the
-sidebar and the View menu (⌘1, ⌘2, ⌘3) reach every view.
+the split per Mac, and the sessions. The sidebar and the View menu (⌘1, ⌘2,
+⌘3) reach every view, so no toolbar item opens one. The toolbar carries
+`Share Folder…` on every page, and on Monitoring the time range before it.
 
 The menu bar extra is the same inventory in a 340 pt column, grouped per Mac.
 It is the app's resident surface: the window can be closed and sharing
@@ -72,8 +73,9 @@ This Mac's card and a dashed invitation where the other Mac will be.
 7. **Accessibility labels and identifiers are part of the design.** Every card,
    row, sheet and popover carries a stable identifier. Cards, rows and the Mac
    details popover carry a combined label that reads as a sentence; a sheet and
-   the Monitoring card label their parts instead (the code line, the folder
-   well, each dial and the chart), so their controls stay separately reachable.
+   Monitoring's Activity card label their parts instead (the code line, the
+   Folder row, each dial and the chart), so their controls stay separately
+   reachable.
 8. **What is copied is the canonical value, not the displayed one.** A path
    shows abbreviated and copies absolute; a fingerprint shows grouped and
    copies unspaced; a pairing code shows `7K2 · F9Q` and copies `7K2F9Q`; an
@@ -81,8 +83,10 @@ This Mac's card and a dashed invitation where the other Mac will be.
    then the build, the Mac, the route and the time.
 
 System containers are used where the platform supplies one: alerts,
-sheets, popovers, context menus, and Settings' tabs and grouped `Form`s. The Map's
-two columns, its cards and its link are custom drawing, defined here.
+sheets, popovers, context menus, the window's toolbar, the bar along a page's
+bottom edge, Settings' tabs, and grouped `Form`s — Network's list, the Share a
+Folder sheet and Settings' panes. The Map's two columns, its cards and its link
+are custom drawing, defined here.
 
 ## The window
 
@@ -97,6 +101,24 @@ confirmations belong to the shell and not to the Map, so a trust request that
 arrives while the reader is on Network is asked there, and Remove Trust… from
 a Network row's details popover has somewhere to appear. One flow at a time,
 in [One window, one flow](#one-window-one-flow).
+
+**The toolbar** carries `Share Folder…` on every page, at its trailing edge:
+`RotorFSShareFolderToolbarItem`, a `.primaryAction` item running the command
+⌘N runs. Its title shows beside the `plus` glyph (`.labelStyle(.titleAndIcon)`),
+because a plus alone says add, not what. The toolbar's glass fits an item
+closely, so the button's label takes 4 pt a side, as Monitoring's range menu
+does. The button is live once the service is
+reachable and this Mac's identity exists and the window is not already asking
+something else; disabled, it carries the reason as its tooltip, except while
+the service itself is away, which This Mac's Background sharing item already
+says. Each page declares it last in its own `.toolbar`, so a control that
+belongs to the page alone sits before it; declared once on the shell, SwiftUI
+would put it first. The one such control is Monitoring's `Time Range`, kept in
+that page's toolbar as Activity Monitor and Console keep theirs. No toolbar
+item opens a view: the sidebar and the View menu do that, and a button that
+opened another view would repeat the sidebar one view at a time. Neither item
+does: Share Folder… is a command, and the time range is a control for one
+page.
 
 The performance model is observed for the window's life rather than the Map's.
 The one-second poll therefore runs while Network's rates and Monitoring's history
@@ -134,13 +156,49 @@ three rather than a run that splits wherever the reader changed view.
 ### Map
 
 - Scene `Window("RotorFS", id: RotorFSSceneID.management)`, default 1120 by
-  640 points, minimum 1120 by 600 with `.windowResizability(.contentMinSize)`
-  and the sidebar shown. Each of the three views carries the same
-  `minWidth: 920, minHeight: 600`, so the floor does not move with the
-  selection and the sidebar's pinned 200 makes the rest of it. Whether that
-  minimum relaxes once the sidebar is collapsed is AppKit's to decide, and no
-  code is written to force it. The window does not restore at launch and does
-  not open on a login-item launch.
+  692 points (640 pt of page under the 52 pt toolbar), minimum 920 by 652
+  (600 pt of page) with `.windowResizability(.contentMinSize)`. The split view
+  carries the floor, `minWidth: 920, minHeight: 600`, and not the pages, so it
+  does not move with the selection. The height is there because a split view
+  adds the toolbar to a detail's own minimum height twice, which would make
+  the floor 652 pt of page. The detail claims no least width of its own
+  (`.frame(minWidth: 0, maxWidth: .infinity)`), so the sidebar does not add
+  to the floor.
+- The sidebar fits the window's width. A window narrower than 1120 pt, the
+  sidebar's 200 beside the page's 920, hides the sidebar, and widening it
+  past 1120 shows the sidebar again, so a page is never drawn narrower than
+  920 pt. A sidebar the reader hid — View › Hide Sidebar or the sidebar's own
+  toggle — stays hidden at any width. One the reader shows in a narrower
+  window grows the window by 200 pt toward its leading edge, so the page
+  keeps its width and place, and where the screen has no room for that it
+  hides again. `RotorFSWindowView` binds the split view's column visibility
+  and reads its width with `onGeometryChange`; AppKit's own collapse on a
+  window resize never runs, because AppKit does not know the page's least
+  width. A narrow window is the Map without its sidebar, not a Map that
+  stacks its columns: the two columns and the link between them are one
+  layout at every width. `testSidebarFitsTheWindowWidth` covers the width
+  rule and the floor in a transparent window on screen; hiding and showing
+  the sidebar by hand reach the rule only in an active app, so those were
+  checked in an installed build.
+- The window goes full screen and into a full-screen tile: its green button
+  is full screen, and Window › Full Screen Tile is on. SwiftUI sets a
+  window's full-screen behavior each time it updates the window, from the
+  scene and the activation policy. Without a role it makes a window the menu
+  bar label opens, as a launch and a Dock click open this one, a full-screen
+  auxiliary with a Zoom button, so the scene is
+  `.windowManagerRole(.principal)`. In an accessory app it gives the window
+  none at all, and keeps that until its next update: a window opened from
+  the menu bar, back from Hide or back from the Dock. So every presence pass
+  of a regular app calls `RotorFSAppWindows.allowFullScreen()`, which gives
+  the RotorFS window the behavior SwiftUI's own update gives it then.
+  Settings keeps what SwiftUI gives it. In a tile narrower than 1120 pt the
+  sidebar rule holds: showing the sidebar grows the tile by 200 pt, moving
+  the divider, and the other tile gives up the room, as a plain AppKit split
+  view's tile does. `testWindowTags` and a source guard check the wiring; the
+  launch, reopen, Hide, Dock and tile paths were checked in an installed
+  build.
+- The window does not restore at launch and does not open on a login-item
+  launch.
 - Layout: `RotorFSThisMacColumn` (300 pt), `RotorFSLinkView` (220 pt),
   `RotorFSMacColumn` (300 pt), top-aligned, 26 pt above and 40 pt either side.
   With more than one Mac card the last two become `RotorFSMapLinkColumn`, one
@@ -152,26 +210,37 @@ three rather than a run that splits wherever the reader changed view.
   bottom of the window and every row stays reachable at the 600 pt minimum
   height. Neither column scrolls the other, and the window itself never
   scrolls.
-- No toolbar item. The link's activity is [Monitoring](#monitoring), which
-  the sidebar and ⌘3 reach; a button that opened another view would repeat
-  the sidebar one view at a time.
+- One toolbar item, the window's [`Share Folder…`](#the-window). There is no
+  Monitoring or Activity button: the link's activity is
+  [Monitoring](#monitoring), which the sidebar and ⌘3 reach, and a button that
+  opened another view would repeat the sidebar one view at a time.
 - Footer, one `.subheadline` sentence in secondary color. With no Mac card at
   all it says what the window is for:
   `RotorFS runs in the menu bar. Close this window and it keeps working.`
   Once a Mac has a card it says where the next one comes from:
   `Plug a Mac in with Thunderbolt and it appears here.` A refresh in flight
   adds a mini progress indicator labeled `Refreshing`.
+- The footer is a bar over the columns' bottom edge,
+  `.safeAreaBar(edge: .bottom)`, and the columns scroll under it. With
+  `.scrollEdgeEffectStyle(.soft, for: .bottom)` a card the bar cuts fades
+  under the sentence instead of stopping short above it, so a cut card reads
+  as one that goes on. macOS draws a hairline along the bar's top edge.
 - The window draws no notice of its own. What the service says about itself
   belongs to This Mac's card, in the checklist and its banner; a second notice
   row over the columns would say it twice.
 
 ## Cards
 
-A card is 300 pt wide, 14 pt corners, 18 pt of padding at the sides. Its
-content is faded to 0.7 opacity for a Mac that is pending or off the cable —
-the fill and the border keep their full strength, and Increase Contrast skips
-the fade (see [Color](#color)) — and its border is dashed for a Mac that is
-not trusted yet.
+A card is 300 pt wide, 20 pt corners (`RotorFSCardChrome.cornerRadius`), 18 pt
+of padding at the sides. It is told from the page by its fill alone, as a
+grouped form's section is, and draws no edge. Only a dashed card draws one: a
+Mac that is not trusted yet, whose dash is what says so, and
+[the waiting card](#the-waiting-card), whose dash makes it recede. For a Mac that is
+pending or off the cable its picture is faded to 0.7 opacity and its name is
+secondary, while its words and fill keep their full strength (see
+[Color](#color)). The card is also the container shape of what it holds, so a
+surface inside it, such as the [approval banner](#this-mac), draws its corners
+concentric with the card's.
 
 Both Map cards share one header: the Mac's picture, then a text column whose
 first line carries the Mac's name with the card's trailing controls at its
@@ -188,9 +257,9 @@ among them 32 pt and 128 pt, so on a Retina screen a 32 pt row and a 64 pt
 sheet each take a drawing pixel for pixel; a 34 pt row would take the
 128 pt drawing at about half size and look softer. A code this Mac's macOS
 does not declare as a Mac, such as a newer model or a model name sent in place
-of a code, draws macOS's picture of a Mac of no particular model. Where a
-view fades a Mac that is away or pending, the picture is also drawn in grey,
-so a full-color model never reads as a Mac on the link. The menu bar extra's
+of a code, draws macOS's picture of a Mac of no particular model. For a Mac
+that is away or pending the picture is drawn in grey and faded, so a
+full-color model never reads as a Mac on the link. The menu bar extra's
 rows use the family's SF Symbol on a tile: `macstudio`, `macmini`, `macbook`
 or `macpro.gen3`, else `desktopcomputer`. The extra is a menu, and the
 system's own menus draw devices as symbols.
@@ -291,8 +360,8 @@ connections and the Macs it trusts. It keeps the shared folders and their
 files, this Mac's identity in the Keychain, and RotorFS's preferences.
 
 **The notifications offer.** While macOS has never been asked about RotorFS
-notifications, a row sits under the card body in every mode, above
-`Share Folder…`: an accent circle with a bell, `Turn on notifications`, the
+notifications, a row closes the card, under its body in every mode: an accent
+circle with a bell, `Turn on notifications`, the
 sentence `RotorFS notifies you when another Mac asks to trust this one or a
 connection is interrupted.`, and a `Turn On…` button that turns RotorFS's own
 `Show notifications` switch on and raises the system's authorization alert. The button
@@ -318,6 +387,12 @@ unless an item waits on the user, which takes the place: the SHARING list
 below it would otherwise sit under `Ready` while the app cannot reach its
 service.
 
+The banner's corners are concentric with the card's:
+`ConcentricRectangle(corners: .concentric(minimum: .fixed(10)), isUniform: true)`.
+At the card's 18 pt inset the concentric radius alone would be 2 pt, so the
+banner draws at its 10 pt minimum. Its edge is a `stroke` on the outline rather
+than a stroke inside it, since a concentric shape cannot be inset.
+
 **The shares-empty rule.** A list with no rows draws a line instead of them,
 and only an inventory that is current and holds nothing is empty. One the Agent
 has not described yet is `Loading…`; one it could not describe is
@@ -325,10 +400,10 @@ has not described yet is `Loading…`; one it could not describe is
 `Folders you share appear here.` The accessibility summary follows the same
 rule, so it never counts `0 folders shared` through an outage.
 
-`Share Folder…` closes the card. It is live once the service is reachable and
-this Mac's identity exists and the window is not already asking something else;
-disabled, it carries the reason as its tooltip, except while the service itself
-is away, which the Background sharing item already says.
+`Share Folder…` is not on the card. It is the window's
+[toolbar item](#the-window), on every page, as ⌘N is: a command the whole window
+offers has one place, and a button on the card would be out of reach from
+Network and Monitoring.
 
 ### A trusted Mac
 
@@ -508,7 +583,7 @@ it, or one whose mounts it could not read.
 
 ### The waiting card
 
-With no Mac card at all the column draws a dashed, faded placeholder: a
+With no Mac card at all the column draws a dashed placeholder: a
 `cable.connector` tile, the title `Connect another Mac`, and
 `Join two Macs with a Thunderbolt cable and run RotorFS on both. The other Mac
 appears here on its own.` While the service is up and the last scan reported,
@@ -1324,9 +1399,11 @@ One Mac card keeps the single link and the aggregate under it.
 ## Network
 
 The trusted Macs as a list, grouped by the link this Mac reaches them over.
-`RotorFSNetworkView` draws one card of groups on the Map's own margins —
-26 pt above, 40 pt either side — and the page scrolls when the groups outgrow
-the window. Nothing here connects or disconnects anything.
+`RotorFSNetworkView` is a `Form` with `.formStyle(.grouped)`, one `Section` per
+group, the way System Settings draws a list. The form centers its sections at
+the system's width and scrolls when the groups outgrow the window. Its boxes
+are the surface a Map card is, so the list and the cards read as one surface
+(see [Color](#color)). Nothing here connects or disconnects anything.
 
 **Grouping.** `RotorFSUISnapshot.networkGroups(cards:)` is a pure function of
 the cards the Map already draws, so the store's pending set and its errors are
@@ -1339,24 +1416,28 @@ folders are ranked together, RDMA first, the same value its card and segment
 already name — and the groups are ordered by `RotorFSLinkClass.rank`,
 the cable before Ethernet before Wi-Fi before a link with no name. A link with
 no Mac gets no group. Inside a group the Macs keep the Mac column's own order.
-The caption is the route's own title in capitals — `THUNDERBOLT`, `ETHERNET`,
-`WI-FI`, `NETWORK` — and the Macs nothing reaches come last, under
-`NOT CONNECTED`, which is the sentence their own cards use and the one string
-both surfaces read.
+A group's title is its section's header, outside the box: the route's own
+title as the link writes it — `Thunderbolt`, `Ethernet`, `Wi-Fi`, `Network` —
+and the Macs nothing reaches come last, under `Not connected`, which is the
+sentence their own cards use and the one string both surfaces read. The header
+is the form's own and not the Map's small-caps card caption, because a grouped
+list on macOS titles its sections that way.
 
 A route is chosen when a folder opens and stays until RotorFS upgrades the
 folder's connection to a faster link, so a Mac with the cable in can sit under
-`ETHERNET`.
+`Ethernet`.
 That is the claim [the link](#the-link) already makes: the label names the route
 the folders travel, not the fastest one that exists. A session counts as the
 Mac's route the way it counts for its segment, so a Mac reading a folder here
 over the cable while its own folder is open over Ethernet sits under
-`THUNDERBOLT` and its row reads `1 folder open · 1 over Ethernet`, with the
+`Thunderbolt` and its row reads `1 folder open · 1 over Ethernet`, with the
 faster-link line under it: the folder is the one thing not traveling the route
 the Mac is reached over.
 
 **A row** carries the Mac's picture, its name, one status line, its two
-live rates and an info button, in that order.
+live rates and an info button, in that order. `RotorFSNetworkRow` pads itself
+3 pt above and below, since the form adds its own row insets around it. Its
+separators span the row: macOS's grouped form ignores a separator inset.
 
 - Online, the status line is `<folders open>`, then the folders on a lesser
   link where there are any, then `Trusted since <date>`:
@@ -1365,9 +1446,9 @@ live rates and an info button, in that order.
   from `RotorFSMacRoute.folderLinks`, one entry per open folder, so a row can
   never say two numbers out of two populations.
 - Off the cable, it is `Last seen <time> · Trusted since <date>`. It does not
-  lead with `Not connected` the way the Mac's card does: the caption above it
-  has said that already, and saying it twice under `NOT CONNECTED` would read
-  as two facts.
+  lead with `Not connected` the way the Mac's card does: the section's header
+  above it has said that already, and saying it twice under `Not connected`
+  would read as two facts.
 - The rates are `RotorFSRatePair`, the pair the link draws under its own
   cable, gated by `snapshot.hasLiveConnection(with:)` so an idle Mac beside a
   busy one shows nothing rather than two zeros. They are that Mac's whole rate
@@ -1397,11 +1478,13 @@ since only one view is on screen at a time.
 `Eject a folder in Finder to disconnect it.` It says where a connection is
 ended because this view does not end one: there is no Connect here, no switch,
 and the only press that changes anything is inside the details popover. It is
-drawn only over a list of Macs, not under the line that says there is none.
+drawn only over a list of Macs, not under the line that says there is none. It
+sits in a bar along the page's bottom edge, as the Map's footer does, and the
+form scrolls under it with the same soft edge.
 
-**With no row to draw** the card holds one line rather than the Map's dashed
-invitation — a list lists, it does not invite — and the line is chosen by the
-same rule the Map's placeholder reads. With the trust records read and holding
+**With no row to draw** the form holds one section of one line rather than the
+Map's dashed invitation — a list lists, it does not invite — and the line is
+chosen by the same rule the Map's placeholder reads. With the trust records read and holding
 no Mac it is the sentence the menu bar draws over the same Macs, written once
 as `RotorFSUISnapshot.noOtherMacLine`:
 `No other Mac yet. Plug one in with Thunderbolt.` While every Mac RotorFS
@@ -1436,32 +1519,31 @@ Monitor's graphs do, and a theme color that moved them would leave the two
 series with nothing to tell them apart. Green, orange and the menu notice's
 blue circle are states — ready, attention, information — and stay as they are.
 
-A card reads lighter than the Map it sits on, in both appearances, and macOS
-has no one pair of colors that does that. In dark the card takes the secondary
-background level over the window's own. In aqua the window background and the
-control background are both white, and the ground a page sits on is `#F6F6F6` —
-two steps from the `#F4F4F4` a card's hairline lands on, so ground, hairline and
-card all read as one white surface. The Map names its gray outright instead,
-`#EFEFEF`, which tells the three apart and stands the white card off its ground
-the way the dark card stands off the dark window. `RotorFSPalette.ground` and
-`RotorFSPalette.card` name the pair. The view tests measure a card against the
-Map beside it in each appearance, and the two grounds against each other, which
-is what proves a capture took the appearance it asked for.
+The surfaces are the system's, in both appearances: a page paints the window's
+own `.background`, and a card fills the level above it,
+`.background.secondary`. That is the pair a grouped `Form` draws its sections
+on, so Network's list and the Map's cards are one surface, and no gray of
+RotorFS's own sets the Map apart from the list beside it. In light the page is
+white, `#FFFFFF`, and a card about `#F9F9F9`, a step darker; in dark the page is
+about `#282828` and a card about `#303030`, a step lighter, as an off-screen
+capture measures them. The view tests measure a card against the page beside it
+in each appearance — darker in light, lighter in dark — and the two pages
+against each other, which is what proves a capture took the appearance it asked
+for.
 
-A faded card fades its content and keeps its chrome: a border faded with
-everything else all but vanishes against a light ground, and the card then
-reads as disabled rather than as a Mac that is away. The first-run waiting card
-is the exception and fades whole, chrome included — it is an empty slot rather
-than a Mac's card, so nothing in it has to stay usable.
+A Mac that is away or pending fades its picture and never its words, because
+secondary text at 70 percent falls under the contrast minimum. Its card, its
+Network row and its menu bar row draw the picture or tile at 0.7 opacity, the
+picture in grey, and the card's and the menu bar row's name in secondary. The
+card's fill keeps its full strength: a card faded into its page reads as a
+disabled card rather than a Mac that is away. The first-run
+waiting card draws no picture and is dashed, which is what makes it recede; its
+words keep their contrast.
 
-With Increase Contrast on, RotorFS skips the fade for a Mac that is away or
-pending, because secondary text at 70 percent falls under the contrast
-minimum. A faded Mac's card content, the menu bar row of a Mac that is away or
-pending, the Network row's picture and the waiting card all draw at full
-strength; the picture of a Mac that is away or pending stays grey. The card's
-fill and border do not change, since they never fade. The
-words still say the state: the card's subtitle or state line, and the Network
-row's `NOT CONNECTED` group. The render checks do not cover this setting (see
+With Increase Contrast on, the pictures and tiles of a Mac that is away or
+pending draw at full strength too; the picture stays grey. The words say the
+state either way: the card's subtitle or state line, and the Network row's
+`Not connected` section. The render checks do not cover this setting (see
 [Verification](#verification)).
 
 ## Sheets
@@ -1740,8 +1822,23 @@ minutes, and is asked then.
 
 ### Share a Folder
 
-560 pt wide, at least 290 pt tall. Two rows in one rounded well — Folder and
-Access — one footnote, and Cancel with Share.
+Laid out the system way: the title, then a grouped `Form` of one section —
+Folder, a `LabeledContent` that ends in `Choose…`, and Access — with the
+footnote under its box as the section's footer. The form does not scroll, and
+it hides its own background, so the title and the form share the sheet's and
+the title does not sit on a band of its own. Cancel and Share — or `Try Again`
+in Share's place after a failure — are `ToolbarItem`s with
+`.cancellationAction` and `.confirmationAction`, which macOS draws in a bar
+along the sheet's bottom edge and binds to Escape and Return. The sheet takes
+the form size,
+`.presentationSizing(.form.fitted(horizontal: false, vertical: true))`, about
+470 pt wide and as tall as its content, rather than a fixed size: two rows and
+a sentence need no more.
+
+The Trust sheet and the decision sheet keep their own layout. They lead with
+the two Macs' pictures and need 560 pt for the fingerprints side by side, and
+the decision sheet must have [no default button](#request), which a
+confirmation action would be.
 
 **There is no name field.** The folder dialog is the Agent's own window, so the
 grant belongs to the Agent, and the Agent names the share after the folder
@@ -1784,8 +1881,11 @@ same way: its recovery reads
 `Click Cancel, then choose Change Access… on the folder under This Mac.` and
 Cancel is the way out.
 
-The sheet cannot be dismissed by its edge while the Agent is creating the
-share, and Cancel waits with it.
+The bar along the bottom edge holds the actions alone, so while the Agent
+creates the share the section's footer adds a small progress indicator and
+`Sharing…` under the footnote, and a failure puts its error there too. The
+sheet cannot be dismissed by its edge while the Agent is creating the share,
+and Cancel waits with it.
 
 ## Alerts
 
@@ -1885,8 +1985,8 @@ This is not only the window's own rule. The menu bar extra stays clickable
 while the window is modal, and Cmd-N reaches Share Folder… from anywhere, so
 Connect…, Trust…, Share Folder…, Change Access…, Remove Trust…, Remove Share…,
 Forget Connection…, Reset RotorFS… and a folder row's `Connect` all read the
-same predicate and all disable by it — on the card, on the row, in the menu,
-and in the main menu — and each verb refuses by it again.
+same predicate and all disable by it — on the card, on the row, in the
+toolbar, in the menu, and in the main menu — and each verb refuses by it again.
 
 ## Popovers
 
@@ -2001,12 +2101,16 @@ Agent and continues every second even when the app is closed.
 
 ## Monitoring
 
-The link's activity. `RotorFSMonitoringView` draws two cards in a scroller on
-the Map's own margins, and declares no toolbar item: the sidebar and ⌘3 reach
-it.
+The link's activity. `RotorFSMonitoringView` draws three cards in a scroller on
+the Map's own margins — Activity, By Mac and Sessions, in that order. Its
+toolbar carries the `Time Range` menu, the one control that is this page's
+alone, before the window's [`Share Folder…`](#the-window); the sidebar and ⌘3
+reach the page itself.
 
-The native `Time Range` picker provides standard focus, arrow-key navigation,
-activation, and VoiceOver selected-value announcement. Its help explains what changes and
+The `Time Range` menu is a native `Menu` holding an inline picker, so it has
+standard focus, activation and arrow-key navigation in its menu, which checks
+the selected range. VoiceOver reads it as Time Range with the selected range as
+its value. Its help explains what changes and
 what stays live. The chart announces the selected duration. The range footer
 and per-Mac rows expose totals as text, so color and chart geometry are not
 required to read the data. The page uses system typography and control
@@ -2021,18 +2125,26 @@ reopens on Monitoring when it was left there, as [the sidebar](#the-sidebar)
 says. Page and sidebar accessibility identifiers use `monitoring-` and
 `sidebar-monitoring`.
 
-**The first card** is the link aggregate with the split it aggregates under it,
-in one card and not two. The whole above the parts with a gap between them
-would invite the reader to take them as two separate claims.
+**The first card** is the link aggregate: the header, the dials, the chart and
+the range's totals. The split it aggregates is the card under it, which says
+what of the whole no row claims, so the two read as one claim and its split.
 
 - Header: `Activity` with the link's state line under it — a state dot and
-  `<title> · <link>`, from `RotorFSPerformanceModel.linkTitle(named:)`: the
-  transport while the link's state is known, `Not connected` once it is known
-  to be down, and the telemetry's own state while it is loading, unavailable
-  or stale — and the `Time Range` picker at its trailing edge, so the chart
-  needs no caption row. The title is `RotorFSActivityTitle.of(cards:)`: the
-  one online trusted Mac's name where there is exactly one, `RotorFS` while
-  none is, else `<n> Macs` (for example `2 Macs`).
+  `<title> · <link>`, from
+  `RotorFSPerformanceModel.linkTitle(named:resuming:)`: the transport while
+  the link's state is known, `Not connected` once it is known to be down, and
+  the telemetry's own state while it is loading, unavailable or stale — so the
+  chart needs no caption row. The range it draws is chosen in the toolbar. A
+  reconnect, a lost Thunderbolt link's downgrade and an upgrade to a faster
+  link all end the session before the next one is up, so while nothing is
+  connected and a trusted Mac's folder is resuming, the line says what that
+  folder's row says, `Reconnecting…` or `Upgrading the connection…`
+  (`RotorFSActivityTitle.resumeTitle(cards:)`), rather than `Not connected`.
+  The title is `RotorFSActivityTitle.of(cards:)`: the name of the one trusted
+  Mac that is online or has a folder resuming, where there is exactly one,
+  `RotorFS` while none is, else `<n> Macs` (for example `2 Macs`). A Mac
+  reconnecting over the network after its last cable went out is offline by
+  the cable scan until the new session is up, and keeps its name meanwhile.
 - Two dials, `Read` and `Write`, in a 192 pt column beside the chart, wide
   enough for a title and its line swatch on one line, to which the titles are
   held: three
@@ -2064,12 +2176,14 @@ would invite the reader to take them as two separate claims.
   color; the sparklines draw write dashed as well. VoiceOver's chart
   descriptor has a summary — the chart's type, its range and its scale — and
   reads each sample's age as the readout writes it. The chart takes the
-  height and the sessions card is below the window's edge; the page scrolls to
-  it.
-- The `Time Range` picker is native and menu-style.
-  Options are `1 minute` (default), `5 minutes`, `10 minutes`, `30 minutes`,
-  and `1 hour`. The selection is scene state, saved as
-  `monitoring-range-seconds`. Choosing a range refreshes the Agent projection;
+  height, and the cards under it run past the window's edge; the page scrolls
+  to them.
+- The `Time Range` menu is in the page's toolbar before `Share Folder…`. Its
+  label is the `clock` glyph and the selected range, as Share Folder… is its
+  `plus` and its title, since a range alone in the toolbar does not say what
+  it is the range of. Options are `1 minute` (default), `5 minutes`,
+  `10 minutes`, `30 minutes`, and `1 hour`. The selection is scene state,
+  saved as `monitoring-range-seconds`. Choosing a range refreshes the Agent projection;
   while it arrives the page says `Loading history…`, without old-range totals.
 - The chart, time axis, byte totals, peak, and each Mac's history and byte totals
   all use the selected rolling range. Dials, per-Mac speeds, the shared row,
@@ -2083,6 +2197,12 @@ would invite the reader to take them as two separate claims.
   the range boundary. No partial interval is prorated. Missing history remains
   empty, including the period before the Agent started; there is no disk log.
   Epochs and telemetry gaps break the line even after display reduction.
+
+**The second card** is `BY MAC`, the parts: a row per Mac, the folders no one
+Mac owns, and the sentence that ties them to the total above,
+`Traffic that no single Mac owns counts only in the total above.`, which closes
+the card under the rows it explains.
+
 - `BY MAC`, then one row per Mac the model attributes bytes to: the Mac's
   picture and name, its route — or `Not connected`, where the model still holds a
   counter for a Mac no current route reaches — its selected range against its
@@ -2112,7 +2232,7 @@ stated there rather than restated here. The shared row draws the current part
 of that remainder, and the rest of it has already aged out of a rate, which is
 why the selected-range totals above the rows can exceed them.
 
-**The second card** is `SESSIONS`: what this Mac's folders are serving right
+**The third card** is `SESSIONS`: what this Mac's folders are serving right
 now, in four columns — `Folder`, `Mac`, `Access`, `Transport` — and nothing
 else, because that is everything a session carries. There is no start time and
 no per-session byte count. It is a system `Table`: rows select, every column
@@ -2149,8 +2269,8 @@ Footer: `The Macs using this Mac’s shared folders right now.`, under the table
 only: over the line that stands in for it, it would describe rows that are not
 there.
 
-The two cards want more than the window's 640 pt of content, so the page
-scrolls: the chart takes the height, and the sessions card is what the reader
+The three cards want more than the window's 640 pt of content, so the page
+scrolls: the chart takes the height, and the cards under it are what the reader
 scrolls to.
 
 ## Menu bar
@@ -2568,15 +2688,17 @@ two panes reads that from the store's snapshot.
   notifications, so the system authorizes its bundle and not the app's;
   the app learns the denial from `notificationAuthorization` in the
   service status and knows nothing about it until a reply carries one.
-- Below them, the **Advanced** section holds four switches, each on by
+- Below them, the **Advanced** section holds five switches, each on by
   default: `Use multiple Thunderbolt links`, in
   [Multiple Thunderbolt links](#multiple-thunderbolt-links);
   `Use extra processor cores for shared folders`, in
   [Extra processor cores for shared folders](#extra-processor-cores-for-shared-folders);
   `Use an extra processor core for small reads`, in
   [Extra processor core for small reads](#extra-processor-core-for-small-reads);
-  and `Recheck missing items from other Macs`, in
-  [New items from other Macs](#new-items-from-other-macs).
+  `Recheck missing items from other Macs`, in
+  [New items from other Macs](#new-items-from-other-macs);
+  and `Watch for items other Macs remove`, in
+  [Items other Macs remove](#items-other-macs-remove).
 
 ### Status
 
@@ -2616,8 +2738,9 @@ in the same window.
 Settings is one of the app's own windows, so opening it brings the Dock icon
 with it, wherever it was opened from: the menu bar's `Settings…` asks for the
 scene and then activates RotorFS. That the window is one of the app's own is
-read from its identifier alone, since its title is the name of the pane in
-front.
+read from the tag the scene's root view puts on it, since its title is the
+name of the pane in front and no API documents the identifier SwiftUI gives
+it.
 
 ## Copy table
 
@@ -2633,10 +2756,12 @@ Every user-facing sentence cited above, quoted from the source.
 
 ### Map
 
-| Where | Copy |
-| --- | --- |
-| Footer, first run | `RotorFS runs in the menu bar. Close this window and it keeps working.` |
-| Footer, once a Mac has a card | `Plug a Mac in with Thunderbolt and it appears here.` |
+| Where | Copy | Code |
+| --- | --- | --- |
+| Footer, first run | `RotorFS runs in the menu bar. Close this window and it keeps working.` |  |
+| Footer, once a Mac has a card | `Plug a Mac in with Thunderbolt and it appears here.` |  |
+| Toolbar, on every page | `Share Folder…` |  |
+| Toolbar, disabled without an identity | `Share Folder needs this Mac's identity first.` | RFS-102 |
 
 ### This Mac
 
@@ -2661,8 +2786,6 @@ Every user-facing sentence cited above, quoted from the source.
 | Banner, identity | `Other Macs can trust this Mac once its identity exists.` |  |
 | SHARING list, confirmed empty | `Folders you share appear here.` |  |
 | Notifications offer | `Turn on notifications` / `RotorFS notifies you when another Mac asks to trust this one or a connection is interrupted.` / `Turn On…` |  |
-| Button | `Share Folder…` |  |
-| Button, disabled without an identity | `Share Folder needs this Mac's identity first.` | RFS-102 |
 
 ### The Mac column
 
@@ -2767,7 +2890,7 @@ Every user-facing sentence cited above, quoted from the source.
 
 | Where | Copy | Code |
 | --- | --- | --- |
-| Group captions | `THUNDERBOLT`, `ETHERNET`, `WI-FI`, `NETWORK`, `NOT CONNECTED` |  |
+| Section headers | `Thunderbolt`, `Ethernet`, `Wi-Fi`, `Network`, `Not connected` |  |
 | Row, online | `1 folder open · Trusted since Mar 2`, `2 folders open · 1 over Wi-Fi · Trusted since Mar 6` |  |
 | Folders open | `No folders open`, `1 folder open`, `<n> folders open`, `1 folder to eject`, `<n> folders to eject` — the link's own forms, from the route |  |
 | Folders on a lesser link | `1 over Wi-Fi`, `1 over Ethernet · 1 over Wi-Fi` |  |
@@ -2812,6 +2935,7 @@ Every user-facing sentence cited above, quoted from the source.
 | Read only footnote | `Trusted Macs can open files in this folder but can’t change them.` |  |
 | Read & write footnote | `Trusted Macs can change and delete files in this folder. You can switch to Read only at any time.` |  |
 | Share sheet buttons | `Cancel`, `Share`, `Try Again` |  |
+| Share sheet, creating the share | `Sharing…` |  |
 
 ### Alerts
 
@@ -2844,7 +2968,7 @@ Every user-facing sentence cited above, quoted from the source.
 
 | Where | Copy | Code |
 | --- | --- | --- |
-| Card header | `Activity`, and the link's state line: `<Mac> · Thunderbolt`, `<n> Macs · Thunderbolt + Network`, `RotorFS · Not connected`, or the telemetry's own state |  |
+| Card header | `Activity`, and the link's state line: `<Mac> · Thunderbolt`, `<n> Macs · Thunderbolt + Network`, `<Mac> · Reconnecting…` or `<Mac> · Upgrading the connection…` while a folder's connection is resumed, `RotorFS · Not connected`, or the telemetry's own state |  |
 | Dials | `Read`, `Write` (live), `of <scale>` |  |
 | History | `Time Range`: `1 minute`, `5 minutes`, `10 minutes`, `30 minutes`, `1 hour` |  |
 | Value axis | `0`, then round rates without trailing zeros: `2.5 GB/s`, `500 MB/s` |  |
@@ -2852,7 +2976,7 @@ Every user-facing sentence cited above, quoted from the source.
 | Pointer readout | `<n> s ago` or `<n> min ago` (or `now`), after a pin glyph while pinned; `Read <rate>`, `Write <rate>` |  |
 | Range summary | `Read <bytes> · Written <bytes> in the last minute` (`the last <n> minutes`, `the last hour`), `Peak <rate>` |  |
 | Coverage | under the summary: `Totals count complete intervals. Gaps mean missing history.`; longer ranges add `Chart shows sampled peaks.` |  |
-| Live meaning | `Time Range` help: `Choose the range for history, totals and peak; speeds stay live`; under the rows: `Traffic that no single Mac owns counts only in the total above.` |  |
+| Live meaning | `Time Range` help, in the toolbar: `Choose the range for history, totals and peak; speeds stay live`; closing the By Mac card, under its rows: `Traffic that no single Mac owns counts only in the total above.` |  |
 | Loading or failed refresh | `Loading history…` / `History unavailable. Waiting for RotorFS’s background service…` |  |
 | Captions | `By Mac`, `Shared by two or more Macs`, `Sessions`, drawn in capitals (every card caption is written in sentence case and drawn with `.textCase(.uppercase)`, so VoiceOver reads words rather than letters) |  |
 | A Mac's row | its route — `Thunderbolt`, `Ethernet`, `Wi-Fi`, `Network`, or `Not connected` where the Mac has a live counter and no current route — and `Read <bytes>` over `Written <bytes>`, one to a line |  |
@@ -2911,6 +3035,7 @@ Every user-facing sentence cited above, quoted from the source.
 | | `Use extra processor cores for shared folders` (on by default) / `When another Mac reads a folder this Mac shares, RotorFS prepares the data on up to two more processor cores for each Thunderbolt link. Reads are faster; this Mac uses more CPU. Changes apply right away.` |  |
 | | `Use an extra processor core for small reads` (on by default) / `While an app reads many small pieces of a folder on another Mac, RotorFS keeps a processor core ready for that folder's next read. Those reads are about 10% faster; this Mac uses one more core for each folder an app reads this way. Changes apply right away.` |  |
 | | `Recheck missing items from other Macs` (on by default) / `When an app looks for an item before another Mac adds it, RotorFS finds the item within seconds, except at the top level of a shared folder. With this off, it can stay missing until you eject and connect again. Rechecking takes a little extra work on both Macs, and the first look into a refreshed folder takes a little longer. Changes apply right away.`; below macOS 27.2 off and disabled, the footer starting `Requires macOS 27.2 or later.` |  |
+| | `Watch for items other Macs remove` (on by default) / `When another Mac deletes, moves or replaces an item, RotorFS has this Mac forget it within about 5 seconds, so you can make a new item with that name, unless an app on this Mac still has the old one open. With this off, making a new folder with that name can fail until this Mac notices the old item is gone. While a folder from another Mac is connected, this Mac checks it every 5 seconds, which takes a little work on both Macs. Changes apply right away.` |  |
 | Connect, links disagree about the folder or access | `The Thunderbolt links could not connect to the same folder with the same access.` / the same link-check and named-switch recovery | RFS-215 |
 | Reconnect, links inconsistent | the Connect sentence / `Check the Thunderbolt links. To change the multi-link setting, eject the folder in Finder, change “Use multiple Thunderbolt links” in Settings → General, then connect again.` | RFS-215 |
 | Reconnect, original mount policy unavailable | `The mounted folder's original multi-link settings are unavailable. Eject it in Finder, then Connect again.` | RFS-138 |
@@ -3168,6 +3293,7 @@ Every identifier the shipped UI sets, and nothing else.
 | --- | --- |
 | `sidebar` | the window's source list |
 | `sidebar-map`, `sidebar-network`, `sidebar-monitoring` | its three rows |
+| `share-folder-button` | Share Folder… in the window's toolbar, on every page |
 | `map-window` | the Map |
 | `this-mac-column` | the left column's scroller |
 | `this-mac-card` | This Mac's card |
@@ -3176,7 +3302,6 @@ Every identifier the shipped UI sets, and nothing else.
 | `setup-item-background-sharing`, `setup-item-finder-integration`, `setup-item-identity` | one item, in either place |
 | `setup-banner` | the approval banner |
 | `notifications-offer` | the card's offer to turn notifications on |
-| `share-folder-button` | Share Folder… on the card |
 | `mac-column` | the right column's scroller; once it holds more than one card that scroller carries the segments too |
 | `mac-column-placeholder` | the dashed waiting card |
 | `mac-column-scan-failure` | why the last Thunderbolt scan could not report |
@@ -3200,10 +3325,10 @@ Every identifier the shipped UI sets, and nothing else.
 | `network-page` | the Network view |
 | `network-row-<trustID>` | one Mac's row on Network, the uuid lowercased |
 | `network-empty` | the line Network draws in place of rows with no Mac to list |
-| `monitoring-time-range` | native Time Range picker and selected value |
+| `monitoring-time-range` | Time Range menu and selected value, in Monitoring's toolbar |
 | `monitoring-range-summary` | selected-range totals, peak, and measurement explanation |
 | `monitoring-page` | the Monitoring view |
-| `monitoring-link` | the Monitoring card's state line |
+| `monitoring-link` | the Activity card's state line |
 | `monitoring-row-<trustID>` | one `BY MAC` row |
 | `monitoring-sparkline-<trustID>` | that row's selected range |
 | `monitoring-shared-row` | the `SHARED BY TWO OR MORE MACS` row |
@@ -3223,7 +3348,7 @@ Every identifier the shipped UI sets, and nothing else.
 | `trust-request-fingerprints-toggle`, `trust-request-fingerprints` | its fingerprints behind their button |
 | `trust-request-decline`, `trust-request-not-now`, `trust-request-approve` | its three buttons |
 | `share-folder-sheet` | the Share a Folder sheet |
-| `share-folder-choose`, `share-folder-access`, `share-folder-footnote` | its rows |
+| `share-folder-choose`, `share-folder-access`, `share-folder-footnote` | its rows, and the footnote in the section's footer |
 | `share-folder-share`, `share-folder-retry`, `share-folder-error` | its buttons and failure |
 | `menu-bar-extra` | the menu bar extra |
 | `menu-mac-<id>` | one Mac's header or row in the menu |
@@ -3281,14 +3406,14 @@ own text is what VoiceOver reads.
 | File | What it holds |
 | --- | --- |
 | `App/RotorFSApp.swift` | the scenes — menu bar extra, Settings, the RotorFS window — the app delegate, the activation policy, Cmd-N and Cmd-Q, the View menu's pages and sidebar command, and the menu bar label, which draws the item's glyph and holds the window a launch asked for |
-| `App/RotorFSLaunchLifecycle.swift` | launch mode, the window request a manual launch, a Dock click and a trust request all make, and the pure `isAppWindow` / `resolve` rules the policy reads |
-| `App/UI/RotorFSWindowView.swift` | the shell: the sidebar and its three rows, the page the selection names, the window title that follows it, the View menu's page items and the focused value they set, the performance observation held for the window's life, and every sheet and alert the window presents |
-| `App/UI/RotorFSMapView.swift` | the Map: the three columns — or two, once the link joins the cards' scroller — and the footer |
-| `App/UI/RotorFSNetworkView.swift` | the Network view: its groups, its rows, the info button that opens Mac details, its footer, and the one line it draws with no Mac to list |
-| `App/UI/RotorFSMonitoringView.swift` | the Monitoring view: the aggregate card — its dials, its chart with the value axis and the pointer readout, `BY MAC` and the shared row under it — and the `SESSIONS` card with its table and its states |
+| `App/RotorFSLaunchLifecycle.swift` | launch mode, the window request a manual launch, a Dock click and a trust request all make, and the pure `resolve` rule the policy reads |
+| `App/UI/RotorFSWindowView.swift` | the shell: the sidebar and its three rows, the page the selection names, the window title that follows it, the View menu's page items and the focused value they set, the performance observation held for the window's life, the Share Folder… toolbar item each page declares last in its own toolbar, every sheet and alert the window presents, and the tag each scene's root view puts on its window, which tells RotorFS's windows from the menu bar's |
+| `App/UI/RotorFSMapView.swift` | the Map: the three columns — or two, once the link joins the cards' scroller — and the footer's bar |
+| `App/UI/RotorFSNetworkView.swift` | the Network view: its grouped form with a section per group, its rows, the info button that opens Mac details, its footer's bar, and the one line it draws with no Mac to list |
+| `App/UI/RotorFSMonitoringView.swift` | the Monitoring view: the Time Range menu in its toolbar, the Activity card — its dials and its chart with the value axis and the pointer readout — the `BY MAC` card with the shared row in it, and the `SESSIONS` card with its table and its states |
 | `App/UI/RotorFSThisMacCard.swift` | This Mac's column and card, the checklist and the headline that sums it up — both shared with Settings' Status pane — its remedies, the remedy button shared with the folder row, the approval banner, and the offer to turn notifications on |
 | `App/UI/RotorFSMacCard.swift` | one Mac's card, the Mac column, and the waiting placeholder |
-| `App/UI/RotorFSRows.swift` | the palette, the card chrome, the column scroller, a Mac's picture and its symbol tile, the folder row, the share row, the destructive-confirmation alert, and `RotorFSDateText`, the short date and last-seen wording three surfaces share |
+| `App/UI/RotorFSRows.swift` | the palette — the accent and Finder's folder color; the surfaces are the system's — the card chrome, the column scroller, a Mac's picture and its symbol tile, the folder row, the share row, the destructive-confirmation alert, and `RotorFSDateText`, the short date and last-seen wording three surfaces share |
 | `App/UI/RotorFSLinkView.swift` | the link's state, the cable, the node with its glyph and its breath, `RotorFSRatePair` — the live pair Network and Monitoring draw too — and the segment-per-card column with its drop and elbows |
 | `App/UI/RotorFSPairingSheet.swift` | the Trust sheet with its waiting phase, the decision sheet drawn from it, the two Macs' pictures, and the pairing code text |
 | `App/UI/RotorFSShareFolderSheet.swift` | the Share a Folder sheet |
@@ -3320,13 +3445,11 @@ families resolve through the types the host's macOS declares for each model
 code.
 
 `Tests/RotorFSAppLifecycleTests.swift` compiles `App/RotorFSLaunchLifecycle.swift`
-and the Settings view over the Service layer. It checks launch mode, the window
-request — a manual launch, a reopen, and the one a trust request arriving with
-no window open asks for — which windows count as the app's own, the RotorFS
-window told apart from Settings, the activation policy's `resolve` — a
-visible window makes RotorFS regular, hiding takes the Dock icon with the
-windows — the
-Notifications preference, and that Settings' General pane builds and resolves
+and the Settings view over the Service layer. It checks launch mode; the window
+request that a manual launch, a reopen, and a trust request arriving with no
+window open each make; the activation policy's `resolve`, under which a visible
+window makes RotorFS regular and hiding takes the Dock icon with the windows;
+the Notifications preference; and that Settings' General pane builds and resolves
 with no store in the binary, which is what it being store-free is worth. Its
 drawing is proved by the off-screen captures in the view suite, since
 `ImageRenderer` reports an image for a grouped `Form` whether or not it drew.
@@ -3365,20 +3488,24 @@ Monitoring chart and the sparklines share, and the Monitoring state line.
    trust records it could not read, and with no trusted Mac at all; Monitoring
    with its sessions and its shared folder, with session truth stale, and with
    no share to serve one. Network and Monitoring are each probed the way the
-   Map is — its own ground at full alpha, a card measured lighter than it, and the
-   dark ground measured against the light — and the shell capture is sampled
-   inside the leading 200 pt and inside the pane, which is how the sidebar is
-   proven to take the darker gray in the light appearance and the lighter in
-   dark rather than to vanish into the page beside it.
-   Some captures are measured rather than merely counted: the bottom band of
-   the crowded Map has one color in each appearance, which is how the column
-   scroller is proven to keep the footer clear — and the same band under three
-   Mac cards, which is how the segments are proven to scroll with the cards
-   they belong to rather than reach the footer, while the column itself is
-   measured at the 520 pt the link and the Mac column take apart — and This
-   Mac's card is sampled against the Map beside it in each, which is how a card
-   is proven lighter than its ground and an
-   offline card proven to fade its content and keep its fill. A trusted Mac's
+   Map is — its own ground at full alpha, a card measured standing off it (on
+   Network, the first section's box), and the dark ground measured against the
+   light — and the shell capture is sampled inside the leading 200 pt and
+   inside the pane, which is how the sidebar is proven to take the darker gray
+   in the light appearance and the lighter in dark rather than to vanish into
+   the page beside it.
+   Some captures are measured rather than merely counted: This Mac's card is
+   sampled against the Map beside it in each appearance, which is how a card
+   is proven to stand off its ground as a grouped form's section does — darker
+   in light, lighter in dark — and an offline card proven to keep its fill.
+   Some layouts are measured too. The crowded Map, and the Map with three Mac
+   cards, keep a minimum height of 600 pt at 920 pt wide, which is how the
+   column scroller and the segments that scroll with their cards are proven to
+   keep every row reachable: a column that did not scroll would raise the
+   minimum to its card's height. The segment column itself is measured at the
+   520 pt the link and the Mac column take apart. A capture cannot show the
+   scroll, since the bar's soft edge is the window's to draw and off screen a
+   card cut by the bar looks the same as one spilling past it. A trusted Mac's
    card off the cable lays out no taller than the same card whose subtitle is
    the state word alone, which is how its state line and the time on it are
    proven to be one line, and the line itself is measured against the column
@@ -3388,12 +3515,12 @@ Monitoring chart and the sparklines share, and the Monitoring state line.
    **The limits are real.** These are renders at the default text size. They do
    not cover Increase Contrast or large Dynamic Type, and they do not compare
    against a reference image, so they catch a view that fails to draw, a layout
-   that overflows a measured band, and a surface that inverts against its
-   ground — not a visual regression. Every render check skips when the session
+   that outgrows what it is measured against, and a surface that inverts
+   against its ground — not a visual regression. Every render check skips when the session
    has no graphic access, which is every run over SSH.
 3. **Source contracts.** Literal pins over the App/UI sources for the facts two
-   files must agree on and a compiler cannot check: the scene id shared by
-   `RotorFSSceneID` and `RotorFSAppWindows`, the shape of a Map column, which
+   files must agree on and a compiler cannot check: that Settings and the
+   RotorFS window tag their windows, the shape of a Map column, which
    view hosts which sheet, the strings the menu and the card must share, that
    nothing in the app asks for notification authorization at launch while the
    store's one rule and both surfaces that press it are where they are said to
@@ -3432,13 +3559,13 @@ literals the dark artboards are drawn with, character for character.
 | Artboard | Screen | Source |
 | --- | --- | --- |
 | ![Main](design/renders/Main.png) | The Map with a trusted Mac online: SHARING on the left, its folders on the right, the live link between | `Main.dc.html` |
-| ![MainLight](design/renders/MainLight.png) | The same Map in the light appearance: white cards on the ground the Map paints, tiles and cable on the accent | `MainLight.dc.html` |
+| ![MainLight](design/renders/MainLight.png) | The same Map in the light appearance: `#F9F9F9` cards on the white page, tiles and cable on the accent | `MainLight.dc.html` |
 | ![FirstRun](design/renders/FirstRun.png) | First run: the SETUP checklist, the offer to turn notifications on, and the dashed waiting card | `FirstRun.dc.html` |
 | ![Discovered](design/renders/Discovered.png) | A Mac found on the cable: the dashed card, its code large, and Connect… | `Discovered.dc.html` |
 | ![Pairing](design/renders/Pairing.png) | The Trust sheet over the Map | `Pairing.dc.html` |
 | ![PairingWaiting](design/renders/PairingWaiting.png) | The same sheet waiting for the person at the other Mac: the waiting line under the code, Trust disabled, Cancel live | `PairingWaiting.dc.html` |
 | ![TrustRequest](design/renders/TrustRequest.png) | The decision sheet over the Map, on the Mac being asked, its card pending behind it | `TrustRequest.dc.html` |
-| ![ShareFolder](design/renders/ShareFolder.png) | The Share a Folder sheet: Folder, Access, one footnote | `ShareFolder.dc.html` |
+| ![ShareFolder](design/renders/ShareFolder.png) | The Share a Folder sheet at the form size: Folder and Access in one grouped box, the footnote under it, and Cancel and Share in the bar along its bottom edge | `ShareFolder.dc.html` |
 | ![MacDetails](design/renders/MacDetails.png) | The Mac details popover: code, folders open, both fingerprints | `MacDetails.dc.html` |
 | ![States](design/renders/States.png) | Three card states: a Mac off the cable whose rows keep their `Connect` under the footer that says what the press will do, two folders needing attention — one interrupted with its volume still in Finder, offering `Reconnect`, one refused for Finder integration with `Open System Settings…` under its line — and This Mac with an approval pending | `States.dc.html` |
 | ![Popover](design/renders/Popover.png) | The menu bar extra, per Mac | `Popover.dc.html` |
@@ -3447,8 +3574,8 @@ literals the dark artboards are drawn with, character for character.
 | ![MultiMac](design/renders/MultiMac.png) | Two Mac cards, a link segment each — solid at a rate to the trusted Mac, dashed to the one found on the cable, with the drop and the elbow that join them | `MultiMac.dc.html` |
 | ![MultiMacLive](design/renders/MultiMacLive.png) | Both Macs trusted and moving bytes, each segment with its own rates and its own sparkline, the segments scrolling with the cards they belong to | `MultiMacLive.dc.html` |
 | ![Sidebar](design/renders/Sidebar.png) | The Map with the 200 pt sidebar beside it and Map selected: the shipped window's own content, drawn by the same call, in the 920 pt pane | `Sidebar.dc.html` |
-| ![Network](design/renders/Network.png) | The trusted Macs grouped by the link this Mac reaches them over, each row with its folders open, its rates and the button that opens Mac details | `Network.dc.html` |
-| ![Monitoring](design/renders/Monitoring.png) | The link's activity: two dials beside the chart, the link aggregate with the selected range split per Mac under it, and the sessions this Mac's folders are serving | `Monitoring.dc.html` |
+| ![Network](design/renders/Network.png) | The trusted Macs as a grouped form, a section per link this Mac reaches them over, each row with its folders open, its rates and the button that opens Mac details | `Network.dc.html` |
+| ![Monitoring](design/renders/Monitoring.png) | The link's activity: two dials beside the chart in the Activity card, the selected range split per Mac in the By Mac card under it, and the sessions this Mac's folders are serving | `Monitoring.dc.html` |
 | ![Monitoring light](design/renders/MonitoringLight.png) | The default minute in light appearance | `MonitoringLight.dc.html` |
 | ![Monitoring hour](design/renders/MonitoringHour.png) | The long-range picker, axis, aggregate and per-Mac totals; a synthetic full-hour fixture | `MonitoringHour.dc.html` |
 | ![Monitoring hover](design/renders/MonitoringHover.png) | The rule on the nearest sample and the readout of its age and both rates | `MonitoringHover.dc.html` |
@@ -3472,6 +3599,14 @@ over three links. The Map drawn from that fixture would carry a card for each,
 the one nothing reaches faded. Every board draws the sparkline in the shape
 [The link](#the-link) measures, in its band 32 pt tall.
 
+Every window artboard's title bar carries the `Share Folder…` button at its
+trailing edge, and the Monitoring artboards the time range menu before it, as
+the shipped toolbar does. Their cards have 20 pt corners and no rim; only the
+dashed card keeps its dashed one. This Mac's card has no `Share Folder…`
+button, the Map's footer sits in its bar under a hairline, and the light
+artboards draw a white page under `#F9F9F9` cards. Network is drawn as a
+grouped form, and Monitoring's By Mac is a card of its own under Activity.
+
 An artboard is held to the shipped app: the details popover's footer is
 `Copy Trust ID` and `Remove Trust…` (there is no Disconnect All), and the
 discovered link reads `Cable connected` with no speed the app has not measured.
@@ -3482,9 +3617,8 @@ leaves the cable and the elbows land on it at 37 pt from the top of a row where
 the app's do at 43. The 24 pt drop and the 12 pt elbow are the same in both.
 No board prints a number the Agent cannot measure.
 
-MainLight runs the Map's ground behind the title bar. The shipped light
-window may paint the window's own white there instead, which is the window's
-to decide and not something the off-screen captures can settle.
+MainLight runs the page's white behind the title bar. The Map's page is the
+window's own background, the white the shipped light window paints there too.
 
 ### Standalone Thunderbolt discovery
 
@@ -3610,3 +3744,39 @@ next check; turned on, at its next lookup that misses. The service tests check
 that the key the App writes through UserDefaults is the one the extension
 reads through CFPreferences, and the volume tests turn the switch off under
 the extension's own reader.
+
+### Items other Macs remove
+
+Advanced's fifth switch, `Watch for items other Macs remove`, on by default,
+acts on this Mac as the one that connects to another Mac's folders. macOS
+also keeps the item it found at a name, and asks RotorFS nothing about that
+name before it makes a folder or a symbolic link there, so once the serving
+Mac deletes, moves away or replaces an item this Mac has seen, a new folder
+with that name fails with `File exists`, and a replaced folder at the top
+level can answer `Stale NFS file handle` (FB25243414), until an operation
+that reaches RotorFS finds the item gone and has macOS forget it. With the
+switch on, each mounted folder checks the serving Mac's change journal
+every 5 seconds for as long as it is connected, and has macOS forget each
+item it holds where the journal says one went away, once the serving Mac
+confirms it is gone and unless an app here still has it open.
+
+The footer says what the switch fixes, what happens without it, and what it
+costs: a check every 5 seconds while a folder from another Mac is
+connected, and the serving Mac's watch of the shared folder, which runs for
+as long as a Mac checks; a little work on both Macs. It is a separate switch
+from `Recheck missing items from other Macs`, because the costs differ: that
+one checks only for ten minutes after a lookup that missed, this one for as
+long as a folder is connected. Off, the volume's next check drops the
+checks it had queued and ends checking, unless a lookup that missed still
+has it checking for the other switch.
+
+The App writes the switch to the App Group suite under `removals`
+(`RotorFSRemovalsPreference` in `Service/RotorFSServiceProtocol.swift`),
+which `Core/RotorFSCore.h` names as `RotorFSVolumeRemovalsKey`, and each
+mounted volume reads it there at most once a second, at each check and as
+an operation ends while no check is due. A change therefore applies with no
+eject or new Connect, which is what `Changes apply right away` promises:
+turned off, at the volume's next check; turned on, at its next operation.
+The service tests check that the key the App writes through UserDefaults is
+the one the extension reads through CFPreferences, and the volume tests turn
+the switch off and on again under the extension's own reader.

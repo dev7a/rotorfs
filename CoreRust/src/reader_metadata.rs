@@ -97,16 +97,19 @@ pub(crate) enum Value {
     Text(Vec<u8>),
     /// A Changes reply: the share's change journal, the cursor to send next,
     /// whether the journal reset, the directories (server inodes) where names
-    /// appeared after the cursor, and the names in directories at which a
+    /// appeared after the cursor, the names in directories at which a
     /// directory moved away, went away or was replaced
     /// (TLShareChangeSubtree), so that a name may have changed anywhere below
-    /// what was there, as (directory, name).
+    /// what was there, and the names at which another item went away
+    /// (TLShareChangeGone), each as (directory, name), an empty name where
+    /// more went away than the server names.
     Changes {
         journal: u64,
         cursor: u64,
         reset: bool,
         directories: Vec<u64>,
         subtrees: Vec<(u64, String)>,
+        gone: Vec<(u64, String)>,
     },
 }
 pub(crate) struct OperationResult<E = Failure> {
@@ -463,9 +466,10 @@ unsafe fn execute_inner(
 }
 /// A Changes reply's value, or None for one no server sends: no journal, a
 /// mode bit besides Reset, more entries than TLShareMaximumChanges, a Reset
-/// with entries, an entry flag besides Subtree, a plain entry with a name, a
-/// Subtree entry whose name is not one component (empty, longer than
-/// NAME_MAX, "." or "..", or holding '/' or NUL), or entries that do not
+/// with entries, entry flags other than Subtree or Gone alone, a plain entry
+/// with a name, a Subtree entry, or a Gone entry with a name, whose name is
+/// not one component (empty, longer than NAME_MAX, "." or "..", or holding
+/// '/' or NUL), or entries that do not
 /// exactly fill the payload. The volume holds only UTF-8 names, and the
 /// invalid bytes of a name that is not UTF-8 become U+FFFD, so it matches
 /// only a held name spelled with U+FFFD there, at the cost of one more
@@ -484,7 +488,7 @@ fn changes(response: &Response, payload: &[u8]) -> Option<Value> {
     {
         return None;
     }
-    let (mut directories, mut subtrees) = (Vec::new(), Vec::new());
+    let (mut directories, mut subtrees, mut gone) = (Vec::new(), Vec::new(), Vec::new());
     let mut rest = payload;
     for _ in 0..count {
         let (entry, after) = rest.split_first_chunk::<ENTRY>()?;
@@ -500,12 +504,22 @@ fn changes(response: &Response, payload: &[u8]) -> Option<Value> {
         rest = after;
         match flags {
             0 if name.is_empty() => directories.push(inode),
+            // More items than the server names went away there.
+            flags if flags == protocol::TLShareChangeGone as u32 && name.is_empty() => {
+                gone.push((inode, String::new()));
+            }
             flags
-                if flags == protocol::TLShareChangeSubtree as u32
+                if (flags == protocol::TLShareChangeSubtree as u32
+                    || flags == protocol::TLShareChangeGone as u32)
                     && !name.contains(&b'/')
                     && protocol::relative_path(name, false) =>
             {
-                subtrees.push((inode, String::from_utf8_lossy(name).into_owned()));
+                let named = (inode, String::from_utf8_lossy(name).into_owned());
+                if flags == protocol::TLShareChangeSubtree as u32 {
+                    subtrees.push(named);
+                } else {
+                    gone.push(named);
+                }
             }
             _ => return None,
         }
@@ -519,6 +533,7 @@ fn changes(response: &Response, payload: &[u8]) -> Option<Value> {
         reset,
         directories,
         subtrees,
+        gone,
     })
 }
 /// What a metadata operation produced, which native reads through the
@@ -746,14 +761,16 @@ mod tests {
             .flat_map(|&(inode, flags, name)| entry(inode, flags, name.len() as u32, name))
             .collect()
     }
-    /// Plain entries name directories where names appeared, and SUBTREE ones
-    /// the (directory, name) subtrees, each list in the reply's order; a
-    /// name of any length up to NAME_MAX, of any UTF-8, and one that is not
-    /// UTF-8, whose invalid bytes become U+FFFD.
+    /// Plain entries name directories where names appeared, SUBTREE ones the
+    /// (directory, name) subtrees and GONE ones the (directory, name) of the
+    /// other items that went away, each list in the reply's order; a name of
+    /// any length up to NAME_MAX, of any UTF-8, and one that is not UTF-8,
+    /// whose invalid bytes become U+FFFD.
     #[test]
     fn changes_reply_carries_journal_cursor_and_directories() {
         let reset = protocol::TLShareChangesReset as u32;
         let subtree = protocol::TLShareChangeSubtree as u32;
+        let gone = protocol::TLShareChangeGone as u32;
         let most = protocol::TLShareMaximumChanges as u64;
         let longest = "n".repeat(protocol::NAME_MAX as usize);
         let all: Vec<u64> = (1..=most).collect();
@@ -776,7 +793,36 @@ mod tests {
             (
                 reply(7, 9, 0, 3),
                 entries(&[(5, 0, b""), (1 << 40, subtree, b"gone"), (6, 0, b"")]),
-                (7, 9, false, vec![5, 6], named(&[1 << 40], "gone")),
+                (
+                    7,
+                    9,
+                    false,
+                    vec![5, 6],
+                    named(&[1 << 40], "gone"),
+                    Vec::new(),
+                ),
+            ),
+            (
+                reply(7, 9, 0, 5),
+                entries(&[
+                    (5, gone, b"file"),
+                    (5, 0, b""),
+                    (6, subtree, b"file"),
+                    (1 << 40, gone, b"a\xffb"),
+                    (7, gone, b""),
+                ]),
+                (
+                    7,
+                    9,
+                    false,
+                    vec![5],
+                    named(&[6], "file"),
+                    vec![
+                        (5, "file".to_owned()),
+                        (1 << 40, "a\u{fffd}b".to_owned()),
+                        (7, String::new()),
+                    ],
+                ),
             ),
             (
                 reply(7, 9, 0, 4),
@@ -797,22 +843,23 @@ mod tests {
                         (7, "...".to_owned()),
                         (8, "a\u{fffd}b".to_owned()),
                     ],
+                    Vec::new(),
                 ),
             ),
             (
                 reply(7, 9, 0, 0),
                 Vec::new(),
-                (7, 9, false, Vec::new(), Vec::new()),
+                (7, 9, false, Vec::new(), Vec::new(), Vec::new()),
             ),
             (
                 reply(u64::MAX, 0, reset, 0),
                 Vec::new(),
-                (u64::MAX, 0, true, Vec::new(), Vec::new()),
+                (u64::MAX, 0, true, Vec::new(), Vec::new(), Vec::new()),
             ),
             (
                 reply(7, 9, 0, most),
                 entries(&every),
-                (7, 9, false, even, named(&odd, &longest)),
+                (7, 9, false, even, named(&odd, &longest), Vec::new()),
             ),
         ] {
             let Some(Value::Changes {
@@ -821,17 +868,22 @@ mod tests {
                 reset,
                 directories,
                 subtrees,
+                gone,
             }) = changes(&wire, &payload)
             else {
                 panic!("a well-formed Changes reply parses");
             };
-            assert_eq!((journal, cursor, reset, directories, subtrees), expected);
+            assert_eq!(
+                (journal, cursor, reset, directories, subtrees, gone),
+                expected
+            );
         }
     }
     #[test]
     fn malformed_changes_replies_are_refused() {
         let reset = protocol::TLShareChangesReset as u32;
         let subtree = protocol::TLShareChangeSubtree as u32;
+        let gone = protocol::TLShareChangeGone as u32;
         let most = protocol::TLShareMaximumChanges as u64;
         let plain = |count: u64| {
             (0..count)
@@ -850,7 +902,27 @@ mod tests {
             (
                 "an unknown entry flag",
                 reply(7, 9, 0, 1),
-                entries(&[(5, 2, b"")]),
+                entries(&[(5, 4, b"")]),
+            ),
+            (
+                "Subtree and Gone",
+                reply(7, 9, 0, 1),
+                entries(&[(5, subtree | gone, b"x")]),
+            ),
+            (
+                "Gone and an unknown entry flag",
+                reply(7, 9, 0, 1),
+                entries(&[(5, gone | 1 << 31, b"x")]),
+            ),
+            (
+                "a Gone name with a '/'",
+                reply(7, 9, 0, 1),
+                entries(&[(5, gone, b"a/b")]),
+            ),
+            (
+                "the Gone name \"..\"",
+                reply(7, 9, 0, 1),
+                entries(&[(5, gone, b"..")]),
             ),
             (
                 "Subtree and an unknown entry flag",
@@ -937,9 +1009,16 @@ mod tests {
             assert!(changes(&wire, &payload).is_none(), "{case}");
         }
     }
-    /// A decoded Changes reply: its journal, cursor, Reset, directories and
-    /// subtrees.
-    type Decoded = (u64, u64, bool, Vec<u64>, Vec<(u64, String)>);
+    /// A decoded Changes reply: its journal, cursor, Reset, directories,
+    /// subtrees and gone names.
+    type Decoded = (
+        u64,
+        u64,
+        bool,
+        Vec<u64>,
+        Vec<(u64, String)>,
+        Vec<(u64, String)>,
+    );
     fn decoded(value: Option<Value>) -> Option<Decoded> {
         let Value::Changes {
             journal,
@@ -947,13 +1026,14 @@ mod tests {
             reset,
             directories,
             subtrees,
+            gone,
         } = value?
         else {
             panic!("a Changes reply decodes to Changes");
         };
-        Some((journal, cursor, reset, directories, subtrees))
+        Some((journal, cursor, reset, directories, subtrees, gone))
     }
-    /// Whether the client takes `name` for a SUBTREE entry's: one component
+    /// Whether the client takes `name` for a SUBTREE or GONE entry's: one component
     /// of 1 to NAME_MAX bytes, neither "." nor "..", with no '/' or NUL.
     fn component(name: &[u8]) -> bool {
         (1..=protocol::NAME_MAX as usize).contains(&name.len())
@@ -977,33 +1057,58 @@ mod tests {
     fn component_name() -> impl Strategy<Value = Vec<u8>> {
         prop::collection::vec(prop::sample::select(vec![b'a', b'.', 0xc3, 0xa9]), 3..20)
     }
-    /// Entry flags: plain, SUBTREE, and others.
+    /// Entry flags: plain, SUBTREE, GONE, and others.
     fn flags() -> impl Strategy<Value = u32> {
         let subtree = protocol::TLShareChangeSubtree as u32;
+        let gone = protocol::TLShareChangeGone as u32;
         prop_oneof![
             4 => Just(0),
             4 => Just(subtree),
-            1 => Just(2),
+            4 => Just(gone),
+            1 => Just(4),
+            1 => Just(subtree | gone),
             1 => Just(subtree | 1 << 31),
             1 => any::<u32>(),
         ]
     }
+    /// A server journal's entry: plain with no name, or SUBTREE or GONE with
+    /// one of `name`.
+    fn server_entry(
+        name: impl Strategy<Value = Vec<u8>>,
+    ) -> impl Strategy<Value = (u64, u32, Vec<u8>)> {
+        let flags = [
+            0,
+            protocol::TLShareChangeSubtree as u32,
+            protocol::TLShareChangeGone as u32,
+        ];
+        (any::<u64>(), prop::sample::select(flags.to_vec()), name).prop_map(
+            |(inode, flags, name)| (inode, flags, if flags == 0 { Vec::new() } else { name }),
+        )
+    }
     /// A server journal's entries as the client sees them in a reply of
-    /// `journal` at `cursor`: the directories and the subtrees, each in the
-    /// reply's order, with U+FFFD for the invalid bytes of a name that is
-    /// not UTF-8, or nothing when a name is not one component.
-    fn seen(journal: u64, cursor: u64, entries: &[(u64, Option<Vec<u8>>)]) -> Option<Decoded> {
-        let (mut directories, mut subtrees) = (Vec::new(), Vec::new());
-        for (inode, name) in entries {
-            match name {
-                None => directories.push(*inode),
-                Some(name) if component(name) => {
-                    subtrees.push((*inode, String::from_utf8_lossy(name).into_owned()));
+    /// `journal` at `cursor`: the directories, the subtrees and the gone
+    /// names, each in the reply's order, with U+FFFD for the invalid bytes of
+    /// a name that is not UTF-8, or nothing when a name is not one component.
+    fn seen(journal: u64, cursor: u64, entries: &[(u64, u32, Vec<u8>)]) -> Option<Decoded> {
+        let (mut directories, mut subtrees, mut gone) = (Vec::new(), Vec::new(), Vec::new());
+        for (inode, flags, name) in entries {
+            match *flags {
+                0 => directories.push(*inode),
+                flags if flags == protocol::TLShareChangeGone as u32 && name.is_empty() => {
+                    gone.push((*inode, String::new()));
                 }
-                Some(_) => return None,
+                _ if component(name) => {
+                    let named = (*inode, String::from_utf8_lossy(name).into_owned());
+                    if *flags == protocol::TLShareChangeSubtree as u32 {
+                        subtrees.push(named);
+                    } else {
+                        gone.push(named);
+                    }
+                }
+                _ => return None,
             }
         }
-        Some((journal, cursor, false, directories, subtrees))
+        Some((journal, cursor, false, directories, subtrees, gone))
     }
     crate::property::properties! {
         cases = 256;
@@ -1015,16 +1120,14 @@ mod tests {
         fn server_changes_payloads_decode_to_their_entries(
             journal in 1..=u64::MAX,
             cursor in any::<u64>(),
-            entries in prop::collection::vec((any::<u64>(), prop::option::of(name())), 0..24),
+            entries in prop::collection::vec(server_entry(name()), 0..24),
         ) {
             let payload = crate::server::changes_payload(&entries);
             prop_assert_eq!(
                 payload.len(),
                 entries
                     .iter()
-                    .map(|(_, name)| {
-                        size_of::<protocol::TLShareChangeWire>() + name.as_ref().map_or(0, Vec::len)
-                    })
+                    .map(|(_, _, name)| size_of::<protocol::TLShareChangeWire>() + name.len())
                     .sum::<usize>()
             );
             prop_assert_eq!(
@@ -1034,11 +1137,11 @@ mod tests {
         }
 
         /// A reply parses exactly when every entry is plain, with flags 0
-        /// and no name, or SUBTREE with a name of one component; any other
-        /// flag, a plain entry with a name, or a SUBTREE entry without one
-        /// refuses the whole reply.
+        /// and no name, SUBTREE alone with a name of one component, or GONE
+        /// alone with one or none; any other flags, a plain entry with a
+        /// name, or a SUBTREE entry without one refuses the whole reply.
         #[test]
-        fn each_entry_is_plain_or_a_named_subtree(
+        fn each_entry_is_plain_or_named(
             journal in 1..=u64::MAX,
             cursor in any::<u64>(),
             records in prop::collection::vec(
@@ -1047,21 +1150,31 @@ mod tests {
             ),
         ) {
             let subtree = protocol::TLShareChangeSubtree as u32;
+            let gone = protocol::TLShareChangeGone as u32;
             let values: Vec<(u64, u32, &[u8])> = records
                 .iter()
                 .map(|(inode, flags, name)| (*inode, *flags, name.as_slice()))
                 .collect();
             let expected = records.iter().try_fold(
-                (journal, cursor, false, Vec::new(), Vec::new()),
-                |(journal, cursor, reset, mut directories, mut subtrees), (inode, flags, name)| {
+                (journal, cursor, false, Vec::new(), Vec::new(), Vec::new()),
+                |(journal, cursor, reset, mut directories, mut subtrees, mut gones),
+                 (inode, flags, name)| {
                     match *flags {
                         0 if name.is_empty() => directories.push(*inode),
-                        flags if flags == subtree && component(name) => {
-                            subtrees.push((*inode, String::from_utf8_lossy(name).into_owned()));
+                        flags if flags == gone && name.is_empty() => {
+                            gones.push((*inode, String::new()));
+                        }
+                        flags if (flags == subtree || flags == gone) && component(name) => {
+                            let named = (*inode, String::from_utf8_lossy(name).into_owned());
+                            if flags == subtree {
+                                subtrees.push(named);
+                            } else {
+                                gones.push(named);
+                            }
                         }
                         _ => return None,
                     }
-                    Some((journal, cursor, reset, directories, subtrees))
+                    Some((journal, cursor, reset, directories, subtrees, gones))
                 },
             );
             prop_assert_eq!(
@@ -1078,10 +1191,7 @@ mod tests {
         /// runs past the payload's end each refuse a reply that parses.
         #[test]
         fn a_payload_holds_exactly_its_counted_entries(
-            entries in prop::collection::vec(
-                (any::<u64>(), prop::option::of(component_name())),
-                1..8,
-            ),
+            entries in prop::collection::vec(server_entry(component_name()), 1..8),
             extra in any::<u8>(),
             at in any::<prop::sample::Index>(),
             excess in 1..=u32::MAX,
@@ -1136,7 +1246,16 @@ mod tests {
                 && mode & !reset == 0
                 && count <= most
                 && (mode == 0 || count == 0))
-                .then(|| (journal, cursor, mode == reset, (0..count).collect(), Vec::new()));
+                .then(|| {
+                    (
+                        journal,
+                        cursor,
+                        mode == reset,
+                        (0..count).collect(),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                });
             prop_assert_eq!(
                 decoded(changes(&reply(journal, cursor, mode, count), &payload)),
                 expected

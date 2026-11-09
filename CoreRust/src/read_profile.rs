@@ -352,7 +352,8 @@ pub(crate) struct ServerReadPhases {
     pub(crate) cold_first_post_ns: u64,
     /// Messages prepared on helper threads, outside the lane thread's phases.
     pub(crate) helper_parts: u64,
-    /// Batch entries advised before their preads (read_advice.rs).
+    /// Batch entries or READ messages advised before their preads
+    /// (read_advice.rs).
     pub(crate) advised: u64,
 }
 

@@ -16,6 +16,17 @@ enum RotorFSPerformanceUnits {
     static let bytesPerMegabyte = 1_000_000.0
     static let bytesPerGigabyte = 1_000_000_000.0
 
+    /// The locale every figure is written in: the person's, so a rate reads
+    /// "7.19 GB/s" in the United States and "7,19 GB/s" in Germany, as
+    /// Finder writes sizes there. Tests pin one with `$locale.withValue`.
+    @TaskLocal static var locale: Locale = .autoupdatingCurrent
+
+    /// `value` with exactly `digits` decimals, grouped as the locale
+    /// groups thousands.
+    private static func decimal(_ value: Double, digits: Int) -> String {
+        value.formatted(.number.precision(.fractionLength(digits)).locale(locale))
+    }
+
     static func rate(_ bytesPerSecond: Double) -> String {
         let parts = rateParts(bytesPerSecond)
         return "\(parts.value) \(parts.unit)"
@@ -25,7 +36,7 @@ enum RotorFSPerformanceUnits {
     /// sets the unit under the number: ("7.19", "GB/s").
     static func rateParts(_ bytesPerSecond: Double) -> (value: String, unit: String) {
         let (scaled, unit) = scaledRate(bytesPerSecond)
-        return (String(format: unit == "B/s" ? "%.0f" : "%.2f", scaled), unit)
+        return (decimal(scaled, digits: unit == "B/s" ? 0 : 2), unit)
     }
 
     /// The same units at three significant digits, so a rate fits one
@@ -34,9 +45,9 @@ enum RotorFSPerformanceUnits {
     /// `rate`'s two decimals.
     static func compactRate(_ bytesPerSecond: Double) -> String {
         let (scaled, unit) = scaledRate(bytesPerSecond)
-        guard unit != "B/s" else { return String(format: "%.0f B/s", scaled) }
-        let format = scaled >= 100 ? "%.0f" : scaled >= 10 ? "%.1f" : "%.2f"
-        return "\(String(format: format, scaled)) \(unit)"
+        guard unit != "B/s" else { return "\(decimal(scaled, digits: 0)) B/s" }
+        let digits = scaled >= 100 ? 0 : scaled >= 10 ? 1 : 2
+        return "\(decimal(scaled, digits: digits)) \(unit)"
     }
 
     /// A value-axis tick: the unit a rate that size prints in and no
@@ -45,7 +56,9 @@ enum RotorFSPerformanceUnits {
     static func axisRate(_ bytesPerSecond: Double) -> String {
         guard bytesPerSecond > 0 else { return "0" }
         let (scaled, unit) = scaledRate(bytesPerSecond)
-        return "\(String(format: "%g", scaled)) \(unit)"
+        let tick = scaled.formatted(
+            .number.precision(.significantDigits(1...6)).locale(locale))
+        return "\(tick) \(unit)"
     }
 
     /// The value axis's ticks under a `sharedScale` result, zero first:
@@ -70,16 +83,16 @@ enum RotorFSPerformanceUnits {
     static func bytes(_ bytes: UInt64) -> String {
         let value = Double(bytes)
         if value >= 1_000_000_000_000 {
-            return String(format: "%.2f TB", value / 1_000_000_000_000)
+            return "\(decimal(value / 1_000_000_000_000, digits: 2)) TB"
         }
         if value >= bytesPerGigabyte {
-            return String(format: "%.2f GB", value / bytesPerGigabyte)
+            return "\(decimal(value / bytesPerGigabyte, digits: 2)) GB"
         }
         if value >= bytesPerMegabyte {
-            return String(format: "%.2f MB", value / bytesPerMegabyte)
+            return "\(decimal(value / bytesPerMegabyte, digits: 2)) MB"
         }
         if value >= bytesPerKilobyte {
-            return String(format: "%.2f kB", value / bytesPerKilobyte)
+            return "\(decimal(value / bytesPerKilobyte, digits: 2)) kB"
         }
         return "\(bytes) B"
     }

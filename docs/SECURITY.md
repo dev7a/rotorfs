@@ -937,7 +937,7 @@ Mac reports.
 | Agent | File timestamps | `3B52.1` | The items in a folder that the person chose to share. The share server reports their attributes, modification times included, to the trusted Mac that opens the share. |
 | Agent | Disk space | `85F4.1` | The size and free space of a shared folder's volume. The Agent reads them only to answer the statfs request of the trusted Mac that opened the share, and sends them only in that reply, over the cable or the local network, so Finder on that Mac can show them for the mounted volume. |
 | Agent | System boot time | `35F9.1` | The grace periods the Agent counts after its app is replaced or removed. |
-| Extension | User defaults | `1C8F.1` | **Use an extra processor core for small reads** and **Recheck missing items from other Macs**, from the RotorFS App Group. |
+| Extension | User defaults | `1C8F.1` | **Use an extra processor core for small reads**, **Recheck missing items from other Macs** and **Watch for items other Macs remove**, from the RotorFS App Group. |
 | Extension | File timestamps | `C617.1` | The broker's socket and its folders in the RotorFS App Group container. |
 
 Three reads fall outside these reasons, and none of the values leaves the Mac.
@@ -981,7 +981,7 @@ chooses **Remove Trust…** for this Mac there.
 
 - Configuration schema 7
 - Service XPC 32
-- Share setup/data 27
+- Share setup/data 28
 - FSKit broker 15
 - Local share control 2
 - Peer control 4

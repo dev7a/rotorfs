@@ -1,19 +1,20 @@
-//! Read advice for a lane's batches. A lane prepares a batch's messages a
-//! group at a time, and a group waits for its slowest pread (read.rs), so on
-//! its own a lane keeps at most TLShareDepth reads at its storage. When a
-//! lane admits a BATCH or its successor on an APFS share, the batch joins the
-//! queue of the share's volume (its st_dev, here a device), and the device's
-//! worker asks the kernel to start reading each entry's pages (F_RDADVISE):
-//! batch by batch in admission order, entry by entry. The lanes' preads then
-//! find the pages on their way or cached, and the storage reads ahead of the
-//! groups instead of a group at a time. A device holds at most
-//! ADVISED_PER_DEVICE entries advised and not yet read, across every lane
-//! and session of the process: past about that depth the storage this was
-//! measured on serves random reads more slowly. An entry counts from its
-//! advice until its pread returns, or until its transaction ends with it
-//! unread; each release wakes the worker if a batch waits. Advice only fills
-//! the serving Mac's page cache sooner: what each pread returns, and when
-//! each frame may leave, are unchanged.
+//! Read advice for a lane's transactions. A lane prepares a transaction's
+//! messages a group at a time, and a group waits for its slowest pread
+//! (read.rs), so on its own a lane keeps at most TLShareDepth reads at its
+//! storage. When a lane admits a READ, a BATCH or a batch's successor on an
+//! APFS share, the transaction joins the queue of the share's volume (its
+//! st_dev, here a device), and the device's worker asks the kernel to start
+//! reading each entry's pages (F_RDADVISE), an entry being a batch entry or
+//! one 1 MiB message of a READ: transaction by transaction in admission
+//! order, entry by entry. The lanes' preads then find the pages on their way
+//! or cached, and the storage reads ahead of the groups instead of a group at
+//! a time. A device holds at most ADVISED_PER_DEVICE entries advised and not
+//! yet read, across every lane and session of the process: past about that
+//! depth the storage this was measured on serves random reads more slowly.
+//! An entry counts from its advice until its pread returns, or until its
+//! transaction ends with it unread; each release wakes the worker if a
+//! transaction waits. Advice only fills the serving Mac's page cache sooner:
+//! what each pread returns, and when each frame may leave, are unchanged.
 use std::{
     collections::VecDeque,
     ffi::{c_int, c_void},
@@ -32,19 +33,21 @@ use std::{
 /// Thunderbolt RAID reads random 16 KiB pages fastest at about 16 in flight,
 /// and an SSD at a few more; a client takes at most about 48K pages a second,
 /// which about 10 in flight cover on that RAID. Whole 1 MiB entries count one
-/// each, as their reads are sequential within.
+/// each, as their reads are sequential within: three cold files streamed
+/// from a 3-drive RAID stripe fastest at about 16 such entries too, against
+/// 8 or 32.
 pub(crate) const ADVISED_PER_DEVICE: u32 = 16;
 
-/// A device (a share's st_dev) and the batches waiting for its advice, shared
-/// by every lane of the process.
+/// A device (a share's st_dev) and the transactions waiting for its advice,
+/// shared by every lane of the process.
 pub(crate) struct Device {
     id: u64,
     held: AtomicU32,
     /// The most it held at once.
     peak: AtomicU32,
-    /// Batches with entries to advise, in admission order.
+    /// Transactions with entries to advise, in admission order.
     queue: Mutex<VecDeque<Arc<Advice>>>,
-    /// The queue holds a batch: stored with the queue locked.
+    /// The queue holds a transaction: stored with the queue locked.
     queued: AtomicBool,
     /// A worker drains the queue: from its dispatch until it gives the queue
     /// up, which it may take back before it returns.
@@ -91,7 +94,7 @@ unsafe extern "C" {
     fn qos_class_self() -> u32;
 }
 
-/// How the worker left a batch.
+/// How the worker left a transaction.
 enum Left {
     /// Every entry was advised or read, or the transaction ended.
     Done,
@@ -109,8 +112,8 @@ impl Device {
             .map(|held| self.peak.fetch_max(held + 1, Relaxed))
             .is_ok()
     }
-    /// An entry it counted was read, or ended unread: a waiting batch may
-    /// take its place.
+    /// An entry it counted was read, or ended unread: a waiting transaction
+    /// may take its place.
     pub(crate) fn release(self: &Arc<Self>) {
         self.held.fetch_sub(1, SeqCst);
         self.wake();
@@ -119,7 +122,7 @@ impl Device {
     pub(crate) fn held(&self) -> u32 {
         self.held.load(SeqCst)
     }
-    /// Dispatches the worker when a batch waits and none runs.
+    /// Dispatches the worker when a transaction waits and none runs.
     fn wake(self: &Arc<Self>) {
         if !self.queued.load(SeqCst) || self.running.swap(true, SeqCst) {
             return;
@@ -134,7 +137,8 @@ impl Device {
         // SAFETY: the work owns this reference to the device.
         unsafe { dispatch_async_f(queue, context.cast_mut().cast(), work) };
     }
-    /// The worker: it advises the queue's batches while the device has room.
+    /// The worker: it advises the queue's transactions while the device has
+    /// room.
     /// Before it returns it looks again, so a release or an admission that
     /// found it running never goes without a worker: of its store of
     /// `running` and their change to `held` or `queued`, all SeqCst, one
@@ -188,7 +192,8 @@ const READ: u8 = 2;
 /// Set in Advice::next once no entry may be advised.
 const STOPPED: usize = 1 << (usize::BITS - 1);
 
-/// One batch entry: the physical ranges of its file it reads.
+/// One batch entry or READ message: the physical ranges of its file it
+/// reads.
 pub(crate) struct Entry {
     descriptor: c_int,
     /// (offset, bytes); a range of no bytes is none.
@@ -205,8 +210,8 @@ impl Entry {
     }
 }
 
-/// A batch's advice, which its transaction holds and stops before its
-/// descriptors close. Its device's worker advises its entries in order.
+/// A transaction's advice, which it holds and stops before its descriptors
+/// close. Its device's worker advises its entries in order.
 ///
 /// # Safety
 /// The worker counts an entry on the device and uses its descriptor only
@@ -215,9 +220,9 @@ impl Entry {
 /// and then it gives the count back and uses no descriptor. `stop` sets
 /// STOPPED, then waits for `inflight` to clear, both SeqCst: either the
 /// worker finds STOPPED, or `stop` sees it in flight and waits for its advice
-/// to return. So once `stop` returned, nothing of this batch counts on the
-/// device and none of its descriptors is used; the device's queue may hold
-/// it a while longer, as plain state.
+/// to return. So once `stop` returned, nothing of this transaction counts on
+/// the device and none of its descriptors is used; the device's queue may
+/// hold it a while longer, as plain state.
 pub(crate) struct Advice {
     device: Arc<Device>,
     entries: Box<[Entry]>,
@@ -228,7 +233,7 @@ pub(crate) struct Advice {
     advised: AtomicU64,
 }
 impl Advice {
-    /// A batch's advice, queued on its device.
+    /// A transaction's advice, queued on its device.
     pub(crate) fn start(device: Arc<Device>, entries: Vec<Entry>) -> Arc<Self> {
         let advice = Arc::new(Self {
             device,
@@ -303,7 +308,7 @@ impl Advice {
         (entry.state.swap(READ, AcqRel) == HELD).then_some(&self.device)
     }
     /// The transaction ends: once this returns no entry is advised, and none
-    /// counts on the device, as no pread of the batch runs any more (a
+    /// counts on the device, as no pread of the transaction runs any more (a
     /// transaction ends after its fills).
     pub(crate) fn stop(&self) {
         self.next.fetch_or(STOPPED, SeqCst);

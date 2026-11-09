@@ -94,6 +94,66 @@ fn same_name(name: &CStr, held: &str, insensitive: bool) -> bool {
     CString::new(held).is_ok_and(|held| crate::filesystem::names_match(name, &held, !insensitive))
 }
 
+/// Of `held`, each directory's names as (name, file), the files whose name
+/// matches one of the names `lost` in the same directory, as the server
+/// compares names: on a share `insensitive` to case, ASCII names ignoring
+/// ASCII case, and by CoreFoundation each pair where either is not all
+/// ASCII (same_name), so canonically equivalent spellings match on either
+/// kind of share; and the directories whose names would take the call past
+/// COMPARISONS comparisons by CoreFoundation, which it compares no further.
+/// A name `held` repeats byte for byte from `lost` is the caller's to find.
+fn matching(
+    lost: &BTreeMap<u64, Vec<&str>>,
+    held: &BTreeMap<u64, Vec<(&str, u64)>>,
+    insensitive: bool,
+) -> (BTreeSet<u64>, BTreeSet<u64>) {
+    let (mut found, mut whole) = (BTreeSet::new(), BTreeSet::new());
+    let mut comparisons = 0;
+    for (&parent, held) in held {
+        let mut left = lost[&parent].clone();
+        if insensitive && left.iter().any(|name| name.is_ascii()) {
+            // Each ASCII name left, folded to lower case, against each held
+            // ASCII name folded once.
+            let mut folded: BTreeMap<String, bool> = left
+                .iter()
+                .filter(|name| name.is_ascii())
+                .map(|name| (name.to_ascii_lowercase(), false))
+                .collect();
+            for &(name, file) in held.iter().filter(|(name, _)| name.is_ascii()) {
+                if let Some(matched) = folded.get_mut(&name.to_ascii_lowercase()) {
+                    found.insert(file);
+                    *matched = true;
+                }
+            }
+            left.retain(|name| !(name.is_ascii() && folded[&name.to_ascii_lowercase()]));
+        }
+        // By CoreFoundation, each pair where either spelling is not all
+        // ASCII.
+        let others = held.iter().filter(|(name, _)| !name.is_ascii()).count();
+        let needed: usize = left
+            .iter()
+            .map(|name| if name.is_ascii() { others } else { held.len() })
+            .sum();
+        if comparisons + needed > COMPARISONS {
+            whole.insert(parent);
+            continue;
+        }
+        comparisons += needed;
+        for name in left {
+            let ascii = name.is_ascii();
+            let Ok(name) = CString::new(name) else {
+                continue;
+            };
+            for &(held, file) in held {
+                if !(ascii && held.is_ascii()) && same_name(&name, held, insensitive) {
+                    found.insert(file);
+                }
+            }
+        }
+    }
+    (found, whole)
+}
+
 #[derive(Clone)]
 struct Name {
     parent: u64,
@@ -445,49 +505,9 @@ impl Namespace {
                 }
             }
         }
-        let mut comparisons = 0;
-        for (&parent, held) in &held {
-            let mut left = lost[&parent].clone();
-            if insensitive && left.iter().any(|name| name.is_ascii()) {
-                // Each ASCII name left, folded to lower case, against each
-                // held ASCII name folded once.
-                let mut folded: BTreeMap<String, bool> = left
-                    .iter()
-                    .filter(|name| name.is_ascii())
-                    .map(|name| (name.to_ascii_lowercase(), false))
-                    .collect();
-                for &(name, file) in held.iter().filter(|(name, _)| name.is_ascii()) {
-                    if let Some(found) = folded.get_mut(&name.to_ascii_lowercase()) {
-                        marked.insert(file);
-                        *found = true;
-                    }
-                }
-                left.retain(|name| !(name.is_ascii() && folded[&name.to_ascii_lowercase()]));
-            }
-            // By CoreFoundation, each pair where either spelling is not all
-            // ASCII.
-            let others = held.iter().filter(|(name, _)| !name.is_ascii()).count();
-            let needed: usize = left
-                .iter()
-                .map(|name| if name.is_ascii() { others } else { held.len() })
-                .sum();
-            if comparisons + needed > COMPARISONS {
-                marked.insert(parent);
-                continue;
-            }
-            comparisons += needed;
-            for name in left {
-                let ascii = name.is_ascii();
-                let Ok(name) = CString::new(name) else {
-                    continue;
-                };
-                for &(held, file) in held {
-                    if !(ascii && held.is_ascii()) && same_name(&name, held, insensitive) {
-                        marked.insert(file);
-                    }
-                }
-            }
-        }
+        let (found, whole) = matching(&lost, &held, insensitive);
+        marked.extend(found);
+        marked.extend(whole);
         // Each ancestor visited: whether it is marked, below a mark, or not
         // followed up to the root.
         let mut covered: BTreeMap<u64, bool> = BTreeMap::new();
@@ -531,6 +551,62 @@ impl Namespace {
                         .is_none_or(|name| parent_covered(name.parent))
             })
             .collect()
+    }
+    /// Of the items the kernel holds, those the namespace holds at a name
+    /// of `roots`, each a directory's identity on the share, P, and the name
+    /// N in it at which an item went away on the share, matched as below
+    /// matches it: one lookup in P finds N byte for byte, and past that N is
+    /// compared with the names in P of the items the kernel holds, so the
+    /// call never reads every name P holds. An empty N, where more went
+    /// away than the share names, names every item the kernel holds in P. A
+    /// P the namespace does not hold names nothing, and one whose names
+    /// would take the call past COMPARISONS by CoreFoundation only what it
+    /// matched without them.
+    fn held_at(&self, roots: &[(u64, String)], insensitive: bool) -> BTreeSet<u64> {
+        let mut found = BTreeSet::new();
+        let mut lost: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
+        for (remote, name) in roots {
+            let Some(&parent) = self.remote.get(remote) else {
+                continue;
+            };
+            if name.is_empty() {
+                found.extend(
+                    self.children
+                        .get(&parent)
+                        .into_iter()
+                        .flat_map(BTreeMap::values)
+                        .map(|child| child.file),
+                );
+                continue;
+            }
+            let name = name.strip_prefix('\u{feff}').unwrap_or(name);
+            match self
+                .children
+                .get(&parent)
+                .map(|children| children.get(name))
+            {
+                Some(Some(child)) => {
+                    found.insert(child.file);
+                }
+                Some(None) => lost.entry(parent).or_default().push(name),
+                None => {}
+            }
+        }
+        if !lost.is_empty() {
+            let mut held: BTreeMap<u64, Vec<(&str, u64)>> = BTreeMap::new();
+            for &file in self.items.keys() {
+                for name in self.names.get(&file).map_or(&[][..], Vec::as_slice) {
+                    if lost.contains_key(&name.parent) {
+                        held.entry(name.parent)
+                            .or_default()
+                            .push((&name.name, file));
+                    }
+                }
+            }
+            found.extend(matching(&lost, &held, insensitive).0);
+        }
+        found.retain(|file| *file != self.root.identifier && self.items.contains_key(file));
+        found
     }
     pub(crate) fn paths(&self, file: FileRef) -> Vec<String> {
         if !self.owns(file) {
@@ -664,6 +740,18 @@ pub(crate) unsafe fn below(
 ) -> BTreeSet<u64> {
     // SAFETY: serialized live owner.
     unsafe { &*owner }.below(files, roots, insensitive)
+}
+/// Of the items the kernel holds, those the namespace holds at a name of
+/// `roots`, each a directory's identity on the share and a name in it at
+/// which an item went away, matched by the share's case rule
+/// (Namespace::held_at).
+pub(crate) unsafe fn held_at(
+    owner: *const Namespace,
+    roots: &[(u64, String)],
+    insensitive: bool,
+) -> BTreeSet<u64> {
+    // SAFETY: serialized live owner.
+    unsafe { &*owner }.held_at(roots, insensitive)
 }
 pub(crate) unsafe fn file_for_item(
     owner: *const Namespace,

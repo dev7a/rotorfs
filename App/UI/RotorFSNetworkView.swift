@@ -2,9 +2,9 @@ import SwiftUI
 
 /// The trusted Macs as a list, grouped by the link their open folders are
 /// running over: the cable first, then Ethernet, then Wi-Fi, then a link
-/// nothing named, and the Macs nothing reaches last. One card of groups on
-/// the Map's own margins, and the page scrolls once the groups outgrow the
-/// window.
+/// nothing named, and the Macs nothing reaches last. A grouped form, one
+/// section per link with its name over the box, the way System Settings
+/// draws a list; the form scrolls once the groups outgrow the window.
 ///
 /// Nothing here connects or disconnects anything. The only press that
 /// changes a thing is inside the details popover the info button opens,
@@ -12,65 +12,42 @@ import SwiftUI
 struct RotorFSNetworkView: View {
     @Bindable var store: RotorFSUIStore
     let performance: RotorFSPerformanceModel
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollView(.vertical) {
-                card
-                    .padding(.top, 26)
-                    .padding(.horizontal, 40)
-                    .padding(.bottom, 16)
-            }
-            .scrollIndicators(.automatic)
-            .frame(maxHeight: .infinity, alignment: .top)
-            // Where a connection is ended, since this view ends none.
-            // The Mac card's folder list closes with the same sentence,
-            // said of that Mac's folders rather than of the page — and
-            // only over a list of Macs, not under the line that says there
-            // is none.
-            if !store.networkGroups.isEmpty {
-                Text(RotorFSMacCardPresentation.ejectToDisconnectLine)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.bottom, 18)
-            }
-        }
-        .frame(minWidth: 920, minHeight: 600)
-        // The page paints the same ground the Map does, so a card reads
-        // lighter than the pane it sits on in both appearances.
-        .background(RotorFSPalette.ground(colorScheme))
-        .accessibilityIdentifier("network-page")
-    }
-
-    /// One card, a group per link. A group is its own 6 pt column inside
-    /// the card's 14 pt stack, so a caption sits closer to the rows it
-    /// names than to the group above it.
-    @ViewBuilder
-    private var card: some View {
         let groups = store.networkGroups
-        VStack(alignment: .leading, spacing: 14) {
+        Form {
             if groups.isEmpty {
-                emptyLine
+                Section { emptyLine }
             }
             ForEach(groups) { group in
-                VStack(alignment: .leading, spacing: 6) {
-                    RotorFSCardCaption(group.title)
-                    VStack(spacing: 0) {
-                        ForEach(Array(group.macs.enumerated()), id: \.element.id) {
-                            index, card in
-                            if index > 0 { Divider() }
-                            RotorFSNetworkRow(card: card, store: store,
-                                              performance: performance)
-                        }
+                Section(group.title) {
+                    ForEach(group.macs) { card in
+                        RotorFSNetworkRow(
+                            card: card, store: store, performance: performance)
                     }
                 }
             }
         }
-        .rotorFSCard(width: nil)
+        .formStyle(.grouped)
+        .scrollEdgeEffectStyle(.soft, for: .bottom)
+        // Where a connection is ended, since this view ends none. The Mac
+        // card's folder list closes with the same sentence, said of that
+        // Mac's folders rather than of the page — and only over a list of
+        // Macs, not under the line that says there is none.
+        .safeAreaBar(edge: .bottom) {
+            if !groups.isEmpty {
+                Text(RotorFSMacCardPresentation.ejectToDisconnectLine)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 8)
+                    .padding(.bottom, 18)
+            }
+        }
+        .toolbar { RotorFSShareFolderToolbarItem(store: store) }
+        .accessibilityIdentifier("network-page")
     }
 
-    /// With no Mac to list the card holds one line rather than the Map's
+    /// With no Mac to list the form holds one line rather than the Map's
     /// dashed invitation: a list lists, it does not invite. A trust
     /// inventory still loading or unreadable has no ground to say no Mac
     /// is known, which is the rule the Map's placeholder reads too. A Mac
@@ -132,7 +109,7 @@ struct RotorFSNetworkRow: View {
             .accessibilityLabel(accessibilitySummary)
             infoButton
         }
-        .padding(.vertical, 9)
+        .padding(.vertical, 3)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(
             "network-row-\(card.trustID?.uuidString.lowercased() ?? card.id)")
@@ -142,7 +119,7 @@ struct RotorFSNetworkRow: View {
     /// the day trust began; off the cable, when the Mac was last seen and
     /// the day trust began. It does not lead with `Not connected` the way
     /// the Mac's card does: the caption above the row has said that, and
-    /// saying it twice under `NOT CONNECTED` reads as two facts.
+    /// saying it twice under `Not connected` reads as two facts.
     static func subtitle(for card: RotorFSMacCardPresentation) -> String {
         parts(for: card).joined(separator: " · ")
     }

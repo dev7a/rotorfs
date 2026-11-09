@@ -14,11 +14,6 @@ private enum RotorFSAppLifecycleTests {
                 arguments: ["RotorFS"], launchedAsLoginItem: true) == .login,
             "a login-item launch stays distinct from a manual launch")
         checkLoginLaunchAppleEvent()
-        // The lifecycle's window rule cannot see the UI's scene ids, so it
-        // spells the Map's own; both are compiled here.
-        check(
-            RotorFSAppWindows.managementSceneID == RotorFSSceneID.management,
-            "the window rule counts the scene the Map opens as an app window")
 
         for command in [
             "--service-register", "--service-unregister", "--service-status",
@@ -99,7 +94,6 @@ private enum RotorFSAppLifecycleTests {
         checkInstallationLocation()
         checkRegistrationChanges()
         checkNotificationPreference()
-        checkAppWindows()
         checkAppPresence()
         // What this suite can say about Settings' General pane is that it
         // builds with no store in the binary at all, which is the whole
@@ -107,54 +101,6 @@ private enum RotorFSAppLifecycleTests {
         // proof. What the pane draws is captured by the off-screen hosts
         // in Tests/RotorFSUIViewTests.swift.
         print("RotorFSAppLifecycleTests passed")
-    }
-
-    /// Only the Map and Settings make RotorFS a regular app; the menu
-    /// bar's own windows, and anything unnamed, never do.
-    private static func checkAppWindows() {
-        check(
-            RotorFSAppWindows.isAppWindow(
-                identifier: RotorFSAppWindows.managementSceneID),
-            "the management scene's window is an app window")
-        check(
-            RotorFSAppWindows.isAppWindow(
-                identifier:
-                    "\(RotorFSAppWindows.managementSceneID)-AppWindow-1"),
-            "a numbered management window is still an app window")
-        check(
-            RotorFSAppWindows.isAppWindow(
-                identifier: RotorFSAppWindows.settingsWindowIdentifier) &&
-                RotorFSAppWindows.settingsWindowIdentifier ==
-                "com_apple_SwiftUI_Settings_window",
-            "the SwiftUI Settings window is an app window")
-        check(
-            !RotorFSAppWindows.isAppWindow(identifier: nil) &&
-                !RotorFSAppWindows.isAppWindow(identifier: ""),
-            "an unnamed window is never an app window")
-        check(
-            !RotorFSAppWindows.isAppWindow(
-                identifier: "menu-bar-extra") &&
-                !RotorFSAppWindows.isAppWindow(
-                    identifier: "com.apple.SwiftUI.MenuBarExtra") &&
-                !RotorFSAppWindows.isAppWindow(
-                    identifier: "NSStatusBarWindow") &&
-                !RotorFSAppWindows.isAppWindow(
-                    identifier: "managementless"),
-            "the menu bar's panels and a merely similar name stay out")
-        // The trust request sheet is raised on the RotorFS window alone,
-        // whichever page it is showing, so that window is told apart from
-        // Settings by the same pure rule.
-        check(
-            RotorFSAppWindows.isRotorFSWindow(
-                identifier: RotorFSAppWindows.managementSceneID) &&
-                RotorFSAppWindows.isRotorFSWindow(
-                    identifier:
-                        "\(RotorFSAppWindows.managementSceneID)-AppWindow-1") &&
-                !RotorFSAppWindows.isRotorFSWindow(
-                    identifier: RotorFSAppWindows.settingsWindowIdentifier) &&
-                !RotorFSAppWindows.isRotorFSWindow(identifier: nil) &&
-                !RotorFSAppWindows.isRotorFSWindow(identifier: "managementless"),
-            "the RotorFS window is told apart from Settings and the panels")
     }
 
     /// The policy is a function of two facts, so a recompute that reads

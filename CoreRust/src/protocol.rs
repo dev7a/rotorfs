@@ -19,8 +19,9 @@ header_constants! {
     // RDMA write names its file ranges in a table and sends each message at
     // its own length; a file's creation opens the file and answers its
     // read-write handle; a data header's checksum covers the header on every
-    // message and its payload on the messages it flags.
-    TLShareProtocolVersion: c_int = 27;
+    // message and its payload on the messages it flags; Changes names the
+    // files that went away (`TLShareChangeGone`).
+    TLShareProtocolVersion: c_int = 28;
     TLShareReadBatchMaximum: c_int = 12;
     TLShareMaximumReadLanes: c_int = 4;
     TLShareReadStripeBytes: c_int = 4 * 1024 * 1024;
@@ -141,15 +142,23 @@ header_constants! {
     /// size entries journaled after the cursor (size at most
     /// `TLShareMaximumChanges`), back to back: each a `TLShareChangeWire`
     /// and then its nameLength bytes of name, so payloadLength is the sum of
-    /// 16 + nameLength. An entry's flags are `TLShareChangeSubtree` or 0, no
-    /// other bit. Flags 0, with no name, say a name appeared, or may have
-    /// appeared, in the directory inode names, each such directory once.
-    /// Subtree, with a name of 1 to NAME_MAX bytes that is not "." or ".."
-    /// and holds no '/' or NUL, says the entry of that name in that directory
-    /// was a directory that moved away, went away or was replaced, so a name
-    /// may have changed anywhere below what a client held there; each
-    /// (directory, name) once, and the directory is journaled with flags 0
-    /// too. Reset in response.mode says the cursor is another journal's,
+    /// 16 + nameLength. An entry's flags are `TLShareChangeSubtree`,
+    /// `TLShareChangeGone` or 0, no other bit. Flags 0, with no name, say a
+    /// name appeared, or may have appeared, in the directory inode names,
+    /// each such directory once. Subtree, with a name of 1 to NAME_MAX bytes
+    /// that is not "." or ".." and holds no '/' or NUL, says the entry of
+    /// that name in that directory was a directory that moved away, went away
+    /// or was replaced, so a name may have changed anywhere below what a
+    /// client held there; each (directory, name) once, and the directory is
+    /// journaled with flags 0 too. Gone, with a name of the same form, says
+    /// the entry of that name in that directory was an item other than a
+    /// directory that was removed, renamed away or replaced, so a client may
+    /// hold an item there that is gone from the folder; each (directory, name)
+    /// once, and the directory is journaled with flags 0 too when a name may
+    /// have appeared there. Gone with no name says more such items went away
+    /// in that directory than the server names, so a client may hold any
+    /// item there that is gone from the folder; once per directory. Reset
+    /// in response.mode says the cursor is another journal's,
     /// below the journal's floor (the sequence of the last entry it dropped,
     /// or its head when it last reset) or past its head, so any directory may
     /// have gained a name; it carries no entries. A server whose folder no
@@ -159,6 +168,7 @@ header_constants! {
     TLShareChangesReset: c_int = 1 << 0;
     TLShareMaximumChanges: c_int = 1024;
     TLShareChangeSubtree: c_int = 1 << 0;
+    TLShareChangeGone: c_int = 1 << 1;
 
     // TLShareTransport.
     TLShareTransportRDMA: u32 = 1;
@@ -481,8 +491,8 @@ pub struct TLShareDirectoryEntryWire {
 
 /// The head of one entry of a Changes response's payload: a directory's
 /// inode, the identity a response's itemID carries, its
-/// `TLShareChangeSubtree` flag, and the length of the name that follows it,
-/// 0 unless the flag is set.
+/// `TLShareChangeSubtree` or `TLShareChangeGone` flag, and the length of the
+/// name that follows it, 0 unless a flag is set.
 #[allow(non_snake_case)]
 #[repr(C, packed)]
 pub struct TLShareChangeWire {

@@ -225,6 +225,24 @@ enum RotorFSFolderUpdatesPreference {
     }
 }
 
+/// "Watch for items other Macs remove": while a folder from another Mac is
+/// connected, this Mac checks that Mac's change journal every 5 seconds and
+/// has macOS forget the items that Mac removed, moved or replaced, so a new
+/// item can take the name, on unless the user turned it off. The App writes
+/// it from Settings through the App Group suite; the extension's volumes
+/// read it under the same key (RotorFSVolumeRemovalsKey in
+/// Core/RotorFSCore.h) at most once a second, as they check and as an
+/// operation ends, so a change applies right away.
+enum RotorFSRemovalsPreference {
+    static let key = "removals"
+    static func isEnabled(in defaults: UserDefaults? = RotorFSNotificationPreference.sharedDefaults()) -> Bool {
+        defaults?.object(forKey: key) as? Bool ?? true
+    }
+    static func setEnabled(_ enabled: Bool, in defaults: UserDefaults? = RotorFSNotificationPreference.sharedDefaults()) {
+        defaults?.set(enabled, forKey: key)
+    }
+}
+
 /// The user's one switch for every RotorFS notification, the trust banner
 /// and the connection-interruption banners alike. The App writes it from
 /// Settings and the Agent reads it before it publishes, through the

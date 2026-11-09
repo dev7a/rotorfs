@@ -437,7 +437,7 @@ impl Engine<'_> {
                     offset,
                     length,
                     entries: Vec::new(),
-                    device: None,
+                    device: self.session.advised_device(),
                     _fds: vec![fd],
                 },
                 taken,

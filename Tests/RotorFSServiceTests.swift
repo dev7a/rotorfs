@@ -5803,6 +5803,24 @@ private enum RotorFSServiceTests {
                         read == enabled,
                       "the extension's volumes see the switch the App wrote")
         }
+        // The removals switch takes the same path, under its own key.
+        let removalsSuite = "com.dev7a.RotorFS.tests.removals." + UUID().uuidString
+        let removalsDefaults = UserDefaults(suiteName: removalsSuite)!
+        defer { removalsDefaults.removePersistentDomain(forName: removalsSuite) }
+        try check(RotorFSRemovalsPreference.key == RotorFSVolumeRemovalsKey &&
+                    RotorFSRemovalsPreference.isEnabled(in: removalsDefaults) &&
+                    RotorFSRemovalsPreference.isEnabled(in: nil),
+                  "items other Macs remove are watched for unless the user turned it off")
+        for enabled in [false, true] {
+            RotorFSRemovalsPreference.setEnabled(enabled, in: removalsDefaults)
+            let suite = removalsSuite as CFString
+            CFPreferencesAppSynchronize(suite)
+            let read = CFPreferencesCopyAppValue(RotorFSVolumeRemovalsKey as CFString, suite) as? Bool
+            try check(RotorFSRemovalsPreference.isEnabled(in: removalsDefaults) == enabled &&
+                        RotorFSFolderUpdatesPreference.isEnabled(in: removalsDefaults) &&
+                        read == enabled,
+                      "the extension's volumes see the removals switch the App wrote, apart from folder updates")
+        }
         try verifyReconnectResumesTheInterruptedConnection(
             mockURL: bundledMockURL, connection: connection,
             connectionsURL: connectionsURL, logURL: logURL,
@@ -7275,6 +7293,14 @@ private enum RotorFSServiceTests {
                 Entry(inode: directory.st_ino, flags: UInt32(TLShareChangeSubtree), name: "gone"),
                 Entry(inode: directory.st_ino, flags: 0),
             ]
+        }
+        // A file removed there journals that directory with its name, as
+        // gone, and resets nothing.
+        try check(
+            unlink(sub.appendingPathComponent("new").path) == 0, "a file is removed from the folder")
+        try waitUntil("the stream to journal the directory where a file went away as gone") {
+            (try? poll(started.journal, started.cursor))?.entries.contains(
+                Entry(inode: directory.st_ino, flags: UInt32(TLShareChangeGone), name: "new")) == true
         }
         try FileManager.default.moveItem(at: folder, to: moved)
         try waitUntil("a maintain pass to restart the moved folder's watch") {

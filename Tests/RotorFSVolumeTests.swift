@@ -277,7 +277,10 @@ private func namespaceTests() {
     check(renameat(reader.rootFD, "dir", reader.rootFD, "old-dir") == 0, "move original parent")
     check(mkdirat(reader.rootFD, "dir", 0o700) == 0, "replacement directory")
     reader.hostFile("dir/child", "original")
-    lookup(v, dir, "child", ESTALE)
+    let cache = probe(v)
+    cache.releaseGate.signal()
+    lookup(v, dir, "child", ENOENT)
+    check(cache.calls == 1, "a lookup in a replaced parent revokes the parent")
     stop(v)
 }
 
@@ -431,9 +434,11 @@ private func snapshotTests() {
     let empty = lookup(v, top, "d0")!
     check(renameat(reader.rootFD, "d0", reader.rootFD, "old-empty") == 0, "replace empty directory")
     check(mkdirat(reader.rootFD, "d0", 0o700) == 0, "new empty directory")
+    let cache = probe(v)
+    cache.releaseGate.signal()
     check(
-        list(v, empty)?.code == invalidDirectoryCookie,
-        "listing identity rejects empty replacement")
+        list(v, empty)?.code == Int(ENOENT) && cache.calls == 1,
+        "listing identity rejects empty replacement, and the listing revokes the lost directory")
     reader.sessionFailed = true
     for cookie in 0..<UInt64(3) {
         check(
@@ -1989,6 +1994,8 @@ private let createdFile = UInt32(kFSEventStreamEventFlagItemCreated | kFSEventSt
 private let renamedFile = UInt32(kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemIsFile)
 /// FSEvents.h's event flags for a directory that went away.
 private let removedDirectory = UInt32(kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemIsDir)
+/// FSEvents.h's event flags for a file that went away.
+private let removedFile = UInt32(kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemIsFile)
 
 /// Waits up to twenty seconds for `signal`, which a tick of the volume's
 /// gives: ticks come fifteen seconds apart once every miss is ten seconds
@@ -2470,6 +2477,11 @@ private func setFolderUpdates(_ enabled: Bool) {
     UserDefaults(suiteName: folderUpdatesSuite)!.set(enabled, forKey: RotorFSVolumeFolderUpdatesKey)
 }
 
+/// Sets the run's removals switch as the App writes it.
+private func setRemovals(_ enabled: Bool) {
+    UserDefaults(suiteName: folderUpdatesSuite)!.set(enabled, forKey: RotorFSVolumeRemovalsKey)
+}
+
 /// The user's folder-updates switch, which the volume reads at most once a
 /// second, at a miss and at each tick. Turned off while a directory is armed
 /// and the volume polls, the first tick that reads it drops the directory
@@ -2545,6 +2557,84 @@ private func folderUpdatesSwitchTests() {
     // The stop answers once no purge is being made.
     stop(v)
     check(purges.items.count == 1, "the switch drops sub with no purge: \(purges.items.count) purges")
+}
+
+/// With the removals switch on, the volume polls the share's change journal
+/// for as long as it runs, from its first operation, and each item it holds
+/// at a name where the journal says something went away is looked up on the
+/// share again; once the share lost it, the volume revokes it with no reply
+/// waiting: a file the host removed, one it replaced by a rename onto the
+/// name, and a folder it removed, a subtree's. The names then find what the
+/// share holds there. A name the journal reports that still holds its item
+/// keeps it, and so does a file open on this Mac, whose handle still reaches
+/// it. Off, the first tick that reads it schedules no other, so the volume
+/// polls no more; on again, the volume's next operation starts the ticks.
+private func removalsTests() {
+    setRemovals(true)
+    let reader = LocalReader()
+    reader.peer.noteChanges()
+    for name in ["gone", "replaced", "source", "kept", "open"] { reader.hostFile(name, name) }
+    check(mkdirat(reader.rootFD, "folder", 0o700) == 0, "host creates folder")
+    let v = reader.volume()
+    let ticks = watchDelayedWork(executor(v))
+    let cache = probe(v)
+    let top = root(v)
+    let gone = lookup(v, top, "gone")!
+    let replaced = lookup(v, top, "replaced")!
+    let kept = lookup(v, top, "kept")!
+    let held = lookup(v, top, "open")!
+    let folder = lookup(v, top, "folder")!
+    check(open(v, held) == nil, "this Mac opens a file")
+    // The first poll, a second after the first operation, finds the journal
+    // reset; the host's changes come after it.
+    awaitPolls(reader, 1)
+    check(
+        unlinkat(reader.rootFD, "gone", 0) == 0
+            && renameat(reader.rootFD, "source", reader.rootFD, "replaced") == 0
+            && unlinkat(reader.rootFD, "open", 0) == 0
+            && unlinkat(reader.rootFD, "folder", AT_REMOVEDIR) == 0,
+        "the host takes the items away")
+    reader.peer.noteChanges([
+        ("gone", removedFile), ("source", renamedFile), ("replaced", renamedFile),
+        ("kept", removedFile), ("open", removedFile), ("folder", removedDirectory),
+    ])
+    for _ in 0..<3 { cache.releaseGate.signal() }
+    for _ in 0..<3 { awaitTick(cache.entered, "a later poll revokes an item the share lost") }
+    // An attribute read of a revoked item, or one whose revocation is still
+    // being made, answers ENOENT and revokes nothing more.
+    for item in [gone, replaced, folder] {
+        check(attributes(v, item)?.code == Int(ENOENT), "an item the poll revoked answers ENOENT")
+    }
+    check(
+        cache.calls == 3 && [gone, replaced, folder].allSatisfy { $0.file.revocation == .complete },
+        "the items the share lost are revoked, each once: \(cache.calls) revocations")
+    check(
+        attributes(v, kept) == nil && kept.file.revocation == .none
+            && attributes(v, held) == nil && held.file.revocation == .none,
+        "an item still at its name, and one open on this Mac, stay")
+    lookup(v, top, "gone", ENOENT)
+    lookup(v, top, "folder", ENOENT)
+    check(lookup(v, top, "replaced") !== replaced, "the replaced name finds the item renamed onto it")
+    close(v, held)
+    // Off, the volume polls no more. A tick comes seconds after the one
+    // before it, so each reads the switch again: at most the one running as
+    // it turns off schedules another.
+    let scheduled = ticks.count
+    setRemovals(false)
+    repeat {
+        awaitTick(ticks.finished, "the volume's next tick runs")
+    } while ticks.pending > 0 && ticks.count <= scheduled + 1
+    check(ticks.pending == 0, "the first tick that reads the switch off schedules no other")
+    // On again, the next operation once the volume's read of the switch is
+    // a second old starts the ticks.
+    setRemovals(true)
+    usleep(1_100_000)
+    let polls = reader.changesPolls
+    check(lookup(v, top, "kept") === kept, "an operation")
+    awaitPolls(reader, polls + 1)
+    unwatchDelayedWork()
+    stop(v)
+    setRemovals(false)
 }
 
 /// A revocation's completion counts itself as it is queued, as every
@@ -2878,6 +2968,116 @@ private func lostItemTests() {
         "a lost folder and the item below it are each revoked")
     stop(v)
 
+    // A folder at the top level that the host moved away, or replaced, and
+    // that the kernel lists through the item it still holds (FB25243414):
+    // the listing revokes it before it answers ENOENT, a revoked folder
+    // stays gone, and its name then leads to the replacement, which lists.
+    for replaced in [false, true] {
+        let reader = LocalReader()
+        check(mkdirat(reader.rootFD, "folder", 0o700) == 0, "the host's folder")
+        reader.hostFile("folder/old", "old")
+        let v = reader.volume()
+        let folder = lookup(v, root(v), "folder")!
+        check(
+            renameat(reader.rootFD, "folder", trash, replaced ? "replaced-folder" : "moved-folder") == 0,
+            "the host moves the folder away")
+        if replaced {
+            check(mkdirat(reader.rootFD, "folder", 0o700) == 0, "the host's new folder")
+            reader.hostFile("folder/new", "new")
+        }
+        let cache = probe(v)
+        cache.releaseGate.signal()
+        check(
+            list(v, folder)?.code == Int(ENOENT),
+            "a listing of the folder the share lost answers ENOENT")
+        check(
+            cache.calls == 1 && folder.file.revocation == .complete,
+            "it revokes the folder from the kernel's cache before it answers")
+        check(
+            list(v, folder)?.code == Int(ENOENT) && attributes(v, folder)?.code == Int(ENOENT)
+                && cache.calls == 1,
+            "a revoked folder stays gone")
+        if replaced {
+            let fresh = lookup(v, root(v), "folder")!
+            let listed = Packer()
+            check(
+                fresh !== folder && list(v, fresh, into: listed) == nil && listed.names.contains("new")
+                    && !listed.names.contains("old"),
+                "the name leads to the new folder, which lists")
+        } else {
+            _ = lookup(v, root(v), "folder", ENOENT)
+        }
+        stop(v)
+    }
+
+    // A lookup in a folder the host replaced finds the name in another
+    // folder: it revokes the folder it was asked about before it answers
+    // ENOENT, so the kernel looks the folder's own name up again. A name
+    // that only misses on the share, as in a folder the host moved away,
+    // says nothing about the folder, which is not revoked.
+    for replaced in [false, true] {
+        let reader = LocalReader()
+        check(mkdirat(reader.rootFD, "folder", 0o700) == 0, "the host's folder")
+        reader.hostFile("folder/child", "old")
+        let v = reader.volume()
+        let folder = lookup(v, root(v), "folder")!
+        check(
+            renameat(reader.rootFD, "folder", trash, replaced ? "replaced-parent" : "moved-parent") == 0,
+            "the host moves the folder away")
+        guard replaced else {
+            _ = lookup(v, folder, "child", ENOENT)
+            check(folder.file.revocation == .none, "a name that misses on the share revokes nothing")
+            stop(v)
+            continue
+        }
+        check(mkdirat(reader.rootFD, "folder", 0o700) == 0, "the host's new folder")
+        reader.hostFile("folder/child", "new")
+        let cache = probe(v)
+        cache.releaseGate.signal()
+        _ = lookup(v, folder, "child", ENOENT)
+        check(
+            cache.calls == 1 && folder.file.revocation == .complete,
+            "a lookup in the folder the share replaced revokes the folder before it answers")
+        _ = lookup(v, folder, "child", ENOENT)
+        check(cache.calls == 1, "a lookup in a revoked folder answers ENOENT")
+        let fresh = lookup(v, root(v), "folder")!
+        check(
+            fresh !== folder && lookup(v, fresh, "child") != nil,
+            "the name leads to the new folder and its child")
+        stop(v)
+    }
+
+    // A listing joins the revocation an attribute lookup started.
+    reader = LocalReader()
+    check(mkdirat(reader.rootFD, "away", 0o700) == 0, "the host's folder")
+    v = reader.volume()
+    let away = lookup(v, root(v), "away")!
+    check(unlinkat(reader.rootFD, "away", AT_REMOVEDIR) == 0, "the host deletes the folder")
+    expireObservations(v, away)
+    cache = probe(v)
+    let read = DispatchSemaphore(value: 0)
+    handler(v).getAttributes(FSItem.GetAttributesRequest(), of: away, context: testContext()) {
+        result, error in
+        check(result == nil && code(error) == Int(ENOENT), "the attribute lookup answers ENOENT")
+        read.signal()
+    }
+    awaitSignal(cache.entered, "the kernel's revoke holds the revocation")
+    let listing = DispatchSemaphore(value: 0)
+    handler(v).enumerateDirectory(
+        away, startingAt: FSDirectoryCookie(rawValue: 0), verifier: FSDirectoryVerifier(rawValue: 0),
+        attributes: nil, packer: Packer().packer, context: testContext()
+    ) { result, error in
+        check(result == nil && code(error) == Int(ENOENT), "the joined listing answers ENOENT")
+        listing.signal()
+    }
+    execute(v) {}
+    check(!signalled(listing, within: 0), "the listing waits for the attribute lookup's revocation")
+    cache.releaseGate.signal()
+    awaitSignal(read)
+    awaitSignal(listing)
+    check(cache.calls == 1, "the listing joins the attribute lookup's revocation")
+    stop(v)
+
     // An attribute lookup joins the revocation an open started.
     reader = LocalReader()
     reader.hostFile("joined")
@@ -3079,13 +3279,15 @@ private func nameBoundaryTests() {
         let core = volumeCore(volume)
         for value in invalid {
             var result = RotorFSVolumeNameResult()
+            var lost: UnsafeMutableRawPointer?
             let error = withName(value) { name in
-                RotorFSVolumeLookup(core, Unmanaged.passUnretained(top).toOpaque(), name, &result)
-                    .error
+                RotorFSVolumeLookup(
+                    core, Unmanaged.passUnretained(top).toOpaque(), name, &lost, &result
+                ).error
             }
             check(
                 error?.code == Int(EINVAL) && result.item == nil && result.name.bytes == nil
-                    && result.file.identifier == 0,
+                    && result.file.identifier == 0 && lost == nil,
                 "invalid native names are rejected without returning objects")
         }
     }
@@ -4070,7 +4272,8 @@ private let caseVolumeIO = RotorFSVolumeIO(
     },
     followChanges: { _ in fail("the case misses no name") },
     storedFailure: { _, _ in fail("the case reads nothing") },
-    smallReads: { _ in fail("the case reads nothing") })
+    smallReads: { _ in fail("the case reads nothing") },
+    followRemovals: { _ in false })
 
 /// Runs `body` as an operation `core` admitted, on its executor, and waits
 /// for its completion.
@@ -4125,10 +4328,11 @@ private func refusedConstructionTests() {
         RotorFSVolumeNameResultRelease(&value)
         let packed = Box<[String]>([])
         var token: UInt64 = 0
+        var lost: UnsafeMutableRawPointer?
         let listed = RotorFSVolumeEnumerate(
-            core, top, 0, 0, true, Unmanaged.passUnretained(packed).toOpaque(), &token)
+            core, top, 0, 0, true, Unmanaged.passUnretained(packed).toOpaque(), &lost, &token)
         check(
-            listed.code == EOVERFLOW && packed.value.isEmpty && token == 0,
+            listed.code == EOVERFLOW && packed.value.isEmpty && token == 0 && lost == nil,
             "a listing whose identities cannot be made is EOVERFLOW, packs nothing and keeps no verifier")
     }
     refusingConstruction = false
@@ -4136,14 +4340,18 @@ private func refusedConstructionTests() {
     perform(core) {
         let packed = Box<[String]>([])
         var token: UInt64 = 0
+        var lost: UnsafeMutableRawPointer?
         let listed = RotorFSVolumeEnumerate(
-            core, top, 0, 0, true, Unmanaged.passUnretained(packed).toOpaque(), &token)
+            core, top, 0, 0, true, Unmanaged.passUnretained(packed).toOpaque(), &lost, &token)
         check(
-            listed.code == 0 && token != 0 && Set(packed.value).isSuperset(of: ["listed", "made"]),
+            listed.code == 0 && token != 0 && lost == nil
+                && Set(packed.value).isSuperset(of: ["listed", "made"]),
             "the listing after the refusals packs every name: \(packed.value)")
         var value = RotorFSVolumeNameResult()
-        let failure = withName(Array("made".utf8)) { RotorFSVolumeLookup(core, top, $0, &value) }
-        check(failure.code == 0 && value.item != nil, "the refused creation's name is found after it")
+        let failure = withName(Array("made".utf8)) { RotorFSVolumeLookup(core, top, $0, &lost, &value) }
+        check(
+            failure.code == 0 && value.item != nil && lost == nil,
+            "the refused creation's name is found after it")
         RotorFSVolumeNameResultRelease(&value)
     }
     let stopped = DispatchSemaphore(value: 0)
@@ -4176,6 +4384,9 @@ private enum RotorFSVolumeTests {
         else { fail("NSBundle's Info.plist values are there to replace") }
         systemInfoValue = method_getImplementation(infoValueMethod)
         method_setImplementation(infoValueMethod, imp_implementationWithBlock(infoValue))
+        // The removals switch reads off but in removalsTests: its ticks
+        // would poll beside the polls the folder-change cases count.
+        setRemovals(false)
         // The cases run in this order; naming some on the command line runs
         // those alone, as a mutation run of one behavior does.
         let cases: [(String, () -> Void)] = [
@@ -4226,6 +4437,7 @@ private enum RotorFSVolumeTests {
             ("readsBehindRevocationTests", readsBehindRevocationTests),
             ("failureAndReclaimTests", failureAndReclaimTests),
             ("lostItemTests", lostItemTests),
+            ("removalsTests", removalsTests),
             ("failedSessionRootTests", failedSessionRootTests),
             ("resumeTests", resumeTests),
             ("handoverTests", handoverTests),

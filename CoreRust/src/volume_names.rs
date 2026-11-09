@@ -393,16 +393,10 @@ impl Core {
             self.set_facts(file.pointer(), &facts);
         }
     }
-    unsafe fn lookup(
-        &self,
-        directory: *mut c_void,
-        name: Text,
-        output: &mut Output,
-    ) -> Result<(), Failure> {
+    unsafe fn lookup(&self, parent: &File, name: Text, output: &mut Output) -> Result<(), Failure> {
         // SAFETY: serial executor lends directory/name. All outputs are independent
         // leases transferred only after success; locked helpers release before I/O.
         unsafe {
-            let parent = self.checked(directory)?;
             if self.record(parent.pointer()).facts.kind as u64
                 != protocol::TLShareItemTypeDirectory as u64
             {
@@ -424,7 +418,7 @@ impl Core {
                 self.refresh(file.pointer(), true)?;
                 (file, Box::from(value.as_bytes()))
             } else {
-                let path = self.child_path(&parent, name)?;
+                let path = self.child_path(parent, name)?;
                 let (attributes, error) = self.stat(0, &path);
                 let Some(attributes) = attributes else {
                     let error = self.fallback(error, libc::ESTALE as u64);
@@ -445,7 +439,7 @@ impl Core {
                     return Err(self.error(libc::ESTALE as u64));
                 }
                 let (canonical, value) = self.canonical(&attributes)?;
-                let file = self.observe_file(&facts, &value, &parent)?;
+                let file = self.observe_file(&facts, &value, parent)?;
                 (file, canonical)
             };
             let item = self.item_for(&file)?;
@@ -514,17 +508,51 @@ pub unsafe extern "C" fn RotorFSVolumeReclaimAccepted(
         drop(held);
     }
 }
+/// The item at `name` in `directory`. A directory the lookup finds lost
+/// (Core::lost), with no name left that leads to it, as when the name
+/// resolves in another folder the serving Mac put in its place, or whose
+/// revocation is pending, leaves its file (+1) in `*lost` instead: the
+/// adapter starts or joins its revocation (RotorFSVolumeRevoke), which
+/// answers ENOENT, so the kernel looks the directory's own name up again.
+/// A name that only misses on the share says nothing about the directory.
+/// A revoked directory answers ENOENT.
+///
+/// # Safety
+/// The executor lends the core, the directory, the name and the disjoint
+/// outputs.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn RotorFSVolumeLookup(
     core: *const Core,
     directory: *mut c_void,
     name: Text,
+    lost: *mut *mut c_void,
     output: *mut Output,
 ) -> NativeFailure {
     // SAFETY: executor retains inputs/core and provides disjoint output storage.
     unsafe {
+        *lost = ptr::null_mut();
         *output = Output::default();
-        native_failure((&*core).lookup(directory, name, &mut *output).err())
+        let core = &*core;
+        native_failure(
+            (|| {
+                let parent = core.checked(directory)?;
+                let revocation = core.record(parent.pointer()).revocation;
+                if revocation == crate::volume::RotorFSFileRevocationComplete as u64 {
+                    return Err(core.error(libc::ENOENT as u64));
+                }
+                if revocation == crate::volume::RotorFSFileRevocationNone as u64 {
+                    match core.lookup(&parent, name, &mut *output) {
+                        Err(error)
+                            if error.code() == libc::ESTALE
+                                && core.lost(parent.pointer(), &error) => {}
+                        result => return result,
+                    }
+                }
+                *lost = transfer(parent.object);
+                Ok(())
+            })()
+            .err(),
+        )
     }
 }
 /// The attributes of `item`'s file, from the share once its last look is a
@@ -1149,13 +1177,27 @@ impl Core {
         verifier: u64,
         attributes: bool,
         packer: *mut c_void,
+        lost: &mut *mut c_void,
     ) -> Result<u64, Failure> {
         // SAFETY: executor retains core/packer/item. The view and its entries
         // survive callbacks; no Rust graph/state borrow or condition crosses
         // FSKit packing.
         unsafe {
             let parent = self.checked(directory)?;
-            let view = self.directory_view(&parent, verifier)?;
+            let revocation = self.record(parent.pointer()).revocation;
+            if revocation == crate::volume::RotorFSFileRevocationComplete as u64 {
+                return Err(self.error(libc::ENOENT as u64));
+            }
+            let view = match (revocation == crate::volume::RotorFSFileRevocationNone as u64)
+                .then(|| self.directory_view(&parent, verifier))
+            {
+                Some(Ok(view)) => view,
+                Some(Err(error)) if !self.lost(parent.pointer(), &error) => return Err(error),
+                _ => {
+                    *lost = transfer(parent.object);
+                    return Ok(0);
+                }
+            };
             let (prefix, count) = listing_span(view.entries.len(), attributes, cookie, verifier)
                 .ok_or_else(|| self.error(libc::ESTALE as u64))?;
             for index in cookie..count {
@@ -1217,6 +1259,17 @@ impl Core {
         }
     }
 }
+/// Packs `directory`'s entries from `cookie` under `verifier`, leaving the
+/// listing's verifier in `*token`. A folder the share lost (Core::lost), as
+/// one the serving Mac moved away or replaced is, or whose revocation is
+/// pending, leaves its file (+1) in `*lost` instead: the adapter starts or
+/// joins its revocation (RotorFSVolumeRevoke), which answers ENOENT, as an
+/// attribute read does, so the kernel looks its name up again. A revoked
+/// folder answers ENOENT.
+///
+/// # Safety
+/// The serial executor lends the core, the directory, the packer and the
+/// disjoint outputs.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn RotorFSVolumeEnumerate(
     core: *const Core,
@@ -1225,12 +1278,14 @@ pub unsafe extern "C" fn RotorFSVolumeEnumerate(
     verifier: u64,
     attributes: bool,
     packer: *mut c_void,
+    lost: *mut *mut c_void,
     token: *mut u64,
 ) -> NativeFailure {
     // SAFETY: the serial executor supplies live borrowed inputs and disjoint output.
     unsafe {
+        *lost = ptr::null_mut();
         *token = 0;
-        match (&*core).enumerate(directory, cookie, verifier, attributes, packer) {
+        match (&*core).enumerate(directory, cookie, verifier, attributes, packer, &mut *lost) {
             Ok(value) => {
                 *token = value;
                 NativeFailure::NONE

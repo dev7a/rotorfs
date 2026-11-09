@@ -390,6 +390,19 @@ impl Core {
             Err(self.fallback(failure, libc::ESTALE as u64))
         }
     }
+    /// Whether `file` may be revoked once the share lost it: it is not the
+    /// root, and holds no handle, no stored failure and no unsent write.
+    /// Caller holds the condition.
+    pub(super) unsafe fn revocable(&self, file: *mut c_void) -> bool {
+        // SAFETY: caller retains file and holds the condition for the record,
+        // the namespace and the writes.
+        unsafe {
+            !crate::namespace::is_root(self.ns(), self.file_reference(file))
+                && self.record_locked(file).handle == 0
+                && self.failure(file).is_none()
+                && !self.state(|s| s.writes.has_file(file))
+        }
+    }
     /// Whether an operation that found `failure` on `file` must revoke it
     /// from the kernel's cache (RotorFSVolumeRevoke) before it answers
     /// ENOENT: the share lost the item, since no name the namespace held for
@@ -402,7 +415,7 @@ impl Core {
     /// instead of making one, whichever Mac took it away. Its revocation is
     /// then pending and the namespace names it no more, so the kernel's next
     /// lookup of the name asks the share.
-    unsafe fn lost(&self, file: *mut c_void, failure: &Failure) -> bool {
+    pub(super) unsafe fn lost(&self, file: *mut c_void, failure: &Failure) -> bool {
         if failure.code() != libc::ENOENT && failure.code() != libc::ESTALE {
             return false;
         }
@@ -413,10 +426,7 @@ impl Core {
             let reference = self.file_reference(file);
             let revoke = (failure.code() == libc::ENOENT
                 || (&*self.ns()).paths(reference).is_empty())
-                && !crate::namespace::is_root(self.ns(), reference)
-                && self.record_locked(file).handle == 0
-                && self.failure(file).is_none()
-                && !self.state(|s| s.writes.has_file(file));
+                && self.revocable(file);
             if revoke {
                 self.set_revocation(file, crate::volume::RotorFSFileRevocationPending as u64);
                 crate::namespace::retire(self.ns(), reference);

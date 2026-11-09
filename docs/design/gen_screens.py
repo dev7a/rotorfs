@@ -6,6 +6,8 @@ import re
 
 # ---------- shared pieces for the Map ----------
 I_CABLE = '<path d="M2 8h3M11 8h3"></path><rect x="5" y="5.5" width="6" height="5" rx="1.5"></rect>'
+I_CLOCK = '<circle cx="8" cy="8" r="6.25"></circle><path d="M8 4.5V8l2.5 1.5"></path>'
+I_CHEVRON_DOWN = '<path d="M4 6l4 4 4-4"></path>'
 I_CHECK = '<path d="M3.5 8.5l3 3 6-7"></path>'
 I_WARN = '<path d="M8 2.5l6 11H2z"></path><path d="M8 7v3M8 12h.01"></path>'
 I_BELL = '<path d="M8 2.6a3.6 3.6 0 0 0-3.6 3.6c0 3-1.2 3.9-1.2 3.9h9.6s-1.2-.9-1.2-3.9A3.6 3.6 0 0 0 8 2.6z"></path><path d="M6.9 12.4a1.3 1.3 0 0 0 2.2 0"></path>'
@@ -35,26 +37,30 @@ def win():
             f'background: {P.window}; box-shadow: 0 0 0 1px {P.window_edge};')
 
 
-def titlebar(title="RotorFS", right=""):
-    # No view declares a toolbar item, so the bar carries only what a
-    # caller hands it.
-    r = right
+def share_tb(enabled=True):
+    # Share Folder…, the one toolbar item every page carries: the command
+    # ⌘N runs, at the bar's trailing edge, its title beside the plus,
+    # since a plus alone says add and not what. A sheet over the window
+    # disables it, as it disables everything else the window offers.
+    return toolbar_button("Share Folder…", icon=I_PLUS, enabled=enabled)
+
+def titlebar(title="RotorFS", right=None):
+    # The bar carries Share Folder… unless a caller hands it more.
+    r = share_tb() if right is None else right
     return (f'<div style="display: flex; align-items: center; justify-content: space-between; height: {TITLEBAR_H}px; padding: 0 12px 0 14px; flex-shrink: 0;">'
             f'<div style="display: flex; align-items: center; gap: 14px;">{traffic()}<div style="font-size: 15px; font-weight: 600; color: {ink(0.9)};">{title}</div></div>'
             f'<div style="display: flex; gap: 8px;">{r}</div></div>')
 
-def card(inner, width=300, dashed=False, faded=False, faded_content=False):
+def card(inner, width=300, dashed=False):
+    # A card stands off the page by its fill alone, as a grouped form's
+    # section does; only a Mac not trusted yet draws an edge, the dash.
     border = f"border: 1px dashed {P.card_dash};" if dashed else ""
-    # The 300 pt is the whole card, its 18 pt of side padding included.
-    # `faded` fades the whole card, which is what the first-run waiting card
-    # does; `faded_content` fades what the card holds and keeps its chrome,
-    # which is what an offline Mac's card does, so its edge
-    # survives on a light ground.
-    op = "opacity: 0.7; " if faded else ""
-    if faded_content:
-        inner = f'<div style="display: flex; flex-direction: column; gap: 14px; opacity: 0.7;">{inner}</div>'
-    return (f'<div style="width: {width}px; box-sizing: border-box; display: flex; flex-direction: column; gap: 14px; padding: 18px 18px 16px 18px; border-radius: 14px; background: {P.card}; '
-            f'box-shadow: 0 0 0 1px {P.card_edge}; {op}{border}">{inner}</div>')
+    # The 300 pt is the whole card, its 18 pt of side padding included. A
+    # card never fades: a Mac that is away or pending fades its picture
+    # and draws its name in secondary (`device_head(dim=True)`), so its
+    # words keep their contrast.
+    return (f'<div style="width: {width}px; box-sizing: border-box; display: flex; flex-direction: column; gap: 14px; padding: 18px 18px 16px 18px; border-radius: 20px; background: {P.card}; '
+            f'{border}">{inner}</div>')
 
 # The Map's card header, as both card views lay it out: the glyph, then a
 # text column whose first line carries the name with the card's trailing
@@ -69,14 +75,15 @@ def card(inner, width=300, dashed=False, faded=False, faded_content=False):
 def device_head(glyph, name, subtitle, trailing="", dim=False,
                 trailing_in_title=True):
     c = ink(0.6) if dim else ink(0.9)
-    nc = ink(0.75) if dim else ink(0.92)
+    nc = ink(0.55) if dim else ink(0.92)
+    fade = " opacity: 0.7;" if dim else ""
     title = f'<div style="font-size: 15px; line-height: 18px; font-weight: 600; color: {nc};">{name}</div>'
     if trailing_in_title:
         title = (f'<div style="display: flex; align-items: center; gap: 12px;">{title}'
                  f'<div style="flex-grow: 1;"></div>{trailing}</div>')
         trailing = ""
     return (f'<div style="display: flex; align-items: center; gap: 12px;">'
-            f'<div style="width: 44px; height: 44px; border-radius: 10px; background: {ink(0.08)}; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">{ico(glyph, 30, c, w=1.4, vb=32)}</div>'
+            f'<div style="width: 44px; height: 44px; border-radius: 10px; background: {ink(0.08)}; display: flex; align-items: center; justify-content: center; flex-shrink: 0;{fade}">{ico(glyph, 30, c, w=1.4, vb=32)}</div>'
             f'<div style="display: flex; flex-direction: column; gap: 2px; min-width: 0; flex-grow: 1;">{title}{secondary(subtitle)}</div>{trailing}</div>')
 
 def caption(text):
@@ -146,7 +153,7 @@ def this_mac_card(sharing=True, warning=None, modal=False):
         body += caption("SHARING") + '<div style="display: flex; flex-direction: column;">' + \
             line(tile(I_FOLDER, *P.folder_tile, 22), "notes", "Read &amp; write", switch(True, mini=True, off=modal)) + \
             line(tile(I_FOLDER, *P.folder_tile, 22), "Project-Data", "Read only", switch(True, mini=True, off=modal), last=True) + '</div>'
-    body += f'<div style="display: flex;">{push_button("Share Folder…", icon=I_PLUS, small=True, off=modal)}</div>'
+    # Share Folder… is the window's toolbar item, not the card's.
     return card(head + body)
 
 def shield_ok():
@@ -311,16 +318,17 @@ def map_content(left, link, right, footer_text):
     # sidebar is the Map and not a second drawing of it.
     # link_column carries the cards itself, so right=None drops the column.
     col = f'<div style="display: flex; flex-direction: column; gap: 16px;">{right}</div>' if right is not None else ""
-    # The Map's columns are scrollers that end above the footer, and the
-    # window itself never scrolls. Every artboard here stands inside the
-    # window's own content height, as the shipped Map does at its default
-    # size, so none of them draws a scroller part way through.
+    # The Map's columns are scrollers that run under the footer's bar, a
+    # hairline over the sentence, and the window itself never scrolls.
+    # Every artboard here stands inside the window's own content height, as
+    # the shipped Map does at its default size, so none of them draws a
+    # card cut by the bar.
     return (f'<div style="display: flex; align-items: flex-start; justify-content: center; padding: 26px 40px 0 40px;">{left}{link}{col}</div>'
             f'<div style="flex-grow: 1;"></div>'
-            f'<div style="display: flex; justify-content: center; padding: 0 0 18px 0;">{secondary(footer_text)}</div>')
+            f'<div style="display: flex; justify-content: center; margin: 0 40px; padding: 8px 0 18px 0; border-top: 1px solid {ink(0.08)};">{secondary(footer_text)}</div>')
 
-def map_window(left, link, right, footer_text):
-    return (f'<div style="{win()}">{titlebar()}'
+def map_window(left, link, right, footer_text, modal=False):
+    return (f'<div style="{win()}">{titlebar(right=share_tb(enabled=not modal))}'
             f'{map_content(left, link, right, footer_text)}</div>')
 
 # ---------- 1. Home ----------
@@ -385,13 +393,12 @@ setup = (caption("SETUP") + '<div style="display: flex; flex-direction: column;"
          offer_line("Turn on notifications",
                     "RotorFS notifies you when another Mac asks to trust this one or a connection is interrupted.",
                     push_button("Turn On…", small=True)) + '</div>')
-first_left = card(device_head(D_STUDIO, "Mac Studio", "This Mac", f'<div style="display: flex; align-items: center; gap: 6px;">{dot(P.orange)}{status("One step left", ink(0.85))}</div>') + setup +
-                  f'<div style="display: flex;">{push_button("Share Folder…", icon=I_PLUS, small=True)}</div>')
+first_left = card(device_head(D_STUDIO, "Mac Studio", "This Mac", f'<div style="display: flex; align-items: center; gap: 6px;">{dot(P.orange)}{status("One step left", ink(0.85))}</div>') + setup)
 waiting = card((f'<div style="display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 18px 6px 10px 6px; text-align: center;">'
                 f'<div style="width: 56px; height: 56px; border-radius: 14px; background: {ink(0.06)}; display: flex; align-items: center; justify-content: center;">{ico(I_CABLE, 30, ink(0.6), w=1.4)}</div>'
                 f'<div style="font-size: 15px; font-weight: 600; color: {ink(0.85)};">Connect another Mac</div>'
                 f'<div style="font-size: 12px; line-height: 16px; color: {ink(0.55)}; max-width: 240px;">Join two Macs with a Thunderbolt cable and run RotorFS on both. The other Mac appears here on its own.</div>'
-                f'<div style="display: flex; align-items: center; gap: 8px; padding-top: 4px;"><div style="width: 12px; height: 12px; border-radius: 6px; border: 1.5px solid {ink(0.35)}; border-top-color: transparent;"></div>{secondary("Looking on Thunderbolt…")}</div></div>'), dashed=True, faded=True)
+                f'<div style="display: flex; align-items: center; gap: 8px; padding-top: 4px;"><div style="width: 12px; height: 12px; border-radius: 6px; border: 1.5px solid {ink(0.35)}; border-top-color: transparent;"></div>{secondary("Looking on Thunderbolt…")}</div></div>'), dashed=True)
 write("FirstRun.dc.html", map_window(first_left, link_idle("Thunderbolt", "No Mac on the cable yet"), waiting, "RotorFS runs in the menu bar. Close this window and it keeps working."), 920, WINDOW_H)
 
 # ---------- 3. Discovered ----------
@@ -419,20 +426,21 @@ HOME = map_window(this_mac_card(), link_live(), other_mac_card() + found(), "Plu
 # Behind a sheet the window is modal: Share Folder… and Connect… disable,
 # while the folder rows' own verbs stay live. A popover is not a sheet, so
 # MacDetails keeps HOME.
-HOME_SHEET = map_window(this_mac_card(modal=True), link_live(), other_mac_card() + found(modal=WINDOW_MODAL_REASON), "Plug a Mac in with Thunderbolt and it appears here.")
-HOME_DISC = map_window(this_mac_card(modal=True), disc_link(), disc(modal=TRUST_SHEET_REASON), "Plug a Mac in with Thunderbolt and it appears here.")
+HOME_SHEET = map_window(this_mac_card(modal=True), link_live(), other_mac_card() + found(modal=WINDOW_MODAL_REASON), "Plug a Mac in with Thunderbolt and it appears here.", modal=True)
+HOME_DISC = map_window(this_mac_card(modal=True), disc_link(), disc(modal=TRUST_SHEET_REASON), "Plug a Mac in with Thunderbolt and it appears here.", modal=True)
 
 # The Mac being asked sees a pending card: the state line the mark on the
 # epoch gives it, the code, and Trust… where a resumable trust would put
-# Connect…. Faded content with its chrome kept, as every pending card is.
+# Connect…. Its picture faded and its name secondary, as every pending
+# card's are.
 def asking_card(modal=False):
     return card(device_head(D_MACBOOK, "mac-laptop", "Wants to trust this Mac",
-                            f'<span style="display: flex; color: {P.orange};">{ico(I_SHIELD, 18, "currentColor", w=1.5)}</span>') +
+                            f'<span style="display: flex; color: {P.orange};">{ico(I_SHIELD, 18, "currentColor", w=1.5)}</span>',
+                            dim=True) +
                 f'<div style="display: flex; align-items: center; gap: 8px;">{code_line("7K2 · F9Q")}'
-                f'<div style="flex-grow: 1;"></div>{push_button("Trust…", prominent=True, small=True, off=modal)}</div>',
-                faded_content=True)
+                f'<div style="flex-grow: 1;"></div>{push_button("Trust…", prominent=True, small=True, off=modal)}</div>')
 
-HOME_REQUEST = map_window(this_mac_card(modal=True), disc_link(), asking_card(modal=True) + found(modal=WINDOW_MODAL_REASON), "Plug a Mac in with Thunderbolt and it appears here.")
+HOME_REQUEST = map_window(this_mac_card(modal=True), disc_link(), asking_card(modal=True) + found(modal=WINDOW_MODAL_REASON), "Plug a Mac in with Thunderbolt and it appears here.", modal=True)
 
 # ---------- 4. Pairing sheet ----------
 def sheet(title, subtitle, body, buttons, w=560, h=None):
@@ -496,12 +504,21 @@ def field_row(label, value_html, last=False):
 seg = (f'<div style="display: flex; padding: 2px; border-radius: 7px; background: {ink(0.08)};">'
        f'<div style="padding: 3px 12px; border-radius: 5px; font-size: 12px; color: {ink(0.85)};">Read only</div>'
        f'<div style="padding: 3px 12px; border-radius: 5px; font-size: 12px; background: {ink(0.18)}; color: {P.on_accent}; box-shadow: 0 1px 2px {P.seg_shadow};">Read &amp; write</div></div>')
+# The form sheet the system sizes: about 470 pt wide and as tall as its
+# form. The title, then Folder and Access in a grouped form's box, the
+# footnote under the box, and Cancel and Share in the sheet's bottom bar,
+# where macOS draws a sheet's cancellation and confirmation actions.
+SHARE_W = 470
 share_body = (f'<div style="background: {P.field}; border-radius: 10px; display: flex; flex-direction: column;">' +
               field_row("Folder", f'<div style="display: flex; align-items: center; gap: 8px;">{tile(I_FOLDER, *P.folder_tile, 20)}<span style="font-size: 13px;">notes</span>{secondary("~/notes")}</div>' + push_button("Choose…", small=True)) +
               field_row("Access", seg, last=True) + '</div>' +
-              f'<div style="display: flex; gap: 8px; align-items: flex-start; padding: 0 2px;"><span style="display: flex; color: {ink(0.5)}; padding-top: 1px;">{ico(I_INFO, 14, "currentColor", w=1.5)}</span>{secondary("Trusted Macs can change and delete files in this folder. You can switch to Read only at any time.")}</div>')
-share_sheet = sheet("Share a Folder", None, share_body, push_button("Cancel") + push_button("Share", prominent=True), 560, 290)
-write("ShareFolder.dc.html", in_window(HOME_SHEET, share_sheet, 180, 52, dim=True), 920, WINDOW_H)
+              f'<div style="display: flex; gap: 8px; align-items: flex-start; padding: 0 10px;"><span style="display: flex; color: {ink(0.5)}; padding-top: 1px;">{ico(I_INFO, 14, "currentColor", w=1.5)}</span>{secondary("Trusted Macs can change and delete files in this folder. You can switch to Read only at any time.")}</div>')
+share_sheet = (f'<div style="width: {SHARE_W}px; border-radius: 16px; background: {P.sheet}; box-shadow: 0 0 0 1px {P.sheet_edge}, 0 20px 50px {P.sheet_shadow}; display: flex; flex-direction: column; overflow: hidden;">'
+               f'<div style="padding: 22px 24px 0 24px; font-size: 17px; line-height: 22px; font-weight: 600; color: {ink(0.9)};">Share a Folder</div>'
+               f'<div style="display: flex; flex-direction: column; gap: 10px; padding: 18px 20px 20px 20px;">{share_body}</div>'
+               f'<div style="display: flex; justify-content: flex-end; gap: 10px; padding: 16px 20px 18px 20px; border-top: 1px solid {ink(0.08)};">'
+               f'{push_button("Cancel")}{push_button("Share", prominent=True)}</div></div>')
+write("ShareFolder.dc.html", in_window(HOME_SHEET, share_sheet, (920 - SHARE_W) // 2, 52, dim=True), 920, WINDOW_H)
 
 # ---------- 6. Mac details popover ----------
 def popover_frame(inner, w=360):
@@ -617,7 +634,7 @@ offline = card(device_head(D_MACBOOK, "mac-laptop", "Not connected · Last seen 
                caption("SHARED FOLDERS") + '<div style="display: flex; flex-direction: column;">' +
                line(tile(I_DRIVE, *P.off_tile, 22), "Projects", "Read &amp; write", push_button("Connect", small=True), dim=True) + line(tile(I_DRIVE, *P.off_tile, 22), "Renders", "Read only", push_button("Connect", small=True), last=True, dim=True) + '</div>' +
                secondary("Connect tries the cable first, then the network.") +
-               code_line("7K2 · F9Q"), faded_content=True)
+               code_line("7K2 · F9Q"))
 attention = card(device_head(D_MACBOOK, "mac-laptop", "Trusted since Mar 2", shield_ok() + info_btn(17)) +
                  caption("SHARED FOLDERS") + '<div style="display: flex; flex-direction: column;">' +
                  line(tile(I_DRIVE, *P.drive_tile, 22), "Projects", "Not connected", push_button("Reconnect", small=True), location="/Volumes/Projects", detail="Disconnected unexpectedly. Reconnect to use it again.") +
@@ -778,7 +795,7 @@ def content_titlebar(title, right=None):
     # a toolbar title is.
     return (f'<div style="display: flex; align-items: center; justify-content: space-between; height: {TITLEBAR_H}px; padding: 0 12px 0 20px; flex-shrink: 0;">'
             f'<div style="font-size: 15px; font-weight: 600; color: {ink(0.9)};">{title}</div>'
-            f'<div style="display: flex; gap: 8px;">{right or ""}</div></div>')
+            f'<div style="display: flex; gap: 8px;">{right or ""}{share_tb()}</div></div>')
 
 def split_window(selected, body, right=None):
     # The selected row names the window, as Screen Sharing's does, so one word
@@ -787,15 +804,25 @@ def split_window(selected, body, right=None):
             f'background: {P.window}; box-shadow: 0 0 0 1px {P.window_edge};">{sidebar(selected)}'
             f'<div style="width: 920px; display: flex; flex-direction: column;">{content_titlebar(selected, right)}{body}</div></div>')
 
-def page_body(cards, footer_text=None):
+def page_body(cards):
     # A view made of cards rather than columns keeps the Map's own margins —
     # 26 pt above, 40 pt either side — and stacks them 16 pt apart. The stack
     # does not shrink: a page taller than the window scrolls in the app, and
     # is cut at the window's edge here, which says the same thing.
-    foot = (f'<div style="display: flex; justify-content: center; padding: 0 0 18px 0;">{secondary(footer_text)}</div>'
-            if footer_text else "")
     return (f'<div style="display: flex; flex-direction: column; gap: 16px; flex-shrink: 0; padding: 26px 40px 0 40px;">{cards}</div>'
-            f'<div style="flex-grow: 1;"></div>{foot}')
+            f'<div style="flex-grow: 1;"></div>')
+
+# A grouped form: its sections centred at the form's own 704 pt, each
+# header over its box rather than captioned inside it, the box at the
+# card's fill with 12 pt corners and rows inset 10 pt, and the sections
+# 24 pt apart. The footer is a bar under a hairline across the whole pane,
+# as the form is.
+FORM_W = 704
+
+def form_page(sections, footer_text):
+    return (f'<div style="display: flex; flex-direction: column; gap: 24px; flex-shrink: 0; width: {FORM_W}px; margin: 0 auto; padding-top: 20px;">{sections}</div>'
+            f'<div style="flex-grow: 1;"></div>'
+            f'<div style="display: flex; justify-content: center; padding: 8px 0 18px 0; border-top: 1px solid {ink(0.08)};">{secondary(footer_text)}</div>')
 
 # A list row's glyph box is the menu bar popover's header box — 32 pt, 8 pt
 # radius, the glyph at 22 — and not a card header's 44 pt one.
@@ -835,28 +862,26 @@ def net_rates(down, up):
 
 # ---------- Network ----------
 def net_row(glyph, name, sub, rates=None, detail=None, dim=False, last=False):
-    # line()'s 9 pt of vertical padding, its hairline and its detail
-    # slot, over device_head()'s glyph and its 12 pt gap. The name is 13 pt:
-    # this is a list row, not a card header.
+    # A form row: the form's own insets around the row's 3 pt, its
+    # hairline across the row, over device_head()'s glyph and its 12 pt
+    # gap. The name is 13 pt: this is a list row, not a card header.
     border = "" if last else f"border-bottom: 1px solid {ink(0.08)};"
     nc = ink(0.55) if dim else ink(0.85)
     # The Network row's detail is an offer, drawn as quietly as the folder
     # row draws it: nothing is wrong.
     d = secondary(detail) if detail else ""
-    return (f'<div style="display: flex; align-items: center; gap: 12px; padding: 9px 0; {border}">{glyph_box(glyph, dim)}'
+    return (f'<div style="display: flex; align-items: center; gap: 12px; padding: 12px 0; {border}">{glyph_box(glyph, dim)}'
             f'<div style="display: flex; flex-direction: column; gap: 1px; min-width: 0; flex-grow: 1;">'
             f'<div style="font-size: 13px; line-height: 16px; color: {nc}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{name}</div>'
             f'{secondary(sub, "white-space: nowrap; overflow: hidden; text-overflow: ellipsis;")}{d}</div>'
             f'<div style="display: flex; align-items: center; gap: 16px; flex-shrink: 0;">{rates or ""}{info_btn()}</div></div>')
 
 def net_group(link, rows):
-    # A caption over its rows, as a Mac card captions the folders under it.
-    # Only a link that has a Mac is drawn. With three groups in one card the
-    # caption has to sit closer to the rows it names than to the group above
-    # it, so a group is its own 6 pt column inside the card's 14 pt stack —
-    # a card with one caption gets that from the header over it instead.
-    return (f'<div style="display: flex; flex-direction: column; gap: 6px;">{caption(link)}'
-            f'<div style="display: flex; flex-direction: column;">{"".join(rows)}</div></div>')
+    # A section of the form: the link's name over its box, in title case,
+    # as System Settings heads a group. Only a link that has a Mac is drawn.
+    return (f'<div style="display: flex; flex-direction: column; gap: 10px;">'
+            f'<div style="font-size: 13px; line-height: 16px; font-weight: 600; color: {ink(0.85)}; padding: 0 10px;">{link}</div>'
+            f'<div style="display: flex; flex-direction: column; padding: 0 10px; border-radius: 12px; background: {P.card};">{"".join(rows)}</div></div>')
 
 # How many of a Mac's folders are open is the one sentence
 # RotorFSLinkView writes, and it has three forms and no fourth: "No folders
@@ -879,14 +904,14 @@ def network_card():
     # one. The rates are the Mac's, ratesByTrust's whole for it, which is
     # why the row does not split them by link: the model counts a Mac, not
     # a route.
-    thunderbolt = net_group("THUNDERBOLT", [
+    thunderbolt = net_group("Thunderbolt", [
         net_row(D_MACBOOK, "mac-laptop", "1 folder open · Trusted since Mar 2",
                 net_rates(compact_rate(READ_SAMPLES[-1]), compact_rate(WRITE_SAMPLES[-1]))),
         # The Map's own second Mac at the Map's own rates: the board beside
         # this one draws its segment, and the two have to agree.
         net_row(D_MINI, "Lab Mac mini", "1 folder open · Trusted since Mar 4",
                 net_rates(compact_rate(LAB_READ[-1]), compact_rate(LAB_WRITE[-1])), last=True)])
-    ethernet = net_group("ETHERNET", [
+    ethernet = net_group("Ethernet", [
         # Two folders over two links: one over Ethernet, one over Wi-Fi, so
         # the Mac sits under the better of the two and the row counts the
         # other. "1 over Wi-Fi" is the split's one form: the folders on the
@@ -904,10 +929,10 @@ def network_card():
     # RotorFSMacCard.lastSeenText has three forms: the time alone for today,
     # "yesterday at <time>" for yesterday, and otherwise the abbreviated date
     # with its year. The fixture's today is Mar 9, so Mar 8 is the second.
-    offline = net_group("NOT CONNECTED", [
+    offline = net_group("Not connected", [
         net_row(D_STUDIO, "Edit Bay", "Last seen yesterday at 6:12 PM · Trusted since Feb 24",
                 dim=True, last=True)])
-    return card(thunderbolt + ethernet + offline, width=PAGE_W)
+    return thunderbolt + ethernet + offline
 
 # ---------- Monitoring ----------
 # RotorFSPerformanceModel.readBytesPerSecond and .recentReadBytes are the
@@ -940,9 +965,6 @@ def range_label(minutes):
 def range_phrase(minutes):
     # The summary's phrase for the range, as RotorFSMonitoringView writes it.
     return "the last minute" if minutes == 1 else "the last hour" if minutes == 60 else f"the last {minutes} minutes"
-
-def range_options(selected):
-    return "".join(f'<option {"selected" if n == selected else ""}>{range_label(n)}</option>' for n in [1, 5, 10, 30, 60])
 
 # The page's chart, as RotorFSMonitoringChart draws it: the scale written
 # on the trailing axis at RotorFSPerformanceUnits.axisTicks, the time ticks
@@ -1059,21 +1081,28 @@ def dial(value, color, label, icon):
             f'<div style="display: flex; align-items: center; gap: 4px; font-size: 13px;"><span style="display: flex; color: {color};">{ico(icon, 12, "currentColor", w=2)}</span>{label}</div>'
             f'{secondary("of " + axis_rate(SCALE))}</div></div>')
 
+def range_tb(minutes=1):
+    # The Time Range menu, the one control that is Monitoring's alone, in
+    # the toolbar before Share Folder…: what it chooses is the range the
+    # chart, the totals and the rows below are drawn over. Its label is a
+    # clock and the range, as Share Folder… is its plus and its title, and
+    # a menu's chevron follows it.
+    return (f'<div aria-label="Time Range" style="display: flex; align-items: center; gap: 6px; height: 36px; padding: 0 14px 0 16px; border-radius: 18px; '
+            f'background: {P.toolbar}; border: 1px solid {P.toolbar_edge}; box-shadow: 0 1px 3px {P.toolbar_shadow}; '
+            f'font-size: 13px; font-weight: 500; color: {ink(0.9)}; white-space: nowrap;">'
+            f'<span style="display: flex; color: {ink(0.85)};">{ico(I_CLOCK, 16, "currentColor", w=1.6)}</span>'
+            f'<span>{range_label(minutes)}</span>'
+            f'<span style="display: flex; color: {ink(0.6)};">{ico(I_CHEVRON_DOWN, 10, "currentColor", w=1.8)}</span></div>')
+
 def activity_card(minutes=1, hover=None):
-    # The link aggregate, with the split it aggregates under
-    # it: one card, captioned, the way a Mac card captions the folders under
-    # its header. Two cards would put the whole above the parts with a gap
-    # between them and invite the reader to read them as separate claims.
+    # The link aggregate: the whole, with the parts in the card under it.
     #
     # The title is RotorFSActivityTitle's — "<n> Macs" while more than one
     # is online — and the transport is transportShortTitle,
     # which reads "Thunderbolt + Network" for a link carrying both. The link
-    # sits under the title so the Time Range picker can take the header's
-    # edge, and the chart has no caption row over it.
-    head = (f'<div style="display: flex; align-items: center; justify-content: space-between;">'
-            f'<div style="display: flex; flex-direction: column; gap: 3px;"><div style="font-size: 13px; font-weight: 600;">Activity</div>'
-            f'<div style="display: flex; align-items: center; gap: 6px;">{dot()}{status("3 Macs · Thunderbolt + Network")}</div></div>'
-            f'<label style="font-size:13px;">Time Range <select aria-label="Time Range" style="color-scheme: {"light" if P.window == LIGHT["window"] else "dark"};">{range_options(minutes)}</select></label></div>')
+    # sits under the title, and the chart has no caption row over it.
+    head = (f'<div style="display: flex; flex-direction: column; gap: 3px;"><div style="font-size: 13px; font-weight: 600;">Activity</div>'
+            f'<div style="display: flex; align-items: center; gap: 6px;">{dot()}{status("3 Macs · Thunderbolt + Network")}</div></div>')
     # Two dials beside the chart, on the chart's own scale, so a dial and
     # the newest sample of its line are one reading. The band is 212 pt —
     # two dials, or the plot and its time labels — and the chart takes the
@@ -1097,7 +1126,12 @@ def activity_card(minutes=1, hover=None):
         summary.append(secondary("Chart shows sampled peaks."))
     summary.append(secondary("Totals count complete intervals. Gaps mean missing history."))
     foot = f'<div style="display: flex; flex-direction: column; gap: 4px;">{"".join(summary)}</div>'
-    return card(head + band + foot + caption("BY MAC") + by_mac_rows(minutes) +
+    return card(head + band + foot, width=PAGE_W)
+
+def by_mac_card(minutes=1):
+    # The parts, a card of their own under the whole, closing on the
+    # sentence that ties them to the total above.
+    return card(caption("BY MAC") + by_mac_rows(minutes) +
                 caption("SHARED BY TWO OR MORE MACS") + shared_rows() +
                 secondary("Traffic that no single Mac owns counts only in the total above."), width=PAGE_W)
 
@@ -1203,24 +1237,22 @@ write("Sidebar.dc.html", sidebar_map(), SIDEBAR_W + 920, WINDOW_H)
 # The footer is the Mac card's sentence — this view acts on no connection;
 # the Map and Finder do.
 write("Network.dc.html",
-      split_window("Network", page_body(network_card(), "Eject a folder in Finder to disconnect it.")),
+      split_window("Network", form_page(network_card(), "Eject a folder in Finder to disconnect it.")),
       SIDEBAR_W + 920, WINDOW_H)
-# No view has a toolbar item: the sidebar and the View menu reach each one.
-write("Monitoring.dc.html",
-      split_window("Monitoring", page_body(activity_card() + sessions_card())),
-      SIDEBAR_W + 920, WINDOW_H)
+# Monitoring's toolbar carries its Time Range before Share Folder…; the
+# sidebar and the View menu reach the page itself.
+def monitoring_window(minutes=1, hover=None):
+    return split_window(
+        "Monitoring",
+        page_body(activity_card(minutes, hover) + by_mac_card(minutes) + sessions_card()),
+        right=range_tb(minutes))
+write("Monitoring.dc.html", monitoring_window(), SIDEBAR_W + 920, WINDOW_H)
 # The pointer over the chart: the rule, both samples under it, and the
 # readout on the side of the rule with more room.
-write("MonitoringHover.dc.html",
-      split_window("Monitoring", page_body(activity_card(hover=15) + sessions_card())),
-      SIDEBAR_W + 920, WINDOW_H)
-write("MonitoringHour.dc.html",
-      split_window("Monitoring", page_body(activity_card(60) + sessions_card())),
-      SIDEBAR_W + 920, WINDOW_H)
+write("MonitoringHover.dc.html", monitoring_window(hover=15), SIDEBAR_W + 920, WINDOW_H)
+write("MonitoringHour.dc.html", monitoring_window(60), SIDEBAR_W + 920, WINDOW_H)
 use(LIGHT)
-write("MonitoringLight.dc.html",
-      split_window("Monitoring", page_body(activity_card() + sessions_card())),
-      SIDEBAR_W + 920, WINDOW_H)
+write("MonitoringLight.dc.html", monitoring_window(), SIDEBAR_W + 920, WINDOW_H)
 write("SidebarLight.dc.html", sidebar_map(), SIDEBAR_W + 920, WINDOW_H)
 
 canvas = {
@@ -1258,15 +1290,15 @@ canvas = {
     {"id": "note-share", "x": 1040, "y": 700, "w": 560, "text": "Share a Folder is a sheet on the window. Two fields only: the folder and its access. The share takes the folder's own name (a second folder with the same name gets a numeral). Choose… summons the Agent's folder dialog."},
     {"id": "note-details", "x": 2080, "y": 700, "w": 560, "text": "Mac details is a popover anchored to the ⓘ on the Mac's card: pairing code with copy, folders open, both fingerprints with copy, Copy Trust ID, Remove Trust…."},
     {"id": "note-popover", "x": 1040, "y": 1500, "w": 440, "text": "Menu bar extra. The other Mac and its live rate lead; folders and shares follow; Open RotorFS… brings up the map. Footer commands in full contrast."},
-    {"id": "note-settings", "x": 1600, "y": 1500, "w": 480, "text": "Settings (⌘,): Open at login, Show in menu bar, Show notifications, Reconnect folders automatically, Upgrade connections automatically, and Advanced: Use multiple Thunderbolt links, Use extra processor cores for shared folders, Use an extra processor core for small reads and Recheck missing items from other Macs (not drawn here). Everything else the app needs it asks for in place."},
+    {"id": "note-settings", "x": 1600, "y": 1500, "w": 480, "text": "Settings (⌘,): Open at login, Show in menu bar, Show notifications, Reconnect folders automatically, Upgrade connections automatically, and Advanced: Use multiple Thunderbolt links, Use extra processor cores for shared folders, Use an extra processor core for small reads, Recheck missing items from other Macs and Watch for items other Macs remove (not drawn here). Everything else the app needs it asks for in place."},
     {"id": "note-icon", "x": 2140, "y": 1510, "w": 320, "text": "App icon: a glass porthole whose rim is the rotor's three arcs, with the Thunderbolt bolt inside. The arcs and the bolt, without the glass, become the menu bar template symbol."},
     {"id": "note-states", "x": 0, "y": 2300, "w": 560, "text": "Edge states on the same card: an offline Mac fades and keeps its folders listed, and keeps their Connect — the press tries the cable first, then the network, which is what the footer says; a folder whose connection dropped with its volume still in Finder carries one orange line and a Reconnect, which resumes that same volume rather than opening a second one; a Connect refused because Finder integration is not enabled carries the checklist's own Open System Settings… under its line; a pending approval is a banner inside This Mac's card, never a table value."},
     {"id": "note-multimac", "x": 1300, "y": 2300, "w": 560, "text": "Once the right column holds more than one card the link is one segment per card, aligned to the card it belongs to, each with its own node, dashed or solid by that card's state, its own second line, and its own rate where the card has one. The additional Macs hang off the first cable: a drop leaves it 24 pt from This Mac and turns into each further segment with a 12 pt elbow, so no cable starts in the background. Here mac-laptop is moving bytes and the Lab Mac mini is found on the cable, not yet trusted. A Mac that is not on the cable reads Not connected, the words its own card uses. One card keeps the single link, and Monitoring keeps the aggregate whatever the link draws."},
-    {"id": "note-light", "x": 3120, "y": -170, "w": 480, "text": "The light appearance, the same Home. The Map follows Appearance: a folder tile wears Finder's folder colour (Appearance › Folder color; Automatic gives the accent), and the drive tiles, the cable and its node take the theme colour — the system blue under Multicolor, grey under Graphite. Read and write keep their blue and purple, which name data rather than taste. The cards are white on the grey the Map paints under them, so a card reads lighter than the ground here as it does in dark. macOS offers no one pair that does that: in aqua the window background and the control background are both white, so the Map names its grey outright rather than borrowing one."},
+    {"id": "note-light", "x": 3120, "y": -170, "w": 480, "text": "The light appearance, the same Home. The Map follows Appearance: a folder tile wears Finder's folder colour (Appearance › Folder color; Automatic gives the accent), and the drive tiles, the cable and its node take the theme colour — the system blue under Multicolor, grey under Graphite. Read and write keep their blue and purple, which name data rather than taste. The cards are #F9F9F9 on the white page, the system's .background.secondary on .background, so a card reads a step darker than the ground here, where in dark it reads a step lighter."},
     {"id": "note-multimac-live", "x": 2340, "y": 2300, "w": 560, "text": "Both Macs trusted and moving bytes: each segment carries its own node, its own rates and its own sparkline under its own cable, attributed to that Mac and scaled to that Mac's own peak, so the Map says whose traffic moves. The Mac column is a scroller, and a segment aligned to its card scrolls with it rather than standing still beside it. mac-laptop is on two Thunderbolt links, so its label reads Thunderbolt · 2 links; the cable is drawn once."},
-    {"id": "note-sidebar", "x": 0, "y": 3100, "w": 560, "text": "A 200 pt sidebar selects one of three views and the Map keeps its 920 pt beside it, unchanged — This Mac, a segment per card, the other Macs, the footer sentence, and no toolbar item. The pane is MultiMacLive's own content, drawn by the same call, so collapsing the sidebar leaves the window that board already draws. The selected row names the window, so the app's name moves to the menu bar. The sidebar toggle sits at the sidebar's trailing edge."},
-    {"id": "note-network", "x": 1240, "y": 3100, "w": 560, "text": "Network lists the trusted Macs by the link this Mac reaches them over, best link first, each group under the link's own name and a Mac nothing reaches last. A route is chosen when a folder opens and stays until a faster link takes over: with Upgrade connections automatically on, the Agent upgrades the folder's connection to that link a few seconds after it comes up; with it off, as drawn here, the reader clicks Use Faster Link. That is why the Sound Booth sits under ETHERNET with the cable in: its row carries the line a folder row carries in the Map — Thunderbolt is available — and, since two of its folders run over the network, tells the reader to click Use Faster Link on each folder, where a row with one such folder names it. A row carries the Mac, how many of its folders are open, when it was trusted, its current rates, and an info button that opens the Mac details popover. Nothing here connects or disconnects: the footer says where that is done. This board and Monitoring draw four trusted Macs where the Map board draws the two its own fixture has; the Map drawn from this one would carry a card for each, Edit Bay faded."},
-    {"id": "note-monitoring", "x": 2480, "y": 3100, "w": 560, "text": "Monitoring is the link's activity, reached from the sidebar and with ⌘3; no view has a toolbar item. The first card is the link aggregate: two dials, Read and Write, beside a chart drawn to the same scale, so a dial and the newest sample of its line are one reading; the chart writes that scale on its trailing axis in round ticks, and the pointer over it reads out both rates at the nearest sample, on the side of the rule with more room. The native Time Range picker, at the header's edge with the link's state under the title, offers 1 minute (default), 5, 10 and 30 minutes, and 1 hour; history, axes, totals and peak follow it, while speeds and sessions stay live. The Agent retains at most an hour in memory even while the app is closed. Long charts show sampled peaks in bounded bins, with gaps preserved and totals computed before reduction. The Map stays at one minute. BY MAC shows the selected range per Mac, each sparkline against that Mac's own peak. The aggregate is the link's and the rows are what each Mac owns; what no Mac owns — a folder serving two or more Macs, and the bytes a checkpoint closes — is in the link's numbers alone, so the page promises no sum and draws the current part of that remainder as one row under SHARED BY TWO OR MORE MACS while a share is serving two or more Macs. The dials keep rate's two decimals and the rows the three significant digits the link prints, which is how the app writes each. Write is drawn dashed, so the two lines differ without their colours. SESSIONS is what this Mac's folders are serving: the folder, the Mac, the access and the transport, which is everything a session carries — no start time, no per-session bytes. It is a system table, so rows select, columns sort and resize, and Command-C copies. The chart takes the height rather than stopping short to keep the sessions card in view: the two cards want more than the window's 640 pt, so the page scrolls to SESSIONS."},
+    {"id": "note-sidebar", "x": 0, "y": 3100, "w": 560, "text": "A 200 pt sidebar selects one of three views and the Map keeps its 920 pt beside it, unchanged — This Mac, a segment per card, the other Macs, the footer sentence, and Share Folder… in the toolbar. The pane is MultiMacLive's own content, drawn by the same call, so collapsing the sidebar leaves the window that board already draws. The selected row names the window, so the app's name moves to the menu bar. The sidebar toggle sits at the sidebar's trailing edge."},
+    {"id": "note-network", "x": 1240, "y": 3100, "w": 560, "text": "Network lists the trusted Macs by the link this Mac reaches them over, best link first, each group under the link's own name and a Mac nothing reaches last. A route is chosen when a folder opens and stays until a faster link takes over: with Upgrade connections automatically on, the Agent upgrades the folder's connection to that link a few seconds after it comes up; with it off, as drawn here, the reader clicks Use Faster Link. That is why the Sound Booth sits under Ethernet with the cable in: its row carries the line a folder row carries in the Map — Thunderbolt is available — and, since two of its folders run over the network, tells the reader to click Use Faster Link on each folder, where a row with one such folder names it. A row carries the Mac, how many of its folders are open, when it was trusted, its current rates, and an info button that opens the Mac details popover. Nothing here connects or disconnects: the footer says where that is done. This board and Monitoring draw four trusted Macs where the Map board draws the two its own fixture has; the Map drawn from this one would carry a card for each, Edit Bay faded."},
+    {"id": "note-monitoring", "x": 2480, "y": 3100, "w": 560, "text": "Monitoring is the link's activity, reached from the sidebar and with ⌘3; its toolbar carries the Time Range menu before Share Folder…. The first card is the link aggregate: two dials, Read and Write, beside a chart drawn to the same scale, so a dial and the newest sample of its line are one reading; the chart writes that scale on its trailing axis in round ticks, and the pointer over it reads out both rates at the nearest sample, on the side of the rule with more room. The Time Range menu offers 1 minute (default), 5, 10 and 30 minutes, and 1 hour; history, axes, totals and peak follow it, while speeds and sessions stay live. The Agent retains at most an hour in memory even while the app is closed. Long charts show sampled peaks in bounded bins, with gaps preserved and totals computed before reduction. The Map stays at one minute. BY MAC shows the selected range per Mac, each sparkline against that Mac's own peak. The aggregate is the link's and the rows are what each Mac owns; what no Mac owns — a folder serving two or more Macs, and the bytes a checkpoint closes — is in the link's numbers alone, so the page promises no sum and draws the current part of that remainder as one row under SHARED BY TWO OR MORE MACS while a share is serving two or more Macs. The dials keep rate's two decimals and the rows the three significant digits the link prints, which is how the app writes each. Write is drawn dashed, so the two lines differ without their colours. SESSIONS is what this Mac's folders are serving: the folder, the Mac, the access and the transport, which is everything a session carries — no start time, no per-session bytes. It is a system table, so rows select, columns sort and resize, and Command-C copies. The chart takes the height rather than stopping short to keep the sessions card in view: the three cards want more than the window's 640 pt, so the page scrolls to SESSIONS."},
     {"id": "note-sidebar-light", "x": 3720, "y": 3100, "w": 560, "text": "The same window in the light appearance. The sidebar is the darker grey and the content the lighter, as Finder and Screen Sharing draw a sidebar; the hairline between them is the separator step both appearances share."},
   ],
   "launch": {"view": "canvas"}

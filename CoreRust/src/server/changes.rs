@@ -7,14 +7,21 @@
 //! plainly: the client purges the parent, whose entry for the name may be
 //! stale, the armed directories at or below what it holds at that name, and
 //! the directories it cannot place, as volume_changes.rs describes,
-//! matching the name as names_match does. The server cannot name the
-//! directory itself, whose inode is gone and which FSEvents does not
+//! matching the name as names_match does. Any other item that went away
+//! journals its parent and its name with GONE (TLShareChangeGone): a client
+//! whose kernel holds an item at that name checks it, as a SUBTREE's, and
+//! has the kernel forget it once the share lost it. A batch that takes
+//! more than GONE_NAMES names away from one directory journals that
+//! directory once with GONE and no name instead, so a mass removal fills the
+//! journal no faster than the directories it touches: the client checks
+//! every item its kernel holds in that directory. The server cannot name
+//! the item itself, whose inode is gone and which FSEvents does not
 //! identify, and the client knows what it holds at the name. One journal
 //! serves the whole share and keeps nothing per client: a poll names the
 //! journal and a cursor, and gets the entries journaled after that cursor,
 //! or Reset when the cursor belongs to another journal or to entries the
 //! journal no longer holds. Share protocol 24 serves the poll as opcode 16
-//! (TLShareOperationChanges).
+//! (TLShareOperationChanges), and protocol 28 journals GONE.
 //!
 //! The stream runs only while clients poll: a poll that finds none running
 //! answers Reset and wants one, the host's maintain pass starts it
@@ -22,7 +29,7 @@
 //! a poll. A server no client polls watches nothing.
 use crate::{filesystem, protocol};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     ffi::c_int,
     os::fd::{AsRawFd, RawFd},
     sync::{Mutex, MutexGuard},
@@ -51,6 +58,9 @@ const LOST: u32 = MUST_SCAN_SUB_DIRS
     | UNMOUNT;
 /// The entries the journal holds, which is also the most one poll answers.
 const CAPACITY: usize = protocol::TLShareMaximumChanges as usize;
+/// The GONE names one batch journals for one directory: past them, the
+/// directory's GONE entry with no name stands for them all.
+const GONE_NAMES: usize = 16;
 /// A journal nobody polled for this long wants no stream: the host stops
 /// it, and until then a batch resets instead of resolving its events.
 const IDLE_SECONDS: f64 = 600.;
@@ -64,11 +74,13 @@ const TRUNCATED: usize = libc::MAXPATHLEN as usize - protocol::NAME_MAX as usize
 /// read it.
 const SEARCH: c_int = libc::O_SEARCH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
-/// One journal entry: a directory's inode, and for a SUBTREE entry
-/// (TLShareChangeSubtree) the name in it of a directory that moved away,
-/// went away or was replaced, as the stream spells it. With no name, a name
-/// appeared in the directory.
-pub(crate) type Entry = (u64, Option<Vec<u8>>);
+/// One journal entry: a directory's inode, the entry's flags, and a name
+/// in it as the stream spells it. With flags 0 and no name, a name appeared
+/// in the directory. A SUBTREE entry (TLShareChangeSubtree) names a
+/// directory that moved away, went away or was replaced, and a GONE entry
+/// (TLShareChangeGone) any other item that did, or with no name, more of
+/// them than GONE_NAMES in one batch.
+pub(crate) type Entry = (u64, u32, Vec<u8>);
 
 /// What a poll answers.
 #[derive(Debug, PartialEq, Eq)]
@@ -116,7 +128,7 @@ struct Journal {
     /// A cursor below it asks for entries the journal no longer holds.
     floor: u64,
     /// (sequence, entry), oldest first, each entry once: a plain entry by
-    /// its inode, a SUBTREE entry by its inode and name.
+    /// its inode, a SUBTREE or GONE entry by its inode, flag and name.
     entries: VecDeque<(u64, Entry)>,
     stream: Stream,
     /// When the last poll arrived, on the server's clock.
@@ -212,7 +224,9 @@ impl Changes {
     }
     /// One batch of the stream's events, (path, flags) in delivery order, at
     /// `now` on the server's clock. A batch that resets journals nothing,
-    /// since the reset covers it whole.
+    /// since the reset covers it whole. A directory the batch gives more
+    /// than GONE_NAMES GONE names has each of them journaled as its GONE
+    /// entry with no name, which the journal holds once, at the last.
     pub(crate) fn note(&self, root: RawFd, events: &[(&[u8], u32)], now: f64) {
         let (prefixes, device) = {
             let mut journal = self.lock();
@@ -236,9 +250,17 @@ impl Changes {
                 Class::Entries(classified) => entries.extend(classified),
             }
         }
+        let mut counts: HashMap<u64, usize> = HashMap::new();
+        for (inode, flags, _) in &entries {
+            if *flags == protocol::TLShareChangeGone as u32 {
+                *counts.entry(*inode).or_default() += 1;
+            }
+        }
         let mut journal = self.lock();
-        for entry in entries {
-            journal.append(entry);
+        for (inode, flags, name) in entries {
+            let crowded =
+                flags == protocol::TLShareChangeGone as u32 && counts[&inode] > GONE_NAMES;
+            journal.append((inode, flags, if crowded { Vec::new() } else { name }));
         }
     }
     /// The entries journaled after `cursor` in the journal `journal`, at
@@ -278,11 +300,7 @@ impl Changes {
 /// flags and the name's length, and then the name.
 pub(crate) fn payload(entries: &[Entry]) -> Vec<u8> {
     let mut bytes = Vec::new();
-    for (inode, name) in entries {
-        let (flags, name) = match name {
-            Some(name) => (protocol::TLShareChangeSubtree as u32, name.as_slice()),
-            None => (0, &[][..]),
-        };
+    for (inode, flags, name) in entries {
         bytes.extend_from_slice(&inode.to_be_bytes());
         bytes.extend_from_slice(&flags.to_be_bytes());
         bytes.extend_from_slice(&(name.len() as u32).to_be_bytes());
@@ -315,29 +333,34 @@ fn relative<'a>(prefixes: &[Vec<u8>], path: &'a [u8]) -> Option<&'a [u8]> {
             _ => None,
         })
 }
-/// What one event means. Content, metadata and file removals cannot make a
-/// missed name exist, so they are skipped before any path work. A name that
-/// appeared journals its parent directory, found by a walk from the root
-/// that only searches each directory. A directory that moved or went away,
-/// even one replaced within the latency window, journals its parent with
-/// SUBTREE and its name, the path's last component as the stream spells it:
-/// any name below what a client held there may now resolve elsewhere, or a
-/// client may still hold the old directory there. It also journals the
-/// parent plainly, since a name may have appeared there, as one does at a
-/// move's destination. A move reports both of its paths, so both parents are
-/// journaled both ways, each with its own name. A walk that finds the parent
-/// gone, or one this process may not search, skips the event, since no
-/// client can hold a name there that now resolves; a parent that went away
-/// has an event of its own one level up. The journal resets for events the
-/// stream lost, a path outside the root, the root itself moving or going
-/// away, or a path the kernel may have cut short, measured as the kernel
-/// spells it.
+/// What one event means. Content and metadata changes neither make a missed
+/// name exist nor take an item away, so they are skipped before any path
+/// work. A name that appeared journals its parent directory, found by a walk
+/// from the root that only searches each directory. A directory that moved
+/// or went away, even one replaced within the latency window, journals its
+/// parent with SUBTREE and its name, the path's last component as the stream
+/// spells it: any name below what a client held there may now resolve
+/// elsewhere, or a client may still hold the old directory there. It also
+/// journals the parent plainly, since a name may have appeared there, as one
+/// does at a move's destination. Any other item that was removed or renamed,
+/// even one replaced or renamed onto, journals its parent with GONE and its
+/// name, since a client may still hold the old item there, and its parent
+/// plainly when it was renamed or made, since a name appeared. A move reports
+/// both of its paths, so both parents are journaled both ways, each with its
+/// own name. A walk that finds the parent gone, or one this process may not
+/// search, skips the event, since no client can hold a name there that now
+/// resolves; a parent that went away has an event of its own one level up.
+/// The journal resets for events the stream lost, a path outside the root,
+/// the root itself moving or going away, or a path the kernel may have cut
+/// short, measured as the kernel spells it.
 fn classify(root: RawFd, prefixes: &[Vec<u8>], device: u64, path: &[u8], flags: u32) -> Class {
     if flags & LOST != 0 {
         return Class::Reset;
     }
-    let moved = flags & ITEM_IS_DIR != 0 && flags & (ITEM_RENAMED | ITEM_REMOVED) != 0;
-    if !moved && flags & (ITEM_CREATED | ITEM_RENAMED) == 0 {
+    let left = flags & (ITEM_RENAMED | ITEM_REMOVED) != 0;
+    let moved = left && flags & ITEM_IS_DIR != 0;
+    let appeared = flags & (ITEM_CREATED | ITEM_RENAMED) != 0;
+    if !left && !appeared {
         return Class::Skip;
     }
     let Some(relative) = relative(prefixes, path) else {
@@ -355,17 +378,28 @@ fn classify(root: RawFd, prefixes: &[Vec<u8>], device: u64, path: &[u8], flags: 
     // The folder's own name is not one a client looks up in it; the folder
     // moving or going away changes the root.
     if relative.is_empty() {
-        return if moved { Class::Reset } else { Class::Skip };
+        return if left { Class::Reset } else { Class::Skip };
     }
     // The walk checks every component of the path, its last one, the name,
-    // included, as a client checks a SUBTREE entry's.
+    // included, as a client checks a SUBTREE or GONE entry's.
     match filesystem::parent(root, device, relative, SEARCH).and_then(|(parent, name)| {
         filesystem::identity(parent.as_raw_fd()).map(|(_, inode)| (inode, name))
     }) {
-        Ok((inode, name)) if moved => {
-            Class::Entries(vec![(inode, Some(name.into_bytes())), (inode, None)])
+        Ok((inode, name)) => {
+            let flag = if moved {
+                protocol::TLShareChangeSubtree
+            } else {
+                protocol::TLShareChangeGone
+            };
+            let mut entries = Vec::with_capacity(2);
+            if left {
+                entries.push((inode, flag as u32, name.into_bytes()));
+            }
+            if moved || appeared {
+                entries.push((inode, 0, Vec::new()));
+            }
+            Class::Entries(entries)
         }
-        Ok((inode, _)) => Class::Entries(vec![(inode, None)]),
         Err(libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::EPERM) => Class::Skip,
         Err(_) => Class::Reset,
     }

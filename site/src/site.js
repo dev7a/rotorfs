@@ -125,14 +125,14 @@
     // from the --win-* properties set below. The boxes below are in the same pixels, measured on
     // site/src/assets/shots/tour-*.png: new screenshots need WIN and the boxes measured again
     // (site/README.md).
-    var WIN = [75, 50, 1490, 990];
+    var WIN = [75, 51, 1490, 1013];
     var STOPS = [
       { img: 0, s: 1, x: 0, y: 0, spot: [0, 0, 100, 100], chip: '', at: [0, 0] },
-      frameBox(0, [408, 155, 806, 427], 'This Mac shares its Downloads folder'),
-      frameBox(0, [1100, 155, 1498, 562], 'Trusted · pairing code 4XY · GCT'),
-      frameBox(0, [1112, 298, 1486, 376], 'Open in Finder at /Volumes/Downloads'),
-      frameBox(0, [826, 176, 1080, 402], 'Thunderbolt · 2 links · about 17 and 7 GB/s'),
-      frameBox(1, [396, 155, 1511, 582], 'Reads and writes over the last minute'),
+      frameBox(0, [408, 155, 807, 382], 'This Mac shares its Downloads folder'),
+      frameBox(0, [1099, 155, 1499, 563], 'Trusted · pairing code 4XY · GCT'),
+      frameBox(0, [1112, 298, 1486, 378], 'Open in Finder at /Volumes/Downloads'),
+      frameBox(0, [826, 176, 1080, 402], 'Thunderbolt · 2 links · about 17 and 6.5 GB/s'),
+      frameBox(1, [394, 155, 1512, 597], 'Reads and writes over the last minute'),
     ];
     var shotWidth = Number(img.getAttribute('width'));
     frame.style.setProperty('--win-ratio', String(WIN[2] / WIN[3]));

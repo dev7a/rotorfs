@@ -56,6 +56,7 @@ struct RotorFSAppSettingsView: View {
     @State private var fastReads = RotorFSFastReadsPreference.isEnabled()
     @State private var smallReads = RotorFSSmallReadsPreference.isEnabled()
     @State private var folderUpdates = RotorFSFolderUpdatesPreference.isEnabled()
+    @State private var removals = RotorFSRemovalsPreference.isEnabled()
     /// The login item could not be changed. The system's own description
     /// is not a sentence written for this pane, so the footer says what
     /// happened and what to do in RotorFS's words.
@@ -232,6 +233,24 @@ struct RotorFSAppSettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            // The footer says what the switch fixes, what happens without it,
+            // and what it costs: a check every 5 seconds for as long as a
+            // folder from another Mac is connected, and that Mac's watch of
+            // the folder for as long too. The extension's volumes read it as
+            // they check and as an operation ends, so nothing has to connect
+            // again.
+            Section {
+                Toggle("Watch for items other Macs remove", isOn: Binding(
+                    get: { removals },
+                    set: { enabled in
+                        RotorFSRemovalsPreference.setEnabled(enabled)
+                        removals = RotorFSRemovalsPreference.isEnabled()
+                    }))
+            } footer: {
+                Text("When another Mac deletes, moves or replaces an item, RotorFS has this Mac forget it within about 5 seconds, so you can make a new item with that name, unless an app on this Mac still has the old one open. With this off, making a new folder with that name can fail until this Mac notices the old item is gone. While a folder from another Mac is connected, this Mac checks it every 5 seconds, which takes a little work on both Macs. Changes apply right away.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
         }
         .formStyle(.grouped)
         .frame(width: 480)
@@ -319,6 +338,7 @@ struct RotorFSAppSettingsView: View {
         fastReads = RotorFSFastReadsPreference.isEnabled()
         smallReads = RotorFSSmallReadsPreference.isEnabled()
         folderUpdates = RotorFSFolderUpdatesPreference.isEnabled()
+        removals = RotorFSRemovalsPreference.isEnabled()
         notificationsEnabled = RotorFSNotificationPreference.isEnabled()
     }
 }

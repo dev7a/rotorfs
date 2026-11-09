@@ -14,14 +14,13 @@ import json
 # same step — #3f3f3f on a dark card, #ebebeb on a white one.
 DARK = {
     "ink": "255,255,255",
-    # Surfaces. The card reads lighter than the ground it sits on in both
-    # appearances; which system level does that differs, so each appearance
+    # Surfaces. The card reads lighter than the ground it sits on in dark and
+    # a step darker in light, as a grouped form's sections do; each appearance
     # names its own pair.
     "page": "#1a1a1a",            # the artboard's own backdrop
     "window": "#252525",          # the Map's ground
     "window_edge": "rgba(255,255,255,0.08)",
     "card": "#2e2e2e",
-    "card_edge": "rgba(255,255,255,0.06)",
     "card_dash": "rgba(255,255,255,0.18)",
     "sheet": "#2b2b2b",           # a sheet, a popover, the menu bar extra
     "sheet_edge": "rgba(255,255,255,0.1)",
@@ -71,21 +70,15 @@ LIGHT = dict(
     DARK,
     ink="0,0,0",
     page="#e2e2e2",
-    # RotorFSPalette.ground names its grey outright and .card is
-    # controlBackgroundColor: #efefef under #ffffff, so the cards are the
-    # lighter surface here too, by the step the dark pair takes. The page
+    # A page is the window's own .background and a card the level above
+    # it, .background.secondary, the pair a grouped form's sections take:
+    # #ffffff under #f9f9f9 in light, so here the card is the darker
+    # surface, by a step about the size of the dark pair's. The page
     # behind the window is a step darker again, so the window still reads
     # against the canvas.
-    window="#efefef",
+    window="#ffffff",
     window_edge="rgba(0,0,0,0.12)",
-    card="#ffffff",
-    # RotorFSCardChrome strokes .separator at 0.45 and at 0.9 inside the
-    # card, so a white card's edge pixel is #f4f4f4 — lighter than the
-    # ground, not a dark hairline. The artboard's ring is drawn outside the
-    # card, so it names the colour that lands there instead of the alpha
-    # that would land it inside. What separates a card from the ground here
-    # is the 16/255 step between them, not the rim.
-    card_edge="rgba(255,255,255,0.31)",
+    card="#f9f9f9",
     card_dash="rgba(0,0,0,0.09)",
     sheet="#ffffff",
     sheet_edge="rgba(0,0,0,0.12)",

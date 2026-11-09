@@ -42,6 +42,7 @@ struct RotorFSPairingSheet: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(state.title)
                     .font(.title2.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
                 Text(state.message(
                     localDisplayName: store.snapshot.localDisplayName))
                     .font(.subheadline)
@@ -301,6 +302,7 @@ struct RotorFSTrustRequestSheet: View {
             // code, which belongs under the code itself.
             Text(request.title)
                 .font(.title2.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(EdgeInsets(
                     top: 22, leading: 24, bottom: 0, trailing: 24))
@@ -464,6 +466,18 @@ struct RotorFSMapPairGlyphs: View {
     }
 }
 
+extension RotorFSPairingCode {
+    /// A canonical code ("7K2F9Q") as VoiceOver says it: character by
+    /// character, group by group, rather than its display form, whose
+    /// separator VoiceOver would read too. The code is compared aloud, and
+    /// "7K2" would otherwise be read as a number. Every view that shows a
+    /// code labels it with this.
+    static func spoken(_ code: String) -> Text {
+        let first = String(code.prefix(3)), second = String(code.dropFirst(3))
+        return Text("\(Text(first).speechSpellsOutCharacters()), \(Text(second).speechSpellsOutCharacters())")
+    }
+}
+
 /// "7K2 · F9Q" in 34 pt rounded semibold, the separator dimmed so the two
 /// triplets read as two groups; a dash while this Mac has no identity to
 /// derive the code from. `code` is canonical ("7K2F9Q").
@@ -475,13 +489,8 @@ struct RotorFSMapPairingCodeText: View {
             .font(.system(size: 34, weight: .semibold, design: .rounded)
                 .monospacedDigit())
             .tracking(2)
-            // Spelled out character by character, group by group, from the
-            // canonical code rather than its display form, whose separator
-            // VoiceOver would read too: the code is compared aloud, and
-            // "7K2" would otherwise be read as a number.
-            .accessibilityLabel(code.map { code in
-                let first = String(code.prefix(3)), second = String(code.dropFirst(3))
-                return Text("Pairing code \(Text(first).speechSpellsOutCharacters()), \(Text(second).speechSpellsOutCharacters())")
+            .accessibilityLabel(code.map {
+                Text("Pairing code \(RotorFSPairingCode.spoken($0))")
             } ?? Text("Pairing code unavailable"))
             .accessibilityIdentifier("pairing-code")
     }

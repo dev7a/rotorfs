@@ -20,7 +20,8 @@ struct RotorFSMacDetailsPopover: View {
                     detailRow("Pairing code") {
                         RotorFSCopyableValue(
                             display, canonical: code,
-                            copy: "Copy Pairing Code")
+                            copy: "Copy Pairing Code",
+                            spoken: RotorFSPairingCode.spoken(code))
                     }
                     Divider()
                 }
@@ -65,6 +66,7 @@ struct RotorFSMacDetailsPopover: View {
                 Text(card.displayName)
                     .font(.title3.weight(.semibold))
                     .lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
                 Text(subtitle)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)

@@ -1,8 +1,9 @@
 //! The journal and its poll, and each event's classification over folders
 //! mkdtemp makes under /private/tmp, with paths spelled as an FSEvents
-//! stream spells them. A directory journaled plainly, (inode, None), gained a
-//! name; as a subtree, (inode, Some(name)), the directory of that name in it
-//! moved away, went away or was replaced.
+//! stream spells them. A directory journaled plainly, (inode, 0, []), gained
+//! a name; as a subtree, (inode, SUBTREE, name), the directory of that name
+//! in it moved away, went away or was replaced; as gone, (inode, GONE,
+//! name), the other item of that name in it did.
 use super::*;
 use proptest::prelude::*;
 use std::{
@@ -28,12 +29,25 @@ const ID: u64 = 7;
 
 /// A plain entry: a name appeared in the directory `inode`.
 fn plain(inode: u64) -> Entry {
-    (inode, None)
+    (inode, 0, Vec::new())
 }
 /// A SUBTREE entry: the directory `name` in the directory `inode` moved
 /// away, went away or was replaced.
 fn subtree(inode: u64, name: &str) -> Entry {
-    (inode, Some(name.as_bytes().to_vec()))
+    (
+        inode,
+        protocol::TLShareChangeSubtree as u32,
+        name.as_bytes().to_vec(),
+    )
+}
+/// A GONE entry: the item other than a directory `name` in the directory
+/// `inode` was removed, renamed away or replaced.
+fn gone(inode: u64, name: &str) -> Entry {
+    (
+        inode,
+        protocol::TLShareChangeGone as u32,
+        name.as_bytes().to_vec(),
+    )
 }
 
 /// A shared folder mkdtemp made under /private/tmp, removed with its
@@ -186,7 +200,10 @@ fn the_oldest_entry_leaves_at_capacity_and_raises_the_floor() {
     let changes = Changes::new(ID);
     changes.started(share.fd());
     // Each directory journaled plainly and as a subtree.
-    let entry = |n: u64| (n / 2, (n % 2 == 1).then(|| b"gone".to_vec()));
+    let entry = |n: u64| match n % 2 {
+        1 => subtree(n / 2, "gone"),
+        _ => plain(n / 2),
+    };
     {
         let mut journal = changes.lock();
         for n in 0..=CAPACITY as u64 {
@@ -320,11 +337,8 @@ fn a_name_that_appears_journals_its_directory() {
     for (relative, flags, directory) in [
         ("sub/new", CREATED_FILE, sub),
         ("top", CREATED_FILE, root),
-        ("sub/new", ITEM_RENAMED | ITEM_IS_FILE, sub),
         ("sub/folder", ITEM_CREATED | ITEM_IS_DIR, sub),
         ("sub/link", ITEM_CREATED | ITEM_IS_SYMLINK, sub),
-        // A name that came and went still names its directory.
-        ("sub/gone", CREATED_FILE | ITEM_REMOVED, sub),
         (
             "sub/new",
             CREATED_FILE | ITEM_MODIFIED | ITEM_XATTR_MOD,
@@ -529,8 +543,140 @@ fn events_the_journal_cannot_follow_reset_it() {
     );
 }
 
+/// An item other than a directory that was removed journals its parent
+/// with GONE and its name, found by the same walk; one renamed, at either of
+/// its paths, or made and removed within the latency window, journals its
+/// parent plainly too, since a name appeared. A parent that went away is
+/// skipped, and one batch journals each (directory, name) once, at its last
+/// event.
 #[test]
-fn content_metadata_and_file_removals_are_skipped() {
+fn an_item_that_goes_away_journals_its_parent_and_name_as_gone() {
+    let share = Share::new();
+    fs::create_dir(share.path.join("other")).unwrap();
+    let (sub, other, root) = (share.inode("sub"), share.inode("other"), share.inode(""));
+    for (relative, flags, expected) in [
+        (
+            "sub/gone",
+            ITEM_REMOVED | ITEM_IS_FILE,
+            vec![gone(sub, "gone")],
+        ),
+        (
+            "top",
+            ITEM_REMOVED | ITEM_IS_SYMLINK,
+            vec![gone(root, "top")],
+        ),
+        (
+            "sub/gone",
+            ITEM_REMOVED | ITEM_IS_FILE | ITEM_XATTR_MOD,
+            vec![gone(sub, "gone")],
+        ),
+        (
+            "sub/new",
+            ITEM_RENAMED | ITEM_IS_FILE,
+            vec![gone(sub, "new"), plain(sub)],
+        ),
+        (
+            "sub/link",
+            ITEM_RENAMED | ITEM_IS_SYMLINK,
+            vec![gone(sub, "link"), plain(sub)],
+        ),
+        // A name that came and went still names its directory.
+        (
+            "sub/gone",
+            CREATED_FILE | ITEM_REMOVED,
+            vec![gone(sub, "gone"), plain(sub)],
+        ),
+    ] {
+        assert_eq!(
+            share.journaled(&[(&share.path(relative), flags)]),
+            Some(expected),
+            "{relative} {flags:#x}"
+        );
+    }
+    let renamed = ITEM_RENAMED | ITEM_IS_FILE;
+    assert_eq!(
+        share.journaled(&[
+            (&share.path("sub/away"), renamed),
+            (&share.path("other/here"), renamed)
+        ]),
+        Some(vec![
+            gone(sub, "away"),
+            plain(sub),
+            gone(other, "here"),
+            plain(other)
+        ]),
+        "a rename journals the parents of both its paths, each with its name"
+    );
+    assert_eq!(
+        share.journaled(&[(&share.path("gone/file"), ITEM_REMOVED | ITEM_IS_FILE)]),
+        Some(vec![]),
+        "a parent that went away has an event of its own"
+    );
+    let removed = ITEM_REMOVED | ITEM_IS_FILE;
+    let (new, a, b) = (
+        share.path("sub/new"),
+        share.path("sub/a"),
+        share.path("sub/b"),
+    );
+    assert_eq!(
+        share.journaled(&[
+            (&new, CREATED_FILE),
+            (&a, removed),
+            (&b, removed),
+            (&a, removed),
+            (&new, CREATED_FILE)
+        ]),
+        Some(vec![gone(sub, "b"), gone(sub, "a"), plain(sub)]),
+        "each (directory, name) once, and the plain entry apart"
+    );
+}
+
+/// A batch that takes more than GONE_NAMES names away from one directory
+/// journals that directory once with GONE and no name, at the last of
+/// them, instead of each name; another directory's names, and the
+/// directory's SUBTREE and plain entries, stay as they are. GONE_NAMES names
+/// stay named.
+#[test]
+fn a_batch_that_takes_many_names_from_one_directory_journals_it_once() {
+    let share = Share::new();
+    let (sub, root) = (share.inode("sub"), share.inode(""));
+    let removed = ITEM_REMOVED | ITEM_IS_FILE;
+    let paths: Vec<Vec<u8>> = (0..=GONE_NAMES)
+        .map(|n| share.path(&format!("sub/f{n}")))
+        .collect();
+    let (top, folder) = (share.path("top"), share.path("sub/folder"));
+    let mut batch: Vec<(&[u8], u32)> = paths
+        .iter()
+        .map(|path| (path.as_slice(), removed))
+        .collect();
+    batch.push((&top, removed));
+    batch.push((&folder, ITEM_REMOVED | ITEM_IS_DIR));
+    assert_eq!(
+        share.journaled(&batch),
+        Some(vec![
+            (sub, protocol::TLShareChangeGone as u32, Vec::new()),
+            gone(root, "top"),
+            subtree(sub, "folder"),
+            plain(sub)
+        ])
+    );
+    let named: Vec<(&[u8], u32)> = paths[1..]
+        .iter()
+        .map(|path| (path.as_slice(), removed))
+        .collect();
+    assert_eq!(
+        share.journaled(&named),
+        Some(
+            (1..=GONE_NAMES)
+                .map(|n| gone(sub, &format!("f{n}")))
+                .collect()
+        ),
+        "GONE_NAMES names stay named"
+    );
+}
+
+#[test]
+fn content_and_metadata_changes_are_skipped() {
     let share = Share::new();
     for flags in [
         ITEM_MODIFIED | ITEM_IS_FILE,
@@ -538,8 +684,6 @@ fn content_metadata_and_file_removals_are_skipped() {
         ITEM_XATTR_MOD | ITEM_IS_DIR,
         ITEM_CHANGE_OWNER | ITEM_IS_FILE,
         ITEM_FINDER_INFO_MOD | ITEM_IS_FILE,
-        ITEM_REMOVED | ITEM_IS_FILE,
-        ITEM_REMOVED | ITEM_IS_SYMLINK,
     ] {
         assert_eq!(
             share.journaled(&[(&share.path("sub/new"), flags)]),
@@ -781,6 +925,13 @@ enum Event {
         name: &'static str,
         removed: bool,
     },
+    /// The file `name` in sub, or in the folder itself, was renamed or
+    /// removed.
+    Gone {
+        in_sub: bool,
+        name: &'static str,
+        removed: bool,
+    },
     /// A file's contents changed.
     Content,
     /// The stream lost events, with the flag that says so.
@@ -806,6 +957,14 @@ impl Event {
                 place(in_sub, name),
                 ITEM_IS_DIR | if removed { ITEM_REMOVED } else { ITEM_RENAMED },
             ),
+            Event::Gone {
+                in_sub,
+                name,
+                removed,
+            } => (
+                place(in_sub, name),
+                ITEM_IS_FILE | if removed { ITEM_REMOVED } else { ITEM_RENAMED },
+            ),
             Event::Content => (share.path("sub/new"), ITEM_MODIFIED | ITEM_IS_FILE),
             Event::Lost(flag) => (share.path("sub/new"), flag | CREATED_FILE),
             Event::Outside => (b"/private/tmp/elsewhere/new".to_vec(), CREATED_FILE),
@@ -820,6 +979,14 @@ impl Event {
             Event::Created { in_sub } => Class::Entries(vec![plain(parent(in_sub))]),
             Event::Moved { in_sub, name, .. } => {
                 Class::Entries(vec![subtree(parent(in_sub), name), plain(parent(in_sub))])
+            }
+            Event::Gone {
+                in_sub,
+                name,
+                removed: true,
+            } => Class::Entries(vec![gone(parent(in_sub), name)]),
+            Event::Gone { in_sub, name, .. } => {
+                Class::Entries(vec![gone(parent(in_sub), name), plain(parent(in_sub))])
             }
             Event::Content | Event::Missing => Class::Skip,
             Event::Lost(_) | Event::Outside => Class::Reset,
@@ -857,7 +1024,7 @@ impl Cursor {
 enum Op {
     /// The journal's own append of one of a few entries, so that entries
     /// come back and move to the newest sequence.
-    Append(u64, Option<&'static str>),
+    Append(Entry),
     /// `count` distinct plain entries from `first` on: enough, once or
     /// twice, to fill the journal and push its oldest entries out.
     Burst {
@@ -895,6 +1062,8 @@ fn op() -> impl Strategy<Value = Op> {
         3 => any::<bool>().prop_map(|in_sub| Event::Created { in_sub }),
         3 => (any::<bool>(), name(), any::<bool>())
             .prop_map(|(in_sub, name, removed)| Event::Moved { in_sub, name, removed }),
+        2 => (any::<bool>(), name(), any::<bool>())
+            .prop_map(|(in_sub, name, removed)| Event::Gone { in_sub, name, removed }),
         1 => Just(Event::Content),
         1 => prop::sample::select(vec![
             MUST_SCAN_SUB_DIRS,
@@ -918,7 +1087,13 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Cursor::Zero),
     ];
     prop_oneof![
-        6 => (0..6_u64, prop::option::of(name())).prop_map(|(inode, name)| Op::Append(inode, name)),
+        6 => (0..6_u64, prop::option::of((name(), any::<bool>()))).prop_map(|(inode, name)| {
+            Op::Append(match name {
+                None => plain(inode),
+                Some((name, true)) => subtree(inode, name),
+                Some((name, false)) => gone(inode, name),
+            })
+        }),
         2 => (
             prop::sample::select(vec![0_u64, 400, 2000]),
             prop::sample::select(vec![300_u64, 700, 1100]),
@@ -962,8 +1137,7 @@ fn polls_answer_what_the_journal_model_answers() {
         let mut now = 0.;
         for op in ops {
             match op {
-                Op::Append(inode, name) => {
-                    let entry = (inode, name.map(|name| name.as_bytes().to_vec()));
+                Op::Append(entry) => {
                     changes.lock().append(entry.clone());
                     model.append(entry);
                 }

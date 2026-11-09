@@ -15,10 +15,10 @@ about 17 GB/s over two. Over Ethernet, Wi-Fi, or a cable without an RDMA
 route, RotorFS uses TCP with TLS 1.3. Every Mac needs macOS 27 and
 Thunderbolt 5.
 
-- Share a folder with **Share Folder…**, or in Finder with
-  **Services → Share with RotorFS…**. Each share is **Read Only** or
-  **Read & Write** for every Mac this Mac trusts. Changing a share's access
-  disconnects only the Macs using that share.
+- Share a folder with **Share Folder…**, in the window's toolbar or the menu
+  bar, or in Finder with **Services → Share with RotorFS…**. Each share is
+  **Read Only** or **Read & Write** for every Mac this Mac trusts. Changing a
+  share's access disconnects only the Macs using that share.
 - Pair two Macs once, over a Thunderbolt cable. Both Macs show the same
   six-character pairing code, and nothing is trusted until the person at each
   Mac clicks **Trust**. Pairing needs RDMA over Thunderbolt on both Macs: turn
@@ -74,17 +74,26 @@ Thunderbolt 5.
   message's header, every small message and the contents of about one large
   message in 64, a sample that moves across every buffer and so catches a
   fault that repeats. Over TCP, RotorFS checks every byte.
+- When a file's data has to come from the sharing Mac's disk, the sharing
+  Mac asks the disk for the data of each read over RDMA ahead of time, for a
+  folder on an APFS volume, so a fast disk or RAID has enough requests
+  waiting to run at its full speed.
 - **Settings → General** has switches for opening at login, the menu bar item
   and notifications. Two more, **Reconnect folders automatically** and
   **Upgrade connections automatically**, are on by default, and so are the
-  four Advanced switches: **Use multiple Thunderbolt links**, **Use extra
+  five Advanced switches: **Use multiple Thunderbolt links**, **Use extra
   processor cores for shared folders**, **Use an extra processor core for
-  small reads** and **Recheck missing items from other Macs**, which needs
-  macOS 27.2 or later. The
+  small reads**, **Recheck missing items from other Macs**, which needs
+  macOS 27.2 or later, and **Watch for items other Macs remove**, with which
+  your Mac forgets a file or folder within about 5 seconds of another Mac
+  deleting, moving or replacing it. The
   [user guide](https://github.com/dev7a/rotorfs/blob/main/docs/USER_GUIDE.md#settings)
   says what each one does and costs.
 - RotorFS has one window, with Map, Network and Monitoring pages, and a menu
-  bar item. The window shows each Mac in the picture Finder uses for its
+  bar item. The window can go full screen, and hides its sidebar when it's
+  too narrow for the sidebar and the page. Rates and sizes follow your
+  region's number format, and VoiceOver reads a pairing code character by
+  character. The window shows each Mac in the picture Finder uses for its
   model, or as a generic Mac when this Mac's macOS doesn't know the model,
   and the menu bar item shows a symbol for each kind of Mac. With
   notifications on, RotorFS tells you when another Mac asks to trust this one
