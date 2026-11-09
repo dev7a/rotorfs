@@ -1277,7 +1277,7 @@ fn stream_events_reach_the_change_journal() {
         Ok(Poll::Changes {
             journal: id,
             cursor: cursor + 1,
-            entries: vec![(sub, None)],
+            entries: vec![(sub, 0, Vec::new())],
         })
     );
     // SAFETY: the test's live server; no events.

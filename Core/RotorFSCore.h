@@ -28,16 +28,17 @@
 // exchange record and the read slot, depth and payload geometry, which equal
 // the share values.
 enum {
-    // Protocol 27: a bounded ReadBatch beside compact single-read frames;
+    // Protocol 28: a bounded ReadBatch beside compact single-read frames;
     // reads striped in 4 MiB, so a 16 MiB read covers both lanes evenly;
     // per-transaction RDMA read/write control on the lane QP; a batch's
     // successor sent before its predecessor's ACK; operation 16, Changes,
-    // the serving Mac's folder change journal; an RDMA write that names its
-    // file ranges in a table and sends each message at its own length; a
-    // file's creation that opens the file and answers its read-write
-    // handle; and a data header whose checksum covers the header on every
-    // message and its payload on the messages it flags.
-    TLShareProtocolVersion = 27,
+    // the serving Mac's folder change journal, which names the files that
+    // went away (TLShareChangeGone); an RDMA write that names its file ranges
+    // in a table and sends each message at its own length; a file's creation
+    // that opens the file and answers its read-write handle; and a data
+    // header whose checksum covers the header on every message and its
+    // payload on the messages it flags.
+    TLShareProtocolVersion = 28,
     TLShareReadBatchMaximum = 12,
     TLShareMaximumReadLanes = 4,
     TLShareReadStripeBytes = 4 * 1024 * 1024,
@@ -153,14 +154,23 @@ enum {
  * to send next in bytesTransferred, and carries the size entries journaled
  * after the cursor (size at most TLShareMaximumChanges), back to back: each a
  * TLShareChangeWire and then its nameLength bytes of name, so payloadLength
- * is the sum of 16 + nameLength. An entry's flags are TLShareChangeSubtree or
- * 0, no other bit. Flags 0, with no name, say a name appeared, or may have
- * appeared, in the directory inode names, each such directory once. Subtree,
- * with a name of 1 to NAME_MAX bytes that is not "." or ".." and holds no '/'
- * or NUL, says the entry of that name in that directory was a directory that
- * moved away, went away or was replaced, so a name may have changed anywhere
- * below what a client held there; each (directory, name) once, and the
- * directory is journaled with flags 0 too. Reset in response.mode
+ * is the sum of 16 + nameLength. An entry's flags are TLShareChangeSubtree,
+ * TLShareChangeGone or 0, no other bit. Flags 0, with no name, say a name
+ * appeared, or may have appeared, in the directory inode names, each such
+ * directory once. Subtree, with a name of 1 to NAME_MAX bytes that is not "."
+ * or ".." and holds no '/' or NUL, says the entry of that name in that
+ * directory was a directory that moved away, went away or was replaced, so a
+ * name may have changed anywhere below what a client held there; each
+ * (directory, name) once, and the directory is journaled with flags 0 too.
+ * Gone, with a name of the same form, says the entry of that name in that
+ * directory was an item other than a directory that was removed, renamed
+ * away or replaced, so a client may hold an item there that is gone from the
+ * folder; each (directory, name) once, and the directory is journaled with
+ * flags 0 too when a name may have appeared there. Gone with no name says
+ * more such items went away in that directory than the server names, so a
+ * client may hold any item there that is gone from the folder; once per
+ * directory.
+ * Reset in response.mode
  * says the cursor is another journal's, below the journal's floor (the
  * sequence of the last entry it dropped, or its head when it last reset) or
  * past its head, so any directory may have gained a name; it carries no
@@ -171,6 +181,7 @@ enum {
     TLShareChangesReset = 1u << 0,
     TLShareMaximumChanges = 1024,
     TLShareChangeSubtree = 1u << 0,
+    TLShareChangeGone = 1u << 1,
 };
 
 typedef enum : uint32_t {
@@ -368,8 +379,8 @@ typedef struct __attribute__((packed)) {
 
 /* The head of one entry of a Changes response's payload: a directory's
  * inode, the identity a response's itemID carries, its TLShareChangeSubtree
- * flag, and the length of the name that follows it, 0 unless the flag is
- * set. */
+ * or TLShareChangeGone flag, and the length of the name that follows it, 0
+ * unless a flag is set. */
 typedef struct __attribute__((packed)) {
     uint64_t inode;
     uint32_t flags;
@@ -388,7 +399,7 @@ typedef struct __attribute__((packed)) {
     uint8_t reserved[20];
 } TLShareDataHeader;
 
-/* RDMA control (share protocol 27). Every lane QP in an RDMA session carries
+/* RDMA control (share protocol 28). Every lane QP in an RDMA session carries
  * its per-transaction read and write control as fixed-size SEND frames of
  * exactly TLShareControlFrameBytes: the record, then zero padding. The server
  * keeps one standing receive (U) for the next uplink frame whenever that frame
@@ -1235,6 +1246,11 @@ enum { RotorFSVolumeMissingItemRevoke, RotorFSVolumeDirectoryChanged, RotorFSVol
 /* The key of the user's folder-updates switch in the App Group's suite, which
  * followChanges reads (RotorFSFolderUpdatesPreference in the App). */
 #define RotorFSVolumeFolderUpdatesKey "folderUpdates"
+/* The key of the user's removals switch in the App Group's suite, which
+ * followRemovals reads (RotorFSRemovalsPreference in the App): on, the volume
+ * polls the share's change journal while it runs and has the kernel forget
+ * the items the share took away. */
+#define RotorFSVolumeRemovalsKey "removals"
 /* The key of the user's "Use an extra processor core for small reads"
  * switch in the App Group's suite, which smallReads reads
  * (RotorFSSmallReadsPreference in the App). */
@@ -1311,7 +1327,13 @@ typedef struct { void *words[2]; } RotorFSVolumeReply;
  * left there: the file's identifier and the errno, which native logs.
  * smallReads: the user's small-reads switch, on the serial executor with no
  * condition held, at most once a second, as a read drain starts. On, a drain
- * spins briefly for the next read while reads come in a stream. */
+ * spins briefly for the next read while reads come in a stream.
+ * followRemovals: the user's removals switch, on the serial executor with no
+ * condition held, at most once a second: at each folder-change tick, and as
+ * an operation ends while no tick is due. On, the volume polls the share's
+ * change journal while it runs and revokes the items the kernel holds where
+ * the share took one away; off, it polls only while a miss armed a
+ * directory. */
 typedef struct {
     RotorFSFileRef (*itemFile)(void *item);
     void (*run)(void *work);
@@ -1330,6 +1352,7 @@ typedef struct {
     bool (*followChanges)(void *native);
     void (*storedFailure)(uint64_t file, int code);
     bool (*smallReads)(void *native);
+    bool (*followRemovals)(void *native);
 } RotorFSVolumeIO;
 /* Copies IO. All callbacks must remain callable through Destroy. Record and
  * namespace callbacks cannot reenter this owner. Work, completion and reply
@@ -1416,8 +1439,11 @@ RotorFSVolumeAttributes RotorFSVolumeAttributesForFile(RotorFSVolumeCore *, void
  * even on failure and are released with RotorFSVolumeNameResultRelease. */
 RotorFSVolumeFailure RotorFSVolumeChecked(RotorFSVolumeCore *, void *item, void **file);
 void RotorFSVolumeReclaimAccepted(RotorFSVolumeCore *, void *item, void *file);
+/* *lost: NULL, or the file (+1) of a directory the share lost, whose
+ * revocation the adapter must start/join (RotorFSVolumeRevoke) before it
+ * replies. */
 RotorFSVolumeFailure RotorFSVolumeLookup(RotorFSVolumeCore *, void *directory, RotorFSVolumeText name,
-    RotorFSVolumeNameResult *);
+    void **lost, RotorFSVolumeNameResult *);
 /* *lost: NULL, or the file (+1) of an item the share lost, whose revocation
  * the adapter must start/join (RotorFSVolumeRevoke) before it replies. */
 RotorFSVolumeFailure RotorFSVolumeGetAttributes(RotorFSVolumeCore *, void *item, void **lost,
@@ -1431,8 +1457,11 @@ RotorFSVolumeFailure RotorFSVolumeRemoveItem(RotorFSVolumeCore *, void *item, vo
     RotorFSVolumeText name, RotorFSVolumeNameResult *);
 RotorFSVolumeFailure RotorFSVolumeRenameItem(RotorFSVolumeCore *, void *item, void *source, RotorFSVolumeText name,
     void *destination, RotorFSVolumeText newName, void *over, RotorFSVolumeNameResult *);
+/* *lost: NULL, or the file (+1) of a directory the share lost, whose
+ * revocation the adapter must start/join (RotorFSVolumeRevoke) before it
+ * replies. */
 RotorFSVolumeFailure RotorFSVolumeEnumerate(RotorFSVolumeCore *, void *directory, uint64_t cookie,
-    uint64_t verifier, bool attributes, void *packer, uint64_t *token);
+    uint64_t verifier, bool attributes, void *packer, void **lost, uint64_t *token);
 
 /* ---- The synthetic volume --------------------------------------------------- */
 

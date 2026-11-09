@@ -635,6 +635,80 @@ fn a_subtree_covers_its_directory_whatever_it_holds_at_the_name() {
         );
     }
 }
+/// Of the items the kernel holds, those at a name where something went away
+/// on the share: the item held at P/N, matched byte for byte, in another
+/// ASCII case on a case-insensitive share, and canonically equivalent on
+/// either, a directory as well as a file; for no name, every item held in
+/// P; not a file the namespace knows without an item, not one at the same
+/// name in another directory, not P itself, and nothing in a P the
+/// namespace does not hold.
+#[test]
+fn the_items_held_where_something_went_away_are_found() {
+    let mut f = Fixture::new();
+    let root = f.root();
+    let file_facts = |id| facts(id, protocol::TLShareItemTypeFile as u64, 1);
+    // a (10) / file (11), bare (12), the NFD r\u{e9}sum\u{e9} (13); and
+    // b (20) / file (21), under the root (1).
+    let (a, _a) = directory(&mut f, 10, "a", &root);
+    let file = f.observe(file_facts(11), "file", &a).unwrap();
+    let _file = f.item(&file);
+    let _bare = f.observe(file_facts(12), "bare", &a).unwrap();
+    let resume = f
+        .observe(file_facts(13), "re\u{301}sume\u{301}", &a)
+        .unwrap();
+    let _resume = f.item(&resume);
+    let (b, _b) = directory(&mut f, 20, "b", &root);
+    let other = f.observe(file_facts(21), "file", &b).unwrap();
+    let _other = f.item(&other);
+    let found = |roots: &[(u64, &str)], insensitive: bool| -> BTreeSet<u64> {
+        let roots: Vec<(u64, String)> = roots
+            .iter()
+            .map(|&(remote, name)| (remote, name.to_owned()))
+            .collect();
+        // SAFETY: the fixture's live namespace, on its own thread.
+        unsafe { super::held_at(f.owner.as_ref(), &roots, insensitive) }
+    };
+    for insensitive in [false, true] {
+        for (roots, expected, case) in [
+            (&[(10, "file")][..], BTreeSet::from([id(&file)]), "a file"),
+            (&[(1, "a")], BTreeSet::from([id(&a)]), "a directory"),
+            (
+                &[(10, "r\u{e9}sum\u{e9}")],
+                BTreeSet::from([id(&resume)]),
+                "an NFC name for a held NFD one",
+            ),
+            (
+                &[(10, "file"), (20, "file")],
+                BTreeSet::from([id(&file), id(&other)]),
+                "one name in two directories",
+            ),
+            (&[(10, "bare")], BTreeSet::new(), "a file with no item"),
+            (
+                &[(10, "")],
+                BTreeSet::from([id(&file), id(&resume)]),
+                "every item held in a, where more went away than the share names",
+            ),
+            (&[(10, "missing")], BTreeSet::new(), "a name a never held"),
+            (&[(99, "file")], BTreeSet::new(), "a directory not held"),
+        ] {
+            assert_eq!(
+                found(roots, insensitive),
+                expected,
+                "{case}, insensitive {insensitive}"
+            );
+        }
+    }
+    assert_eq!(
+        found(&[(10, "FILE")], false),
+        BTreeSet::new(),
+        "case-sensitive"
+    );
+    assert_eq!(
+        found(&[(10, "FILE")], true),
+        BTreeSet::from([id(&file)]),
+        "case-insensitive"
+    );
+}
 /// A subtree's name matches a name held in its directory as the server
 /// compares names: canonically equivalent spellings match on either kind of
 /// share, and different cases, not only ASCII ones, on a case-insensitive

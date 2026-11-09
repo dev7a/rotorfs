@@ -76,6 +76,12 @@ header_constants! {
     // (RotorFSFolderUpdatesPreference in Service/RotorFSServiceProtocol.swift),
     // which the extension's followChanges reads.
     RotorFSVolumeFolderUpdatesKey: &str = "folderUpdates";
+    // The key of the user's removals switch in the App Group's suite
+    // (RotorFSRemovalsPreference in Service/RotorFSServiceProtocol.swift),
+    // which the extension's followRemovals reads: on, the volume polls the
+    // share's change journal while it runs and has the kernel forget the
+    // items the share took away.
+    RotorFSVolumeRemovalsKey: &str = "removals";
     // The key of the user's "Use an extra processor core for small reads"
     // switch in the App Group's suite (RotorFSSmallReadsPreference in
     // Service/RotorFSServiceProtocol.swift), which the extension's smallReads
@@ -271,6 +277,8 @@ pub struct Io {
     stored_failure: unsafe extern "C" fn(u64, c_int),
     /// The user's small-reads switch (volume_reads.rs).
     small_reads: unsafe extern "C" fn(*mut c_void) -> bool,
+    /// The user's removals switch (volume_changes.rs).
+    follow_removals: unsafe extern "C" fn(*mut c_void) -> bool,
 }
 
 core_layout! {
@@ -279,7 +287,7 @@ core_layout! {
         words: 4,
         text: 8,
     }
-    RotorFSVolumeIO(Io): size 128, align 8 {
+    RotorFSVolumeIO(Io): size 136, align 8 {
         itemFile = item_file: 0,
         run: 8,
         complete: 16,
@@ -296,6 +304,7 @@ core_layout! {
         followChanges = follow_changes: 104,
         storedFailure = stored_failure: 112,
         smallReads = small_reads: 120,
+        followRemovals = follow_removals: 128,
     }
 }
 
@@ -371,6 +380,9 @@ pub struct Core {
     /// The user's folder-updates switch, as followChanges answered it last:
     /// only the serial executor reads it (volume_changes.rs).
     follow_changes: UnsafeCell<crate::setting::Setting>,
+    /// The user's removals switch, as followRemovals answered it last: only
+    /// the serial executor reads it (volume_changes.rs).
+    follow_removals: UnsafeCell<crate::setting::Setting>,
     /// The serial queue the handover notice is read on.
     notice_queue: dispatch::Queue,
     /// The source watching the broker's answer to this volume's standing
@@ -1051,7 +1063,7 @@ unsafe fn execute(core: &Core, kind: Kind) {
             unsafe { (core.io.run)(work.pointer) };
             let held = core.lock();
             // SAFETY: condition held. Retire all fences BEFORE reentrant completion.
-            unsafe {
+            let untimed = unsafe {
                 core.state(|s| {
                     for key in &keys {
                         let count = s.fences.get_mut(key).expect("admitted fence");
@@ -1064,6 +1076,7 @@ unsafe fn execute(core: &Core, kind: Kind) {
                         s.global -= 1;
                     }
                     s.operations -= 1;
+                    !s.stopping && !s.changes.ticking()
                 })
             };
             core.notify();
@@ -1071,6 +1084,10 @@ unsafe fn execute(core: &Core, kind: Kind) {
             // SAFETY: the job retains the work; its completion can freely
             // reenter once the fences cleared.
             unsafe { (core.io.complete)(work.pointer) };
+            if untimed {
+                // SAFETY: serial executor, no condition held.
+                unsafe { core.follow_removals() };
+            }
         }
         Kind::Stop(reply) => {
             let held = core.lock();
@@ -1327,6 +1344,7 @@ pub unsafe extern "C" fn RotorFSVolumeCreate(
         namespace: UnsafeCell::new(namespace),
         state: UnsafeCell::default(),
         follow_changes: UnsafeCell::new(crate::setting::Setting::new(io.follow_changes, native)),
+        follow_removals: UnsafeCell::new(crate::setting::Setting::new(io.follow_removals, native)),
         notice_queue: dispatch::Queue::serial(
             c"com.dev7a.RotorFS.handover-notice",
             Some(USER_INITIATED),
@@ -1719,6 +1737,45 @@ struct Revocation {
     file: Object,
     key: (u64, usize),
 }
+impl Core {
+    /// Starts, or joins, the revocation of `item`'s cached data, whose file
+    /// is `file`: `reply`, when there is one, gets ENOENT once the
+    /// platform's revoke returned. The revoke runs on a foreground worker and
+    /// its completion on the serial executor; a stop waits for it. Serial
+    /// executor, no condition held; the caller lends the item and its file.
+    unsafe fn revoke(&self, item: *mut c_void, file: *mut c_void, reply: Option<Object>) {
+        let held = self.lock();
+        // SAFETY: the record's identity, under the condition.
+        let reference = unsafe { self.file_reference(file) };
+        let key = (reference.identifier, file as usize);
+        // SAFETY: condition protects waiter membership, no callback inside
+        // this borrow.
+        let joined = unsafe {
+            self.state(|s| {
+                let joined = s.revocations.contains_key(&key);
+                s.revocations.entry(key).or_default().extend(reply);
+                joined
+            })
+        };
+        drop(held);
+        if joined {
+            return;
+        }
+        let job = Box::new(Revocation {
+            core: ptr::from_ref(self),
+            // SAFETY: the native owner is live while it calls into its core.
+            owner: unsafe { native::Strong::retain(self.native) },
+            key,
+            // SAFETY: native item/file are live; retain until asynchronous
+            // completion.
+            item: unsafe { self.keep(item) },
+            // SAFETY: independently retain the record used by completion.
+            file: unsafe { self.keep(file) },
+        });
+        // SAFETY: start_revoke consumes the job exactly once.
+        unsafe { dispatch::submit_global(USER_INITIATED, Box::into_raw(job).cast(), start_revoke) };
+    }
+}
 /// Starts, or joins, the revocation of `item`'s cached data: `reply` gets
 /// ENOENT once the platform's revoke returned. The revoke runs on a
 /// foreground worker and its completion on the serial executor.
@@ -1733,38 +1790,12 @@ pub unsafe extern "C" fn RotorFSVolumeRevoke(
     file: *mut c_void,
     reply: *mut c_void,
 ) {
-    // SAFETY: caller lends live owner, item, file and reply on serial executor.
-    let core = unsafe { &*core };
-    // SAFETY: the reply is retained through the eventual completion.
-    let reply = unsafe { core.keep(reply) };
-    let held = core.lock();
-    // SAFETY: the record's identity, under the condition.
-    let reference = unsafe { core.file_reference(file) };
-    let key = (reference.identifier, file as usize);
-    // SAFETY: condition protects waiter membership, no callback inside this borrow.
-    let joined = unsafe {
-        core.state(|s| {
-            let joined = s.revocations.contains_key(&key);
-            s.revocations.entry(key).or_default().push(reply);
-            joined
-        })
-    };
-    drop(held);
-    if joined {
-        return;
+    // SAFETY: caller lends live owner, item, file and reply on serial
+    // executor; the reply is retained through the eventual completion.
+    unsafe {
+        let core = &*core;
+        core.revoke(item, file, Some(core.keep(reply)));
     }
-    let job = Box::new(Revocation {
-        core: ptr::from_ref(core),
-        // SAFETY: the native owner is live while it calls into its core.
-        owner: unsafe { native::Strong::retain(core.native) },
-        key,
-        // SAFETY: native item/file are live; retain until asynchronous completion.
-        item: unsafe { core.keep(item) },
-        // SAFETY: independently retain the record used by completion.
-        file: unsafe { core.keep(file) },
-    });
-    // SAFETY: start_revoke consumes the job exactly once.
-    unsafe { dispatch::submit_global(USER_INITIATED, Box::into_raw(job).cast(), start_revoke) };
 }
 unsafe extern "C" fn start_revoke(context: *mut c_void) {
     let _pool = native::Pool::push();

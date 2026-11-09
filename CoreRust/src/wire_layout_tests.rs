@@ -38,7 +38,7 @@ fn checksum(bytes: &[u8]) -> u32 {
 
 #[test]
 fn share_version_geometry_and_limits() {
-    assert_eq!(protocol::TLShareProtocolVersion, 27);
+    assert_eq!(protocol::TLShareProtocolVersion, 28);
     assert_eq!(protocol::TLShareReadStripeBytes as u64, 4 * MIB);
     assert_eq!(protocol::TLShareFrameBytes, 4096);
     assert_eq!(protocol::TLShareSlotFrames, 257);
@@ -76,6 +76,7 @@ fn changes_constants_and_reply_offsets() {
     assert_eq!(protocol::TLShareChangesReset, 1);
     assert_eq!(protocol::TLShareMaximumChanges, 1024);
     assert_eq!(protocol::TLShareChangeSubtree, 1);
+    assert_eq!(protocol::TLShareChangeGone, 2);
     assert_eq!(size_of::<protocol::TLShareChangeWire>(), 16);
     assert_eq!(offset_of!(protocol::TLShareChangeWire, inode), 0);
     assert_eq!(offset_of!(protocol::TLShareChangeWire, flags), 8);

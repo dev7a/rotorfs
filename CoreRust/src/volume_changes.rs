@@ -88,9 +88,30 @@
 //! All of this follows the user's folder-updates switch
 //! (RotorFSFolderUpdatesPreference), which the followChanges callback reads,
 //! at most once a second, at a miss and at each tick. Off, a miss arms
-//! nothing, and whatever is armed or queued is dropped with no purge and no
-//! tick runs, so the volume polls nothing and the share's stream idles out;
-//! the journal and cursor stay. On again, the next miss arms as before.
+//! nothing, and whatever is armed or queued is dropped with no purge, so no
+//! tick polls for it; the journal and cursor stay. On again, the next miss
+//! arms as before.
+//!
+//! The kernel also keeps a name it holds an item for, and never asks the
+//! module about it before a create there, so a name another Mac took away
+//! fails a new directory or symbolic link with EEXIST, or a top-level
+//! folder replaced there answers ESTALE, until an operation finds the item
+//! gone (Core::lost) and revokes it (FB25243414). While the user's removals
+//! switch (RotorFSRemovalsPreference) is on, which the followRemovals
+//! callback reads at most once a second, at each tick and after an
+//! operation while no tick is due, ticks run as long as the volume does,
+//! from its first operation, STEADY apart once no miss is recent, armed or
+//! not. Each subtree a poll names, and each name at which another item went
+//! away (TLShareChangeGone), queues a check of the items the kernel holds
+//! that the namespace names there, matched as above (namespace::held_at): a
+//! refresh from the share, one per turn of the pump after the purges, and
+//! for an item the share lost, the revocation an attribute read would make,
+//! with no reply waiting. So the kernel forgets such a name within about
+//! STEADY of the change. A reset says nothing about what went away, and the
+//! operations' own revocations stay. Off, the checks queued are dropped, and
+//! ticks run only while anything is armed; on again, the next operation
+//! starts them. The share's stream then runs for as long as the volume
+//! does.
 //!
 //! The decisions are `State`'s, over the times its caller reads, so its tests
 //! pass the clock in; `Core` runs them.
@@ -105,6 +126,10 @@ use std::ffi::c_long;
 const FAST: u64 = 1_000_000_000;
 /// The time between ticks once every armed directory has been quiet that long.
 const SLOW: u64 = 15_000_000_000;
+/// The time between ticks while no miss is recent and the user's removals
+/// switch is on: about how long a name the share took away stays in the
+/// kernel's cache.
+const STEADY: u64 = 5_000_000_000;
 /// How long a miss keeps ticks fast, and how long after a directory's latest
 /// miss a share that keeps no journal has it purged.
 const QUIET: u64 = 10_000_000_000;
@@ -197,14 +222,16 @@ struct Pending {
 
 /// What a tick's poll of the journal met.
 enum Reply {
-    /// The directories journaled after the cursor and the subtrees, each a
-    /// directory and a name in it, or a reset.
+    /// The directories journaled after the cursor, the subtrees and the
+    /// names at which another item went away, each a directory and a name in
+    /// it, or a reset.
     Changes {
         journal: u64,
         cursor: u64,
         reset: bool,
         directories: Vec<u64>,
         subtrees: Vec<(u64, String)>,
+        gone: Vec<(u64, String)>,
     },
     /// The share keeps no journal (ENOTSUP).
     Unsupported,
@@ -252,6 +279,9 @@ pub(super) struct State {
     /// The purges to make, by item identifier.
     queue: BTreeMap<u64, Cause>,
     pending: Option<Pending>,
+    /// The items, by identifier, the kernel held at a name where the share
+    /// says something went away, to check while the removals switch is on.
+    removed: BTreeSet<u64>,
     /// Whether the pump's next turn is submitted: until it runs, no other
     /// pump starts, so one chain of turns works through the queue.
     turning: bool,
@@ -303,6 +333,15 @@ impl State {
         self.tick = Some((self.generation, due));
         self.generation
     }
+    /// Whether a tick is scheduled.
+    pub(super) fn ticking(&self) -> bool {
+        self.tick.is_some()
+    }
+    /// The generation of a tick to schedule FAST from `now`, for the
+    /// removals switch, unless one is scheduled.
+    fn wake(&mut self, now: u64) -> Option<u64> {
+        (!self.ticking()).then(|| self.schedule(now + FAST))
+    }
     /// This volume's create, new directory, symbolic link or rename made
     /// `name` in `directory`, and replies that it did. The name leaves the
     /// directory's arm; an arm left with no name goes, with no purge, and
@@ -328,18 +367,33 @@ impl State {
     fn retain(&mut self, held: impl Fn(u64) -> bool) {
         self.armed.retain(|directory, _| held(*directory));
     }
-    /// The tick of `generation` starts at `now`. None when it is not the
-    /// scheduled tick, or when nothing is armed, which ends ticking;
-    /// otherwise the journal and cursor to poll, or None while the share
-    /// answered less than SLOW ago that it keeps no journal.
-    fn start(&mut self, generation: u64, now: u64) -> Option<Option<(u64, u64)>> {
+    /// The tick of `generation` starts at `now`, with the folder-updates
+    /// switch `follows` and the removals switch `removals`: off, the first
+    /// drops whatever is armed or queued with no purge, and the second the
+    /// checks queued. None when it is not the scheduled tick, or when
+    /// nothing is armed and removals are off, which ends ticking; otherwise
+    /// the journal and cursor to poll, or None while the share answered less
+    /// than SLOW ago that it keeps no journal.
+    fn start(
+        &mut self,
+        generation: u64,
+        now: u64,
+        follows: bool,
+        removals: bool,
+    ) -> Option<Option<(u64, u64)>> {
         if self
             .tick
             .is_none_or(|(scheduled, _)| scheduled != generation)
         {
             return None;
         }
-        if self.armed.is_empty() {
+        if !follows {
+            self.unfollow();
+        }
+        if !removals {
+            self.removed.clear();
+        }
+        if self.armed.is_empty() && !removals {
             self.tick = None;
             return None;
         }
@@ -355,7 +409,9 @@ impl State {
     /// subtrees cover: the directory that held one, at or below what the
     /// namespace holds at one, at or below the directory that held one
     /// whose names would take too many comparisons, or one that cannot be
-    /// placed. The
+    /// placed. With `removals` on, a reply that did not reset asks `held`
+    /// for the items the kernel holds at its subtrees' names and at the
+    /// names where another item went away, and queues their checks. The
     /// reply's purge of a directory whose latest miss is less than GRACE old
     /// waits for the next tick, which queues it whatever misses meanwhile,
     /// unless a purge is queued or due for it now. A directory the reply does
@@ -363,13 +419,19 @@ impl State {
     /// check, if one waits, or else once QUIET has passed since its latest
     /// miss while the share keeps no journal, or once IDLE_ARM has. A purge
     /// for any other cause replaces the journal's queued for a directory.
+    /// The next tick comes FAST while some directory missed a name within
+    /// QUIET, or with removals on after a reset, so the entries after it
+    /// come soon after a connect; else STEADY with removals on, else SLOW.
     fn ticked(
         &mut self,
         reply: Reply,
         now: u64,
+        removals: bool,
         below: impl FnOnce(Vec<u64>, &[(u64, String)]) -> BTreeSet<u64>,
+        held: impl FnOnce(&[(u64, String)]) -> BTreeSet<u64>,
     ) -> (u64, u64) {
         let mut journaled = BTreeMap::new();
+        let mut restarted = false;
         match reply {
             Reply::Changes {
                 journal,
@@ -377,16 +439,22 @@ impl State {
                 reset,
                 directories,
                 subtrees,
+                mut gone,
             } => {
                 self.unsupported = None;
                 self.journal = journal;
                 self.cursor = cursor;
+                restarted = reset;
                 let named: BTreeSet<u64> = directories.into_iter().collect();
                 let below = if subtrees.is_empty() {
                     BTreeSet::new()
                 } else {
                     below(self.armed.keys().copied().collect(), &subtrees)
                 };
+                gone.extend(subtrees);
+                if removals && !reset && !gone.is_empty() {
+                    self.removed.extend(held(&gone));
+                }
                 for (directory, arm) in &self.armed {
                     let cause = if reset {
                         Cause::Reset
@@ -428,12 +496,15 @@ impl State {
                 enqueue(&mut self.queue, *directory, cause);
             }
         }
-        let delay = if self
-            .armed
-            .values()
-            .any(|arm| now.saturating_sub(arm.miss) < QUIET)
+        let delay = if (removals && restarted)
+            || self
+                .armed
+                .values()
+                .any(|arm| now.saturating_sub(arm.miss) < QUIET)
         {
             FAST
+        } else if removals {
+            STEADY
         } else {
             SLOW
         };
@@ -461,6 +532,10 @@ impl State {
         }
         let names = self.armed.get(&directory)?.names.as_ref()?;
         Some(names.iter().map(|(name, _)| name.clone()).collect())
+    }
+    /// The next item to check for the removals switch.
+    fn take_removed(&mut self) -> Option<u64> {
+        self.removed.pop_first()
     }
     /// The armed directory's path at its latest miss.
     fn path(&self, directory: u64) -> String {
@@ -546,12 +621,17 @@ impl State {
     pub(super) fn idle(&self) -> bool {
         self.pending.is_none()
     }
-    /// The volume stops, or folder updates are off: nothing stays armed or
-    /// queued, and no tick runs, with no purge. A purge being made completes,
-    /// and its directory stays disarmed. The journal and cursor stay.
-    pub(super) fn clear(&mut self) {
+    /// Folder updates are off: nothing stays armed or queued, with no purge.
+    /// A purge being made completes, and its directory stays disarmed.
+    fn unfollow(&mut self) {
         self.armed.clear();
         self.queue.clear();
+    }
+    /// The volume stops: nothing stays armed or queued, no check waits and
+    /// no tick runs, with no purge. The journal and cursor stay.
+    pub(super) fn clear(&mut self) {
+        self.unfollow();
+        self.removed.clear();
         self.tick = None;
     }
     /// A session resumed: its share may keep a journal now. The journal and
@@ -681,11 +761,44 @@ impl Core {
         // borrows nothing of the volume's.
         unsafe { (*self.follow_changes.get()).get(now as f64 / 1e9) }
     }
+    /// The user's removals switch at `now`, as followRemovals answers it, at
+    /// most once a second. Serial executor, no condition held.
+    unsafe fn follows_removals(&self, now: u64) -> bool {
+        // SAFETY: only the serial executor reads the switch, and the read
+        // borrows nothing of the volume's.
+        unsafe { (*self.follow_removals.get()).get(now as f64 / 1e9) }
+    }
+    /// An operation ended while no tick was scheduled: with the removals
+    /// switch on, ticking starts, its first tick FAST from now, unless the
+    /// volume is stopping. So it starts from the volume's first operation,
+    /// and from the first after the switch turned on. Serial executor, no
+    /// condition held.
+    pub(super) unsafe fn follow_removals(&self) {
+        let now = monotonic();
+        // SAFETY: serial executor, no condition held.
+        if !unsafe { self.follows_removals(now) } {
+            return;
+        }
+        let held = self.lock();
+        // SAFETY: condition held for the state; the tick job holds the native
+        // volume weakly.
+        unsafe {
+            if let Some(generation) = self.state(|s| {
+                (!s.stopping && !s.invalidated)
+                    .then(|| s.changes.wake(now))
+                    .flatten()
+            }) {
+                self.schedule_tick(generation, FAST);
+            }
+        }
+        drop(held);
+    }
     /// A lookup of the name that ends `path`, in `directory`, missed on the
     /// share. Unless the directory is the root or the volume is stopping, it
     /// is armed under its identity on the share, `inode`, with that name, and
     /// a tick comes within FAST; with folder updates off, nothing is armed,
-    /// and whatever was is dropped with no purge. Serial executor, before the
+    /// and whatever was is dropped with no purge, while a tick the removals
+    /// switch keeps stays. Serial executor, before the
     /// lookup replies, so no negative entry exists that the armed set does
     /// not cover while the switch is on.
     pub(super) unsafe fn missed(&self, directory: FileRef, inode: u64, path: &str) {
@@ -698,7 +811,7 @@ impl Core {
         // job holds the native volume weakly.
         unsafe {
             if !follows {
-                self.state(|s| s.changes.clear());
+                self.state(|s| s.changes.unfollow());
             } else if !crate::namespace::is_root(self.ns(), directory)
                 && !self.stopping()
                 && let Some(generation) = self.state(|s| {
@@ -751,40 +864,54 @@ impl Core {
         unsafe { self.submit_job(turn.cast(), run_turn) };
     }
     /// The tick of `generation`, on the serial executor behind no read: it
-    /// polls the journal, unless the session failed or the share answered
-    /// less than SLOW ago that it keeps none, queues the purges that are due
-    /// and starts the next. A reply with subtrees finds each subtree's name
-    /// in the namespace, by the share's case rule as StatFS reported it, and
-    /// walks the armed directories' names up the namespace under the
-    /// condition, each ancestor once, with no request and no call into the
+    /// polls the journal, unless the session failed, a hold holds the
+    /// volume (a handover's or a lost link's, whose end is a job on this
+    /// executor that a poll waiting on the session's monitor would keep
+    /// back), or the share answered less than SLOW ago that it keeps none,
+    /// queues the purges and the
+    /// checks that are due and starts the next. A reply with subtrees finds
+    /// each subtree's name in the namespace, by the share's case rule as
+    /// StatFS reported it, and walks the armed directories' names up the
+    /// namespace under the condition, each ancestor once; with removals on,
+    /// it finds the items the kernel holds at those names and at the names
+    /// where another item went away, with no request and no call into the
     /// native volume. With folder updates off, it drops whatever is armed or
-    /// queued, with no purge, and ends ticking.
+    /// queued, with no purge, and with removals off too, ends ticking.
     pub(super) unsafe fn tick(&self, generation: u64) {
         let started = monotonic();
         // SAFETY: serial executor, no condition held.
-        let follows = unsafe { self.follows_changes(started) };
+        let (follows, removals) = unsafe {
+            (
+                self.follows_changes(started),
+                self.follows_removals(started),
+            )
+        };
         let held = self.lock();
         let namespace = self.ns();
         // SAFETY: condition held for the state and the namespace, whose
         // lookup never makes an item.
         let poll = unsafe {
             self.state(|s| {
-                if s.stopping || s.invalidated || !follows {
+                if s.stopping || s.invalidated {
                     s.changes.clear();
                     return None;
                 }
                 s.changes
                     .retain(|directory| !crate::namespace::held(namespace, directory).is_null());
-                s.changes.start(generation, started)
+                s.changes
+                    .start(generation, started, follows, removals)
+                    .map(|poll| (poll, s.holding))
             })
         };
         drop(held);
-        let Some(poll) = poll else {
+        let Some((poll, holding)) = poll else {
             return;
         };
         let reply = match poll {
             // SAFETY: serial executor, no condition held.
-            Some((journal, cursor)) if !self.failed() => unsafe { self.poll(journal, cursor) },
+            Some((journal, cursor)) if !holding && !self.failed() => unsafe {
+                self.poll(journal, cursor)
+            },
             _ => Reply::Unanswered,
         };
         // StatFS reports the share's case rule before the volume is made; a
@@ -795,16 +922,22 @@ impl Core {
         let now = monotonic();
         let held = self.lock();
         let namespace = self.ns();
-        // SAFETY: condition held for the state and the namespace, whose walk
-        // reads only its own maps and compares names through CoreFoundation
-        // at most namespace::COMPARISONS times, with no call into the native
-        // volume; the next tick holds the native volume weakly.
+        // SAFETY: condition held for the state and the namespace, whose walks
+        // read only its own maps and compare names through CoreFoundation at
+        // most namespace::COMPARISONS times each, with no call into the
+        // native volume; the next tick holds the native volume weakly.
         unsafe {
             if let Some((generation, delay)) = self.state(|s| {
                 (!s.stopping).then(|| {
-                    s.changes.ticked(reply, now, |directories, subtrees| {
-                        crate::namespace::below(namespace, directories, subtrees, insensitive)
-                    })
+                    s.changes.ticked(
+                        reply,
+                        now,
+                        removals,
+                        |directories, subtrees| {
+                            crate::namespace::below(namespace, directories, subtrees, insensitive)
+                        },
+                        |names| crate::namespace::held_at(namespace, names, insensitive),
+                    )
                 })
             }) {
                 self.schedule_tick(generation, delay);
@@ -814,8 +947,8 @@ impl Core {
         // SAFETY: serial executor, no condition held.
         unsafe { self.pump() };
     }
-    /// The journal's directories after `cursor` in `journal`. A scoped
-    /// request: it never waits for reads.
+    /// The journal's entries after `cursor` in `journal`. A scoped request:
+    /// it never waits for reads.
     unsafe fn poll(&self, journal: u64, cursor: u64) -> Reply {
         let input = Input::new(
             Request {
@@ -836,12 +969,14 @@ impl Core {
                 reset,
                 directories,
                 subtrees,
+                gone,
             }) if result.success => Reply::Changes {
                 journal,
                 cursor,
                 reset,
                 directories,
                 subtrees,
+                gone,
             },
             _ if result
                 .error
@@ -852,23 +987,24 @@ impl Core {
             _ => Reply::Unanswered,
         }
     }
-    /// Starts the next queued purge, unless one is being made or the volume
-    /// is stopping. A directory whose item the kernel reclaimed is disarmed;
+    /// Starts the next queued purge, unless one is being made, a hold holds
+    /// the volume or the volume is stopping. A directory whose item the kernel reclaimed is disarmed;
     /// the journal's purge of one whose names the share all answers are not
     /// there is dropped, the directory staying armed; and a top-level one
     /// waits while its name does not resolve, until it expires while the
-    /// share answers that the name is not there. A turn that looks anything
-    /// up on the share and starts no purge ends with the next turn submitted
-    /// behind the operations queued meanwhile, and while that turn waits,
-    /// a pump from a tick or a purge's completion starts nothing. Serial
-    /// executor, no condition held.
+    /// share answers that the name is not there. With no purge to start, it
+    /// makes the next check the removals switch queued. A turn that looks
+    /// anything up on the share and starts no purge ends with the next turn
+    /// submitted behind the operations queued meanwhile, and while that turn
+    /// waits, a pump from a tick or a purge's completion starts nothing.
+    /// Serial executor, no condition held.
     unsafe fn pump(&self) {
         loop {
             let held = self.lock();
             // SAFETY: condition held.
             let next = unsafe {
                 self.state(|s| {
-                    if s.stopping || s.changes.turning {
+                    if s.stopping || s.holding || s.changes.turning {
                         None
                     } else {
                         s.changes.take()
@@ -877,6 +1013,8 @@ impl Core {
             };
             let Some((directory, cause)) = next else {
                 drop(held);
+                // SAFETY: serial executor, no condition held.
+                unsafe { self.check_removed() };
                 return;
             };
             // SAFETY: condition held; the namespace's lookup never makes an
@@ -964,6 +1102,67 @@ impl Core {
                         start_purge,
                     )
                 };
+            }
+            return;
+        }
+    }
+    /// Checks the next item queued for the removals switch, unless the
+    /// volume is stopping, a hold holds it or the next turn waits: one the
+    /// kernel reclaimed,
+    /// whose revocation already began, or that could not be revoked (open,
+    /// or holding a stored failure or an unsent write), needs none, and is
+    /// never refreshed outside an operation's fences. The item is refreshed
+    /// from the share, and once the share lost it (Core::lost), revoked with
+    /// no reply waiting, as an attribute read would revoke it: the kernel
+    /// then forgets its name. The check ends the turn, and the next turn
+    /// comes behind the operations queued meanwhile. Serial executor, no
+    /// condition held.
+    unsafe fn check_removed(&self) {
+        loop {
+            let held = self.lock();
+            // SAFETY: condition held for the state, the namespace, whose
+            // lookup never makes an item, and the record; the leases outlive
+            // it.
+            let next = unsafe {
+                let Some(identifier) = self.state(|s| {
+                    if s.stopping || s.holding || s.changes.turning {
+                        None
+                    } else {
+                        s.changes.take_removed()
+                    }
+                }) else {
+                    drop(held);
+                    return;
+                };
+                let item = crate::namespace::held(self.ns(), identifier);
+                let file = if item.is_null() {
+                    ptr::null_mut()
+                } else {
+                    self.file_for_item(item).object
+                };
+                (!file.is_null()
+                    && self.record_locked(file).revocation
+                        == crate::volume::RotorFSFileRevocationNone as u64
+                    && self.revocable(file))
+                .then(|| (self.keep(item), self.keep(file)))
+            };
+            drop(held);
+            let Some((item, file)) = next else {
+                continue;
+            };
+            // SAFETY: serial executor, no condition held but for the look at
+            // the stop; the leases keep the item and its file through the
+            // revocation's start.
+            unsafe {
+                if let Err(error) = self.refresh(file.pointer, true) {
+                    let held = self.lock();
+                    let stopping = self.state(|s| s.stopping);
+                    drop(held);
+                    if !stopping && self.lost(file.pointer, &error) {
+                        self.revoke(item.pointer, file.pointer, None);
+                    }
+                }
+                self.next_turn();
             }
             return;
         }

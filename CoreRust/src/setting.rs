@@ -5,7 +5,10 @@
 //! switch (RotorFSSmallReadsPreference, which the extension's smallReads
 //! reads), read as a read drain starts, and its folder-updates switch
 //! (RotorFSFolderUpdatesPreference, which the extension's followChanges
-//! reads), read at a miss and at each folder-change tick. Each is read through native at most once a second, so a change
+//! reads), read at a miss and at each folder-change tick, and its removals
+//! switch (RotorFSRemovalsPreference, which the extension's followRemovals
+//! reads), read at each folder-change tick and as an operation ends while no
+//! tick is due. Each is read through native at most once a second, so a change
 //! applies from the next such read after that second without a preference
 //! read for each.
 

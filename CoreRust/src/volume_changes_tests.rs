@@ -6,9 +6,11 @@
 //! being made, folder updates turned off and on again, a resume, the names
 //! this volume makes taking misses out of an arm, up to NAMES, the
 //! journal's purge held back a tick after a recent miss, the names it
-//! checks first and the causes that replace it. Which armed directories a
-//! subtree covers is the namespace's walk
-//! (namespace_tests.rs); here the tests answer for it.
+//! checks first and the causes that replace it, and the removals switch:
+//! its ticks STEADY apart with nothing armed, the checks a reply queues, and
+//! the switch turned off. Which armed directories a subtree covers, and
+//! which items the kernel holds where something went away, are the
+//! namespace's walks (namespace_tests.rs); here the tests answer for them.
 use super::*;
 
 const MS: u64 = 1_000_000;
@@ -32,6 +34,7 @@ fn changes(journal: u64, cursor: u64, directories: &[u64]) -> Reply {
         reset: false,
         directories: directories.to_vec(),
         subtrees: Vec::new(),
+        gone: Vec::new(),
     }
 }
 
@@ -42,7 +45,14 @@ fn reset(journal: u64, cursor: u64) -> Reply {
         reset: true,
         directories: Vec::new(),
         subtrees: Vec::new(),
+        gone: Vec::new(),
     }
+}
+
+/// The namespace's search for the items held where something went away,
+/// which a tick with removals off never asks for.
+fn unheld(_: &[(u64, String)]) -> BTreeSet<u64> {
+    unreachable!("removals are off")
 }
 
 /// The namespace's walk, which a reply with no subtree never asks for.
@@ -83,7 +93,7 @@ fn a_miss_arms_its_directory_and_brings_a_tick_within_fast() {
     );
     assert_eq!(state.armed.len(), 2);
     // A slow tick is brought forward: the new tick's generation replaces it.
-    let (slow, delay) = state.ticked(Reply::Unanswered, 30_000 * MS, unwalked);
+    let (slow, delay) = state.ticked(Reply::Unanswered, 30_000 * MS, false, unwalked, unheld);
     assert_eq!(delay, SLOW);
     let fast = state
         .missed(SUB, SUB_INODE, "a/sub", "missing", 31_000 * MS)
@@ -91,25 +101,28 @@ fn a_miss_arms_its_directory_and_brings_a_tick_within_fast() {
     assert_ne!(fast, slow);
     assert_eq!(state.tick, Some((fast, 32_000 * MS)));
     assert_eq!(
-        state.start(slow, 45_000 * MS),
+        state.start(slow, 45_000 * MS, true, false),
         None,
         "the slow tick's generation is stale"
     );
-    assert!(state.start(fast, 32_000 * MS).is_some());
+    assert!(state.start(fast, 32_000 * MS, true, false).is_some());
 }
 
 #[test]
 fn ticks_are_fast_after_a_miss_and_slow_once_quiet() {
     let mut state = State::default();
     let generation = armed(&mut state, 0);
-    assert_eq!(state.start(generation, FAST), Some(Some((0, 0))));
+    assert_eq!(
+        state.start(generation, FAST, true, false),
+        Some(Some((0, 0)))
+    );
     for (now, expected) in [
         (FAST, FAST),
         (QUIET - 1, FAST),
         (QUIET, SLOW),
         (QUIET + SLOW, SLOW),
     ] {
-        let (next, delay) = state.ticked(changes(5, 1, &[]), now, unwalked);
+        let (next, delay) = state.ticked(changes(5, 1, &[]), now, false, unwalked, unheld);
         assert_eq!(delay, expected, "at {now}");
         assert_eq!(state.tick, Some((next, now + delay)));
     }
@@ -117,7 +130,7 @@ fn ticks_are_fast_after_a_miss_and_slow_once_quiet() {
     state.missed(OTHER, OTHER_INODE, "other", "missing", 100 * QUIET);
     assert_eq!(
         state
-            .ticked(changes(5, 1, &[]), 100 * QUIET + 1, unwalked)
+            .ticked(changes(5, 1, &[]), 100 * QUIET + 1, false, unwalked, unheld)
             .1,
         FAST
     );
@@ -127,21 +140,24 @@ fn ticks_are_fast_after_a_miss_and_slow_once_quiet() {
 fn ticking_and_the_episode_end_when_nothing_is_armed() {
     let mut state = State::default();
     armed(&mut state, 0);
-    state.ticked(Reply::Unsupported, FAST, unwalked);
+    state.ticked(Reply::Unsupported, FAST, false, unwalked, unheld);
     let generation = state.tick.unwrap().0;
     // A miss while something is armed stays in the episode.
     state.missed(OTHER, OTHER_INODE, "other", "missing", 2 * FAST);
-    assert_eq!(state.start(generation, 2 * FAST), Some(None));
+    assert_eq!(state.start(generation, 2 * FAST, true, false), Some(None));
     state.disarm(SUB);
     state.disarm(OTHER);
-    assert_eq!(state.start(generation, 2 * FAST), None);
+    assert_eq!(state.start(generation, 2 * FAST, true, false), None);
     assert_eq!(state.tick, None);
     // The next miss starts an episode, which polls again.
     let generation = armed(&mut state, 3 * FAST);
-    assert_eq!(state.start(generation, 4 * FAST), Some(Some((0, 0))));
+    assert_eq!(
+        state.start(generation, 4 * FAST, true, false),
+        Some(Some((0, 0)))
+    );
     // A directory the namespace no longer holds an item for is disarmed.
     state.retain(|directory| directory != SUB);
-    assert_eq!(state.start(generation, 4 * FAST), None);
+    assert_eq!(state.start(generation, 4 * FAST, true, false), None);
 }
 
 #[test]
@@ -149,9 +165,12 @@ fn a_reply_queues_the_named_directories_or_every_one_on_reset() {
     let mut state = State::default();
     let generation = armed(&mut state, 0);
     state.missed(OTHER, OTHER_INODE, "other", "missing", 0);
-    assert_eq!(state.start(generation, FAST), Some(Some((0, 0))));
+    assert_eq!(
+        state.start(generation, FAST, true, false),
+        Some(Some((0, 0)))
+    );
     // The first poll has no journal: the reply is a reset.
-    let (generation, _) = state.ticked(reset(5, 9), FAST, unwalked);
+    let (generation, _) = state.ticked(reset(5, 9), FAST, false, unwalked, unheld);
     assert_eq!((state.journal, state.cursor), (5, 9));
     assert_eq!(
         drain(&mut state, FAST),
@@ -161,14 +180,26 @@ fn a_reply_queues_the_named_directories_or_every_one_on_reset() {
     // Only the directory the journal names, by its identity on the share.
     state.missed(SUB, SUB_INODE, "a/sub", "missing", 2 * FAST);
     state.missed(OTHER, OTHER_INODE, "other", "missing", 2 * FAST);
-    assert_eq!(state.start(generation, 2 * FAST), Some(Some((5, 9))));
-    let (generation, _) = state.ticked(changes(5, 12, &[OTHER_INODE, 1, 99]), 3 * FAST, unwalked);
+    assert_eq!(
+        state.start(generation, 2 * FAST, true, false),
+        Some(Some((5, 9)))
+    );
+    let (generation, _) = state.ticked(
+        changes(5, 12, &[OTHER_INODE, 1, 99]),
+        3 * FAST,
+        false,
+        unwalked,
+        unheld,
+    );
     assert_eq!(state.cursor, 12);
     assert_eq!(drain(&mut state, 3 * FAST), [(OTHER, Cause::Changed)]);
     assert!(state.armed.contains_key(&SUB) && !state.armed.contains_key(&OTHER));
     // No answer keeps the cursor and queues nothing.
-    assert_eq!(state.start(generation, 4 * FAST), Some(Some((5, 12))));
-    state.ticked(Reply::Unanswered, 4 * FAST, unwalked);
+    assert_eq!(
+        state.start(generation, 4 * FAST, true, false),
+        Some(Some((5, 12)))
+    );
+    state.ticked(Reply::Unanswered, 4 * FAST, false, unwalked, unheld);
     assert_eq!((state.journal, state.cursor), (5, 12));
     assert_eq!(state.take(), None);
 }
@@ -200,15 +231,18 @@ fn a_subtree_queues_the_armed_directories_the_walk_covers() {
             .iter()
             .map(|&(inode, name)| (inode, name.to_owned()))
             .collect(),
+        gone: Vec::new(),
     };
     let mut asked = Vec::new();
     state.ticked(
         reply(&[(SUB_INODE, "gone"), (42, "x")], &[OTHER_INODE, SUB_INODE]),
         FAST,
+        false,
         |directories, subtrees| {
             asked.push((directories, subtrees.to_vec()));
             BTreeSet::from([OTHER, BELOW, UNPLACED])
         },
+        unheld,
     );
     assert_eq!(
         asked,
@@ -229,7 +263,13 @@ fn a_subtree_queues_the_armed_directories_the_walk_covers() {
     );
     assert_eq!(state.armed.keys().copied().collect::<Vec<_>>(), [OUTSIDE]);
     // A subtree the walk finds no armed directory for purges nothing.
-    state.ticked(reply(&[(42, "x")], &[]), 2 * FAST, |_, _| BTreeSet::new());
+    state.ticked(
+        reply(&[(42, "x")], &[]),
+        2 * FAST,
+        false,
+        |_, _| BTreeSet::new(),
+        unheld,
+    );
     assert_eq!(state.take(), None);
 }
 
@@ -238,21 +278,27 @@ fn a_share_without_a_journal_purges_each_directory_quiet_after_its_miss() {
     let mut state = State::default();
     let generation = armed(&mut state, 0);
     state.missed(OTHER, OTHER_INODE, "other", "missing", 4 * FAST);
-    assert_eq!(state.start(generation, FAST), Some(Some((0, 0))));
-    let (generation, _) = state.ticked(Reply::Unsupported, FAST, unwalked);
+    assert_eq!(
+        state.start(generation, FAST, true, false),
+        Some(Some((0, 0)))
+    );
+    let (generation, _) = state.ticked(Reply::Unsupported, FAST, false, unwalked, unheld);
     assert_eq!(state.take(), None, "nothing is due before QUIET");
     // The episode polls no more until SLOW after the answer.
-    assert_eq!(state.start(generation, 2 * FAST), Some(None));
-    let (generation, delay) = state.ticked(Reply::Unanswered, QUIET - 1, unwalked);
+    assert_eq!(state.start(generation, 2 * FAST, true, false), Some(None));
+    let (generation, delay) = state.ticked(Reply::Unanswered, QUIET - 1, false, unwalked, unheld);
     assert_eq!((state.take(), delay), (None, FAST));
-    assert_eq!(state.start(generation, QUIET), Some(None));
-    state.ticked(Reply::Unanswered, QUIET, unwalked);
+    assert_eq!(state.start(generation, QUIET, true, false), Some(None));
+    state.ticked(Reply::Unanswered, QUIET, false, unwalked, unheld);
     assert_eq!(drain(&mut state, QUIET), [(SUB, Cause::Due)]);
     // A due purge disarms.
     assert!(!state.armed.contains_key(&SUB));
     let generation = state.tick.unwrap().0;
-    assert_eq!(state.start(generation, QUIET + FAST), Some(None));
-    state.ticked(Reply::Unanswered, 4 * FAST + QUIET, unwalked);
+    assert_eq!(
+        state.start(generation, QUIET + FAST, true, false),
+        Some(None)
+    );
+    state.ticked(Reply::Unanswered, 4 * FAST + QUIET, false, unwalked, unheld);
     assert_eq!(drain(&mut state, 4 * FAST + QUIET), [(OTHER, Cause::Due)]);
     assert!(state.armed.is_empty());
 }
@@ -263,26 +309,41 @@ fn a_share_without_a_journal_is_asked_again_slow_after_it_said_so() {
     // A top-level directory whose name does not resolve stays armed, purge
     // after purge, so the episode goes on.
     let generation = state.missed(SUB, SUB_INODE, "top", "missing", 0).unwrap();
-    assert_eq!(state.start(generation, FAST), Some(Some((0, 0))));
-    let (generation, _) = state.ticked(Reply::Unsupported, FAST, unwalked);
-    assert_eq!(state.start(generation, FAST + SLOW - 1), Some(None));
-    let (generation, _) = state.ticked(Reply::Unanswered, FAST + SLOW - 1, unwalked);
+    assert_eq!(
+        state.start(generation, FAST, true, false),
+        Some(Some((0, 0)))
+    );
+    let (generation, _) = state.ticked(Reply::Unsupported, FAST, false, unwalked, unheld);
+    assert_eq!(
+        state.start(generation, FAST + SLOW - 1, true, false),
+        Some(None)
+    );
+    let (generation, _) = state.ticked(Reply::Unanswered, FAST + SLOW - 1, false, unwalked, unheld);
     assert_eq!(state.take(), Some((SUB, Cause::Due)));
     state.hold(SUB, libc::ENOENT, FAST + SLOW - 1);
     // SLOW after each answer that it keeps none, the share is asked again.
-    assert_eq!(state.start(generation, FAST + SLOW), Some(Some((0, 0))));
-    let (generation, _) = state.ticked(Reply::Unsupported, FAST + SLOW, unwalked);
+    assert_eq!(
+        state.start(generation, FAST + SLOW, true, false),
+        Some(Some((0, 0)))
+    );
+    let (generation, _) = state.ticked(Reply::Unsupported, FAST + SLOW, false, unwalked, unheld);
     assert_eq!(state.take(), Some((SUB, Cause::TopLevel)));
     state.hold(SUB, libc::ENOENT, FAST + SLOW);
-    assert_eq!(state.start(generation, FAST + 2 * SLOW - 1), Some(None));
-    assert_eq!(state.start(generation, FAST + 2 * SLOW), Some(Some((0, 0))));
+    assert_eq!(
+        state.start(generation, FAST + 2 * SLOW - 1, true, false),
+        Some(None)
+    );
+    assert_eq!(
+        state.start(generation, FAST + 2 * SLOW, true, false),
+        Some(Some((0, 0)))
+    );
     // A share whose stream is back answers a reset, which queues the
     // directory, and is polled at every tick from then on.
-    let (generation, _) = state.ticked(reset(5, 9), FAST + 2 * SLOW, unwalked);
+    let (generation, _) = state.ticked(reset(5, 9), FAST + 2 * SLOW, false, unwalked, unheld);
     assert_eq!(state.take(), Some((SUB, Cause::Reset)));
     state.hold(SUB, libc::ENOENT, FAST + 2 * SLOW);
     assert_eq!(
-        state.start(generation, FAST + 2 * SLOW + 1),
+        state.start(generation, FAST + 2 * SLOW + 1, true, false),
         Some(Some((5, 9)))
     );
 }
@@ -291,14 +352,17 @@ fn a_share_without_a_journal_is_asked_again_slow_after_it_said_so() {
 fn a_resumed_session_polls_the_same_journal_again() {
     let mut state = State::default();
     let generation = armed(&mut state, 0);
-    state.start(generation, FAST);
-    let (generation, _) = state.ticked(changes(5, 9, &[]), FAST, unwalked);
-    state.start(generation, 2 * FAST);
+    state.start(generation, FAST, true, false);
+    let (generation, _) = state.ticked(changes(5, 9, &[]), FAST, false, unwalked, unheld);
+    state.start(generation, 2 * FAST, true, false);
     // The share kept no journal while the session was down.
-    let (generation, _) = state.ticked(Reply::Unsupported, 2 * FAST, unwalked);
-    assert_eq!(state.start(generation, 3 * FAST), Some(None));
+    let (generation, _) = state.ticked(Reply::Unsupported, 2 * FAST, false, unwalked, unheld);
+    assert_eq!(state.start(generation, 3 * FAST, true, false), Some(None));
     state.resumed();
-    assert_eq!(state.start(generation, 3 * FAST), Some(Some((5, 9))));
+    assert_eq!(
+        state.start(generation, 3 * FAST, true, false),
+        Some(Some((5, 9)))
+    );
 }
 
 #[test]
@@ -306,7 +370,7 @@ fn one_purge_at_a_time_and_none_for_a_disarmed_directory() {
     let mut state = State::default();
     armed(&mut state, 0);
     state.missed(OTHER, OTHER_INODE, "other", "missing", 0);
-    state.ticked(reset(5, 9), FAST, unwalked);
+    state.ticked(reset(5, 9), FAST, false, unwalked, unheld);
     let (directory, cause) = state.take().unwrap();
     assert_eq!((directory, cause), (SUB, Cause::Reset));
     state.issue(directory, cause, FAST);
@@ -326,20 +390,26 @@ fn one_purge_at_a_time_and_none_for_a_disarmed_directory() {
 fn a_purge_right_after_a_miss_is_repeated_at_the_next_tick() {
     let mut state = State::default();
     armed(&mut state, 0);
-    state.ticked(reset(5, 9), FAST, unwalked);
+    state.ticked(reset(5, 9), FAST, false, unwalked, unheld);
     let (directory, cause) = state.take().unwrap();
     state.missed(SUB, SUB_INODE, "a/sub", "missing", FAST + 1);
     state.issue(directory, cause, FAST + GRACE);
     state.completed(0);
     assert!(state.armed.contains_key(&SUB), "kept within GRACE");
     assert_eq!(state.take(), None, "until the next tick");
-    state.ticked(changes(5, 9, &[]), 2 * FAST, unwalked);
+    state.ticked(changes(5, 9, &[]), 2 * FAST, false, unwalked, unheld);
     assert_eq!(drain(&mut state, 2 * FAST), [(SUB, Cause::Reset)]);
     assert!(state.armed.is_empty(), "the repeat disarms");
     // A miss exactly GRACE before the tick and the purge: the tick queues
     // it, and it disarms at once.
     state.missed(SUB, SUB_INODE, "a/sub", "missing", 10 * FAST);
-    state.ticked(changes(5, 10, &[SUB_INODE]), 10 * FAST + GRACE, unwalked);
+    state.ticked(
+        changes(5, 10, &[SUB_INODE]),
+        10 * FAST + GRACE,
+        false,
+        unwalked,
+        unheld,
+    );
     assert_eq!(
         drain(&mut state, 10 * FAST + GRACE),
         [(SUB, Cause::Changed)]
@@ -351,16 +421,22 @@ fn a_purge_right_after_a_miss_is_repeated_at_the_next_tick() {
 fn a_miss_during_a_purge_keeps_the_directory_armed_with_nothing_due() {
     let mut state = State::default();
     armed(&mut state, 0);
-    state.ticked(changes(5, 10, &[SUB_INODE]), FAST, unwalked);
+    state.ticked(changes(5, 10, &[SUB_INODE]), FAST, false, unwalked, unheld);
     let (directory, cause) = state.take().unwrap();
     state.issue(directory, cause, FAST);
     state.missed(SUB, SUB_INODE, "a/sub", "missing", FAST + 1);
     state.completed(0);
     assert!(state.armed.contains_key(&SUB));
-    state.ticked(changes(5, 10, &[]), 2 * FAST, unwalked);
+    state.ticked(changes(5, 10, &[]), 2 * FAST, false, unwalked, unheld);
     assert_eq!(state.take(), None, "no purge is due");
     // The journal naming it again queues its purge.
-    state.ticked(changes(5, 11, &[SUB_INODE]), 3 * FAST, unwalked);
+    state.ticked(
+        changes(5, 11, &[SUB_INODE]),
+        3 * FAST,
+        false,
+        unwalked,
+        unheld,
+    );
     assert_eq!(drain(&mut state, 3 * FAST), [(SUB, Cause::Changed)]);
     assert!(state.armed.is_empty());
 }
@@ -369,7 +445,7 @@ fn a_miss_during_a_purge_keeps_the_directory_armed_with_nothing_due() {
 fn a_purge_right_after_a_miss_is_repeated_whatever_misses_during_it() {
     let mut state = State::default();
     armed(&mut state, 0);
-    state.ticked(changes(5, 10, &[SUB_INODE]), FAST, unwalked);
+    state.ticked(changes(5, 10, &[SUB_INODE]), FAST, false, unwalked, unheld);
     let (directory, cause) = state.take().unwrap();
     state.missed(SUB, SUB_INODE, "a/sub", "missing", FAST + 1);
     state.issue(directory, cause, FAST + GRACE);
@@ -378,7 +454,7 @@ fn a_purge_right_after_a_miss_is_repeated_whatever_misses_during_it() {
     state.missed(SUB, SUB_INODE, "a/sub", "missing", FAST + GRACE + 1);
     state.completed(0);
     assert_eq!(state.take(), None, "until the next tick");
-    state.ticked(changes(5, 10, &[]), 2 * FAST, unwalked);
+    state.ticked(changes(5, 10, &[]), 2 * FAST, false, unwalked, unheld);
     assert_eq!(drain(&mut state, 2 * FAST), [(SUB, Cause::Changed)]);
     assert!(state.armed.is_empty(), "the repeat disarms");
 }
@@ -391,13 +467,19 @@ fn a_purge_right_after_a_miss_is_repeated_whatever_misses_during_it() {
 fn a_directory_queued_again_during_its_purge_is_purged_again_for_a_newer_miss() {
     let mut state = State::default();
     armed(&mut state, 0);
-    state.ticked(changes(5, 10, &[SUB_INODE]), FAST, unwalked);
+    state.ticked(changes(5, 10, &[SUB_INODE]), FAST, false, unwalked, unheld);
     let (directory, cause) = state.take().unwrap();
     state.issue(directory, cause, FAST);
     // A miss and a tick while the purge is being made: the journal names it
     // again.
     state.missed(SUB, SUB_INODE, "a/sub", "later", FAST + 1);
-    state.ticked(changes(5, 11, &[SUB_INODE]), 2 * FAST, unwalked);
+    state.ticked(
+        changes(5, 11, &[SUB_INODE]),
+        2 * FAST,
+        false,
+        unwalked,
+        unheld,
+    );
     state.completed(0);
     assert_eq!(
         state.check(SUB, Cause::Changed),
@@ -406,10 +488,16 @@ fn a_directory_queued_again_during_its_purge_is_purged_again_for_a_newer_miss() 
     assert_eq!(drain(&mut state, 2 * FAST), [(SUB, Cause::Changed)]);
     assert!(state.armed.is_empty());
     state.missed(SUB, SUB_INODE, "a/sub", "missing", 3 * FAST);
-    state.ticked(changes(5, 12, &[SUB_INODE]), 4 * FAST, unwalked);
+    state.ticked(
+        changes(5, 12, &[SUB_INODE]),
+        4 * FAST,
+        false,
+        unwalked,
+        unheld,
+    );
     let (directory, cause) = state.take().unwrap();
     state.issue(directory, cause, 4 * FAST);
-    state.ticked(reset(5, 13), 5 * FAST, unwalked);
+    state.ticked(reset(5, 13), 5 * FAST, false, unwalked, unheld);
     state.completed(0);
     assert!(state.armed.is_empty() && state.take().is_none());
 }
@@ -418,19 +506,31 @@ fn a_directory_queued_again_during_its_purge_is_purged_again_for_a_newer_miss() 
 fn failed_purges_are_retried_until_three_in_a_row_or_a_bad_argument() {
     let mut state = State::default();
     armed(&mut state, 0);
-    state.ticked(changes(5, 10, &[SUB_INODE]), FAST, unwalked);
+    state.ticked(changes(5, 10, &[SUB_INODE]), FAST, false, unwalked, unheld);
     for attempt in 1..=FAILURES {
         let (directory, cause) = state.take().expect("each failure is purged again");
         assert_eq!((directory, cause), (SUB, Cause::Changed));
         state.issue(directory, cause, attempt as u64 * FAST);
         state.completed(-1);
         assert_eq!(state.armed.contains_key(&SUB), attempt < FAILURES);
-        state.ticked(changes(5, 10, &[]), (attempt as u64 + 1) * FAST, unwalked);
+        state.ticked(
+            changes(5, 10, &[]),
+            (attempt as u64 + 1) * FAST,
+            false,
+            unwalked,
+            unheld,
+        );
     }
     assert_eq!(state.take(), None);
     // A success between failures starts the count again.
     state.missed(SUB, SUB_INODE, "a/sub", "missing", 10 * QUIET);
-    state.ticked(changes(5, 11, &[SUB_INODE]), 11 * QUIET, unwalked);
+    state.ticked(
+        changes(5, 11, &[SUB_INODE]),
+        11 * QUIET,
+        false,
+        unwalked,
+        unheld,
+    );
     for (code, at) in [(-1, 11), (-1, 12), (0, 13), (-1, 14), (-1, 15)] {
         let (directory, cause) = state.take().unwrap();
         state.issue(directory, cause, at * QUIET);
@@ -439,7 +539,13 @@ fn failed_purges_are_retried_until_three_in_a_row_or_a_bad_argument() {
             state.missed(SUB, SUB_INODE, "a/sub", "missing", at * QUIET + 1);
         }
         state.completed(code);
-        state.ticked(changes(5, 11, &[SUB_INODE]), (at + 1) * QUIET, unwalked);
+        state.ticked(
+            changes(5, 11, &[SUB_INODE]),
+            (at + 1) * QUIET,
+            false,
+            unwalked,
+            unheld,
+        );
     }
     assert!(
         state.armed.contains_key(&SUB),
@@ -448,12 +554,18 @@ fn failed_purges_are_retried_until_three_in_a_row_or_a_bad_argument() {
     // FSKit's refusal disarms at once.
     let mut state = State::default();
     armed(&mut state, 0);
-    state.ticked(changes(5, 10, &[SUB_INODE]), FAST, unwalked);
+    state.ticked(changes(5, 10, &[SUB_INODE]), FAST, false, unwalked, unheld);
     let (directory, cause) = state.take().unwrap();
     state.issue(directory, cause, FAST);
     state.completed(BAD_ARGUMENT);
     assert!(state.armed.is_empty());
-    state.ticked(changes(5, 10, &[SUB_INODE]), 2 * FAST, unwalked);
+    state.ticked(
+        changes(5, 10, &[SUB_INODE]),
+        2 * FAST,
+        false,
+        unwalked,
+        unheld,
+    );
     assert_eq!(state.take(), None);
     assert_eq!(BAD_ARGUMENT, -536_870_206);
 }
@@ -462,16 +574,16 @@ fn failed_purges_are_retried_until_three_in_a_row_or_a_bad_argument() {
 fn a_top_level_directory_waits_while_its_name_does_not_resolve() {
     let mut state = State::default();
     state.missed(SUB, SUB_INODE, "top", "missing", 0);
-    state.ticked(changes(5, 10, &[SUB_INODE]), FAST, unwalked);
+    state.ticked(changes(5, 10, &[SUB_INODE]), FAST, false, unwalked, unheld);
     let (directory, _) = state.take().unwrap();
     state.hold(directory, libc::ENOENT, FAST);
     assert!(state.armed.contains_key(&SUB) && state.idle());
     assert_eq!(state.take(), None);
     // Each tick checks it again, whatever the journal says.
-    state.ticked(changes(5, 10, &[]), 2 * FAST, unwalked);
+    state.ticked(changes(5, 10, &[]), 2 * FAST, false, unwalked, unheld);
     assert_eq!(state.take(), Some((SUB, Cause::TopLevel)));
     state.hold(SUB, libc::ENOENT, 2 * FAST);
-    state.ticked(changes(5, 10, &[]), 3 * FAST, unwalked);
+    state.ticked(changes(5, 10, &[]), 3 * FAST, false, unwalked, unheld);
     assert_eq!(drain(&mut state, 3 * FAST), [(SUB, Cause::TopLevel)]);
     assert!(state.armed.is_empty());
 }
@@ -485,23 +597,35 @@ fn an_armed_directory_with_no_miss_for_idle_arm_is_purged_once_and_disarmed() {
     let mut state = State::default();
     let generation = armed(&mut state, 0);
     state.missed(OTHER, OTHER_INODE, "other", "missing", 0);
-    assert_eq!(state.start(generation, FAST), Some(Some((0, 0))));
-    let (generation, _) = state.ticked(changes(5, 9, &[]), IDLE_ARM - 1, unwalked);
+    assert_eq!(
+        state.start(generation, FAST, true, false),
+        Some(Some((0, 0)))
+    );
+    let (generation, _) = state.ticked(changes(5, 9, &[]), IDLE_ARM - 1, false, unwalked, unheld);
     assert_eq!(state.take(), None, "nothing expires before IDLE_ARM");
-    assert_eq!(state.start(generation, IDLE_ARM), Some(Some((5, 9))));
-    let (generation, delay) = state.ticked(changes(5, 10, &[OTHER_INODE]), IDLE_ARM, unwalked);
+    assert_eq!(
+        state.start(generation, IDLE_ARM, true, false),
+        Some(Some((5, 9)))
+    );
+    let (generation, delay) = state.ticked(
+        changes(5, 10, &[OTHER_INODE]),
+        IDLE_ARM,
+        false,
+        unwalked,
+        unheld,
+    );
     assert_eq!(delay, SLOW);
     assert_eq!(
         drain(&mut state, IDLE_ARM),
         [(SUB, Cause::Expired), (OTHER, Cause::Expired)]
     );
     assert!(state.armed.is_empty());
-    assert_eq!(state.start(generation, IDLE_ARM + SLOW), None);
+    assert_eq!(state.start(generation, IDLE_ARM + SLOW, true, false), None);
     assert_eq!(state.tick, None, "ticking ended");
     // The next miss arms the directory again, with a tick within FAST.
     let generation = armed(&mut state, 2 * IDLE_ARM);
     assert_eq!(
-        state.start(generation, 2 * IDLE_ARM + FAST),
+        state.start(generation, 2 * IDLE_ARM + FAST, true, false),
         Some(Some((5, 10)))
     );
 }
@@ -517,11 +641,23 @@ fn a_newer_miss_keeps_an_armed_directory_from_expiring() {
         state.missed(SUB, SUB_INODE, "a/sub", "missing", latest),
         None
     );
-    state.ticked(changes(5, 9, &[]), IDLE_ARM, unwalked);
+    state.ticked(changes(5, 9, &[]), IDLE_ARM, false, unwalked, unheld);
     assert_eq!(state.take(), None, "the latest miss is recent");
-    state.ticked(changes(5, 9, &[]), latest + IDLE_ARM - 1, unwalked);
+    state.ticked(
+        changes(5, 9, &[]),
+        latest + IDLE_ARM - 1,
+        false,
+        unwalked,
+        unheld,
+    );
     assert_eq!(state.take(), None);
-    state.ticked(changes(5, 9, &[]), latest + IDLE_ARM, unwalked);
+    state.ticked(
+        changes(5, 9, &[]),
+        latest + IDLE_ARM,
+        false,
+        unwalked,
+        unheld,
+    );
     let (directory, cause) = state.take().unwrap();
     assert_eq!((directory, cause), (SUB, Cause::Expired));
     state.issue(directory, cause, latest + IDLE_ARM);
@@ -529,9 +665,21 @@ fn a_newer_miss_keeps_an_armed_directory_from_expiring() {
     state.missed(SUB, SUB_INODE, "a/sub", "missing", during);
     state.completed(0);
     assert!(state.armed.contains_key(&SUB));
-    state.ticked(changes(5, 9, &[]), during + IDLE_ARM - 1, unwalked);
+    state.ticked(
+        changes(5, 9, &[]),
+        during + IDLE_ARM - 1,
+        false,
+        unwalked,
+        unheld,
+    );
     assert_eq!(state.take(), None, "no purge is due");
-    state.ticked(changes(5, 9, &[]), during + IDLE_ARM, unwalked);
+    state.ticked(
+        changes(5, 9, &[]),
+        during + IDLE_ARM,
+        false,
+        unwalked,
+        unheld,
+    );
     assert_eq!(
         drain(&mut state, during + IDLE_ARM),
         [(SUB, Cause::Expired)]
@@ -546,7 +694,7 @@ fn a_newer_miss_keeps_an_armed_directory_from_expiring() {
 fn an_expired_purge_right_after_a_miss_is_repeated_at_the_next_tick() {
     let mut state = State::default();
     armed(&mut state, 0);
-    state.ticked(changes(5, 9, &[]), IDLE_ARM, unwalked);
+    state.ticked(changes(5, 9, &[]), IDLE_ARM, false, unwalked, unheld);
     let (directory, cause) = state.take().unwrap();
     assert_eq!((directory, cause), (SUB, Cause::Expired));
     state.missed(SUB, SUB_INODE, "a/sub", "missing", IDLE_ARM + 1);
@@ -554,7 +702,7 @@ fn an_expired_purge_right_after_a_miss_is_repeated_at_the_next_tick() {
     state.completed(0);
     assert!(state.armed.contains_key(&SUB), "kept within GRACE");
     assert_eq!(state.take(), None, "until the next tick");
-    state.ticked(changes(5, 9, &[]), IDLE_ARM + FAST, unwalked);
+    state.ticked(changes(5, 9, &[]), IDLE_ARM + FAST, false, unwalked, unheld);
     assert_eq!(drain(&mut state, IDLE_ARM + FAST), [(SUB, Cause::Expired)]);
     assert!(state.armed.is_empty(), "the repeat disarms");
 }
@@ -566,7 +714,7 @@ fn an_expired_purge_right_after_a_miss_is_repeated_at_the_next_tick() {
 fn a_failed_expired_purge_is_retried_until_three_in_a_row_or_a_bad_argument() {
     let mut state = State::default();
     armed(&mut state, 0);
-    let (mut generation, _) = state.ticked(changes(5, 9, &[]), IDLE_ARM, unwalked);
+    let (mut generation, _) = state.ticked(changes(5, 9, &[]), IDLE_ARM, false, unwalked, unheld);
     for attempt in 1..=u64::from(FAILURES) {
         let (directory, cause) = state.take().expect("each failure is purged again");
         assert_eq!((directory, cause), (SUB, Cause::Expired));
@@ -577,15 +725,15 @@ fn a_failed_expired_purge_is_retried_until_three_in_a_row_or_a_bad_argument() {
             attempt < u64::from(FAILURES)
         );
         let now = IDLE_ARM + attempt * SLOW;
-        if state.start(generation, now).is_some() {
-            (generation, _) = state.ticked(changes(5, 9, &[]), now, unwalked);
+        if state.start(generation, now, true, false).is_some() {
+            (generation, _) = state.ticked(changes(5, 9, &[]), now, false, unwalked, unheld);
         }
     }
     assert_eq!(state.take(), None);
     assert_eq!(state.tick, None, "ticking ended");
     let mut state = State::default();
     armed(&mut state, 0);
-    state.ticked(changes(5, 9, &[]), IDLE_ARM, unwalked);
+    state.ticked(changes(5, 9, &[]), IDLE_ARM, false, unwalked, unheld);
     let (directory, cause) = state.take().unwrap();
     state.issue(directory, cause, IDLE_ARM);
     state.completed(BAD_ARGUMENT);
@@ -600,14 +748,14 @@ fn a_failed_expired_purge_is_retried_until_three_in_a_row_or_a_bad_argument() {
 fn a_top_level_directory_that_expires_is_dropped_while_its_name_does_not_resolve() {
     let mut state = State::default();
     state.missed(SUB, SUB_INODE, "top", "missing", 0);
-    state.ticked(changes(5, 10, &[SUB_INODE]), FAST, unwalked);
+    state.ticked(changes(5, 10, &[SUB_INODE]), FAST, false, unwalked, unheld);
     let (directory, _) = state.take().unwrap();
     state.hold(directory, libc::ENOENT, FAST);
-    state.ticked(changes(5, 10, &[]), IDLE_ARM - 1, unwalked);
+    state.ticked(changes(5, 10, &[]), IDLE_ARM - 1, false, unwalked, unheld);
     assert_eq!(state.take(), Some((SUB, Cause::TopLevel)));
     state.hold(SUB, libc::ENOENT, IDLE_ARM - 1);
     assert!(state.armed.contains_key(&SUB), "held until IDLE_ARM");
-    state.ticked(changes(5, 10, &[]), IDLE_ARM, unwalked);
+    state.ticked(changes(5, 10, &[]), IDLE_ARM, false, unwalked, unheld);
     assert_eq!(state.take(), Some((SUB, Cause::TopLevel)));
     state.hold(SUB, libc::ENOENT, IDLE_ARM);
     assert!(
@@ -617,12 +765,12 @@ fn a_top_level_directory_that_expires_is_dropped_while_its_name_does_not_resolve
     assert_eq!(state.take(), None);
     // One that was never held: its expired purge waits for its name too.
     state.missed(OTHER, OTHER_INODE, "other", "missing", 2 * IDLE_ARM);
-    state.ticked(changes(5, 10, &[]), 3 * IDLE_ARM, unwalked);
+    state.ticked(changes(5, 10, &[]), 3 * IDLE_ARM, false, unwalked, unheld);
     assert_eq!(state.take(), Some((OTHER, Cause::Expired)));
     state.hold(OTHER, libc::ENOENT, 3 * IDLE_ARM);
     assert!(state.armed.is_empty(), "dropped with no purge");
     state.missed(OTHER, OTHER_INODE, "other", "missing", 4 * IDLE_ARM);
-    state.ticked(changes(5, 10, &[]), 5 * IDLE_ARM, unwalked);
+    state.ticked(changes(5, 10, &[]), 5 * IDLE_ARM, false, unwalked, unheld);
     assert_eq!(drain(&mut state, 5 * IDLE_ARM), [(OTHER, Cause::Expired)]);
     assert!(state.armed.is_empty());
 }
@@ -639,20 +787,23 @@ fn a_top_level_directory_stays_armed_while_its_check_fails_otherwise() {
     state.missed(SUB, SUB_INODE, "top", "missing", 0);
     state.missed(OTHER, OTHER_INODE, "other", "missing", 0);
     // OTHER is held for its name before the session goes down.
-    state.ticked(changes(5, 9, &[OTHER_INODE]), FAST, unwalked);
+    state.ticked(changes(5, 9, &[OTHER_INODE]), FAST, false, unwalked, unheld);
     assert_eq!(state.take(), Some((OTHER, Cause::Changed)));
     state.hold(OTHER, libc::ENOENT, FAST);
     // The session is down at IDLE_ARM, so no poll answers, and neither check
     // reaches the share.
-    let (generation, _) = state.ticked(Reply::Unanswered, IDLE_ARM, unwalked);
+    let (generation, _) = state.ticked(Reply::Unanswered, IDLE_ARM, false, unwalked, unheld);
     assert_eq!(state.take(), Some((SUB, Cause::Expired)));
     state.hold(SUB, libc::EIO, IDLE_ARM);
     assert_eq!(state.take(), Some((OTHER, Cause::TopLevel)));
     state.hold(OTHER, libc::EIO, IDLE_ARM);
     assert_eq!(state.armed.len(), 2, "both stay armed past IDLE_ARM");
     assert_eq!(state.take(), None);
-    assert_eq!(state.start(generation, IDLE_ARM + SLOW), Some(Some((5, 9))));
-    let (generation, _) = state.ticked(Reply::Unanswered, IDLE_ARM + SLOW, unwalked);
+    assert_eq!(
+        state.start(generation, IDLE_ARM + SLOW, true, false),
+        Some(Some((5, 9)))
+    );
+    let (generation, _) = state.ticked(Reply::Unanswered, IDLE_ARM + SLOW, false, unwalked, unheld);
     assert_eq!(state.take(), Some((SUB, Cause::TopLevel)));
     state.hold(SUB, libc::EIO, IDLE_ARM + SLOW);
     assert_eq!(state.take(), Some((OTHER, Cause::TopLevel)));
@@ -660,8 +811,11 @@ fn a_top_level_directory_stays_armed_while_its_check_fails_otherwise() {
     // The session is back.
     let now = IDLE_ARM + 2 * SLOW;
     state.resumed();
-    assert_eq!(state.start(generation, now), Some(Some((5, 9))));
-    state.ticked(changes(5, 9, &[]), now, unwalked);
+    assert_eq!(
+        state.start(generation, now, true, false),
+        Some(Some((5, 9)))
+    );
+    state.ticked(changes(5, 9, &[]), now, false, unwalked, unheld);
     assert_eq!(state.take(), Some((SUB, Cause::TopLevel)));
     state.issue(SUB, Cause::TopLevel, now);
     state.completed(0);
@@ -680,9 +834,9 @@ fn a_top_level_directory_stays_armed_while_its_check_fails_otherwise() {
 fn a_share_without_a_journal_purges_as_due_past_idle_arm() {
     let mut state = State::default();
     armed(&mut state, 0);
-    state.ticked(Reply::Unsupported, FAST, unwalked);
+    state.ticked(Reply::Unsupported, FAST, false, unwalked, unheld);
     assert_eq!(state.take(), None);
-    state.ticked(Reply::Unanswered, IDLE_ARM, unwalked);
+    state.ticked(Reply::Unanswered, IDLE_ARM, false, unwalked, unheld);
     assert_eq!(drain(&mut state, IDLE_ARM), [(SUB, Cause::Due)]);
     assert!(state.armed.is_empty());
 }
@@ -692,7 +846,7 @@ fn a_stop_leaves_nothing_armed_and_waits_for_the_purge_being_made() {
     let mut state = State::default();
     armed(&mut state, 0);
     state.missed(OTHER, OTHER_INODE, "other", "missing", 0);
-    state.ticked(reset(5, 9), FAST, unwalked);
+    state.ticked(reset(5, 9), FAST, false, unwalked, unheld);
     let (directory, cause) = state.take().unwrap();
     state.issue(directory, cause, FAST);
     state.clear();
@@ -703,32 +857,177 @@ fn a_stop_leaves_nothing_armed_and_waits_for_the_purge_being_made() {
     assert!(state.idle() && state.armed.is_empty() && state.take().is_none());
 }
 
+/// With the removals switch on, an operation with no tick scheduled starts
+/// ticking FAST from it, and ticks run STEADY apart with nothing armed, FAST
+/// while a miss is recent or after a reset, polling the journal each time.
+/// Off, the next tick ends ticking once nothing is armed.
+#[test]
+fn removals_keep_ticks_steady_while_nothing_is_armed() {
+    let mut state = State::default();
+    let generation = state.wake(0).expect("no tick is scheduled");
+    assert_eq!(state.tick, Some((generation, FAST)));
+    assert_eq!(state.wake(1), None, "a tick is scheduled");
+    assert_eq!(
+        state.start(generation, FAST, true, true),
+        Some(Some((0, 0)))
+    );
+    // A reset brings the next tick FAST, and the ticks after it STEADY.
+    let (generation, delay) = state.ticked(reset(5, 9), FAST, true, unwalked, unheld);
+    assert_eq!(delay, FAST);
+    assert_eq!(
+        state.start(generation, 2 * FAST, true, true),
+        Some(Some((5, 9)))
+    );
+    let (generation, delay) = state.ticked(changes(5, 9, &[]), 2 * FAST, true, unwalked, unheld);
+    assert_eq!(delay, STEADY);
+    assert_eq!(
+        state.start(generation, FAST + STEADY, true, true),
+        Some(Some((5, 9)))
+    );
+    // A miss keeps ticks fast while it is recent, and steady once quiet.
+    state.missed(SUB, SUB_INODE, "a/sub", "missing", FAST + STEADY);
+    for (now, expected) in [(2 * FAST + STEADY, FAST), (FAST + STEADY + QUIET, STEADY)] {
+        let (_, delay) = state.ticked(changes(5, 9, &[]), now, true, unwalked, unheld);
+        assert_eq!(delay, expected, "at {now}");
+    }
+    // Folder updates off drop the arm, and the ticks go on for removals.
+    let generation = state.tick.unwrap().0;
+    assert!(
+        state
+            .start(generation, 2 * FAST + STEADY + QUIET, false, true)
+            .is_some()
+    );
+    assert!(state.armed.is_empty());
+    // Removals off too: the next tick ends ticking.
+    assert_eq!(
+        state.start(generation, 2 * FAST + STEADY + QUIET, false, false),
+        None
+    );
+    assert_eq!(state.tick, None);
+}
+
+/// A reply that did not reset asks the namespace, with removals on, for
+/// the items the kernel holds at the names where another item went away and
+/// at its subtrees' names, and queues their checks, each once; a reset asks
+/// nothing, since it says nothing about what went away. Removals off drop
+/// the checks queued, and a stop clears them.
+#[test]
+fn a_reply_queues_checks_of_the_items_held_where_something_went_away() {
+    let mut state = State::default();
+    let generation = state.wake(0).unwrap();
+    state.start(generation, FAST, true, true);
+    let reply = |gone: &[(u64, &str)], subtrees: &[(u64, &str)]| {
+        let named = |names: &[(u64, &str)]| -> Vec<(u64, String)> {
+            names
+                .iter()
+                .map(|&(inode, name)| (inode, name.to_owned()))
+                .collect()
+        };
+        Reply::Changes {
+            journal: 5,
+            cursor: 9,
+            reset: false,
+            directories: Vec::new(),
+            subtrees: named(subtrees),
+            gone: named(gone),
+        }
+    };
+    let mut asked = Vec::new();
+    state.ticked(
+        reply(&[(1, "file"), (2, "link")], &[(1, "folder")]),
+        FAST,
+        true,
+        |directories, _| {
+            assert!(directories.is_empty(), "nothing is armed");
+            BTreeSet::new()
+        },
+        |names| {
+            asked.push(names.to_vec());
+            BTreeSet::from([20, 10])
+        },
+    );
+    assert_eq!(
+        asked,
+        [vec![
+            (1, "file".to_owned()),
+            (2, "link".to_owned()),
+            (1, "folder".to_owned())
+        ]]
+    );
+    // The namespace's answer joins what is queued, each item once.
+    state.ticked(reply(&[(1, "file")], &[]), 2 * FAST, true, unwalked, |_| {
+        BTreeSet::from([10, 30])
+    });
+    assert_eq!(
+        [
+            state.take_removed(),
+            state.take_removed(),
+            state.take_removed(),
+            state.take_removed()
+        ],
+        [Some(10), Some(20), Some(30), None]
+    );
+    // A reset, or removals off, asks nothing.
+    let mut reset_reply = reply(&[(1, "file")], &[(1, "folder")]);
+    if let Reply::Changes { reset, .. } = &mut reset_reply {
+        *reset = true;
+    }
+    state.ticked(reset_reply, 3 * FAST, true, |_, _| BTreeSet::new(), unheld);
+    state.ticked(
+        reply(&[(1, "file")], &[]),
+        4 * FAST,
+        false,
+        unwalked,
+        unheld,
+    );
+    assert_eq!(state.take_removed(), None);
+    // Off, the next tick drops what is queued; a stop clears it too.
+    state.ticked(reply(&[(1, "file")], &[]), 5 * FAST, true, unwalked, |_| {
+        BTreeSet::from([10])
+    });
+    let generation = state.tick.unwrap().0;
+    assert_eq!(state.start(generation, 6 * FAST, true, false), None);
+    assert_eq!(state.take_removed(), None);
+    let generation = state.wake(7 * FAST).unwrap();
+    state.start(generation, 8 * FAST, true, true);
+    state.ticked(reply(&[(1, "file")], &[]), 8 * FAST, true, unwalked, |_| {
+        BTreeSet::from([10])
+    });
+    state.clear();
+    assert_eq!((state.take_removed(), state.tick), (None, None));
+}
+
 #[test]
 fn folder_updates_off_drop_the_armed_set_with_no_purge_and_end_ticking() {
     let mut state = State::default();
     let generation = armed(&mut state, 0);
     state.missed(OTHER, OTHER_INODE, "other", "missing", 0);
-    assert_eq!(state.start(generation, FAST), Some(Some((0, 0))));
-    let (next, _) = state.ticked(reset(5, 9), FAST, unwalked);
+    assert_eq!(
+        state.start(generation, FAST, true, false),
+        Some(Some((0, 0)))
+    );
+    let (next, _) = state.ticked(reset(5, 9), FAST, false, unwalked, unheld);
     // One purge is being made and the other is queued.
     let (directory, cause) = state.take().unwrap();
     state.issue(directory, cause, FAST);
-    // Off: nothing stays armed or queued, and the scheduled tick polls
+    // Off: the scheduled tick drops whatever is armed or queued, polls
     // nothing and ends ticking.
-    state.clear();
+    assert_eq!(state.start(next, 2 * FAST, false, false), None);
     assert!(state.armed.is_empty() && state.queue.is_empty());
+    assert_eq!(state.tick, None);
     state.completed(0);
     assert_eq!(state.take(), None, "no purge after the one being made");
     assert!(
         state.armed.is_empty(),
         "the purge being made arms nothing again"
     );
-    assert_eq!(state.start(next, 2 * FAST), None);
-    assert_eq!(state.tick, None);
     // On again: the next miss arms and brings a tick, which polls the same
     // journal from its cursor.
     let generation = armed(&mut state, 3 * FAST);
-    assert_eq!(state.start(generation, 4 * FAST), Some(Some((5, 9))));
+    assert_eq!(
+        state.start(generation, 4 * FAST, true, false),
+        Some(Some((5, 9)))
+    );
 }
 
 /// A directory where every name that missed is one this volume then made
@@ -742,18 +1041,27 @@ fn a_name_this_volume_makes_where_it_missed_disarms_with_no_purge() {
     state.missed(OTHER, OTHER_INODE, "other", "never", 0);
     state.created(SUB, "made");
     assert!(!state.armed.contains_key(&SUB));
-    assert_eq!(state.start(generation, FAST), Some(Some((0, 0))));
-    let (generation, _) = state.ticked(changes(5, 9, &[SUB_INODE, OTHER_INODE]), FAST, unwalked);
+    assert_eq!(
+        state.start(generation, FAST, true, false),
+        Some(Some((0, 0)))
+    );
+    let (generation, _) = state.ticked(
+        changes(5, 9, &[SUB_INODE, OTHER_INODE]),
+        FAST,
+        false,
+        unwalked,
+        unheld,
+    );
     assert_eq!(drain(&mut state, FAST), [(OTHER, Cause::Changed)]);
     assert!(state.armed.is_empty());
-    assert_eq!(state.start(generation, 2 * FAST), None);
+    assert_eq!(state.start(generation, 2 * FAST, true, false), None);
     // Alone, the directory's miss and create leave the tick they brought
     // nothing to poll.
     let generation = state
         .missed(SUB, SUB_INODE, "a/sub", "made", 3 * FAST)
         .unwrap();
     state.created(SUB, "made");
-    assert_eq!(state.start(generation, 4 * FAST), None);
+    assert_eq!(state.start(generation, 4 * FAST, true, false), None);
     assert_eq!(state.tick, None, "ticking ended");
 }
 
@@ -769,7 +1077,7 @@ fn a_directory_stays_armed_while_a_name_that_missed_is_not_made() {
     state.missed(SUB, SUB_INODE, "a/sub", "one", 0);
     state.created(SUB, "one");
     assert!(state.armed.contains_key(&SUB), "two is not made");
-    state.ticked(changes(5, 9, &[SUB_INODE]), FAST, unwalked);
+    state.ticked(changes(5, 9, &[SUB_INODE]), FAST, false, unwalked, unheld);
     assert_eq!(drain(&mut state, FAST), [(SUB, Cause::Changed)]);
     assert!(state.armed.is_empty());
     // A reset queues both; one name made leaves SUB's purge queued.
@@ -777,7 +1085,7 @@ fn a_directory_stays_armed_while_a_name_that_missed_is_not_made() {
         state.missed(SUB, SUB_INODE, "a/sub", name, 2 * FAST);
     }
     state.missed(OTHER, OTHER_INODE, "other", "never", 2 * FAST);
-    state.ticked(reset(5, 10), 3 * FAST, unwalked);
+    state.ticked(reset(5, 10), 3 * FAST, false, unwalked, unheld);
     state.created(SUB, "one");
     assert_eq!(
         drain(&mut state, 3 * FAST),
@@ -791,7 +1099,9 @@ fn a_directory_stays_armed_while_a_name_that_missed_is_not_made() {
     state.ticked(
         changes(5, 11, &[SUB_INODE, OTHER_INODE]),
         5 * FAST,
+        false,
         unwalked,
+        unheld,
     );
     state.created(SUB, "two");
     state.created(SUB, "one");
@@ -808,7 +1118,13 @@ fn a_purge_dropped_with_the_last_name_stays_dropped_when_a_miss_arms_again() {
     let mut state = State::default();
     state.missed(SUB, SUB_INODE, "a/sub", "never", 0);
     state.missed(OTHER, OTHER_INODE, "other", "x1", 0);
-    state.ticked(changes(5, 9, &[SUB_INODE, OTHER_INODE]), FAST, unwalked);
+    state.ticked(
+        changes(5, 9, &[SUB_INODE, OTHER_INODE]),
+        FAST,
+        false,
+        unwalked,
+        unheld,
+    );
     // SUB's purge is made first, and OTHER's waits behind it.
     let (directory, cause) = state.take().unwrap();
     assert_eq!(directory, SUB);
@@ -828,35 +1144,53 @@ fn a_purge_dropped_with_the_last_name_stays_dropped_when_a_miss_arms_again() {
 fn the_last_name_made_drops_a_repeat_and_leaves_the_purge_being_made() {
     let mut state = State::default();
     state.missed(SUB, SUB_INODE, "a/sub", "made", 0);
-    state.ticked(changes(5, 9, &[SUB_INODE]), FAST, unwalked);
+    state.ticked(changes(5, 9, &[SUB_INODE]), FAST, false, unwalked, unheld);
     let (directory, cause) = state.take().unwrap();
     state.missed(SUB, SUB_INODE, "a/sub", "made", FAST + 1);
     state.issue(directory, cause, FAST + GRACE);
     state.completed(0);
     assert!(state.armed.contains_key(&SUB), "kept within GRACE");
     state.created(SUB, "made");
-    state.ticked(changes(5, 9, &[]), 2 * FAST, unwalked);
+    state.ticked(changes(5, 9, &[]), 2 * FAST, false, unwalked, unheld);
     assert_eq!(state.take(), None, "the repeat went with the arm");
     // A failure's repeat.
     state.missed(SUB, SUB_INODE, "a/sub", "made", 3 * FAST);
-    state.ticked(changes(5, 10, &[SUB_INODE]), 4 * FAST, unwalked);
+    state.ticked(
+        changes(5, 10, &[SUB_INODE]),
+        4 * FAST,
+        false,
+        unwalked,
+        unheld,
+    );
     let (directory, cause) = state.take().unwrap();
     state.issue(directory, cause, 4 * FAST);
     state.completed(-1);
     state.created(SUB, "made");
-    state.ticked(changes(5, 10, &[]), 5 * FAST, unwalked);
+    state.ticked(changes(5, 10, &[]), 5 * FAST, false, unwalked, unheld);
     assert_eq!(state.take(), None, "the retry went with the arm");
     // A top-level directory held for its name.
     state.missed(OTHER, OTHER_INODE, "top", "made", 6 * FAST);
-    state.ticked(changes(5, 11, &[OTHER_INODE]), 7 * FAST, unwalked);
+    state.ticked(
+        changes(5, 11, &[OTHER_INODE]),
+        7 * FAST,
+        false,
+        unwalked,
+        unheld,
+    );
     let (directory, _) = state.take().unwrap();
     state.hold(directory, libc::ENOENT, 7 * FAST);
     state.created(OTHER, "made");
-    state.ticked(changes(5, 11, &[]), 8 * FAST, unwalked);
+    state.ticked(changes(5, 11, &[]), 8 * FAST, false, unwalked, unheld);
     assert_eq!(state.take(), None, "the check went with the arm");
     // A purge being made as the last name is made.
     state.missed(SUB, SUB_INODE, "a/sub", "made", 9 * FAST);
-    state.ticked(changes(5, 12, &[SUB_INODE]), 10 * FAST, unwalked);
+    state.ticked(
+        changes(5, 12, &[SUB_INODE]),
+        10 * FAST,
+        false,
+        unwalked,
+        unheld,
+    );
     let (directory, cause) = state.take().unwrap();
     state.issue(directory, cause, 10 * FAST);
     state.created(SUB, "made");
@@ -893,7 +1227,13 @@ fn a_directory_where_more_than_names_names_missed_keeps_none() {
     state.missed(SUB, SUB_INODE, "a/sub", "later", FAST);
     state.created(SUB, "later");
     assert!(state.armed[&SUB].names.is_none(), "an overflowed arm stays");
-    state.ticked(changes(5, 9, &[SUB_INODE]), 2 * FAST, unwalked);
+    state.ticked(
+        changes(5, 9, &[SUB_INODE]),
+        2 * FAST,
+        false,
+        unwalked,
+        unheld,
+    );
     assert_eq!(drain(&mut state, 2 * FAST), [(SUB, Cause::Changed)]);
     assert!(state.armed.is_empty());
     state.missed(SUB, SUB_INODE, "a/sub", "made", 3 * FAST);
@@ -934,7 +1274,13 @@ fn only_the_exact_name_made_in_its_directory_leaves_the_arm() {
         state.armed.keys().copied().collect::<Vec<_>>(),
         [SUB, OTHER]
     );
-    state.ticked(changes(5, 9, &[SUB_INODE, OTHER_INODE]), FAST, unwalked);
+    state.ticked(
+        changes(5, 9, &[SUB_INODE, OTHER_INODE]),
+        FAST,
+        false,
+        unwalked,
+        unheld,
+    );
     assert_eq!(
         drain(&mut state, FAST),
         [(SUB, Cause::Changed), (OTHER, Cause::Changed)]
@@ -959,7 +1305,13 @@ fn a_rename_counts_by_its_destination() {
     state.missed(OTHER, OTHER_INODE, "other", "moved", FAST);
     state.created(OTHER, "moved");
     assert_eq!(state.armed.keys().copied().collect::<Vec<_>>(), [SUB]);
-    state.ticked(changes(5, 9, &[SUB_INODE, OTHER_INODE]), 2 * FAST, unwalked);
+    state.ticked(
+        changes(5, 9, &[SUB_INODE, OTHER_INODE]),
+        2 * FAST,
+        false,
+        unwalked,
+        unheld,
+    );
     assert_eq!(drain(&mut state, 2 * FAST), [(SUB, Cause::Changed)]);
 }
 
@@ -980,19 +1332,33 @@ fn a_purge_after_a_recent_miss_waits_a_tick_for_the_create() {
         state.missed(SUB, SUB_INODE, "a/sub", "f2", FAST - GRACE + 1),
         None
     );
-    assert_eq!(state.start(generation, FAST), Some(Some((0, 0))));
-    let (generation, delay) = state.ticked(changes(5, 9, &[SUB_INODE]), FAST, unwalked);
+    assert_eq!(
+        state.start(generation, FAST, true, false),
+        Some(Some((0, 0)))
+    );
+    let (generation, delay) =
+        state.ticked(changes(5, 9, &[SUB_INODE]), FAST, false, unwalked, unheld);
     assert_eq!((state.take(), delay), (None, FAST), "held for a tick");
     state.created(SUB, "f2");
     assert!(state.armed.is_empty());
-    assert_eq!(state.start(generation, 2 * FAST), None);
+    assert_eq!(state.start(generation, 2 * FAST, true, false), None);
     assert_eq!(state.tick, None, "ticking ended");
     // At GRACE, the tick queues the purge.
     let generation = state
         .missed(SUB, SUB_INODE, "a/sub", "f3", 3 * FAST)
         .unwrap();
-    assert!(state.start(generation, 3 * FAST + GRACE).is_some());
-    state.ticked(changes(5, 10, &[SUB_INODE]), 3 * FAST + GRACE, unwalked);
+    assert!(
+        state
+            .start(generation, 3 * FAST + GRACE, true, false)
+            .is_some()
+    );
+    state.ticked(
+        changes(5, 10, &[SUB_INODE]),
+        3 * FAST + GRACE,
+        false,
+        unwalked,
+        unheld,
+    );
     let (directory, cause) = state.take().unwrap();
     assert_eq!((directory, cause), (SUB, Cause::Changed));
     state.issue(directory, cause, 3 * FAST + GRACE);
@@ -1012,45 +1378,63 @@ fn a_held_purge_is_queued_at_the_next_tick_whatever_misses_meanwhile() {
     let mut state = State::default();
     armed(&mut state, 0);
     state.missed(SUB, SUB_INODE, "a/sub", "another", FAST - 1);
-    state.ticked(reset(5, 9), FAST, unwalked);
+    state.ticked(reset(5, 9), FAST, false, unwalked, unheld);
     assert_eq!(state.take(), None, "held for a tick");
     state.missed(SUB, SUB_INODE, "a/sub", "third", 2 * FAST - 1);
-    state.ticked(changes(5, 10, &[]), 2 * FAST, unwalked);
+    state.ticked(changes(5, 10, &[]), 2 * FAST, false, unwalked, unheld);
     let (directory, cause) = state.take().unwrap();
     assert_eq!((directory, cause), (SUB, Cause::Reset));
     state.issue(directory, cause, 2 * FAST);
     state.completed(0);
     assert!(state.armed.contains_key(&SUB), "kept within GRACE");
-    state.ticked(changes(5, 10, &[]), 3 * FAST, unwalked);
+    state.ticked(changes(5, 10, &[]), 3 * FAST, false, unwalked, unheld);
     assert_eq!(drain(&mut state, 3 * FAST), [(SUB, Cause::Reset)]);
     assert!(state.armed.is_empty(), "the repeat disarms");
     // A retry after a failure is due: the journal's purge is queued too.
     state.missed(SUB, SUB_INODE, "a/sub", "missing", 10 * FAST);
-    state.ticked(changes(5, 11, &[SUB_INODE]), 11 * FAST, unwalked);
+    state.ticked(
+        changes(5, 11, &[SUB_INODE]),
+        11 * FAST,
+        false,
+        unwalked,
+        unheld,
+    );
     let (directory, cause) = state.take().unwrap();
     state.issue(directory, cause, 11 * FAST);
     state.completed(-1);
     state.missed(SUB, SUB_INODE, "a/sub", "missing", 12 * FAST - 1);
-    state.ticked(reset(5, 12), 12 * FAST, unwalked);
+    state.ticked(reset(5, 12), 12 * FAST, false, unwalked, unheld);
     assert_eq!(state.take(), Some((SUB, Cause::Reset)), "a retry is due");
     // A purge queued at an earlier tick waits behind OTHER's, and a miss
     // while it is made then keeps SUB armed with nothing due.
     let mut state = State::default();
     armed(&mut state, 0);
     state.missed(OTHER, OTHER_INODE, "other", "missing", 0);
-    state.ticked(changes(5, 9, &[OTHER_INODE]), FAST, unwalked);
+    state.ticked(changes(5, 9, &[OTHER_INODE]), FAST, false, unwalked, unheld);
     let (directory, cause) = state.take().unwrap();
     state.issue(directory, cause, FAST);
-    state.ticked(changes(5, 10, &[SUB_INODE]), 2 * FAST, unwalked);
+    state.ticked(
+        changes(5, 10, &[SUB_INODE]),
+        2 * FAST,
+        false,
+        unwalked,
+        unheld,
+    );
     state.missed(SUB, SUB_INODE, "a/sub", "missing", 3 * FAST - 1);
-    state.ticked(changes(5, 11, &[SUB_INODE]), 3 * FAST, unwalked);
+    state.ticked(
+        changes(5, 11, &[SUB_INODE]),
+        3 * FAST,
+        false,
+        unwalked,
+        unheld,
+    );
     state.completed(0);
     assert_eq!(state.take(), Some((SUB, Cause::Changed)));
     state.issue(SUB, Cause::Changed, 3 * FAST + GRACE);
     state.missed(SUB, SUB_INODE, "a/sub", "missing", 3 * FAST + GRACE + 1);
     state.completed(0);
     assert!(state.armed.contains_key(&SUB));
-    state.ticked(changes(5, 11, &[]), 4 * FAST, unwalked);
+    state.ticked(changes(5, 11, &[]), 4 * FAST, false, unwalked, unheld);
     assert_eq!(state.take(), None, "nothing was held back for SUB");
 }
 
@@ -1091,16 +1475,24 @@ fn another_cause_replaces_the_journals_queued_purge() {
     let mut state = State::default();
     state.missed(SUB, SUB_INODE, "a/sub", "missing", 0);
     state.missed(OTHER, OTHER_INODE, "other", "missing", 0);
-    state.ticked(changes(5, 9, &[SUB_INODE, OTHER_INODE]), FAST, unwalked);
+    state.ticked(
+        changes(5, 9, &[SUB_INODE, OTHER_INODE]),
+        FAST,
+        false,
+        unwalked,
+        unheld,
+    );
     // SUB's purge is being made, and OTHER's waits behind it.
     let (directory, cause) = state.take().unwrap();
     assert_eq!((directory, cause), (SUB, Cause::Changed));
     state.issue(directory, cause, FAST);
-    state.ticked(reset(5, 10), 2 * FAST, unwalked);
+    state.ticked(reset(5, 10), 2 * FAST, false, unwalked, unheld);
     state.ticked(
         changes(5, 11, &[SUB_INODE, OTHER_INODE]),
         3 * FAST,
+        false,
         unwalked,
+        unheld,
     );
     // SUB's purge cleared its only name, and its Reset goes with it, so a
     // miss before the pump runs arms SUB with nothing queued.
@@ -1121,7 +1513,7 @@ fn a_purge_drops_the_names_it_cleared() {
     for name in ["appeared", "again"] {
         state.missed(SUB, SUB_INODE, "a/sub", name, 0);
     }
-    state.ticked(changes(5, 9, &[SUB_INODE]), FAST, unwalked);
+    state.ticked(changes(5, 9, &[SUB_INODE]), FAST, false, unwalked, unheld);
     let (directory, cause) = state.take().unwrap();
     state.missed(SUB, SUB_INODE, "a/sub", "again", FAST - GRACE + 1);
     state.issue(directory, cause, FAST);
@@ -1130,7 +1522,7 @@ fn a_purge_drops_the_names_it_cleared() {
         state.check(SUB, Cause::Changed),
         Some(vec!["again".to_owned()])
     );
-    state.ticked(changes(5, 9, &[]), 2 * FAST, unwalked);
+    state.ticked(changes(5, 9, &[]), 2 * FAST, false, unwalked, unheld);
     assert_eq!(state.take(), Some((SUB, Cause::Changed)), "the repeat");
 }
 
@@ -1142,16 +1534,16 @@ fn a_repeat_keeps_a_held_purge_that_makes_no_check() {
     for code in [0, -1] {
         let mut state = State::default();
         state.missed(SUB, SUB_INODE, "a/sub", "first", 0);
-        state.ticked(changes(5, 9, &[SUB_INODE]), FAST, unwalked);
+        state.ticked(changes(5, 9, &[SUB_INODE]), FAST, false, unwalked, unheld);
         let (directory, cause) = state.take().unwrap();
         assert_eq!(cause, Cause::Changed);
         state.missed(SUB, SUB_INODE, "a/sub", "recent", FAST + 1);
         state.issue(directory, cause, FAST + 2);
         // A tick while the purge is being made holds back the reset, the
         // latest miss being less than GRACE old.
-        state.ticked(reset(5, 10), FAST + 100 * MS, unwalked);
+        state.ticked(reset(5, 10), FAST + 100 * MS, false, unwalked, unheld);
         state.completed(code);
-        state.ticked(changes(5, 10, &[]), 2 * FAST, unwalked);
+        state.ticked(changes(5, 10, &[]), 2 * FAST, false, unwalked, unheld);
         assert_eq!(state.take(), Some((SUB, Cause::Reset)), "code {code}");
     }
 }
@@ -1163,10 +1555,10 @@ fn a_repeat_keeps_a_held_purge_that_makes_no_check() {
 fn a_purge_due_replaces_a_repeat_of_the_journals() {
     let mut state = State::default();
     armed(&mut state, 0);
-    state.ticked(changes(5, 9, &[SUB_INODE]), FAST, unwalked);
+    state.ticked(changes(5, 9, &[SUB_INODE]), FAST, false, unwalked, unheld);
     let (directory, cause) = state.take().unwrap();
     state.issue(directory, cause, FAST);
     state.completed(-1);
-    state.ticked(changes(5, 9, &[]), IDLE_ARM, unwalked);
+    state.ticked(changes(5, 9, &[]), IDLE_ARM, false, unwalked, unheld);
     assert_eq!(state.take(), Some((SUB, Cause::Expired)));
 }

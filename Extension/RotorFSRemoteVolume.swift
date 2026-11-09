@@ -241,10 +241,15 @@ final class RotorFSRemoteVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteH
         submit(readBarrier: UInt32(RotorFSVolumeReadBarrierNone), rejected: { reply(nil, $0.error) }) {
             [self] in
             var value = RotorFSVolumeNameResult()
+            var lost: UnsafeMutableRawPointer?
             let failure = Self.lend(name.string) {
-                RotorFSVolumeLookup(core, Self.pointer(directory), $0, &value)
+                RotorFSVolumeLookup(core, Self.pointer(directory), $0, &lost, &value)
             }
             defer { RotorFSVolumeNameResultRelease(&value) }
+            if let lost {
+                revoke(directory, lost) { reply(nil, $0.error) }
+                return nil
+            }
             let result =
                 failure.code != 0
                 ? nil
@@ -445,10 +450,15 @@ final class RotorFSRemoteVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteH
             rejected: { reply(nil, rotorFSEnumerationError($0.error)) }
         ) { [self] in
             var token: UInt64 = 0
+            var lost: UnsafeMutableRawPointer?
             let failure = withExtendedLifetime(packer) {
                 RotorFSVolumeEnumerate(
                     core, Self.pointer(directory), cookie.rawValue, verifier.rawValue,
-                    attributes != nil, Unmanaged.passUnretained(packer).toOpaque(), &token)
+                    attributes != nil, Unmanaged.passUnretained(packer).toOpaque(), &lost, &token)
+            }
+            if let lost {
+                revoke(directory, lost) { reply(nil, rotorFSEnumerationError($0.error)) }
+                return nil
             }
             let result = failure.code != 0 ? nil : FSEnumerateDirectoryResult(verifier: token)
             let error = result != nil ? nil : rotorFSEnumerationError(failure.error)
@@ -813,7 +823,8 @@ final class RotorFSRemoteVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteH
             // file by its identifier, never by its path.
             RotorFSLog.fskit.error("event=read_stored_failure detail=file=\(file) errno=\(code)")
         },
-        smallReads: { _ in smallReadsEnabled() })
+        smallReads: { _ in smallReadsEnabled() },
+        followRemovals: { _ in followsRemovals() })
 
     /// The user's "Use an extra processor core for small reads" switch
     /// (RotorFSSmallReadsPreference in the App): on unless the suite of the
@@ -822,6 +833,24 @@ final class RotorFSRemoteVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteH
     /// synchronizes the suite first, so it sees the App's latest write; the
     /// core asks at most once a second.
     static func smallReadsEnabled() -> Bool {
+        switchEnabled(RotorFSVolumeSmallReadsKey)
+    }
+
+    /// The user's removals switch, "Watch for items other Macs remove"
+    /// (RotorFSRemovalsPreference in the App): on unless the suite of the App
+    /// Group the bundle's Info.plist names holds false under
+    /// RotorFSVolumeRemovalsKey, and on for a bundle that names none. It
+    /// synchronizes the suite first, so it sees the App's latest write; the
+    /// core asks at most once a second.
+    private static func followsRemovals() -> Bool {
+        switchEnabled(RotorFSVolumeRemovalsKey)
+    }
+
+    /// A switch the App writes under `key` in the suite of the App Group the
+    /// bundle's Info.plist names: on unless the suite holds false there, and
+    /// on for a bundle that names none. It synchronizes the suite first, so
+    /// it sees the App's latest write.
+    private static func switchEnabled(_ key: String) -> Bool {
         guard
             let group = Bundle.main.object(forInfoDictionaryKey: "RotorFSIPCApplicationGroup")
                 as? String,
@@ -829,7 +858,7 @@ final class RotorFSRemoteVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteH
         else { return true }
         let suite = group as CFString
         CFPreferencesAppSynchronize(suite)
-        guard let value = CFPreferencesCopyAppValue(RotorFSVolumeSmallReadsKey as CFString, suite),
+        guard let value = CFPreferencesCopyAppValue(key as CFString, suite),
             CFGetTypeID(value) == CFBooleanGetTypeID()
         else { return true }
         return CFBooleanGetValue(unsafeBitCast(value, to: CFBoolean.self))
@@ -847,17 +876,7 @@ final class RotorFSRemoteVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteH
             majorVersion: Int(RotorFSVolumeFolderUpdatesMinimumMajor),
             minorVersion: Int(RotorFSVolumeFolderUpdatesMinimumMinor), patchVersion: 0))
         else { return false }
-        guard
-            let group = Bundle.main.object(forInfoDictionaryKey: "RotorFSIPCApplicationGroup")
-                as? String,
-            !group.isEmpty
-        else { return true }
-        let suite = group as CFString
-        CFPreferencesAppSynchronize(suite)
-        guard let value = CFPreferencesCopyAppValue(RotorFSVolumeFolderUpdatesKey as CFString, suite),
-            CFGetTypeID(value) == CFBooleanGetTypeID()
-        else { return true }
-        return CFBooleanGetValue(unsafeBitCast(value, to: CFBoolean.self))
+        return switchEnabled(RotorFSVolumeFolderUpdatesKey)
     }
 }
 
