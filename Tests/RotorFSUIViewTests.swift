@@ -238,12 +238,15 @@ private enum RotorFSUIViewTests {
         saveCapture(sheetImage, as: "report-code-sheet", "coded refusal sheet renders")
     }
 
+    /// `appearance` is the one `bitmap` was captured in, nil for the
+    /// session's, as `capture` takes it.
     private static func checkVisibleReport(
-        _ bitmap: NSBitmapImageRep?, code: String, sentence: String, requiresCopy: Bool = false
+        _ bitmap: NSBitmapImageRep?, code: String, sentence: String, requiresCopy: Bool = false,
+        appearance: NSAppearance.Name? = nil
     ) throws {
         guard sessionHasGraphicAccess else { return }
         guard let image = bitmap?.cgImage else { fail("the coded surface must draw") }
-        guard let text = try recognizedText(image) else { return }
+        guard let text = try recognizedText(image, appearance: appearance) else { return }
         if requiresCopy { check(text.contains("Copy"), "the coded surface visibly offers Copy: \(text)") }
         check(text.contains(code), "rendered surface visibly draws \(code): \(text)")
         check(text.contains(sentence), "rendered surface keeps the sentence beside its code: \(text)")
@@ -257,7 +260,7 @@ private enum RotorFSUIViewTests {
     ) throws {
         guard sessionHasGraphicAccess else { return }
         guard let image = bitmap?.cgImage else { fail("the offer's surface must draw") }
-        guard let text = try recognizedText(image) else { return }
+        guard let text = try recognizedText(image, appearance: nil) else { return }
         check(text.contains(opening) && text.contains(folder),
               "rendered surface draws the offer naming its folder: \(text)")
         check(!text.contains("RFS-"), "rendered surface draws no report code for an offer: \(text)")
@@ -268,12 +271,23 @@ private enum RotorFSUIViewTests {
     /// hardware accurate recognition needs, and every request there fails
     /// without an error. The visible-text checks then report a skip, as the
     /// rendering checks do without graphic access; a real Mac always reads.
-    private static func recognizedText(_ image: CGImage) throws -> String? {
+    ///
+    /// A capture holds its drawing over a ground it does not paint, and
+    /// Vision drops the alpha, which puts every pixel on black: the light
+    /// appearance's black text then reads as nothing at all. So the
+    /// capture is read on the window ground of `appearance`, the one it
+    /// was taken in (nil for the session's), which is the ground the
+    /// surface sits on in the App.
+    private static func recognizedText(
+        _ image: CGImage, appearance: NSAppearance.Name?
+    ) throws -> String? {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = false
         do {
-            try VNImageRequestHandler(cgImage: image).perform([request])
+            try VNImageRequestHandler(
+                cgImage: onWindowGround(image, appearance: appearance)
+            ).perform([request])
         } catch where runsInVirtualMachine {
             if !textChecksSkipped {
                 textChecksSkipped = true
@@ -283,6 +297,35 @@ private enum RotorFSUIViewTests {
         }
         return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
             .joined(separator: " ")
+    }
+
+    /// `image` drawn over an opaque window background, resolved in
+    /// `appearance` or, for nil, in the session's, which is the one a
+    /// capture window without an appearance of its own inherits. The
+    /// result keeps the capture's pixel size.
+    private static func onWindowGround(
+        _ image: CGImage, appearance: NSAppearance.Name?
+    ) -> CGImage {
+        let resolved = appearance.flatMap(NSAppearance.init(named:))
+            ?? NSApplication.shared.effectiveAppearance
+        var ground = CGColor(gray: 0, alpha: 1)
+        resolved.performAsCurrentDrawingAppearance {
+            ground = NSColor.windowBackgroundColor.cgColor
+        }
+        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                data: nil, width: image.width, height: image.height,
+                bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { fail("a capture can be laid on its window ground") }
+        context.setFillColor(ground)
+        context.fill(bounds)
+        context.draw(image, in: bounds)
+        guard let opaque = context.makeImage() else {
+            fail("a capture can be laid on its window ground")
+        }
+        return opaque
     }
 
     private static func testFileSystemExtensionSettingsRoutes() {
@@ -10109,7 +10152,8 @@ private enum RotorFSUIViewTests {
                 title: "3 Macs"),
             width: 920, height: scrolledHeight, appearance: .darkAqua)
         try checkVisibleReport(stale, code: "RFS-142",
-            sentence: RotorFSUISnapshot.sessionsUnavailablePlaceholder)
+            sentence: RotorFSUISnapshot.sessionsUnavailablePlaceholder,
+            appearance: .darkAqua)
         saveCapture(stale, as: "monitoring-sessions-stale",
                     "Monitoring captures the line that stands in for its rows")
     }
