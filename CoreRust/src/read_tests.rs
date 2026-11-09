@@ -2272,3 +2272,98 @@ fn batch_entries_are_advised_ahead_and_none_counts_once_the_lane_is_idle() {
         assert_eq!(read_advice::device(f.advice_device).held(), 0, "{case}");
     }
 }
+
+#[test]
+fn read_messages_are_advised_ahead_and_none_counts_once_the_lane_is_idle() {
+    // As a batch's entries: the first pread waits until the device holds
+    // nine advised messages, which the lane reads only once it returned.
+    // None counts on the device once the lane is idle, a striped lane's, a
+    // retried pass's and a failed READ's included. Each case has a device of
+    // its own, apart from the batch cases'.
+    let cases = [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ];
+    for (case, (striped, retried, failed)) in cases.into_iter().enumerate() {
+        let mut f = Fixture::new(12);
+        f.advice_device = DEVICE + 5 + case as u64;
+        if striped {
+            f.offset = TLShareReadStripeBytes as u64 - 137;
+            f.lanes = 2;
+            f.lane = 1;
+        }
+        if retried {
+            f.retry = 7;
+        }
+        if failed {
+            f.fail_read = 4;
+            f.read_error = libc::EIO;
+            assert_eq!(f.run(), (libc::EIO, "read_prepare"));
+        } else {
+            f.await_advice = 9;
+            assert_eq!(f.run(), (0, ""));
+            // Its descriptor has no file: the kernel took none of it.
+            assert_eq!(record(&f, 99).advised, 0);
+        }
+        assert_eq!(read_advice::device(f.advice_device).held(), 0, "{case}");
+    }
+}
+
+#[test]
+fn a_read_advises_each_message_of_its_lane_local_range() {
+    // Each message of a striped lane's READ is one entry, at its physical
+    // ranges in the file: the kernel takes all four, the first's, which
+    // crosses into the lane's next stripe, and the last short one's included.
+    // The file ends with the READ's last physical byte, and the kernel
+    // refuses advice past the end (EFBIG). The transaction's end releases
+    // them; a READ with no device has none.
+    let stripe = TLShareReadStripeBytes as u64;
+    let (offset, length) = (stripe - P as u64 / 2, 3 * P as u64 + 5);
+    let end = physical_offset(offset + length - 1, 2, 1).unwrap() + 1;
+    let path = std::env::temp_dir().join(format!(
+        "rotorfs-read-advice-messages-{}",
+        std::process::id()
+    ));
+    let mut file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::io::Write::write_all(&mut file, &vec![7; end as usize]).unwrap();
+    let mut f = Fixture::new(1);
+    f.lanes = 2;
+    f.lane = 1;
+    let c = f.context();
+    // SAFETY: both banks are idle and nothing is read.
+    let c = unsafe { checked(&c) }.unwrap();
+    let device = DEVICE + 9;
+    for device in [Some(device), None] {
+        let tx = Tx {
+            id: 99,
+            descriptor: std::os::fd::AsRawFd::as_raw_fd(&file),
+            offset,
+            length,
+            entries: Vec::new(),
+            device,
+            _fds: Vec::new(),
+        };
+        let t = Transfer::new(c, tx, 0).ok().unwrap();
+        let Some(advice) = t.advice.clone() else {
+            assert!(device.is_none());
+            continue;
+        };
+        let deadline = Instant::now() + STUCK;
+        while advice.advised() < 4 {
+            assert!(Instant::now() < deadline, "the messages were never advised");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(read_advice::device(device.unwrap()).held(), 4);
+        drop(t);
+        assert_eq!(read_advice::device(device.unwrap()).held(), 0);
+        assert_eq!(advice.advised(), 4);
+    }
+}

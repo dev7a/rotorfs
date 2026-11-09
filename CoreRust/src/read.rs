@@ -16,10 +16,10 @@ use crate::{
     frame::DataHeader,
     pace,
     protocol::{
-        self, TLShareDataMagic, TLShareDepth, TLShareMaximumReadLanes, TLShareMaximumRetries,
-        TLSharePayloadBytes, TLShareProtocolVersion, TLShareReadBatchMaximum,
-        TLShareReadStripeBytes, TLShareRefusalMagic, TLShareUplinkBatch, TLShareUplinkRead,
-        TLShareUplinkReadAck, TLShareWindowMessages, Uplink,
+        self, TLShareDataMagic, TLShareDepth, TLShareMaximumReadBytes, TLShareMaximumReadLanes,
+        TLShareMaximumRetries, TLSharePayloadBytes, TLShareProtocolVersion,
+        TLShareReadBatchMaximum, TLShareReadStripeBytes, TLShareRefusalMagic, TLShareUplinkBatch,
+        TLShareUplinkRead, TLShareUplinkReadAck, TLShareWindowMessages, Uplink,
     },
     queue::{self, Queue, Stop},
     read_advice::{self, Advice},
@@ -91,6 +91,8 @@ pub(crate) trait Control {
 /// progress, as the uplink's waits do.
 const CHECK_POLLS: u32 = 1024;
 const DEPTH: usize = TLShareDepth as usize;
+/// The most messages of a READ that take advice: a maximum READ's.
+const READ_ADVISED_MESSAGES: u64 = TLShareMaximumReadBytes as u64 / TLSharePayloadBytes as u64;
 
 /// A lane's read resources, borrowed for a transaction: its queue pair,
 /// whose send CQ only the lane thread polls, two registered banks of `depth`
@@ -131,8 +133,9 @@ pub(crate) struct Tx {
     pub(crate) offset: u64,
     pub(crate) length: u64,
     pub(crate) entries: Vec<BatchEntry>,
-    /// The device whose worker advises a batch's entries (read_advice.rs):
-    /// the share's, when it is APFS; None for no advice.
+    /// The device whose worker advises its reads, a batch's entries or a
+    /// READ's messages (read_advice.rs): the share's, when it is APFS; None
+    /// for no advice.
     pub(crate) device: Option<u64>,
     pub(crate) _fds: Vec<OwnedFd>,
 }
@@ -506,7 +509,7 @@ struct Transfer<'a> {
     helpers: u32,
     /// Parts its fills' helpers prepared, added as each fill ends.
     helped: AtomicU64,
-    /// A batch's read advice (read_advice.rs), when its Tx names a device.
+    /// Its read advice (read_advice.rs), when its Tx names a device.
     advice: Option<Arc<Advice>>,
 }
 impl Drop for Transfer<'_> {
@@ -530,7 +533,28 @@ impl<'a> Transfer<'a> {
             {
                 return Err(libc::EINVAL);
             }
-            tx.length.div_ceil(TLSharePayloadBytes as u64)
+            let messages = tx.length.div_ceil(TLSharePayloadBytes as u64);
+            if let Some(device) = tx.device {
+                // One entry per message, as parts() cuts them, up to the
+                // most a READ holds. A message whose physical offset
+                // overflows fails at its pread: it and those after it go
+                // unadvised.
+                let payload = TLSharePayloadBytes as u64;
+                let advised = (0..messages.min(READ_ADVISED_MESSAGES))
+                    .map_while(|sequence| {
+                        let relative = sequence * payload;
+                        physical_ranges(
+                            tx.offset + relative,
+                            (tx.length - relative).min(payload),
+                            context.lanes,
+                            context.lane,
+                        )
+                        .map(|ranges| read_advice::Entry::new(tx.descriptor, ranges))
+                    })
+                    .collect();
+                advice = Some(Advice::start(read_advice::device(device), advised));
+            }
+            messages
         } else {
             if tx.entries.len() > TLShareReadBatchMaximum as usize {
                 return Err(libc::EINVAL);
