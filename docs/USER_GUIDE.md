@@ -15,10 +15,10 @@ window's sidebar has three pages, which the View menu also lists:
 - **Map** (⌘1) shows this Mac on the left and the other Macs on the right,
   with the link between them. Each Mac appears as its model, in the picture
   Finder uses for it; a model this Mac's macOS doesn't know yet appears as a
-  generic Mac. This Mac's card holds the setup checklist during setup, the
-  folders this Mac shares, and **Share Folder…** to add one. A trusted Mac's
-  card lists the folders it shares, and the card for a Mac on the cable that
-  you don't trust yet shows the two Macs' pairing code.
+  generic Mac. This Mac's card holds the setup checklist during setup and the
+  folders this Mac shares; **Share Folder…** in the toolbar adds one. A
+  trusted Mac's card lists the folders it shares, and the card for a Mac on
+  the cable that you don't trust yet shows the two Macs' pairing code.
   The link to each Mac names its route and shows the last minute of traffic.
 - **Network** (⌘2) lists the trusted Macs, grouped by the link this Mac
   reaches them over: Thunderbolt, Ethernet, Wi-Fi or another network, with the
@@ -84,8 +84,8 @@ RotorFS won't trust that Mac again while the volume is still mounted.
 
 The README's [Quick start](../README.md#quick-start) and
 [Share from Finder](../README.md#share-from-finder) show how to share a
-folder. You can start from **Share Folder…** on the **This Mac** card or in
-the menu bar, or choose **File → Share Folder…** (⌘N). A share is named after
+folder. You can start from **Share Folder…** in the RotorFS window's toolbar or
+in the menu bar, or choose **File → Share Folder…** (⌘N). A share is named after
 its folder, with a number added if another share already uses that name.
 Several trusted Macs can have the same share open at once.
 
@@ -247,7 +247,7 @@ click **Forget Connection…** on the folder's row to clear it.
 
 ## Settings
 
-Settings (⌘,) has two tabs. **General** has nine switches, the last four
+Settings (⌘,) has two tabs. **General** has ten switches, the last five
 under **Advanced**. **Status** always shows the setup checklist, which the
 **This Mac** card shows only during setup, and the identifier of the build
 that's running.
@@ -263,6 +263,7 @@ that's running.
 | **Use extra processor cores for shared folders** | On | On the sharing Mac: uses up to two more processor cores per Thunderbolt link to speed up other Macs' reads. | More processor time on the sharing Mac, only while another Mac reads | Right away; a read already in progress finishes with the old setting |
 | **Use an extra processor core for small reads** | On | On your Mac: speeds up apps that read many small pieces of a file, by about 10%. | One more core on your Mac for each folder an app reads this way, while those reads are coming in | Right away |
 | **Recheck missing items from other Macs** | On from macOS 27.2; off and unavailable before it | On your Mac: lets an app find a file or folder within seconds when another Mac created it after the app first looked for it, except at the top level of a shared folder. See [Troubleshooting](#a-file-created-on-another-mac-cant-be-found). | A little extra work on both Macs, and the first look into a folder after a recheck takes a little longer | Right away |
+| **Watch for items other Macs remove** | On | On your Mac: when another Mac deletes, moves or replaces a file or folder, macOS on your Mac forgets the old one within about 5 seconds, so you can make a new one with that name. See [Troubleshooting](#a-name-another-mac-deleted-is-still-taken). | A check every 5 seconds while a folder from another Mac is connected, a little work on both Macs | Right away |
 
 ## Menu bar
 
@@ -380,22 +381,50 @@ turned the switch off. In those cases, eject the volume and click
 **Connect**. Clicking **Reconnect** doesn't help, because it resumes the same
 volume, and the volume keeps what macOS remembered.
 
+### A name another Mac deleted is still taken
+
+macOS also remembers the item it found at each name. If the sharing Mac
+deletes, moves or replaces a file or folder that your Mac has seen, making a
+new folder or alias with that name can fail with `File exists`, because
+macOS doesn't ask RotorFS before it does that. With
+**Watch for items other Macs remove** turned on in **Settings → General**, as
+it is by default, RotorFS has macOS forget the old item within about 5
+seconds, unless an app on your Mac still has it open. Right after you
+connect, and when the other Mac changes thousands of items at once, it can
+miss some; those free up as with the switch off. With the switch off,
+making a file there still works, and the name frees up for a folder or alias
+once something on your Mac looks at the old item, such as `ls -l` of the
+name, from about 10 seconds after your Mac last looked at it.
+
 ### A folder shows `Stale NFS file handle`
 
 macOS also remembers which folder each name leads to. If the sharing Mac
-deletes a folder and makes a new one with the same name, apps on your Mac can
-get `Stale NFS file handle` for that name. The message mentions NFS, but it's
-macOS's standard text for this error. With **Recheck missing items from other
-Macs** turned on, RotorFS tells macOS to forget the old folder, and your Mac
-finds the new one by itself. That doesn't help at the top level of the shared
-folder, where macOS doesn't accept the request, or in the cases the previous
-section lists, where the switch is off or unavailable. Then eject the volume
-and click **Connect**; as above, **Reconnect** doesn't help.
+deletes a folder and makes a new one with the same name, macOS on your Mac
+still leads that name to the old folder. With
+**Watch for items other Macs remove** on, RotorFS has macOS forget the old
+folder within about 5 seconds. Otherwise, or in those first seconds, the
+first app that lists the folder or opens something in it gets
+`No such file or directory` once: RotorFS then has macOS forget the old
+folder, and the next try finds the new one, at the top level of the shared
+folder too. If an app keeps getting
+`Stale NFS file handle` for the folder instead, eject the volume and click
+**Connect**; as above, **Reconnect** doesn't help. The message mentions NFS,
+but it's macOS's standard text for this error.
 
-### Copying with `cp` or `rsync` is slow
+### Copying large files is slow
 
-`cp` copies a file without the file cache, one 1 MiB piece at a time, each
-waiting for the last, so on a RotorFS volume it runs at about 0.8 GB/s. The
+A copy can't go faster than the slower of two disks: the sharing Mac's disk,
+for files that aren't already in its memory, and the disk you copy to. A file
+the sharing Mac read recently is usually still in its memory, and then the
+disk you copy to sets the speed. In our tests, over two Thunderbolt 5 cables,
+copying the way Finder does ran at about 12.7 GB/s from the sharing Mac's
+memory, as fast as the receiving Mac's internal SSD could write, and `ditto`
+at 10 to 11 GB/s. Files the sharing Mac had to read from its disk copied at
+about the speed that disk reads them on the sharing Mac itself.
+
+`cp` is slow on any volume that a file system extension provides, RotorFS
+included. It copies a file without the file cache, one 1 MiB piece at a time,
+each waiting for the last, and ran at about 2.4 GB/s in the same tests. The
 `rsync` that comes with macOS also skips the cache and is slower still, about
-0.3 GB/s even between two disks on the same Mac. Finder and `ditto` copied the
-same files at 3.4 to 5.6 GB/s, so use them for large files.
+0.3 GB/s even between two disks on the same Mac. Use Finder or `ditto` for
+large files.

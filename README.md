@@ -21,7 +21,7 @@ Thunderbolt 5 and macOS 27.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/lab-dark.svg">
-  <img src="docs/images/lab-light.svg" width="820" alt="A home lab connected with RotorFS, drawn as glass blocks over a lit floor. A Mac Studio shares its folders and has Thunderbolt storage on a rear port. A Mac mini, from its rear Thunderbolt 5 port, and a MacBook Pro, from a port on its left side, each connect to one of the Mac Studio's front Thunderbolt 5 ports and open its folders over RDMA, at about 8.5 GB/s per cable.">
+  <img src="docs/images/lab-light.svg" width="820" alt="A home lab connected with RotorFS, drawn as glass blocks over a lit floor. A Mac Studio shares its folders and has Thunderbolt storage on a rear port. A Mac mini connects from its rear Thunderbolt 5 port to another of the Mac Studio's rear ports and opens its folders over RDMA, at about 8.5 GB/s. A MacBook Pro connects with two cables, from the Mac Studio's two front Thunderbolt 5 ports to the two on its left side, and opens its folders over both links, at about 17 GB/s.">
 </picture>
 
 ## Why RotorFS
@@ -48,38 +48,38 @@ makes another Mac's folder fast enough to work from directly.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/performance-dark.svg">
-  <img src="docs/images/performance-light.svg" width="820" alt="Bar chart of sequential read throughput from another Mac, in GB/s. Warm cache, 1 stream: RotorFS 16.9 over two cables and 8.6 over one, SMB 1.7, NFS 0.8. Cold cache, 4 streams: RotorFS 7.4 to 8.1 over two cables and 5.4 to 5.6 over one, SMB 4.4, NFS 2.8.">
+  <img src="docs/images/performance-light.svg" width="820" alt="Bar chart of sequential read throughput from another Mac, in GB/s, for a file in the sharing Mac's memory. 1 stream: RotorFS 17.1 over two cables and 8.6 over one, SMB 1.7, NFS 0.8. 4 streams: RotorFS 15.9 over two cables and 9.1 over one, SMB 6.0, NFS 2.6.">
 </picture>
 
-Sequential reads from another Mac, about 50 GB from each 50–480 GB file, in GB/s:
+Sequential reads of about 50 GB from a file in the sharing Mac's memory, in
+GB/s:
 
-| | Warm cache, 1 stream | Warm cache, 4 streams | Cold cache, 1 stream | Cold cache, 4 streams |
-|---|---:|---:|---:|---:|
-| **RotorFS, two cables** | **16.9** | **14.6** | **4.4–5.4** | **7.4–8.1** |
-| **RotorFS, one cable** | **8.6** | **9.2** | **2.7–3.2** | **5.4–5.6** |
-| SMB (macOS file sharing), one cable | 1.7 | 6.0 | 1.1 | 4.4 |
-| NFS v3 over TCP, one cable | 0.8 | 2.6 | 0.8 | 2.8 |
+| | 1 stream | 4 streams |
+|---|---:|---:|
+| **RotorFS, two cables** | **17.1** | **15.9** |
+| **RotorFS, one cable** | **8.6** | **9.1** |
+| SMB (macOS file sharing), one cable | 1.7 | 6.0 |
+| NFS v3 over TCP, one cable | 0.8 | 2.6 |
 
 RotorFS's lead is widest with one stream; with four streams at once, SMB
 closes part of the gap.
 
 The **Monitoring** page shows reads and writes as they happen. Here, over two
-cables, the MacBook Pro reads a 32 GB model file from the Mac Studio's `hub`
+cables, the MacBook Pro reads a 50 GB model file from the Mac Studio's `hub`
 folder while it writes into the Mac Studio's `Downloads` folder:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/monitoring-dark.png">
-  <img src="docs/images/monitoring-light.png" width="820" alt="The RotorFS Monitoring page during a two-cable read and write. The read gauge shows about 17 GB/s and the write gauge about 6.6 GB/s, of 20 GB/s; the one-minute chart holds both near those rates; the MacBook Pro's row shows about 1 TB read and 400 GB written in the last minute; and the Sessions table lists Downloads, read and write, and hub, read only, both used by the MacBook Pro over Thunderbolt RDMA.">
+  <img src="docs/images/monitoring-light.png" width="820" alt="The RotorFS Monitoring page during a two-cable read and write. The read gauge shows about 17 GB/s and the write gauge about 6.7 GB/s, of 20 GB/s; the one-minute chart holds both near those rates; the MacBook Pro's row shows about 1 TB read and 360 to 395 GB written in the last minute; and the Sessions table lists Downloads, read and write, and hub, read only, both used by the MacBook Pro over Thunderbolt RDMA.">
 </picture>
 
-- **Warm cache:** the file is already in the sharing Mac's memory, for example
-  because something read it recently. **Cold cache:** it comes from the
-  sharing Mac's disk, in these tests a RAID that reads 8.7 GB/s locally, so no
-  cold-cache result can exceed that.
+- The file was already in the sharing Mac's memory, as a file is when
+  something read it recently. A file the sharing Mac has to read from its disk
+  can't come faster than that disk, so how fast it reads depends on the disk
+  more than on the connection.
 - **1 stream** reads the file from start to end; **4 streams** each read a
   quarter of it at once. Measured with `fio` in 8 MiB blocks, bypassing your
-  Mac's cache (`F_NOCACHE`). The cold-cache figures are ranges because
-  different files, and different parts of one file, read at different speeds.
+  Mac's cache (`F_NOCACHE`).
 - SMB ran on one cable with multichannel off, since parallel cables on the
   default Thunderbolt Bridge would form a network loop. NFS used 1 MiB reads
   and writes; Finder's default of 32 KiB was slower still.
@@ -112,7 +112,7 @@ and a file system extension that macOS runs for each mounted folder.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/map-dark.png">
-  <img src="docs/images/map-light.png" width="820" alt="The RotorFS window on the Map page, with each Mac drawn as its model. The Mac Studio shares its Downloads folder, read and write, and hub, read only; the MacBook Pro shares its own Downloads, which is open on the Mac Studio. The Thunderbolt connection between them uses two links and carries about 17 GB/s one way and 6.7 GB/s the other while the MacBook Pro reads from hub and writes into the Mac Studio's Downloads.">
+  <img src="docs/images/map-light.png" width="820" alt="The RotorFS window on the Map page, with each Mac drawn as its model. The Mac Studio shares its Downloads folder, read and write, and hub, read only; the MacBook Pro shares its own Downloads, which is open on the Mac Studio. The Thunderbolt connection between them uses two links and carries about 17 GB/s one way and 6.8 GB/s the other while the MacBook Pro reads from hub and writes into the Mac Studio's Downloads.">
 </picture>
 
 When your Mac mounts a folder from the sharing Mac, the extension reads and
@@ -224,8 +224,8 @@ Connect the two Macs with a Thunderbolt cable, open RotorFS on both, and wait
 until each shows **Ready**. In these steps, the **sharing Mac** has the folder
 and **your Mac** opens it.
 
-1. On the sharing Mac, click **Share Folder…** on the **This Mac** card and
-   pick a folder. Choose **Read Only** or **Read & Write**, then click
+1. On the sharing Mac, click **Share Folder…** in the RotorFS window's
+   toolbar and pick a folder. Choose **Read Only** or **Read & Write**, then click
    **Share**.
 2. Each Mac shows a card for the other Mac, with a six-character pairing code.
    Check that both screens show the same code. If they don't, the Mac on the
@@ -500,22 +500,37 @@ volume and click **Connect**. The
 [user guide](docs/USER_GUIDE.md#a-file-created-on-another-mac-cant-be-found)
 has the details.
 
+### A name another Mac deleted is still taken
+
+If the sharing Mac deletes, moves or replaces a file or folder your Mac has
+seen, making a new folder or alias with that name can fail with
+`File exists`. With **Watch for items other Macs remove** turned on in
+Settings, as it is by default, RotorFS has macOS forget the old item within
+about 5 seconds, unless an app on your Mac still has it open. The
+[user guide](docs/USER_GUIDE.md#a-name-another-mac-deleted-is-still-taken)
+has the details.
+
 ### A folder shows `Stale NFS file handle`
 
-If the sharing Mac deletes a folder at the top level of the shared folder and
-makes a new one with the same name, apps on your Mac can get
-`Stale NFS file handle` for it, because macOS still remembers the old folder.
-Eject the volume and click **Connect**. The
+If the sharing Mac deletes a folder and makes a new one with the same name,
+macOS on your Mac still remembers the old folder. With **Watch for items
+other Macs remove** on, RotorFS has macOS forget it within about 5 seconds;
+otherwise the first app that lists it or opens something in it gets
+`No such file or directory` once, RotorFS then has macOS forget the old
+folder, and the next try finds the new one. If an app
+keeps getting `Stale NFS file handle` for the folder, eject the volume and
+click **Connect**. The
 [user guide](docs/USER_GUIDE.md#a-folder-shows-stale-nfs-file-handle) has the
 details.
 
-### Copying with `cp` or `rsync` is slow
+### Copying large files is slow
 
-`cp` and `rsync` copy without the file cache, one piece at a time, so on a
-RotorFS volume `cp` runs at about 0.8 GB/s. Finder and `ditto` copy large files
-several times faster. The
-[user guide](docs/USER_GUIDE.md#copying-with-cp-or-rsync-is-slow) has the
-numbers.
+A copy runs no faster than the slower of two disks: the sharing Mac's, for
+files that aren't in its memory, and the one you copy to. `cp` is much
+slower on any volume a file system extension provides, because it copies
+without the file cache, one piece at a time; the `rsync` that comes with
+macOS is slower still. Use Finder or `ditto` for large files. The
+[user guide](docs/USER_GUIDE.md#copying-large-files-is-slow) has the numbers.
 
 ## Documentation
 

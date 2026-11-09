@@ -22,7 +22,7 @@
 <h2 id="window">The window and the menu bar</h2>
 <p>The window’s sidebar has three pages, which the <strong>View</strong> menu also lists:</p>
 <ul>
-  <li><strong>Map</strong> (⌘1) shows this Mac on the left and your other Macs on the right, with the link between them. Each Mac appears as its model, in the picture Finder uses for it; a model this Mac’s macOS doesn’t know yet appears as a generic Mac. This Mac’s card holds the folders it shares and <strong>Share Folder…</strong>. A trusted Mac’s card lists the folders it shares.</li>
+  <li><strong>Map</strong> (⌘1) shows this Mac on the left and your other Macs on the right, with the link between them. Each Mac appears as its model, in the picture Finder uses for it; a model this Mac’s macOS doesn’t know yet appears as a generic Mac. This Mac’s card holds the folders it shares; <strong>Share Folder…</strong> in the toolbar adds one. A trusted Mac’s card lists the folders it shares.</li>
   <li><strong>Network</strong> (⌘2) lists the Macs you trust, grouped by the link this Mac reaches them over, with their live read and write rates.</li>
   <li><strong>Monitoring</strong> (⌘3) shows reads and writes over a time range from one minute to an hour, and which Macs have this Mac’s folders open right now.</li>
 </ul>
@@ -31,13 +31,13 @@
 <figure class="shot">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="../assets/shots/map-light.png">
-    <img src="../assets/shots/map-dark.png" width="1640" height="1139" loading="lazy" alt="The RotorFS window on the Map page, with each Mac drawn as its model. The Mac Studio shares its Downloads folder, read and write, and hub, read only; the MacBook Pro shares its own Downloads, which is open on the Mac Studio. The Thunderbolt connection between them uses two links.">
+    <img src="../assets/shots/map-dark.png" width="1640" height="1182" loading="lazy" alt="The RotorFS window on the Map page, with each Mac drawn as its model. The Mac Studio shares its Downloads folder, read and write, and hub, read only; the MacBook Pro shares its own Downloads, which is open on the Mac Studio. The Thunderbolt connection between them uses two links.">
   </picture>
   <figcaption>The Map on a Mac Studio that shares its own <code>Downloads</code> and <code>hub</code> folders and has the MacBook Pro’s <code>Downloads</code> open.</figcaption>
 </figure>
 
 <h2 id="share">Share a folder</h2>
-<p>Click <strong>Share Folder…</strong> on the <strong>This Mac</strong> card or in the menu bar, or choose <strong>File → Share Folder…</strong> (⌘N). Pick a folder, choose its access and click <strong>Share</strong>. A share is named after its folder, and several Macs can have it open at once.</p>
+<p>Click <strong>Share Folder…</strong> in the RotorFS window’s toolbar or in the menu bar, or choose <strong>File → Share Folder…</strong> (⌘N). Pick a folder, choose its access and click <strong>Share</strong>. A share is named after its folder, and several Macs can have it open at once.</p>
 <p>To share a folder you’re looking at in Finder, Control-click it and choose <strong>Services → Share with RotorFS…</strong>. If the item is missing, turn it on under <strong>System Settings → Keyboard → Keyboard Shortcuts → Services</strong>.</p>
 <h3 id="access">Access</h3>
 <p>Each share is <strong>Read Only</strong> or <strong>Read &amp; Write</strong>, for every Mac you trust; you can’t set access per Mac. To change it, click the <strong>…</strong> button next to the folder and choose <strong>Change Access…</strong>. RotorFS briefly stops that share and disconnects the Macs using it.</p>
@@ -87,6 +87,7 @@
     <tr><th scope="row">Use extra processor cores for shared folders</th><td>On</td><td>On the sharing Mac: uses up to two more cores per Thunderbolt link to speed up other Macs’ reads, only while they read.</td></tr>
     <tr><th scope="row">Use an extra processor core for small reads</th><td>On</td><td>On your Mac: speeds up apps that read many small pieces of a file, by about 10%, with one more core while those reads come in.</td></tr>
     <tr><th scope="row">Recheck missing items from other Macs</th><td>On from macOS 27.2</td><td>On your Mac: lets an app find a file or folder within seconds when another Mac created it after the app first looked for it, except at the top level of the shared folder. See <a href="../troubleshooting/#file-not-found">Troubleshooting</a>.</td></tr>
+    <tr><th scope="row">Watch for items other Macs remove</th><td>On</td><td>On your Mac: when another Mac deletes, moves or replaces a file or folder, macOS on your Mac forgets the old one within about 5 seconds, so you can make a new one with that name. It checks every 5 seconds while a folder from another Mac is connected. See <a href="../troubleshooting/#name-taken">Troubleshooting</a>.</td></tr>
   </tbody>
 </table>
 </div>
