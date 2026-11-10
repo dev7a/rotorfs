@@ -331,6 +331,80 @@ struct RotorFSPerformanceHistorySample: Identifiable {
     let isSingleton: Bool
 }
 
+// MARK: - The link's colours
+
+// Here rather than with the rest of the Map's chrome: the history below
+// draws the two series, and this file is everything it is built with.
+
+/// The link's own colours, as one appearance draws them.
+///
+/// The cable, its node and the two series are the app's, taken from the
+/// ring in its icon: cyan at This Mac, violet at the other. They are the
+/// one place RotorFS does not follow the system accent — under Graphite a
+/// grey cable beside grey tiles left the window with no colour at all,
+/// and the link is what the window is about. Switches, selection and
+/// folder tiles still follow the system.
+///
+/// Each colour has four values, for light and dark and for Increase
+/// Contrast in both, and a view takes the set for its own appearance from
+/// the environment (`\.rotorFSLinkColors`). Read and write never rely on
+/// the colour alone: they differ by arrow and by dash wherever they are
+/// drawn.
+struct RotorFSLinkColors: Equatable, Sendable {
+    /// The cable from This Mac to the other: its two ends and its middle.
+    let cableStart: Color
+    let cableMiddle: Color
+    let cableEnd: Color
+    /// The streak that travels a cable while bytes move, and how much of
+    /// the line it covers at its middle. On a dark window nearly all of
+    /// it, which reads as light on the cable; on a light one that would
+    /// read as a gap in it, so the streak stops at half and the line
+    /// stays whole.
+    let cableHighlight: Color
+    let cableHighlightStrength: Double
+    /// The glyph on the node's disc: dark on the bright disc of a dark
+    /// window, white on the deeper one of a light window.
+    let nodeGlyph: Color
+    /// The spine that joins several Macs' cables: structure, so quieter
+    /// than a cable.
+    let spine: Color
+    /// The two series, wherever a rate or its history is drawn.
+    let read: Color
+    let write: Color
+
+    var cable: [Color] { [cableStart, cableMiddle, cableEnd] }
+
+    init(scheme: ColorScheme, contrast: ColorSchemeContrast) {
+        let isDark = scheme == .dark
+        let column = (isDark ? 1 : 0) + (contrast == .increased ? 2 : 0)
+        // Light, dark, light with Increase Contrast, dark with it.
+        func pick(_ values: [UInt32]) -> Color {
+            let value = values[column]
+            return Color(
+                .sRGB,
+                red: Double((value >> 16) & 0xFF) / 255,
+                green: Double((value >> 8) & 0xFF) / 255,
+                blue: Double(value & 0xFF) / 255)
+        }
+        cableStart = pick([0x0C9CC0, 0x4DE3FF, 0x007F9E, 0x8AEEFF])
+        cableMiddle = pick([0x5B8DF0, 0x6FA8FF, 0x2F62D0, 0x9CC3FF])
+        cableEnd = pick([0x7A64E8, 0x9B84FF, 0x5540C8, 0xBDADFF])
+        cableHighlight = pick([0xFFFFFF, 0xEBF6FF, 0xFFFFFF, 0xFFFFFF])
+        cableHighlightStrength = isDark ? 0.9 : 0.5
+        nodeGlyph = pick([0xFFFFFF, 0x0F1633, 0xFFFFFF, 0x000A26])
+        spine = pick([0x6C8FD8, 0x4F71A5, 0x4A6FC0, 0x86A8DC])
+        read = pick([0x0A93B8, 0x4DE3FF, 0x006F8F, 0x8AEEFF])
+        write = pick([0x6B52E0, 0xA995FF, 0x4F36C8, 0xC9BCFF])
+    }
+}
+
+extension EnvironmentValues {
+    /// The link's colours for the appearance this view is drawn under.
+    var rotorFSLinkColors: RotorFSLinkColors {
+        RotorFSLinkColors(scheme: colorScheme, contrast: colorSchemeContrast)
+    }
+}
+
 /// The link's 60-second history as a shape rather than two strokes: a band
 /// with a floor, each series a line over its own tint fading to nothing at
 /// that floor, and a dot on the newest sample so a line ends at now instead
@@ -386,6 +460,7 @@ struct RotorFSSparkline: View {
     /// cable, and two elements cannot answer to one identifier, so each
     /// segment passes its own card's.
     let identifier: String
+    @Environment(\.rotorFSLinkColors) private var colors
 
     /// Without a window end the last sample is "now"; without a scale the
     /// highest rate in the history fills the height.
@@ -445,6 +520,9 @@ struct RotorFSSparkline: View {
     }
 
     var body: some View {
+        // Read here, where the environment is: the canvas draws with
+        // the colours it is handed.
+        let colors = colors
         Canvas { context, canvasSize in
             let baseline = Self.baselineY(in: canvasSize)
             // The floor, drawn first and drawn always: an empty history
@@ -460,8 +538,8 @@ struct RotorFSSparkline: View {
             // Write dashed, as the Monitoring chart draws it, so the two
             // lines are told apart without their colours.
             let series: [(KeyPath<RotorFSPerformancePoint, Double>, Color, [CGFloat])] = [
-                (\.writeBytesPerSecond, .purple, Self.writeDash),
-                (\.readBytesPerSecond, .blue, []),
+                (\.writeBytesPerSecond, colors.write, Self.writeDash),
+                (\.readBytesPerSecond, colors.read, []),
             ]
             for (value, color, dash) in series {
                 let segments = plotSegments(value: value, in: canvasSize)

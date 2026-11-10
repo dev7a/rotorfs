@@ -1,15 +1,21 @@
 import SwiftUI
 
-/// What a trusted Mac's card does not have room for, behind its "…"
-/// button: when the trust began and over what, the pairing code, how many
-/// of its folders are open, both fingerprints, and Remove Trust…. The
-/// popover never disconnects anything; ejecting a folder in Finder does.
+/// What a paired Mac's card does not have room for, behind its ⓘ button:
+/// when the Macs were paired and over what, the pairing code, how many of
+/// its folders are open, and Unpair…. The two fingerprints and the
+/// pairing's identifier are one disclosure further, closed until asked
+/// for: they are what the code was derived from, and nobody needs 64
+/// hexadecimal characters to see how a Mac is doing. The popover never
+/// disconnects anything; ejecting a folder in Finder does.
 struct RotorFSMacDetailsPopover: View {
     static let width: CGFloat = 360
 
     let card: RotorFSMacCardPresentation
     @Bindable var store: RotorFSUIStore
     @Environment(\.dismiss) private var dismiss
+    /// Whether the fingerprints are showing. Closed each time the popover
+    /// opens.
+    @State private var showsFingerprints = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -33,21 +39,18 @@ struct RotorFSMacDetailsPopover: View {
                         .font(.callout.monospacedDigit())
                         .accessibilityIdentifier("mac-details-folders-open")
                 }
-                if let fingerprint = card.fingerprint {
+                if card.fingerprint != nil ||
+                    store.snapshot.identity?.fingerprint != nil {
                     Divider()
-                    RotorFSFingerprintRow(
-                        fingerprint,
-                        accessibilityLabel:
-                            "\(card.displayName) identity fingerprint \(fingerprint)")
-                        .padding(.vertical, 8)
-                }
-                if let local = store.snapshot.identity?.fingerprint {
-                    Divider()
-                    RotorFSFingerprintRow(
-                        local, title: "This Mac",
-                        accessibilityLabel:
-                            "This Mac's identity fingerprint \(local)")
-                        .padding(.vertical, 8)
+                    DisclosureGroup(
+                        "Fingerprints", isExpanded: $showsFingerprints
+                    ) {
+                        fingerprints
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+                    .accessibilityIdentifier("mac-details-fingerprints")
                 }
             }
             footer
@@ -101,14 +104,14 @@ struct RotorFSMacDetailsPopover: View {
         }
     }
 
-    /// "Trusted since Mar 14, 2026 · Thunderbolt": the day with its year,
+    /// "Paired since Mar 14, 2026 · Thunderbolt": the day with its year,
     /// then the route that reaches the Mac now; for a Mac that is away,
-    /// when it was last seen, as its card and its Network row say, or
+    /// when it was last seen, as its card says, or
     /// that it is not connected.
     private var subtitle: String {
         let since = card.trustedSince.map {
-            "Trusted since \(RotorFSDateText.longDate($0))"
-        } ?? "Trusted"
+            "Paired since \(RotorFSDateText.longDate($0))"
+        } ?? "Paired"
         let lastSeen = card.isOnline ? nil : card.lastSeen.map {
             "Last seen \(RotorFSDateText.lastSeenText($0))"
         }
@@ -117,11 +120,43 @@ struct RotorFSMacDetailsPopover: View {
         return "\(since) · \(route)"
     }
 
+    /// Both Macs' fingerprints, and the pairing's own identifier to copy:
+    /// what a support conversation asks for, and nothing a card needs.
+    @ViewBuilder
+    private var fingerprints: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let fingerprint = card.fingerprint {
+                RotorFSFingerprintRow(
+                    fingerprint,
+                    accessibilityLabel:
+                        "\(card.displayName) identity fingerprint \(fingerprint)")
+                    .padding(.vertical, 8)
+            }
+            if let local = store.snapshot.identity?.fingerprint {
+                Divider()
+                RotorFSFingerprintRow(
+                    local, title: "This Mac",
+                    accessibilityLabel:
+                        "This Mac's identity fingerprint \(local)")
+                    .padding(.vertical, 8)
+            }
+            if let trustID = card.trustID {
+                Divider()
+                Button("Copy Pairing ID") {
+                    RotorFSPasteboard.copy(trustID.uuidString.lowercased())
+                }
+                .controlSize(.small)
+                .padding(.vertical, 8)
+            }
+        }
+        .foregroundStyle(.primary)
+    }
+
     /// Why Remove Trust… is greyed out for a moment, where it is: a
     /// disabled button with no reason reads as broken.
     private var removeTrustWaitReason: String? {
         if !store.snapshot.trustInventoryState.hasCurrentTruth {
-            return "Available once RotorFS has read this Mac\u{2019}s trusted Macs."
+            return "Available once RotorFS has read this Mac\u{2019}s paired Macs."
         }
         if store.isPerformingServiceAction {
             return "Available once RotorFS finishes the change in progress."
@@ -146,18 +181,12 @@ struct RotorFSMacDetailsPopover: View {
         .padding(.vertical, 8)
     }
 
-    /// Copy Trust ID and Remove Trust…. Removing trust asks first, in an
-    /// alert on the window, so the popover closes as it asks.
+    /// Unpair…, which asks first, in an alert on the window, so the
+    /// popover closes as it asks.
     private var footer: some View {
         HStack(spacing: 8) {
-            if let trustID = card.trustID {
-                Button("Copy Trust ID") {
-                    RotorFSPasteboard.copy(trustID.uuidString.lowercased())
-                }
-                .controlSize(.small)
-            }
             Spacer()
-            Button("Remove Trust…", role: .destructive) {
+            Button("Unpair…", role: .destructive) {
                 guard let mac = trustedMac else { return }
                 dismiss()
                 store.beginTrustRevocation(mac)

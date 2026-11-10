@@ -2892,7 +2892,7 @@ private func checkPeerTrustApprovalGate(in temporary: URL) throws {
             "This Mac started that trust request, so the other Mac is the one that answers it." &&
             store.peerTrust(id: trustID).approval ==
                 .awaitingRemoteApproval,
-        "Trust answered this Mac's own request, or moved the wait it refused")
+        "Pair answered this Mac's own request, or moved the wait it refused")
     // Cancel during that wait stops this Mac waiting without throwing the
     // transaction away: the prepared epoch stays, marked by nobody, which
     // is the unfinished first step a retry resumes rather than a second
@@ -2928,7 +2928,7 @@ private func checkPeerTrustApprovalGate(in temporary: URL) throws {
     try check(
         try store.approvePeerTrust(id: trustID, at: createdAt).state ==
             .activePendingConfirmation,
-        "Trust over a committed epoch was not the no-op an answered request is")
+        "Pair over a committed epoch was not the no-op an answered request is")
 
     // An unanswered request is swept by the ordinary expiry, with the
     // epoch it marked.
@@ -3018,7 +3018,7 @@ private func checkPeerTrustApprovalArbitration(in temporary: URL) throws {
         check(
             saved.peerTrusts.map(\.id) == [winner.trustID] &&
                 saved.peerTrustTransactions == [winner],
-            "simultaneous Trust presses left two epochs, or kept the other one")
+            "simultaneous Pair presses left two epochs, or kept the other one")
     }
 }
 
@@ -3051,11 +3051,11 @@ private func checkPeerTrustDeclineIsOneMutation(in temporary: URL) throws {
     try check(
         try asking.declineAwaitingPeerTrust(trustID: asked.trustID)?
             .transactionID == asked.transactionID,
-        "Don't Trust did not report the request it declined")
+        "Decline did not report the request it declined")
     try check(
         try asking.load().peerTrusts.isEmpty &&
             asking.load().peerTrustTransactions.isEmpty,
-        "Don't Trust left the refused Mac's epoch or transaction behind")
+        "Decline left the refused Mac's epoch or transaction behind")
     try check(
         try asking.declineAwaitingPeerTrust(trustID: asked.trustID) == nil,
         "declining a request that is already gone was not a no-op")
@@ -3075,7 +3075,7 @@ private func checkPeerTrustDeclineIsOneMutation(in temporary: URL) throws {
             answered.load().peerTrustTransactions.contains {
                 $0.trustID == asked.trustID
             },
-        "Don't Trust after Trust aborted the answered epoch")
+        "Decline after Pair aborted the answered epoch")
     var committing = asked
     committing.remotePreparationReceipt = uuid(153)
     committing.localActivationCommitment = uuid(154)
@@ -3087,7 +3087,7 @@ private func checkPeerTrustDeclineIsOneMutation(in temporary: URL) throws {
             nil &&
             answered.peerTrust(id: asked.trustID).state ==
                 .activePendingConfirmation,
-        "Don't Trust took an epoch the other Mac's commit already holds")
+        "Decline took an epoch the other Mac's commit already holds")
 
     // The requester's own half of a wait is nobody's to decline here:
     // the question it carries is being asked of the other Mac.
@@ -3104,7 +3104,7 @@ private func checkPeerTrustDeclineIsOneMutation(in temporary: URL) throws {
             nil &&
             waiting.peerTrust(id: mine.trustID).approval ==
                 .awaitingRemoteApproval,
-        "Don't Trust answered a question the other Mac is being asked")
+        "Decline answered a question the other Mac is being asked")
 }
 
 /// A prepare whose proof helper never started reads the rows and removes

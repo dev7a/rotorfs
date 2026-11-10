@@ -396,7 +396,7 @@ struct RotorFSPeerTrustConnectionCancelled: LocalizedError {
 struct RotorFSPeerTrustDeclined: LocalizedError, Equatable {
     let peerName: String
 
-    var message: String { "\(peerName) did not trust this Mac." }
+    var message: String { "\(peerName) did not pair with this Mac." }
     var recovery: String {
         "Ask the person at \(peerName) and try again."
     }

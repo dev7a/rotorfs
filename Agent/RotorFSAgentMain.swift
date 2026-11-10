@@ -559,8 +559,8 @@ private final class RotorFSAgentService: NSObject, RotorFSAgentXPCProtocol {
                     RotorFSServiceValueReply<RotorFSTrustResult>(
                         error: RotorFSCommandError(
                             code: "invalid_configuration", step: "peer_trust",
-                            message: "The trust request does not name the link its sheet showed.",
-                            recovery: "Cancel the sheet and trust again."))))
+                            message: "The pairing request does not name the link its sheet showed.",
+                            recovery: "Cancel the sheet and pair again."))))
                 return
             }
             // The transaction waits for the person at the other Mac, so

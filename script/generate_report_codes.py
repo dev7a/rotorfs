@@ -21,6 +21,12 @@ output += ''.join(f'        {code.lower().replace("-", "")},\n' for code, _, _ i
 output += '    ]\n\n    static let recoveryVariants: [String] = [\n'
 variants = re.findall(r'^\| `([^`]+)` \|$', source.split('### Report recovery variants\n', 1)[1], re.M)
 output += ''.join(f'        {quote(value)},\n' for value in variants)
+output += '    ]\n\n    static let shownAs: [String: String] = [\n'
+shown = re.findall(r'^\| (RFS-\d{3}) \| `([^`]+)` \|$', source.split('### Report sentences as shown\n', 1)[1].split('\n### ', 1)[0], re.M)
+assert shown and len({code for code, _ in shown}) == len(shown), 'Duplicate or missing shown sentences'
+assert {code for code, _ in shown} <= {code for code, _, _ in rows}, 'A shown sentence names no report code'
+assert not any('<' in sentence for _, sentence in shown), 'A shown sentence takes no substitution'
+output += ''.join(f'        {quote(code)}: {quote(sentence)},\n' for code, sentence in shown)
 output += '    ]\n}\n'
 target = root / 'Shared/RotorFSReportCatalog.swift'
 if '--check' in sys.argv:

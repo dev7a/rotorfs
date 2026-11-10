@@ -823,7 +823,7 @@ enum RotorFSTrustWorkflowTests {
             try responder.declinePendingTrust(trustID: trustID) &&
                 (try waited()) == .declined &&
                 responderStore.load().peerTrusts.isEmpty,
-            "Don't Trust did not reach the requester as the answer No")
+            "Decline did not reach the requester as the answer No")
         try forget()
 
         // The requester stopped asking: the responder withdraws.
@@ -851,7 +851,7 @@ enum RotorFSTrustWorkflowTests {
         let timedOutError = RotorFSPeerCatalogService.commandError(
             timedOut, step: "peer_trust")
         try check(
-            declined.message == "Studio did not trust this Mac." &&
+            declined.message == "Studio did not pair with this Mac." &&
                 timedOut.message == "Studio did not confirm in time." &&
                 declined.recovery ==
                     "Ask the person at Studio and try again." &&
@@ -918,7 +918,7 @@ enum RotorFSTrustWorkflowTests {
             (.remote(RotorFSPeerControlFailure(
                 code: "request_rejected", message: "refused",
                 retryable: false)),
-             "Open the Mac’s details from its card to review trust before reconnecting."),
+             "Open the Mac’s details from its card to review the pairing before reconnecting."),
         ] {
             let mapped = RotorFSPeerCatalogService.commandError(
                 failure, step: "peer_trust")
@@ -1508,11 +1508,11 @@ enum RotorFSTrustWorkflowTests {
         try check(
             mountedRefusal?.volumeName == "media" &&
                 mountedRefusal?.localizedDescription ==
-                "\u{201C}media\u{201D} is still mounted from the previous trust.",
+                "\u{201C}media\u{201D} is still mounted from the previous pairing.",
             "a re-trust was allowed while the revoked epoch's volume was still mounted")
         try check(
             mountedRefusal?.recoverySuggestion ==
-                "Eject it in Finder, then trust again.",
+                "Eject it in Finder, then pair again.",
             "the refusal did not tell the user to eject")
         try check(
             refusal(
@@ -1690,8 +1690,8 @@ enum RotorFSTrustWorkflowTests {
             refused.code == "peer_trust_volume_mounted" &&
                 refused.step == "peer_trust" &&
                 refused.message ==
-                "\u{201C}media\u{201D} is still mounted from the previous trust." &&
-                refused.recovery == "Eject it in Finder, then trust again.",
+                "\u{201C}media\u{201D} is still mounted from the previous pairing." &&
+                refused.recovery == "Eject it in Finder, then pair again.",
             "the mounted-volume refusal lost its own code or copy")
         // Every helper that never ran is tagged as one in the hosted proof
         // system: the first proof error after the place a helper is started

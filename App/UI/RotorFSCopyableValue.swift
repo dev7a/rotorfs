@@ -109,38 +109,89 @@ struct RotorFSCopyableValue: View {
     }
 }
 
-/// The visible sentence and its public code stay together during wrapping.
-/// Reports are assembled from the catalog, never from the displayed detail.
+/// A sentence RotorFS may have a report code for, as a person reads it:
+/// the sentence alone, and, where the surface is reporting a problem, the
+/// code under it as a chip that copies the report. The code is never part
+/// of the sentence. Reports are assembled from the catalog, never from the
+/// displayed detail.
+///
+/// `showsCode` is the surface's to decide. A sentence that states a
+/// condition or the reason a button is disabled may well have a code, and
+/// still is not a failure to report: a card's subtitle, the reason under
+/// Pair…, a setup step that is simply not done yet. Those pass false.
 struct RotorFSReportText: View {
     let sentence: String
     var mac: String = Host.current().localizedName ?? "This Mac"
     var route: RotorFSReportCode.Route = .notConnected
-    var showsCopy = true
+    var showsCode = true
     var recovery: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(RotorFSReportCode.display(sentence))
-            if showsCopy, let entry = RotorFSReportCode.matching(sentence) {
-                Button("Copy Report") {
-                    RotorFSPasteboard.copy(entry.report(
-                        build: RotorFSServiceBuildIdentity.current(), mac: mac, route: route, recovery: recovery ?? entry.recoveryIn(sentence)))
-                }
-                // A link in the accent colour: the sentence above is often
-                // drawn secondary, and a borderless title in that grey read
-                // as more of the sentence rather than as something to press.
-                .buttonStyle(.link)
-                .foregroundStyle(.tint)
-                .help("Copy report \(entry.code)")
+            if showsCode, let entry = RotorFSReportCode.matching(sentence) {
+                RotorFSReportChip(
+                    entry: entry, mac: mac, route: route,
+                    recovery: recovery ?? entry.recoveryIn(sentence))
             }
         }
     }
 }
 
-/// Copy Report: the one name for the command everywhere. Where one menu
-/// can hold two of them — a row's, for its status and its attention line —
-/// `namesCode` adds the code so the two items are told apart; elsewhere
-/// the code is the tooltip.
+/// A report code as something to press: the code in a small grey capsule,
+/// which copies the report and shows a checkmark for a moment to say so.
+/// It is the one place a code is drawn. Its own size and colour, whatever
+/// the sentence above it wears: under a card's title it would otherwise
+/// draw as a second headline.
+struct RotorFSReportChip: View {
+    let entry: RotorFSReportCode
+    let mac: String
+    let route: RotorFSReportCode.Route
+    var recovery: String?
+    @State private var hasCopied = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button {
+            RotorFSPasteboard.copy(entry.report(
+                build: RotorFSServiceBuildIdentity.current(), mac: mac,
+                route: route, recovery: recovery))
+            hasCopied = true
+            AccessibilityNotification.Announcement("Report copied").post()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: hasCopied ? "checkmark" : "doc.on.doc")
+                    .contentTransition(.symbolEffect(.replace))
+                    .imageScale(.small)
+                    .accessibilityHidden(true)
+                Text(entry.code)
+                    .monospacedDigit()
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            // 20 pt tall: the least a click target should be.
+            .frame(minHeight: 20)
+            .background(.quaternary, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: hasCopied)
+        .task(id: hasCopied) {
+            guard hasCopied else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            hasCopied = false
+        }
+        .help("Copy report \(entry.code)")
+        .accessibilityLabel("Copy report \(entry.code)")
+        .accessibilityIdentifier("report-chip-\(entry.code)")
+    }
+}
+
+/// Copy Report: the command's name in a menu and beside an alert, where a
+/// chip cannot go. Where one menu can hold two of them — a row's, for its
+/// status and its attention line — `namesCode` adds the code so the two
+/// items are told apart; elsewhere the code is the tooltip.
 struct RotorFSReportCopyButton: View {
     let sentence: String?
     let mac: String

@@ -189,7 +189,7 @@ struct RotorFSPeerCatalogService {
         "Try again. If it keeps failing, check the Thunderbolt cable between the two Macs."
     /// The other Mac answered and refused the request.
     private static let peerRefusedRecovery =
-        "Open the Mac’s details from its card to review trust before reconnecting."
+        "Open the Mac’s details from its card to review the pairing before reconnecting."
     /// The other Mac answers another version of RotorFS.
     private static let otherVersionRecovery =
         "Update RotorFS on both Macs and retry."

@@ -4,11 +4,11 @@ import Foundation
 extension RotorFSReportCode {
     static let rfs101 = Self(code: "RFS-101", message: "macOS registered a different copy of RotorFS on this Mac. Remove the other copies — an old build, or one on a mounted disk image — then retry.", recovery: "")
     static let rfs102 = Self(code: "RFS-102", message: "Share Folder needs this Mac's identity first.", recovery: "")
-    static let rfs103 = Self(code: "RFS-103", message: "Other Macs unavailable.", recovery: "Any Mac you trust is still trusted. This list returns when RotorFS can read it again.")
-    static let rfs104 = Self(code: "RFS-104", message: "Plug the Macs together to finish setting up trust.", recovery: "")
+    static let rfs103 = Self(code: "RFS-103", message: "Other Macs unavailable.", recovery: "Paired Macs stay paired. This list returns when RotorFS can read it again.")
+    static let rfs104 = Self(code: "RFS-104", message: "Plug the Macs together to finish pairing.", recovery: "")
     static let rfs105 = Self(code: "RFS-105", message: "Thunderbolt scan results are stale. Wait for RotorFS to scan again.", recovery: "")
-    static let rfs106 = Self(code: "RFS-106", message: "RotorFS's background service is not available. Trust needs it.", recovery: "")
-    static let rfs107 = Self(code: "RFS-107", message: "RotorFS cannot read this Mac's trusted Macs right now. Wait for it to read them again.", recovery: "")
+    static let rfs106 = Self(code: "RFS-106", message: "RotorFS's background service is not available. Pairing needs it.", recovery: "")
+    static let rfs107 = Self(code: "RFS-107", message: "RotorFS cannot read this Mac's paired Macs right now. Wait for it to read them again.", recovery: "")
     static let rfs112 = Self(code: "RFS-112", message: "Disconnected unexpectedly. Reconnect to use it again.", recovery: "")
     static let rfs113 = Self(code: "RFS-113", message: "Disconnected unexpectedly. Eject it in Finder, then connect again.", recovery: "")
     static let rfs114 = Self(code: "RFS-114", message: "Disconnected unexpectedly. Connect to open it again.", recovery: "")
@@ -23,31 +23,31 @@ extension RotorFSReportCode {
     static let rfs123 = Self(code: "RFS-123", message: "RotorFS is still creating this Mac's identity. The code appears as soon as it exists.", recovery: "")
     static let rfs124 = Self(code: "RFS-124", message: "This Mac's identity is not in a form a pairing code can be derived from. Cancel and check Identity on This Mac.", recovery: "")
     static let rfs125 = Self(code: "RFS-125", message: "<Mac> is no longer on the cable.", recovery: "")
-    static let rfs126 = Self(code: "RFS-126", message: "“<Folder>” is still mounted from the previous trust.", recovery: "Eject it in Finder, then trust again.")
+    static let rfs126 = Self(code: "RFS-126", message: "“<Folder>” is still mounted from the previous pairing.", recovery: "Eject it in Finder, then pair again.")
     static let rfs127 = Self(code: "RFS-127", message: "The link this sheet named is no longer one this Mac can pair over.", recovery: "Try again. The next attempt pairs over the link this Mac has to that Mac now.")
     static let rfs128 = Self(code: "RFS-128", message: "A second link to this Mac appeared while the sheet was open.", recovery: "Try again. The sheet then says which link the pairing runs over.")
-    static let rfs129 = Self(code: "RFS-129", message: "<Mac> did not trust this Mac.", recovery: "Ask the person at <Mac> and try again.")
+    static let rfs129 = Self(code: "RFS-129", message: "<Mac> did not pair with this Mac.", recovery: "Ask the person at <Mac> and try again.")
     static let rfs130 = Self(code: "RFS-130", message: "<Mac> did not confirm in time.", recovery: "Ask the person at <Mac> and try again.")
     static let rfs131 = Self(code: "RFS-131", message: "Finish what the RotorFS window is asking first.", recovery: "")
-    static let rfs132 = Self(code: "RFS-132", message: "Finish or cancel the open Trust sheet first.", recovery: "")
+    static let rfs132 = Self(code: "RFS-132", message: "Finish or cancel the open pairing sheet first.", recovery: "")
     static let rfs133 = Self(code: "RFS-133", message: "Wait for the change RotorFS is making to finish.", recovery: "")
     static let rfs134 = Self(code: "RFS-134", message: "More than one Mac was found on this Thunderbolt port.", recovery: "")
     static let rfs135 = Self(code: "RFS-135", message: "The connection information for this Mac is inconsistent.", recovery: "")
     static let rfs136 = Self(code: "RFS-136", message: "This Mac needs a compatible version of RotorFS.", recovery: "")
     static let rfs137 = Self(code: "RFS-137", message: "This Thunderbolt connection is not ready for pairing.", recovery: "")
     static let rfs138 = Self(code: "RFS-138", message: "The mounted folder's original multi-link settings are unavailable. Eject it in Finder, then Connect again.", recovery: "")
-    static let rfs139 = Self(code: "RFS-139", message: "Trust the other Mac before connecting through multiple Thunderbolt links.", recovery: "Review trust from the Mac's card, then connect again.")
+    static let rfs139 = Self(code: "RFS-139", message: "Pair with the other Mac before connecting through multiple Thunderbolt links.", recovery: "Review the pairing on the Mac's card, then connect again.")
     static let rfs140 = Self(code: "RFS-140", message: "Notifications are turned off for RotorFS in System Settings.", recovery: "Open System Settings…")
     static let rfs141 = Self(code: "RFS-141", message: "Shared folders unavailable.", recovery: "")
     static let rfs142 = Self(code: "RFS-142", message: "Sessions unavailable.", recovery: "")
-    static let rfs143 = Self(code: "RFS-143", message: "Trust status unavailable", recovery: "")
+    static let rfs143 = Self(code: "RFS-143", message: "Pairing status unavailable", recovery: "")
     static let rfs144 = Self(code: "RFS-144", message: "Unavailable", recovery: "")
     static let rfs145 = Self(code: "RFS-145", message: "Needs attention", recovery: "")
-    static let rfs146 = Self(code: "RFS-146", message: "Trust incomplete", recovery: "")
+    static let rfs146 = Self(code: "RFS-146", message: "Pairing incomplete", recovery: "")
     static let rfs147 = Self(code: "RFS-147", message: "Not allowed yet", recovery: "")
-    static let rfs148 = Self(code: "RFS-148", message: "Disconnected unexpectedly. Eject it in Finder; trusting <Mac> again makes its folders available.", recovery: "")
-    static let rfs149 = Self(code: "RFS-149", message: "Disconnected unexpectedly. If it is still in Finder, eject it; trusting <Mac> again makes its folders available.", recovery: "")
-    static let rfs150 = Self(code: "RFS-150", message: "Disconnected unexpectedly. Trusting <Mac> again makes its folders available.", recovery: "")
+    static let rfs148 = Self(code: "RFS-148", message: "Disconnected unexpectedly. Eject it in Finder; pairing with <Mac> again makes its folders available.", recovery: "")
+    static let rfs149 = Self(code: "RFS-149", message: "Disconnected unexpectedly. If it is still in Finder, eject it; pairing with <Mac> again makes its folders available.", recovery: "")
+    static let rfs150 = Self(code: "RFS-150", message: "Disconnected unexpectedly. Pairing with <Mac> again makes its folders available.", recovery: "")
     static let rfs151 = Self(code: "RFS-151", message: "Not available", recovery: "")
     static let rfs152 = Self(code: "RFS-152", message: "Session status unavailable", recovery: "")
     static let rfs153 = Self(code: "RFS-153", message: "Identity status unavailable", recovery: "")
@@ -56,25 +56,25 @@ extension RotorFSReportCode {
     static let rfs156 = Self(code: "RFS-156", message: "macOS has not approved RotorFS to show its menu bar app at login. Background sharing continues even when the menu bar app is closed.", recovery: "Open Login Items Settings…")
     static let rfs157 = Self(code: "RFS-157", message: "RotorFS Connection Needs Attention. The connection ended and RotorFS could not tell whether “<name>” is still mounted. If it is still in Finder, eject it, then connect again.", recovery: "")
     static let rfs158 = Self(code: "RFS-158", message: "RotorFS Connection Was Interrupted. “<name>” is no longer mounted. Connect will choose its route again.", recovery: "")
-    static let rfs159 = Self(code: "RFS-159", message: "RotorFS Connection Needs Attention. The connection ended and “<name>” is still mounted. Eject it in Finder; trusting <Mac> again makes its folders available.", recovery: "")
-    static let rfs160 = Self(code: "RFS-160", message: "RotorFS Connection Needs Attention. The connection ended and RotorFS could not tell whether “<name>” is still mounted. If it is still in Finder, eject it; trusting <Mac> again makes its folders available.", recovery: "")
-    static let rfs161 = Self(code: "RFS-161", message: "RotorFS Connection Was Interrupted. “<name>” is no longer mounted. Trusting <Mac> again makes its folders available.", recovery: "")
+    static let rfs159 = Self(code: "RFS-159", message: "RotorFS Connection Needs Attention. The connection ended and “<name>” is still mounted. Eject it in Finder; pairing with <Mac> again makes its folders available.", recovery: "")
+    static let rfs160 = Self(code: "RFS-160", message: "RotorFS Connection Needs Attention. The connection ended and RotorFS could not tell whether “<name>” is still mounted. If it is still in Finder, eject it; pairing with <Mac> again makes its folders available.", recovery: "")
+    static let rfs161 = Self(code: "RFS-161", message: "RotorFS Connection Was Interrupted. “<name>” is no longer mounted. Pairing with <Mac> again makes its folders available.", recovery: "")
     static let rfs162 = Self(code: "RFS-162", message: "RotorFS restarted. Eject it in Finder, then connect again.", recovery: "")
     static let rfs163 = Self(code: "RFS-163", message: "RotorFS restarted while this folder was open.", recovery: "")
     static let rfs164 = Self(code: "RFS-164", message: "RotorFS Connection Needs Attention. RotorFS restarted and “<name>” is still mounted. Eject it in Finder, then connect again.", recovery: "")
     static let rfs165 = Self(code: "RFS-165", message: "RotorFS Connection Was Interrupted. RotorFS restarted while “<name>” was open. Connect will choose its route again.", recovery: "")
     static let rfs166 = Self(code: "RFS-166", message: "Disconnected unexpectedly. RotorFS keeps trying to reconnect it.", recovery: "")
     static let rfs167 = Self(code: "RFS-167", message: "RotorFS Connection Was Interrupted. The connection ended and “<name>” is still mounted. RotorFS keeps trying to reconnect it: the volume stays in Finder, and ejecting it there is still how you disconnect.", recovery: "")
-    static let rfs215 = Self(code: "RFS-215", message: "The Thunderbolt links could not connect to the same folder with the same access.", recovery: "Check the Thunderbolt links, or turn off “Use multiple Thunderbolt links” in Settings → General, then connect again.")
-    static let rfs300 = Self(code: "RFS-300", message: "“<Folder>” is still mounted. Eject it in Finder, then forget the connection. The trust between the Macs and the remote files remain unchanged.", recovery: "")
+    static let rfs215 = Self(code: "RFS-215", message: "The Thunderbolt links could not connect to the same folder with the same access.", recovery: "Check the Thunderbolt links, or turn off “Use multiple Thunderbolt links” in Settings → Connections, then connect again.")
+    static let rfs300 = Self(code: "RFS-300", message: "“<Folder>” is still mounted. Eject it in Finder, then forget the connection. The pairing between the Macs and the remote files remain unchanged.", recovery: "")
     static let rfs301 = Self(code: "RFS-301", message: "RotorFS Connection Needs Attention. The connection ended and “<name>” is still mounted. Reconnect to use it again: the volume stays in Finder, and ejecting it there is still how you disconnect.", recovery: "")
     static let rfs302 = Self(code: "RFS-302", message: "RotorFS Connection Needs Attention. The connection ended and “<name>” is still mounted. Eject it in Finder, then connect again.", recovery: "")
     static let rfs303 = Self(code: "RFS-303", message: "The connection ended and the volume is still mounted. Open RotorFS to reconnect it.", recovery: "")
     static let rfs304 = Self(code: "RFS-304", message: "The volume is no longer mounted. Open RotorFS to connect again.", recovery: "")
     static let rfs305 = Self(code: "RFS-305", message: "The connection ended and the volume is still mounted. Eject it in Finder, then connect again.", recovery: "")
     static let rfs306 = Self(code: "RFS-306", message: "The connection ended and RotorFS could not tell whether the volume is still mounted. Open RotorFS for details.", recovery: "")
-    static let rfs307 = Self(code: "RFS-307", message: "The volume is no longer mounted. Trusting <Mac> again makes its folders available.", recovery: "")
-    static let rfs308 = Self(code: "RFS-308", message: "The connection ended and the volume is still mounted. Eject it in Finder; trusting <Mac> again makes its folders available.", recovery: "")
+    static let rfs307 = Self(code: "RFS-307", message: "The volume is no longer mounted. Pairing with <Mac> again makes its folders available.", recovery: "")
+    static let rfs308 = Self(code: "RFS-308", message: "The connection ended and the volume is still mounted. Eject it in Finder; pairing with <Mac> again makes its folders available.", recovery: "")
     static let rfs309 = Self(code: "RFS-309", message: "Quit RotorFS, move it to <installed path>, eject the disk image, and open the installed copy.", recovery: "")
     static let rfs310 = Self(code: "RFS-310", message: "Not sharing", recovery: "")
     static let rfs311 = Self(code: "RFS-311", message: "RotorFS couldn’t finish the Thunderbolt check with the other Mac.", recovery: "Try again in a few minutes. If it still fails, turn RotorFS off and on in System Settings → General → Login Items & Extensions.")
@@ -123,11 +123,11 @@ extension RotorFSReportCode {
     static let rfs357 = Self(code: "RFS-357", message: "<Mac> ended the connection and the volume is still mounted. Open RotorFS to reconnect it.", recovery: "")
     static let rfs358 = Self(code: "RFS-358", message: "<Mac> ended the connection and the volume is still mounted. Eject it in Finder, then connect again.", recovery: "")
     static let rfs359 = Self(code: "RFS-359", message: "<Mac> ended the connection and RotorFS could not tell whether the volume is still mounted. Open RotorFS for details.", recovery: "")
-    static let rfs360 = Self(code: "RFS-360", message: "<Mac> ended the connection. The volume is no longer mounted. Trusting <Mac> again makes its folders available.", recovery: "")
-    static let rfs361 = Self(code: "RFS-361", message: "<Mac> ended the connection and the volume is still mounted. Eject it in Finder; trusting <Mac> again makes its folders available.", recovery: "")
+    static let rfs360 = Self(code: "RFS-360", message: "<Mac> ended the connection. The volume is no longer mounted. Pairing with <Mac> again makes its folders available.", recovery: "")
+    static let rfs361 = Self(code: "RFS-361", message: "<Mac> ended the connection and the volume is still mounted. Eject it in Finder; pairing with <Mac> again makes its folders available.", recovery: "")
     static let rfs362 = Self(code: "RFS-362", message: "RotorFS restarted and the volume is still mounted. Eject it in Finder, then connect again.", recovery: "")
     static let rfs363 = Self(code: "RFS-363", message: "RotorFS restarted and the volumes are still mounted. Eject them in Finder, then connect again.", recovery: "")
-    static let rfs364 = Self(code: "RFS-364", message: "RotorFS restarted and the volume is still mounted. Eject it in Finder; trusting <Mac> again makes its folders available.", recovery: "")
+    static let rfs364 = Self(code: "RFS-364", message: "RotorFS restarted and the volume is still mounted. Eject it in Finder; pairing with <Mac> again makes its folders available.", recovery: "")
     static let rfs365 = Self(code: "RFS-365", message: "RotorFS restarted and the volumes are still mounted. Eject them in Finder.", recovery: "")
     static let rfs366 = Self(code: "RFS-366", message: "RotorFS’s background service isn’t responding.", recovery: "If this continues, turn RotorFS off and on in System Settings → General → Login Items & Extensions.")
     static let rfs367 = Self(code: "RFS-367", message: "RotorFS can’t read its configuration on this Mac.", recovery: "Click Reset RotorFS… to start over. Your folders and files aren’t changed.")
@@ -144,7 +144,7 @@ extension RotorFSReportCode {
     static let rfs378 = Self(code: "RFS-378", message: "<Mac> ended the connection and the volume is still mounted. RotorFS keeps trying to reconnect it.", recovery: "")
     static let rfs400 = Self(code: "RFS-400", message: "The Mac at this connection is no longer the one this code describes.", recovery: "Click Try Again to see the new code, then compare it on both Macs.")
     static let rfs401 = Self(code: "RFS-401", message: "The connection is saved, but the folder did not mount.", recovery: "Connect again. RotorFS keeps the saved connection.")
-    static let rfs402 = Self(code: "RFS-402", message: "These Macs no longer trust each other.", recovery: "Open the Mac’s details from its card to review trust before reconnecting.")
+    static let rfs402 = Self(code: "RFS-402", message: "These Macs are no longer paired.", recovery: "Open the Mac’s details from its card to review the pairing before reconnecting.")
     static let rfs403 = Self(code: "RFS-403", message: "RotorFS is busy with another change.", recovery: "Wait for that change to finish, then try again.")
     static let rfs404 = Self(code: "RFS-404", message: "RotorFS did not confirm that “<detail>” stopped.", recovery: "Wait for RotorFS to update its status, then retry.")
     static let rfs405 = Self(code: "RFS-405", message: "Could not configure the connection control channel: <detail>", recovery: "")
@@ -173,7 +173,7 @@ extension RotorFSReportCode {
     static let rfs429 = Self(code: "RFS-429", message: "RotorFS is already upgrading the connection to “<name>”.", recovery: "")
     static let rfs430 = Self(code: "RFS-430", message: "“<name>” is paused. Resume it before upgrading its connection.", recovery: "")
     static let rfs431 = Self(code: "RFS-431", message: "RotorFS cannot upgrade the connection to “<name>” while the folder stays connected. Eject it in Finder, then connect again.", recovery: "")
-    static let rfs432 = Self(code: "RFS-432", message: "Trust with <Mac> is not active, so RotorFS cannot upgrade the connection to “<name>”.", recovery: "")
+    static let rfs432 = Self(code: "RFS-432", message: "<Mac> is no longer paired with this Mac, so RotorFS cannot upgrade the connection to “<name>”.", recovery: "")
     static let rfs433 = Self(code: "RFS-433", message: "The connection to “<name>” ended before RotorFS could upgrade it.", recovery: "")
 
     static let catalog: [Self] = [
@@ -353,7 +353,7 @@ extension RotorFSReportCode {
     ]
 
     static let recoveryVariants: [String] = [
-        "Check the Thunderbolt links. To change the multi-link setting, eject the folder in Finder, change “Use multiple Thunderbolt links” in Settings → General, then connect again.",
+        "Check the Thunderbolt links. To change the multi-link setting, eject the folder in Finder, change “Use multiple Thunderbolt links” in Settings → Connections, then connect again.",
         "Review the folder's status, then reconnect.",
         "Review the folder's status, then connect again.",
         "Resolve the Finder integration issue, then connect again.",
@@ -362,7 +362,7 @@ extension RotorFSReportCode {
         "Try choosing the folder again.",
         "Connect again. RotorFS keeps the saved connection.",
         "Resolve the service issue, then connect again.",
-        "Open the Mac’s details from its card to review trust before reconnecting.",
+        "Open the Mac’s details from its card to review the pairing before reconnecting.",
         "Review the folder's status before connecting again.",
         "Confirm the Thunderbolt cable and the code on the other Mac, then try again.",
         "Wait for RotorFS's background service, then answer the request again from the menu bar.",
@@ -371,11 +371,43 @@ extension RotorFSReportCode {
         "Try creating the identity again.",
         "Wait for RotorFS to update its status, then confirm this share's current state before retrying.",
         "Wait for that change to finish, then try again.",
-        "Open the Mac’s details from its card to review trust, then retry removing it.",
+        "Open the Mac’s details from its card, then try unpairing again.",
         "Connect this folder again. If a previous volume is still in Finder, eject it first.",
         "Wait for RotorFS to update its status, then retry.",
         "Check that the other Mac is awake and connected, then try again.",
         "Update RotorFS on both Macs and retry.",
         "Another Mac is using a folder this Mac shares. RotorFS finishes the update when that Mac ejects it.",
+    ]
+
+    static let shownAs: [String: String] = [
+        "RFS-320": "RotorFS’s background service sent an answer the app couldn’t read. Try again.",
+        "RFS-322": "The other Mac isn’t ready on this link yet.",
+        "RFS-323": "The other Mac refused the request.",
+        "RFS-324": "The other Mac closed the connection before it answered.",
+        "RFS-325": "The other Mac sent an answer RotorFS couldn’t read.",
+        "RFS-326": "RotorFS can’t find this pairing request any more. Start pairing again.",
+        "RFS-328": "This Mac’s Thunderbolt Bridge isn’t available.",
+        "RFS-329": "RotorFS couldn’t look for other Macs on the network.",
+        "RFS-330": "RotorFS couldn’t read this Mac’s network settings.",
+        "RFS-332": "The other Mac’s identity isn’t in a form RotorFS can read.",
+        "RFS-333": "This Mac’s RotorFS identity is of a kind RotorFS can’t use.",
+        "RFS-334": "This Mac’s RotorFS identity is damaged.",
+        "RFS-335": "This copy of RotorFS isn’t allowed to reach its identity in the Keychain.",
+        "RFS-336": "RotorFS can’t reach this Mac’s identity in the Keychain.",
+        "RFS-338": "RotorFS can’t use that folder.",
+        "RFS-339": "RotorFS was given a network address it can’t use.",
+        "RFS-340": "That name is already used by another shared folder or connection.",
+        "RFS-341": "RotorFS couldn’t give this folder a network port of its own.",
+        "RFS-342": "RotorFS no longer has a saved item with that name.",
+        "RFS-343": "RotorFS can’t read its saved settings.",
+        "RFS-344": "RotorFS couldn’t save the change.",
+        "RFS-345": "RotorFS can’t tell whether the change was saved.",
+        "RFS-346": "RotorFS couldn’t start listening for other Macs.",
+        "RFS-347": "RotorFS couldn’t start listening for other Macs on this Thunderbolt port.",
+        "RFS-348": "RotorFS turned away a connection from another Mac.",
+        "RFS-349": "RotorFS stopped listening for other Macs.",
+        "RFS-350": "The connection to the other Mac failed.",
+        "RFS-351": "RotorFS couldn’t confirm the other Mac’s identity.",
+        "RFS-408": "This pairing can’t be cancelled any more.",
     ]
 }

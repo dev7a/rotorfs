@@ -960,13 +960,17 @@ if ! swift_has 'store.requestWindow = { [lifecycle] in
   echo "The App's entry point lost a hookup: the trust-request window, window presence, reopen, Share Folder…, asking for notifications only on request, or the replaced-app check" >&2
   exit 1
 fi
-# Reduce Motion holds the link's pulse; Settings' notification switch asks
+# Reduce Motion holds the link's pulse, and so does a window nobody can
+# see; Settings' notification switch asks
 # macOS when turned on, through the store; Settings… activates RotorFS
 # after opening the scene; a dismissal's error leaves with the interruption
 # or failure it was about; no row verb acts while the window is asking;
 # and Show in Finder activates RotorFS before yielding to Finder.
 APP_ROWS="$APP_UI/RotorFSRows.swift"
-if ! swift_has 'reduceMotion ? .held : .pulsing' "$APP_UI/RotorFSLinkView.swift" ||
+if ! swift_has 'reduceMotion || !isOnScreen ? .held : .pulsing' \
+      "$APP_UI/RotorFSLinkView.swift" ||
+   ! swift_has 'guard nodeMotion == .pulsing else { return nil }' \
+      "$APP_UI/RotorFSLinkView.swift" ||
    ! swift_has 'if isEnabled { requestNotificationAuthorization() }' \
       "$APP_UI/RotorFSAppSettingsView.swift" ||
    ! swift_has 'requestNotificationAuthorization: {

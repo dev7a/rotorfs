@@ -226,7 +226,7 @@ private final class RotorFSMainThreadPanel: @unchecked Sendable {
         MainActor.assumeIsolated {
             let panel = NSOpenPanel()
             panel.title = "Choose a Folder to Share"
-            panel.message = "RotorFS shares the folder you choose with trusted Macs."
+            panel.message = "RotorFS shares the folder you choose with paired Macs."
             panel.prompt = "Choose Folder"
             panel.canChooseFiles = false
             panel.canChooseDirectories = true

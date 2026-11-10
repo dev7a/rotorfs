@@ -44,10 +44,50 @@ enum RotorFSPerformanceUnits {
     /// The link and the menu use this; the Monitoring dials and readout keep
     /// `rate`'s two decimals.
     static func compactRate(_ bytesPerSecond: Double) -> String {
-        let (scaled, unit) = scaledRate(bytesPerSecond)
-        guard unit != "B/s" else { return "\(decimal(scaled, digits: 0)) B/s" }
-        let digits = scaled >= 100 ? 0 : scaled >= 10 ? 1 : 2
-        return "\(decimal(scaled, digits: digits)) \(unit)"
+        let parts = compactRateParts(bytesPerSecond)
+        return "\(parts.value) \(parts.unit)"
+    }
+
+    /// `compactRate` as its number and its unit, for the Map's figures,
+    /// which set the unit small beside the number: ("5.63", "GB/s").
+    static func compactRateParts(
+        _ bytesPerSecond: Double
+    ) -> (value: String, unit: String) {
+        threeDigits(max(0, bytesPerSecond), units: [
+            (bytesPerGigabyte, "GB/s"), (bytesPerMegabyte, "MB/s"),
+            (bytesPerKilobyte, "kB/s"),
+        ], base: "B/s")
+    }
+
+    /// `value` at three significant digits in the largest unit it reaches
+    /// once rounded: 999.5 MB is "1.00 GB", not "1,000 MB", and 99.95 is
+    /// "100", not "100.0". Below the smallest unit it is a whole number of
+    /// the base.
+    private static func threeDigits(
+        _ value: Double, units: [(size: Double, name: String)], base: String
+    ) -> (value: String, unit: String) {
+        for (index, unit) in units.enumerated() {
+            let scaled = value / unit.size
+            // A value that rounds up to a thousand of the unit below this
+            // one belongs to this one.
+            let reaches = index == units.count - 1
+                ? scaled >= 1
+                : scaled >= 1 || (value / units[index + 1].size).rounded() >= 1000
+            guard reaches else { continue }
+            if scaled.rounded() >= 100 || (scaled * 10).rounded() >= 1000 {
+                return (decimal(scaled, digits: 0), unit.name)
+            }
+            if (scaled * 10).rounded() >= 100 || (scaled * 100).rounded() >= 1000 {
+                return (decimal(scaled, digits: 1), unit.name)
+            }
+            return (decimal(scaled, digits: 2), unit.name)
+        }
+        // Just under the smallest unit, a whole number that rounds to a
+        // thousand is one of that unit.
+        if let smallest = units.last, value.rounded() >= smallest.size {
+            return (decimal(1, digits: 2), smallest.name)
+        }
+        return (decimal(value, digits: 0), base)
     }
 
     /// A value-axis tick: the unit a rate that size prints in and no
@@ -95,6 +135,16 @@ enum RotorFSPerformanceUnits {
             return "\(decimal(value / bytesPerKilobyte, digits: 2)) kB"
         }
         return "\(bytes) B"
+    }
+
+    /// A byte count at three significant digits, the form every rate on
+    /// the page is written in: "1.02 TB", "393 GB", "12.4 MB".
+    static func compactBytes(_ bytes: UInt64) -> String {
+        let parts = threeDigits(Double(bytes), units: [
+            (1_000_000_000_000, "TB"), (bytesPerGigabyte, "GB"),
+            (bytesPerMegabyte, "MB"), (bytesPerKilobyte, "kB"),
+        ], base: "B")
+        return "\(parts.value) \(parts.unit)"
     }
 
     static func sharedScale(maximum: Double) -> Double {

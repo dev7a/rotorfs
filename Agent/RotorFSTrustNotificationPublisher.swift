@@ -328,7 +328,7 @@ final class RotorFSTrustNotificationPublisher: NSObject,
             UNNotificationCategory(
                 identifier: Self.trustRequestCategory, actions: [],
                 intentIdentifiers: [],
-                hiddenPreviewsBodyPlaceholder: "Trust request",
+                hiddenPreviewsBodyPlaceholder: "Pairing request",
                 options: []),
             UNNotificationCategory(
                 identifier: Self.interruptionCategory, actions: [],
@@ -596,7 +596,7 @@ final class RotorFSTrustNotificationPublisher: NSObject,
         }
         return RotorFSTrustNotificationDescriptor(
             identifier: peer.id.uuidString.lowercased(),
-            title: "\(peer.displayName) Wants to Trust This Mac",
+            title: "\(peer.displayName) Wants to Pair with This Mac",
             subtitle: pairingCode.map {
                 "Pairing code \(RotorFSPairingCode.display($0))"
             },
@@ -662,7 +662,7 @@ final class RotorFSTrustNotificationPublisher: NSObject,
             case .standing:
                 wayBack = "Open RotorFS to connect again."
             case .removed(let peerName):
-                wayBack = "Trusting \(peerName) again makes its folders available."
+                wayBack = "Pairing with \(peerName) again makes its folders available."
             }
             // This body opens on the volume rather than on the ending, so
             // a Mac that ended the connection is named in a sentence of
@@ -681,7 +681,7 @@ final class RotorFSTrustNotificationPublisher: NSObject,
             if case .removed(let peerName) = trust {
                 return notice(
                     title: "Connection Needs Attention",
-                    body: "\(ending) and the volume is still mounted. Eject it in Finder; trusting \(peerName) again makes its folders available.")
+                    body: "\(ending) and the volume is still mounted. Eject it in Finder; pairing with \(peerName) again makes its folders available.")
             }
             // A volume this Agent adopted rather than mounted is exact and
             // present and cannot be resumed by anything: the broker
@@ -733,7 +733,7 @@ final class RotorFSTrustNotificationPublisher: NSObject,
             case .standing:
                 body = "RotorFS restarted and the volume is still mounted. Eject it in Finder, then connect again."
             case .removed(let peerName):
-                body = "RotorFS restarted and the volume is still mounted. Eject it in Finder; trusting \(peerName) again makes its folders available."
+                body = "RotorFS restarted and the volume is still mounted. Eject it in Finder; pairing with \(peerName) again makes its folders available."
             }
         } else {
             subtitle = "\(mounted.count) folders"

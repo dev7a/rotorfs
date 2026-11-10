@@ -1,44 +1,33 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// One of the three views the window's sidebar selects. The raw value is
-/// the identifier's own suffix, so a row cannot be given a name in one
-/// place and an identifier in another.
+/// One of the two views the window's toolbar switches between. The raw
+/// value is the identifier's own suffix, so a view cannot be given a name
+/// in one place and an identifier in another.
 enum RotorFSWindowPage: String, CaseIterable, Identifiable, Sendable {
     case map
-    case network
     case monitoring
 
     var id: Self { self }
 
-    /// The row's label, and — since the selected row names the window —
-    /// the window's title while it is selected.
+    /// The segment's label, the View menu's item and, for VoiceOver and
+    /// the Window menu, the window's own title while it is selected.
     var title: String {
         switch self {
         case .map: return "Map"
-        case .network: return "Network"
         case .monitoring: return "Monitoring"
         }
     }
 
-    /// The SF Symbol each page shows in the sidebar.
-    var systemImage: String {
-        switch self {
-        case .map: return "point.3.connected.trianglepath.dotted"
-        case .network: return "network"
-        case .monitoring: return "chart.xyaxis.line"
-        }
-    }
+    var identifier: String { "page-\(rawValue)" }
 
-    var identifier: String { "sidebar-\(rawValue)" }
-
-    /// The page's View menu shortcut: ⌘1, ⌘2 and ⌘3 in the sidebar's
-    /// order, as Finder numbers its views.
+    /// The view's View menu shortcut: ⌘1 and ⌘2 in the switcher's order,
+    /// as Finder numbers its views.
     var shortcut: KeyEquivalent {
         switch self {
         case .map: return "1"
-        case .network: return "2"
-        case .monitoring: return "3"
+        case .monitoring: return "2"
         }
     }
 }
@@ -50,11 +39,17 @@ extension FocusedValues {
 }
 
 /// The View menu's pages: one item each, checked for the page in front,
-/// with the page's shortcut. The sidebar selects the same state, so the
-/// menu and the list can never disagree about which page is showing, and
-/// with the sidebar hidden the menu still reaches every page.
+/// with the page's shortcut. The toolbar's switcher sets the same state, so
+/// the menu and the switcher can never disagree about which page is
+/// showing, and a toolbar the reader has hidden still leaves every page one
+/// shortcut away.
+///
+/// Monitoring's time range is here too, for the same reason: it is a
+/// toolbar item, and every toolbar item is a menu command as well. It is
+/// the one preference the toolbar's menu sets, read from the same place.
 struct RotorFSPageCommands: View {
     @FocusedBinding(\.windowPage) private var page
+    @AppStorage(RotorFSMonitoringView.rangeKey) private var seconds = 60
 
     var body: some View {
         ForEach(RotorFSWindowPage.allCases) { item in
@@ -65,47 +60,64 @@ struct RotorFSPageCommands: View {
                 .disabled(page == nil)
         }
         Divider()
+        Picker("Time Range", selection: $seconds) {
+            ForEach(RotorFSMonitoringView.ranges, id: \.self) { range in
+                Text(RotorFSMonitoringView.rangeTitle(range)).tag(range)
+            }
+        }
+        // The range is Monitoring's: on the Map it would change nothing a
+        // reader can see.
+        .disabled(page != .monitoring)
+        Divider()
     }
 }
 
-/// The RotorFS window: a 200 pt source list and, beside it, the view that
-/// list selects. The Map is one of the three and still the one every
-/// launch opens on.
+/// The RotorFS window: the Map, and Monitoring one click away in the
+/// toolbar. There is no sidebar. Two views do not need a source list, and
+/// the 200 pt it took is why the window could not sit beside another on a
+/// laptop's screen. The Map is the view every first launch opens on.
+///
+/// The window is not titled with the app's name, and the switcher already
+/// says which view is in front, so the title area is empty. The window
+/// still has a title, the selected view's, for VoiceOver and the Window
+/// menu.
 ///
 /// Every sheet and alert the app raises is presented here rather than on
 /// the Map. They are the window's — one window, one flow — and on the Map
 /// they would exist only while the Map was the page in front: a trust
-/// request arriving while the reader sat on Network would be raised into
-/// a sheet that is not in the hierarchy, and Remove Trust… from a Network
-/// row's details popover would have nowhere to appear.
+/// request arriving while the reader sat on Monitoring would be raised
+/// into a sheet that is not in the hierarchy.
 ///
 /// The performance model is observed for the window's life for the same
-/// reason. As one page of three the Map would idle the one-second poller
-/// exactly while Network shows live rates, and the minute Monitoring draws
-/// would split wherever the reader changed view.
+/// reason. As one page of two the Map would stop the one-second poller
+/// exactly while Monitoring draws its minute, and the minute would split
+/// wherever the reader changed view.
 struct RotorFSWindowView: View {
     @Bindable var store: RotorFSUIStore
     /// The app-lifetime performance model; the window is one of its
     /// observers, so the poller runs at one second only while it is open.
     let performance: RotorFSPerformanceModel
-    /// Which of the three is in front. The window reopens on the page it
-    /// was left on, as Settings reopens on its pane; a first launch opens
-    /// on the Map.
+    /// Which of the two is in front. The window reopens on the page it was
+    /// left on, as Settings reopens on its pane; a first launch opens on
+    /// the Map.
     @State private var page: RotorFSWindowPage
     static let pageKey = "RotorFSWindowPage"
+    /// A folder is being dragged over the window: the window draws a frame
+    /// to say it will take it.
+    @State private var isDropTargeted = false
+    /// Whether any of the window can be seen: false while it is minimized,
+    /// on another Space or behind every other window. The Map stops its
+    /// motion then, since there is nobody to show it to.
+    @State private var isOnScreen = true
 
-    /// The sidebar's width and the page's least width. The window holds
-    /// the two side by side, and narrower than both together it hides the
-    /// sidebar, so a page is never drawn narrower than its 920 pt.
-    static let sidebarWidth: CGFloat = 200
+    /// The least width a page is drawn at: the Map's three columns, This
+    /// Mac, the link and the other Macs, and the margin beside them.
     static let pageWidth: CGFloat = 920
-    private static var widthWithSidebar: CGFloat { sidebarWidth + pageWidth }
-
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    /// Whether the window's width hid the sidebar, so that widening the
-    /// window shows it again. A sidebar the reader hid stays hidden.
-    @State private var sidebarHiddenByWidth = false
-    @State private var width: CGFloat = 0
+    /// The least height: 600 pt of page under the toolbar.
+    static let pageHeight: CGFloat = 600
+    /// One segment of the view switcher. Both are this wide, as the
+    /// guidelines ask of a segmented control, so the longer word sets it.
+    static let segmentWidth: CGFloat = 98
 
     /// `page` is the view the window opens on: the one it was left on
     /// unless a surface that draws the shell names the page it means.
@@ -120,98 +132,63 @@ struct RotorFSWindowView: View {
             .flatMap(RotorFSWindowPage.init(rawValue:)) ?? .map)
     }
 
-    /// Hides the sidebar while the window is too narrow for it beside the
-    /// page, and shows it again once the window is wide enough, unless the
-    /// reader hid it.
-    private func fitSidebar() {
-        if width < Self.widthWithSidebar {
-            guard columnVisibility != .detailOnly else { return }
-            sidebarHiddenByWidth = true
-            columnVisibility = .detailOnly
-        } else if sidebarHiddenByWidth {
-            sidebarHiddenByWidth = false
-            columnVisibility = .all
-        }
-    }
-
-    /// The reader showed the sidebar in a window too narrow for it: the
-    /// window grows by the sidebar's width toward its leading edge, so the
-    /// page keeps its width and stays where it was. Where the screen has
-    /// no room for that, the sidebar hides again.
-    private func growForSidebar() {
-        guard let window = NSApp.windows.first(where: {
-                  $0.isVisible && RotorFSAppWindows.kind(of: $0) == .management }),
-              let screen = window.screen?.visibleFrame else {
-            fitSidebar()
-            return
-        }
-        var frame = window.frame
-        frame.size.width += Self.sidebarWidth
-        frame.origin.x = min(max(frame.origin.x - Self.sidebarWidth, screen.minX),
-                             screen.maxX - frame.width)
-        if frame.width <= screen.width { window.setFrame(frame, display: true) }
-        if window.frame.width < Self.widthWithSidebar {
-            sidebarHiddenByWidth = true
-            columnVisibility = .detailOnly
-        }
-    }
-
     var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            List(RotorFSWindowPage.allCases, selection: selection) { item in
-                Label(item.title, systemImage: item.systemImage)
-                    .accessibilityIdentifier(item.identifier)
-            }
-            .listStyle(.sidebar)
-            // One value and not a min/ideal/max triple: 200 pt beside the
-            // page's 920 is the window's 1120, and a width the reader could
-            // drag would move a number the Map's layout rests on.
-            .navigationSplitViewColumnWidth(Self.sidebarWidth)
-            .accessibilityIdentifier("sidebar")
-        } detail: {
-            Group {
-                switch page {
-                case .map:
-                    RotorFSMapView(store: store, performance: performance)
-                case .network:
-                    RotorFSNetworkView(store: store, performance: performance)
-                case .monitoring:
-                    RotorFSMonitoringView(
-                        model: performance, store: store,
-                        title: RotorFSActivityTitle.of(cards: store.macCards))
-                }
-            }
-            // No least width of its own, so the sidebar does not add to the
-            // window's: below 1120 pt the sidebar hides and the page has
-            // the whole window.
-            .frame(minWidth: 0, maxWidth: .infinity)
-        }
-        // The window's floor: the page's 920 pt with the sidebar hidden,
-        // and 600 pt of page under the toolbar. The height is set here and
-        // not on the pages, because a split view adds the toolbar to a
-        // detail's own minimum height twice, which would make the floor
-        // 652 pt of page.
-        .frame(minWidth: Self.pageWidth, minHeight: 600)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-            self.width = width
-            fitSidebar()
-        }
-        .onChange(of: columnVisibility) { _, visibility in
-            if visibility == .detailOnly {
-                // Hidden in a window wide enough for it: the reader's.
-                if width >= Self.widthWithSidebar { sidebarHiddenByWidth = false }
-            } else {
-                sidebarHiddenByWidth = false
-                if width < Self.widthWithSidebar { growForSidebar() }
+        Group {
+            switch page {
+            case .map:
+                RotorFSMapView(store: store, performance: performance)
+            case .monitoring:
+                RotorFSMonitoringView(
+                    model: performance, store: store,
+                    title: RotorFSActivityTitle.of(cards: store.macCards))
             }
         }
+        .frame(minWidth: Self.pageWidth, minHeight: Self.pageHeight)
+        // A folder dragged from Finder onto the window starts Share a
+        // Folder with that folder, as Share Folder… does with the one its
+        // dialog chooses. One folder: several would be several sheets.
+        .onDrop(
+            of: [.fileURL],
+            delegate: RotorFSFolderDropDelegate(
+                store: store, isTargeted: $isDropTargeted))
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.accentColor, lineWidth: 3)
+                    .padding(6)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .environment(\.rotorFSWindowIsOnScreen, isOnScreen)
+        .onReceive(NotificationCenter.default.publisher(
+            for: NSWindow.didChangeOcclusionStateNotification)
+        ) { notification in
+            guard let window = notification.object as? NSWindow,
+                  RotorFSAppWindows.kind(of: window) == .management
+            else { return }
+            isOnScreen = window.occlusionState.contains(.visible)
+        }
+        // The switcher is the shell's and sits in the middle of the bar;
+        // each page declares its own trailing items after it.
+        .toolbar {
+            ToolbarItem(placement: .principal) { pageSwitcher }
+        }
+        .toolbar(removing: .title)
         .navigationTitle(page.title)
         .focusedSceneValue(\.windowPage, $page)
         .onChange(of: page) { _, page in
             UserDefaults.standard.set(page.rawValue, forKey: Self.pageKey)
+            // The selection is the Map's. With Monitoring in front the
+            // Folder and Mac menus would act on a row nobody can see.
+            store.selection = nil
         }
         .onAppear { performance.beginObserving() }
-        .onDisappear { performance.endObserving() }
+        .onDisappear {
+            performance.endObserving()
+            // And a closed window shows no selection at all.
+            store.selection = nil
+        }
         // The store owns each sheet's state and clears it itself when the
         // Agent finishes, so the sheet is presented on the item: the view
         // keeps the last state through the dismissal. Closing the sheet
@@ -223,7 +200,7 @@ struct RotorFSWindowView: View {
         // The decision sheet, on the Mac the other one is asking to trust.
         // It is the store's own to raise — the host delegate tells the
         // store whether this window is on screen to raise it on — and
-        // Trust, Don't Trust and Not Now (Escape) are the ways out.
+        // Pair, Decline and Later (Escape) are the ways out.
         .sheet(item: $store.presentedTrustRequest) { request in
             RotorFSTrustRequestSheet(request: request, store: store)
         }
@@ -242,7 +219,7 @@ struct RotorFSWindowView: View {
             item: $store.presentedTrustRevocation
         ) { revocation in
             Button("Cancel", role: .cancel) { store.cancelTrustRevocation() }
-            Button("Remove Trust", role: .destructive) {
+            Button("Unpair", role: .destructive) {
                 Task { await store.removeTrust(revocation.mac) }
             }
         } message: { revocation in
@@ -278,11 +255,10 @@ struct RotorFSWindowView: View {
             Text(change.warningMessage)
         }
         // Either verb's failure, since neither alert is still up to show it.
-        // The title says what went wrong in the sentence alone; the report
-        // code goes with the recovery in the message, where a title's
-        // reader does not have to read past it.
+        // The title says what went wrong and the message what to do about
+        // it; the report code is neither, and Copy Report carries it.
         .alert(
-            store.sheetActionError?.message ?? "",
+            RotorFSReportCode.display(store.sheetActionError?.message ?? ""),
             item: $store.presentedSheetActionError
         ) { error in
             Button("OK", role: .cancel) { store.dismissSheetActionError() }
@@ -291,19 +267,108 @@ struct RotorFSWindowView: View {
                 Button("Copy Report") { RotorFSPasteboard.copy(report.line) }
             }
         } message: { error in
-            Text(RotorFSReportCode.matching(error.message).map {
-                "\(error.recovery) \($0.code)"
-            } ?? error.recovery)
+            Text(error.recovery)
         }
-        // Remove Share… and Forget Connection… ask here too, wherever the
+        // Remove Share…, Forget Connection… and a share's switch turned
+        // off while a Mac has the folder open ask here too, wherever the
         // row that started them was drawn: one window, one alert.
         .modifier(RotorFSCardConfirmationAlert(store: store))
     }
 
-    /// A source list can be deselected, and the window cannot be on no
-    /// page: a deselection keeps the page that was showing.
-    private var selection: Binding<RotorFSWindowPage?> {
-        Binding(get: { page }, set: { page = $0 ?? page })
+    /// Map and Monitoring as a segmented control in the toolbar, where the
+    /// guidelines allow one to switch views; in the window's body they ask
+    /// for a tab view. Its width is two equal segments.
+    private var pageSwitcher: some View {
+        Picker("View", selection: $page) {
+            ForEach(RotorFSWindowPage.allCases) { item in
+                Text(item.title)
+                    .tag(item)
+                    .accessibilityIdentifier(item.identifier)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(width: 2 * Self.segmentWidth)
+        .help("Switch between the Map and Monitoring")
+        .accessibilityIdentifier("page-switcher")
+    }
+}
+
+/// The Folder menu or the Mac menu: every command it has, always listed,
+/// each enabled while the selection can take it. A menu that hid what it
+/// could not do would teach nobody what RotorFS can do.
+struct RotorFSMapCommands: View {
+    @Bindable var store: RotorFSUIStore
+    let groups: [[RotorFSMapCommand]]
+
+    var body: some View {
+        ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
+            if index > 0 { Divider() }
+            ForEach(group) { command in
+                Button(store.title(of: command)) { store.perform(command) }
+                    .disabled(!store.isEnabled(command))
+            }
+        }
+    }
+}
+
+/// What a drop on the window or the Dock icon will take: one folder that
+/// is a folder to a person too. An app or another package is a directory
+/// on disk and a single thing in Finder, and is not shared as a folder.
+enum RotorFSFolderDrop {
+    static func isFolder(_ url: URL) -> Bool {
+        guard url.isFileURL,
+              let values = try? url.resourceValues(
+                forKeys: [.isDirectoryKey, .isPackageKey]) else { return false }
+        return values.isDirectory == true && values.isPackage != true
+    }
+}
+
+/// The window's drop: one item, while Share a Folder can begin. The frame
+/// the window draws follows this, so it is never drawn for a drag the
+/// window will refuse. Whether the one item is a folder is known only once
+/// it is dropped and read, and one that is not is refused with the
+/// system's beep rather than taken and ignored.
+struct RotorFSFolderDropDelegate: DropDelegate {
+    let store: RotorFSUIStore
+    @Binding var isTargeted: Bool
+
+    func validateDrop(info: DropInfo) -> Bool {
+        info.itemProviders(for: [.fileURL]).count == 1 &&
+            store.canBeginShareFolder
+    }
+
+    func dropEntered(info: DropInfo) { isTargeted = validateDrop(info: info) }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: validateDrop(info: info) ? .copy : .forbidden)
+    }
+
+    func dropExited(info: DropInfo) { isTargeted = false }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
+        guard validateDrop(info: info),
+              let provider = info.itemProviders(for: [.fileURL]).first
+        else { return false }
+        let store = store
+        _ = provider.loadObject(ofClass: URL.self) { url, _ in
+            Task { @MainActor in
+                guard let url, RotorFSFolderDrop.isFolder(url) else {
+                    NSSound.beep()
+                    return
+                }
+                // The store ends the access it is handed, as it does for
+                // a folder Finder's service sends; begin it here so the
+                // two are a pair.
+                _ = url.startAccessingSecurityScopedResource()
+                if !store.beginShareFolder(from: url) {
+                    url.stopAccessingSecurityScopedResource()
+                    NSSound.beep()
+                }
+            }
+        }
+        return true
     }
 }
 
@@ -420,6 +485,29 @@ enum RotorFSAppWindows {
         kinds.object(forKey: window).flatMap { Kind(rawValue: $0 as String) }
     }
 
+    /// The name the RotorFS window's frame is saved under.
+    static let frameAutosaveName = "RotorFSWindow"
+
+    /// Puts the RotorFS window back where it was left, at the size it was
+    /// left, and keeps saving both. The scene restores nothing by itself,
+    /// so an app that teaches people to close its window reopened it at
+    /// the default size and place every time.
+    ///
+    /// The saved frame is read at once and applied on the next turn of the
+    /// main queue: SwiftUI gives a window its default size after the view
+    /// moves into it, which undid a frame restored any earlier, and saved
+    /// that default over the one being restored. Measured in a scratch app:
+    /// restored at once, the place came back and the size did not.
+    static func rememberFrame(of window: NSWindow) {
+        guard window.frameAutosaveName != frameAutosaveName else { return }
+        let restored = window.setFrameUsingName(frameAutosaveName)
+            ? window.frame : nil
+        DispatchQueue.main.async {
+            if let restored { window.setFrame(restored, display: true) }
+            window.setFrameAutosaveName(frameAutosaveName)
+        }
+    }
+
     /// Gives the RotorFS window full screen: the green button, Enter Full
     /// Screen and Full Screen Tile. The host calls it whenever RotorFS is a
     /// regular app. SwiftUI sets a window's full-screen behavior from the
@@ -460,7 +548,9 @@ struct RotorFSWindowTag: NSViewRepresentable {
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            if let window { RotorFSAppWindows.tag(window, as: kind) }
+            guard let window else { return }
+            RotorFSAppWindows.tag(window, as: kind)
+            if kind == .management { RotorFSAppWindows.rememberFrame(of: window) }
         }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }

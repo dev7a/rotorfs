@@ -8,16 +8,16 @@ import UniformTypeIdentifiers
 ///
 /// The surfaces are not here: a page is the window's own `.background`
 /// and a card the level above it, `.background.secondary`, in both
-/// appearances — the pair a grouped `Form` draws its sections on, so the
-/// Network list and the Map's cards are one surface.
+/// appearances — the pair a grouped `Form` draws its sections on, so a
+/// card and a Settings section are one surface.
 enum RotorFSPalette {
-    /// Tiles, cable and node. The accent is the user's theme colour and
-    /// nothing else: RotorFS declares no accent of its own (no
-    /// `NSAccentColorName`, no AccentColor asset), so under Multicolor this
-    /// is the system blue Finder's folders wear and under Graphite the same
-    /// grey, the way Finder's folders follow Theme › Color. A `Color`
-    /// rather than `.tint`, since the tile's gradient and the cable's fade
-    /// both need one.
+    /// Tiles, and whatever else follows the system. The accent is the
+    /// user's theme colour and nothing else: RotorFS declares no accent of
+    /// its own (no `NSAccentColorName`, no AccentColor asset), so under
+    /// Multicolor this is the system blue Finder's folders wear and under
+    /// Graphite the same grey, the way Finder's folders follow
+    /// Theme › Color. A `Color` rather than `.tint`, since the tile's
+    /// gradient needs one.
     static let accent = Color.accentColor
 
     /// Appearance › Folder color, the global preference Finder's folders
@@ -66,15 +66,18 @@ enum RotorFSRowStyle: Equatable, Sendable {
 /// pending or away says so with its grey, faded picture, its secondary
 /// name, its rows' grey tiles and its state line.
 ///
-/// A card is told from the page by its fill alone, as a grouped form's
-/// section is; only the dashed card draws an edge, since the dash is what
-/// says the Mac is not trusted yet. The card is also the container shape
-/// of what it holds, so a surface inside it, such as the setup banner,
-/// draws its corners concentric with the card's.
+/// A card is told from the page by its fill, as a grouped form's section
+/// is, and by a hairline round it: the fill alone is a step of a few per
+/// cent, which a dim screen or a bright room takes away. The dashed card
+/// draws its dash in the hairline's place, since the dash is what says
+/// the Mac is not trusted yet. The card is also the container shape of
+/// what it holds, so a surface inside it can draw its corners concentric
+/// with the card's.
 struct RotorFSCardChrome: ViewModifier {
     static let cornerRadius: CGFloat = 20
 
     var isDashed = false
+    @Environment(\.colorSchemeContrast) private var contrast
     /// How wide the card draws: the Map's 300 pt column, or nil for a
     /// page's card, which is as wide as the page it sits on. The fill,
     /// the corners and the padding are the same either way, so a card is
@@ -95,6 +98,12 @@ struct RotorFSCardChrome: ViewModifier {
                     shape.strokeBorder(
                         .separator.opacity(0.9),
                         style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                } else {
+                    // Half a point is one pixel on every screen a Mac
+                    // ships with; Increase Contrast gets the whole point.
+                    shape.strokeBorder(
+                        .separator,
+                        lineWidth: contrast == .increased ? 1 : 0.5)
                 }
             }
             .containerShape(shape)
@@ -106,19 +115,29 @@ extension View {
         modifier(RotorFSCardChrome(isDashed: isDashed, width: width))
     }
 
-    /// One column of the Map: the card, or the stack of them, in a 300 pt
-    /// scroller. The columns are what scrolls, so a card taller than the
-    /// window scrolls inside its column instead of spilling over the
-    /// footer at the window's 600 pt minimum height.
-    func rotorFSMapColumn() -> some View {
-        ScrollView(.vertical) {
-            padding(.bottom, 16)
+    /// A row the Folder menu acts on: any click in it selects it, a
+    /// button's included, so the menu follows what was last touched, and
+    /// the selection is drawn as a list draws one. The caller adds
+    /// `rotorFSSelectionTraits` after it has made the row one
+    /// accessibility element, so the trait and the action land on the
+    /// row and not on the controls inside it.
+    func rotorFSSelectable(
+        _ isSelected: Bool, select: @escaping () -> Void
+    ) -> some View {
+        background {
+            if isSelected { RotorFSSelectionGround() }
         }
-        .scrollIndicators(.automatic)
-        // A card the column cuts fades at the edge instead of ending in
-        // a hard line through its text.
-        .scrollEdgeEffectStyle(.soft, for: .bottom)
-        .frame(width: 300)
+        .simultaneousGesture(TapGesture().onEnded(select))
+    }
+
+    /// What VoiceOver and the keyboard get of a selectable row: that it
+    /// is selected, and a Select action, since a click is not something
+    /// either of them makes.
+    func rotorFSSelectionTraits(
+        _ isSelected: Bool, select: @escaping () -> Void
+    ) -> some View {
+        accessibilityAddTraits(isSelected ? .isSelected : [])
+            .accessibilityAction(named: "Select", select)
     }
 
     /// A tooltip only when there is something to say.
@@ -132,8 +151,36 @@ extension View {
     }
 }
 
-/// The small-caps caption above a card's list: SETUP, SHARING, FOLDERS
-/// FROM THIS MAC.
+/// The ground behind a selected row: the accent, lightly, a little wider
+/// than the row's words. In a window that is not the active one it is
+/// grey, as a list's selection is, and under Increase Contrast it has an
+/// edge, since a light tint alone is a difference of a few per cent.
+struct RotorFSSelectionGround: View {
+    @Environment(\.controlActiveState) private var activeState
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let isActive = activeState != .inactive
+        shape
+            .fill(isActive
+                ? AnyShapeStyle(Color.accentColor.opacity(0.2))
+                : AnyShapeStyle(.quaternary))
+            .overlay {
+                if contrast == .increased {
+                    shape.strokeBorder(
+                        isActive ? Color.accentColor : Color.secondary,
+                        lineWidth: 1)
+                }
+            }
+            .padding(.horizontal, -8)
+            .accessibilityHidden(true)
+    }
+}
+
+/// The header above a card's list: a few words in the weight of a
+/// section header, as a grouped form writes one. Not capitals: a row of
+/// them over every list was the loudest type on the card.
 struct RotorFSCardCaption: View {
     private let text: String
 
@@ -141,23 +188,29 @@ struct RotorFSCardCaption: View {
         self.text = text
     }
 
-    /// Written in title case and drawn in capitals, so VoiceOver reads the
-    /// words rather than spelling them.
     var body: some View {
         Text(text)
-            .textCase(.uppercase)
-            .font(.subheadline.weight(.semibold))
-            .tracking(0.5)
+            .font(.callout.weight(.semibold))
             .foregroundStyle(.secondary)
             .padding(.top, 2)
             .accessibilityAddTraits(.isHeader)
     }
 }
 
+extension AnyTransition {
+    /// How a card or a row arrives on the Map and leaves it: it fades,
+    /// from very slightly small. A user who has asked for less motion
+    /// gets it in place.
+    static func rotorFSArrival(_ reduceMotion: Bool) -> AnyTransition {
+        reduceMotion
+            ? .identity : .opacity.combined(with: .scale(scale: 0.97))
+    }
+}
+
 // MARK: - Dates
 
-/// How RotorFS names a day. Three surfaces write these two sentences now
-/// — a Mac card, a Network row and the Mac details popover — so the forms
+/// How RotorFS names a day. Two surfaces write these two sentences — a
+/// Mac card and the Mac details popover — so the forms
 /// live here with the rest of the shared chrome rather than on any one of
 /// them, and a reader who has met one meets the same words in the others.
 enum RotorFSDateText {
@@ -197,6 +250,7 @@ struct RotorFSCardRowIcon: View {
 
     var body: some View {
         Image(systemName: systemImage)
+            .contentTransition(.symbolEffect(.replace))
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(.white)
             .frame(width: 22, height: 22)
@@ -366,7 +420,8 @@ struct RotorFSCardStatusDot: View {
 
 // MARK: - Destructive confirmations
 
-/// The alert behind Forget Connection… and Remove Share…, over
+/// The alert behind Forget Connection…, Remove Share… and a share's
+/// switch turned off while a Mac has the folder open, over
 /// `RotorFSDestructiveConfirmation`, so a mounted connection is refused
 /// with OK rather than offered a Forget that fails.
 ///
@@ -446,19 +501,27 @@ struct RotorFSFolderRowView: View {
     /// The menu's `openRotorFS()`, for the one verb whose alert the window
     /// hosts; nil on the card, which is already inside that window.
     var openWindow: (() -> Void)?
-    /// The pointer is over the row, which is when its `…` shows.
-    @State private var isHovering = false
-    /// Full Keyboard Access reaches the row's menu without a pointer,
-    /// so focus shows it the way hover does.
-    @FocusState private var menuIsFocused: Bool
+    /// True for a moment after the folder opens in Finder: the tile wears
+    /// a checkmark, so a Connect is seen to have worked. Nothing waits on
+    /// it — Show in Finder is already at the row's edge.
+    @State private var hasJustConnected = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// How long the checkmark stays.
+    static let connectedSeconds = 1.6
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 10) {
                     RotorFSCardRowIcon(
-                        systemImage: "externaldrive.fill",
-                        tint: row.isFaded ? .gray : RotorFSPalette.accent)
+                        systemImage: hasJustConnected
+                            ? "checkmark" : "externaldrive.fill",
+                        tint: hasJustConnected
+                            ? .green
+                            : row.isFaded ? .gray : RotorFSPalette.accent)
+                        .animation(
+                            reduceMotion ? nil : .snappy(duration: 0.3),
+                            value: hasJustConnected)
                     RotorFSCardRowLabel(
                         title: row.name, status: row.statusLine,
                         isFaded: row.isFaded)
@@ -472,8 +535,13 @@ struct RotorFSFolderRowView: View {
                 // control had theirs: a path broke mid-name, an offer took
                 // four lines, and the control sat halfway down the row.
                 // They start under the words, as the remedy below does.
+                // Where the volume is on this Mac is not one of them:
+                // Show in Finder takes a reader there, Copy Path hands it
+                // over, and the row's tooltip says it with the way to
+                // disconnect. A path under every open folder was a line
+                // of type nobody had asked for.
                 RotorFSCardRowDetails(
-                    location: locationLine,
+                    location: nil,
                     note: row.recoveryLine ?? row.availabilityNote ??
                         row.fasterLinkLine ?? row.moreLinksLine,
                     attention: row.attentionLine,
@@ -502,13 +570,56 @@ struct RotorFSFolderRowView: View {
                     .accessibilityIdentifier(
                         "folder-row-remedy-\(row.trustID.uuidString.lowercased())-\(row.shareID.uuidString.lowercased())")
             }
+            // Forget Connection… takes the same line for the same reason:
+            // at the trailing edge of a 300 pt card the title was cut to
+            // "Forget Connec…" inside its own button. Under the sentence
+            // that says the folder is gone it has the card's width, and it
+            // reads as the answer to that sentence.
+            if let mount = forgettableMount {
+                Button("Forget Connection…") {
+                    openWindow?()
+                    store.beginForgetConnection(mount)
+                }
+                .controlSize(.small)
+                .disabled(!row.canForget || actionsDisabled)
+                .accessibilityLabel("Forget the connection to \(row.name)")
+                .padding(.leading, 32)
+                .accessibilityIdentifier(
+                    "folder-row-forget-\(row.trustID.uuidString.lowercased())-\(row.shareID.uuidString.lowercased())")
+            }
         }
         .padding(.vertical, style.verticalPadding)
         .contentShape(Rectangle())
-        .onHover { isHovering = $0 }
-        .rotorFSHelp(row.interruptionWarning ?? row.mount?.ejectInstruction)
+        .rotorFSHelp(row.interruptionWarning ?? locationHelp)
+        .rotorFSSelectable(
+            style == .card && store.selection ==
+                .folder(trustID: row.trustID, shareID: row.shareID)
+        ) {
+            // The window's rows take the selection its menus act on; the
+            // menu bar extra has no menu bar of its own to act from.
+            guard style == .card else { return }
+            store.selection = .folder(
+                trustID: row.trustID, shareID: row.shareID)
+        }
         .contextMenu { menuItems }
+        .onChange(of: row.mount?.isMounted ?? false) { wasOpen, isOpen in
+            guard isOpen, !wasOpen else { return }
+            hasJustConnected = true
+        }
+        .task(id: hasJustConnected) {
+            guard hasJustConnected else { return }
+            try? await Task.sleep(for: .seconds(Self.connectedSeconds))
+            hasJustConnected = false
+        }
         .accessibilityElement(children: .contain)
+        .rotorFSSelectionTraits(
+            style == .card && store.selection ==
+                .folder(trustID: row.trustID, shareID: row.shareID)
+        ) {
+            guard style == .card else { return }
+            store.selection = .folder(
+                trustID: row.trustID, shareID: row.shareID)
+        }
         .accessibilityLabel(row.accessibilitySummary)
         .accessibilityIdentifier(
             "folder-row-\(row.trustID.uuidString.lowercased())-\(row.shareID.uuidString.lowercased())")
@@ -522,6 +633,18 @@ struct RotorFSFolderRowView: View {
         return RotorFSUISnapshot.abbreviatedPath(path)
     }
 
+    /// The row's tooltip while nothing is wrong: where the volume is on
+    /// this Mac, then how it is disconnected. The path left the row's
+    /// lines, so this is where a reader who wants it finds it without a
+    /// menu.
+    private var locationHelp: String? {
+        let lines = [
+            locationLine.map { "In Finder at \($0)." },
+            row.mount?.ejectInstruction,
+        ].compactMap { $0 }
+        return lines.isEmpty ? nil : lines.joined(separator: " ")
+    }
+
     /// Show in Finder is shown, if disabled, whenever the connection holds
     /// a session or a volume; nothing else sits where a switch would.
     private var showsReveal: Bool {
@@ -533,10 +656,8 @@ struct RotorFSFolderRowView: View {
     /// the dismissals, and the guidelines ask for the same commands in the
     /// main interface. `ellipsis.circle` is the system's "more actions"
     /// glyph, borderless, one step smaller than the card's details button.
-    /// It shows while the pointer is over the row, or while keyboard focus
-    /// is on it, the way a dense system list reveals its row controls, in
-    /// a slot the row always reserves so nothing shifts as it comes and
-    /// goes; the control stays in the accessibility tree at every opacity.
+    /// It is always drawn: shown only under the pointer, the row gave no
+    /// sign that it had commands at all.
     private var menuButton: some View {
         Menu {
             menuItems
@@ -548,12 +669,30 @@ struct RotorFSFolderRowView: View {
         .buttonStyle(.borderless)
         .menuIndicator(.hidden)
         .frame(width: 18)
-        .focused($menuIsFocused)
-        .opacity(isHovering || menuIsFocused ? 1 : 0)
         .help("More actions")
         .accessibilityLabel("Actions for \(row.name)")
         .accessibilityIdentifier(
             "folder-row-menu-\(row.trustID.uuidString.lowercased())-\(row.shareID.uuidString.lowercased())")
+    }
+
+    /// The mount of a row with one thing left to do with it: a folder its
+    /// Mac no longer shares, or one reached through a trust that has been
+    /// removed, with no Connect and nothing Finder can be pointed at. A
+    /// dropped row Finder can still be pointed at keeps Show in Finder at
+    /// its trailing edge — a volume RotorFS could not prove absent counts,
+    /// since that is exactly the row that has to go and look — and Forget
+    /// is refused until the volume is ejected, which the menu's own Forget
+    /// Connection… states in its alert. Nil while the trailing edge holds a
+    /// verb or a spinner of its own.
+    private var forgettableMount: RotorFSMountPresentation? {
+        guard !row.isUpgrading, !row.isReconnecting,
+              !(row.isPending && !row.occupiesSessionOrVolume),
+              !row.offersReconnect, !row.offersUpgrade, !row.offersConnect,
+              !row.connectionState.isTransitioning,
+              let mount = row.mount,
+              row.presence == .dropped || mount.trustWasRemoved,
+              !row.occupiesSessionOrVolume, !row.canReveal else { return nil }
+        return mount
     }
 
     @ViewBuilder
@@ -606,26 +745,6 @@ struct RotorFSFolderRowView: View {
             ProgressView()
                 .controlSize(.mini)
                 .accessibilityLabel(row.connectionTitle)
-        } else if let mount = row.mount,
-                  row.presence == .dropped || mount.trustWasRemoved,
-                  !row.occupiesSessionOrVolume, !row.canReveal {
-            // A folder its Mac no longer shares, or one reached through a
-            // trust that has been removed, has no Connect and nothing
-            // Finder can be pointed at, so the one thing left to do with
-            // the row is the one the trailing edge offers. A dropped row
-            // Finder can still be pointed at keeps Show in Finder below —
-            // a volume RotorFS could not prove absent counts, since that
-            // is exactly the row that has to go and look — and Forget is
-            // refused until the volume is ejected, which the menu's own
-            // Forget Connection… states in its alert.
-            Button("Forget Connection…") {
-                openWindow?()
-                store.beginForgetConnection(mount)
-            }
-            .controlSize(.small)
-            .disabled(!row.canForget || actionsDisabled ||
-                row.connectionState.isTransitioning)
-            .accessibilityLabel("Forget the connection to \(row.name)")
         } else if showsReveal {
             Button("Show in Finder") { store.showInFinder(row) }
                 .controlSize(.small)
@@ -676,7 +795,7 @@ struct RotorFSFolderRowView: View {
                 RotorFSPasteboard.copy(mount.id.uuidString.lowercased())
             }
         }
-        Button("Copy Trust ID") {
+        Button("Copy Pairing ID") {
             RotorFSPasteboard.copy(row.trustID.uuidString.lowercased())
         }
         // A report is for a sentence that reports a problem: the status
@@ -742,11 +861,6 @@ struct RotorFSShareRowView: View {
     /// hosts; nil on the card, which is already inside that window.
     var openWindow: (() -> Void)?
     @State private var pendingSwitch = RotorFSPendingSwitchState()
-    /// The pointer is over the row, which is when its `…` shows.
-    @State private var isHovering = false
-    /// Full Keyboard Access reaches the row's menu without a pointer,
-    /// so focus shows it the way hover does.
-    @FocusState private var menuIsFocused: Bool
 
     var body: some View {
         HStack(spacing: 10) {
@@ -755,6 +869,7 @@ struct RotorFSShareRowView: View {
                 tint: RotorFSPalette.folderColor(named: store.folderColorName))
             RotorFSCardRowLabel(
                 title: share.name, status: statusLine,
+                note: usersNote,
                 attention: error?.message ?? share.failureDetail)
             menuButton
             Toggle("Share \(share.name)", isOn: isOn)
@@ -778,9 +893,20 @@ struct RotorFSShareRowView: View {
         }
         .padding(.vertical, style.verticalPadding)
         .contentShape(Rectangle())
-        .onHover { isHovering = $0 }
+        .rotorFSSelectable(
+            style == .card && store.selection == .share(share.id)
+        ) {
+            guard style == .card else { return }
+            store.selection = .share(share.id)
+        }
         .contextMenu { menuItems }
         .accessibilityElement(children: .contain)
+        .rotorFSSelectionTraits(
+            style == .card && store.selection == .share(share.id)
+        ) {
+            guard style == .card else { return }
+            store.selection = .share(share.id)
+        }
         .accessibilityLabel(accessibilitySummary)
         .accessibilityIdentifier("share-row-\(share.id.uuidString.lowercased())")
     }
@@ -790,6 +916,14 @@ struct RotorFSShareRowView: View {
             ? "\(share.state.title)…" : share.access.title
     }
 
+    /// Who the switch beside this row would cut off right now.
+    private var use: RotorFSShareUse { store.snapshot.use(of: share) }
+
+    /// "MacBook is using it.", under the access: a quiet line, since
+    /// nothing is wrong, and the only sign on this card that turning the
+    /// switch off interrupts someone.
+    private var usersNote: String? { use.note }
+
     /// The store's own error for this share, such as a refused Remove
     /// Share…; it outranks the share's failure detail on the row.
     private var error: RotorFSActionErrorPresentation? {
@@ -797,15 +931,16 @@ struct RotorFSShareRowView: View {
     }
 
     private var accessibilitySummary: String {
-        guard let error else { return share.accessibilitySummary }
-        return "\(share.accessibilitySummary), \(error.message)"
+        let summary = [share.accessibilitySummary, usersNote]
+            .compactMap { $0 }.joined(separator: ", ")
+        guard let error else { return summary }
+        return "\(summary), \(error.message)"
     }
 
     /// The row's menu as a visible control, beside the switch. The context
     /// menu stays, but Change Access…, Remove Share… and the copies have
     /// no other route on the card, and a hidden menu is not one the
-    /// guidelines count. Shown while the pointer is over the row or focus
-    /// is on it, in a slot the row always reserves, as the folder row's is.
+    /// guidelines count. Always drawn, as the folder row's is.
     private var menuButton: some View {
         Menu {
             menuItems
@@ -817,8 +952,6 @@ struct RotorFSShareRowView: View {
         .buttonStyle(.borderless)
         .menuIndicator(.hidden)
         .frame(width: 18)
-        .focused($menuIsFocused)
-        .opacity(isHovering || menuIsFocused ? 1 : 0)
         .help("More actions")
         .accessibilityLabel("Actions for \(share.name)")
         .accessibilityIdentifier(
@@ -870,6 +1003,16 @@ struct RotorFSShareRowView: View {
                 pendingSwitch.displayedValue(fallback: share.switchIsOn)
             },
             set: { value in
+                // Turning off a folder another Mac has open, or may
+                // have, ends that Mac's session, so the window asks first.
+                // The switch stays on until the answer: nothing has been
+                // stopped, and the binding still reads the share's own
+                // state.
+                if !value, use != .none {
+                    openWindow?()
+                    store.beginStopShare(share)
+                    return
+                }
                 guard pendingSwitch.begin(value) else { return }
                 Task {
                     if value {
