@@ -19,7 +19,7 @@
   </nav>
   <article class="doc-body">
 
-<h2 id="other-mac">The other Mac doesn’t appear or can’t be trusted</h2>
+<h2 id="other-mac">The other Mac doesn’t appear or can’t be paired</h2>
 <p>On both Macs, check that:</p>
 <ul>
   <li>RotorFS shows <strong>Ready</strong> on the <strong>This Mac</strong> card.</li>
@@ -28,7 +28,7 @@
   <li>Both Macs run the same release of RotorFS.</li>
   <li>Both Macs have Thunderbolt 5. A Mac with Thunderbolt 4 can’t pair.</li>
 </ul>
-<p>If <strong>Connect…</strong> is dimmed on the other Mac’s card, the reason is shown under it.</p>
+<p>If <strong>Pair…</strong> is dimmed on the other Mac’s card, the reason is shown under it.</p>
 
 <h2 id="finder-integration">Finder integration is off after an update</h2>
 <p>That’s expected: macOS turns it off whenever the app is replaced. Click <strong>Open System Settings…</strong> next to <strong>Finder integration</strong> and turn RotorFS on under <strong>File System Extensions</strong>.</p>
@@ -49,7 +49,7 @@
 <p>RotorFS can’t read its saved configuration on this Mac, either because the file is damaged or because a newer release saved it. If a newer release saved it, install that release to keep your configuration. Otherwise, check what a reset forgets in <a href="../guide/#reset">the guide</a>, then click <strong>Reset RotorFS…</strong> on the <strong>This Mac</strong> card.</p>
 
 <h2 id="interrupted">A folder says its connection was interrupted</h2>
-<p>The route under the folder went away, for example because a cable was unplugged. While the volume is still in Finder, RotorFS can bring it back over a route that still works. With <strong>Reconnect folders automatically</strong> on in <strong>Settings → General</strong>, as it is by default, it does this by itself: the folder’s row says <strong>Reconnecting…</strong>, and RotorFS tries within seconds, then less often for an hour, and again whenever a cable or network comes back. To try right away, click the <strong>…</strong> button next to the folder and choose <strong>Reconnect Now</strong>. After the hour, or with the switch off, click <strong>Reconnect</strong> on the folder’s row.</p>
+<p>The route under the folder went away, for example because a cable was unplugged. While the volume is still in Finder, RotorFS can bring it back over a route that still works. With <strong>Reconnect folders automatically</strong> on in <strong>Settings → Connections</strong>, as it is by default, it does this by itself: the folder’s row says <strong>Reconnecting…</strong>, and RotorFS tries within seconds, then less often for an hour, and again whenever a cable or network comes back. To try right away, click the <strong>…</strong> button next to the folder and choose <strong>Reconnect Now</strong>. After the hour, or with the switch off, click <strong>Reconnect</strong> on the folder’s row.</p>
 <p>When RotorFS doesn’t offer <strong>Reconnect</strong>, for example because its background service restarted, or because the sharing Mac changed the folder to <strong>Read Only</strong> while you had it open read and write, eject the volume if it’s still in Finder, then click <strong>Connect</strong>.</p>
 <p>A write in progress when the route went away fails and can be left partly written, and reconnecting doesn’t resend it, whether RotorFS reconnects by itself or you click <strong>Reconnect</strong>, so check files you were saving at that moment.</p>
 
@@ -58,10 +58,10 @@
 
 <h2 id="file-not-found">A file created on another Mac can’t be found</h2>
 <p>When an app looks for a name on a RotorFS volume and finds nothing, macOS remembers that the name is missing. So if an app looked for a file before another Mac created it, macOS can keep reporting <code>No such file or directory</code> for it, even though the folder listing shows it.</p>
-<p>With <strong>Recheck missing items from other Macs</strong> on in Settings, as it is by default from macOS 27.2, the file turns up within seconds, except at the top level of the shared folder. At the top level, before macOS 27.2 or with the switch off, eject the volume and click <strong>Connect</strong>. <strong>Reconnect</strong> doesn’t help, because it resumes the same volume.</p>
+<p>With <strong>Recheck missing items from other Macs</strong> on in <strong>Settings → Advanced</strong>, as it is by default from macOS 27.2, the file turns up within seconds, except at the top level of the shared folder. At the top level, before macOS 27.2 or with the switch off, eject the volume and click <strong>Connect</strong>. <strong>Reconnect</strong> doesn’t help, because it resumes the same volume.</p>
 
 <h2 id="name-taken">A name another Mac deleted is still taken</h2>
-<p>macOS also remembers the item it found at each name. If the sharing Mac deletes, moves or replaces a file or folder your Mac has seen, making a new folder or alias with that name can fail with <code>File exists</code>. With <strong>Watch for items other Macs remove</strong> on in Settings, as it is by default, RotorFS has macOS forget the old item within about 5 seconds, unless an app on your Mac still has it open. Right after you connect, and when the other Mac changes thousands of items at once, it can miss some; those free up as with the switch off. With the switch off, making a file there still works, and the name frees up for a folder or alias once something on your Mac looks at the old item, such as <code>ls -l</code> of the name, from about 10 seconds after your Mac last looked at it.</p>
+<p>macOS also remembers the item it found at each name. If the sharing Mac deletes, moves or replaces a file or folder your Mac has seen, making a new folder or alias with that name can fail with <code>File exists</code>. With <strong>Watch for items other Macs remove</strong> on in <strong>Settings → Advanced</strong>, as it is by default, RotorFS has macOS forget the old item within about 5 seconds, unless an app on your Mac still has it open. Right after you connect, and when the other Mac changes thousands of items at once, it can miss some; those free up as with the switch off. With the switch off, making a file there still works, and the name frees up for a folder or alias once something on your Mac looks at the old item, such as <code>ls -l</code> of the name, from about 10 seconds after your Mac last looked at it.</p>
 
 <h2 id="stale-handle">A folder shows “Stale NFS file handle”</h2>
 <p>If the sharing Mac deletes a folder and makes a new one with the same name, macOS on your Mac still remembers the old folder. With <strong>Watch for items other Macs remove</strong> on, RotorFS has macOS forget it within about 5 seconds. Otherwise, or in those first seconds, the first app that lists it or opens something in it gets <code>No such file or directory</code> once; RotorFS then has macOS forget the old folder, and the next try finds the new one, at the top level of the shared folder too.</p>
@@ -71,6 +71,9 @@
 <p>A copy can’t go faster than the slower of two disks: the sharing Mac’s disk, for files that aren’t already in its memory, and the disk you copy to. In our tests, over two Thunderbolt 5 cables, copying the way Finder does ran at about 12.7 GB/s from the sharing Mac’s memory, as fast as the receiving Mac’s internal SSD could write. Files the sharing Mac had to read from its disk copied at about the speed that disk reads them on the sharing Mac itself.</p>
 <p><code>cp</code> is slow on any volume that a file system extension provides, RotorFS included. It copies a file without the file cache, one 1 MiB piece at a time, each waiting for the last, and ran at about 2.4 GB/s in the same tests. The <code>rsync</code> that comes with macOS is slower still. Use Finder or <code>ditto</code> for large files:</p>
 <pre><code>ditto /Volumes/hub/large-file.bin ~/Downloads/large-file.bin</code></pre>
+
+<h2 id="report">Copy a report of a problem</h2>
+<p>Where RotorFS reports a problem, such as a setup step that failed or a pairing that didn’t complete, a small gray chip under the sentence shows a report code that starts with <code>RFS-</code>. Click the chip to copy a report: the code, the sentence, the RotorFS build, the Mac’s name, the route and the time. For a problem on a folder’s row, click the <strong>…</strong> button next to the folder and choose <strong>Copy Report</strong>. Paste the report when you <a href="../support/">ask for help</a>.</p>
 
 <p class="more">The <a href="https://github.com/dev7a/rotorfs/blob/main/docs/USER_GUIDE.md#troubleshooting">user guide on GitHub</a> has more on each of these. Still stuck? See <a href="../support/">Support</a>.</p>
 

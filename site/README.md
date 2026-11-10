@@ -31,7 +31,9 @@ Then open <http://localhost:8000/>.
 - The site's address is written once, as `SITE_URL` in `build.py`. Every
   link between pages is relative, so the site also works on its own domain:
   to move it, change `SITE_URL` and set the domain in the repository's Pages
-  settings.
+  settings. The app's Help menu opens the guide and troubleshooting pages by
+  their full addresses, `RotorFSHelpLink` in `App/RotorFSApp.swift`, so change
+  those with it, and when either page moves.
 
 `.github/workflows/pages.yml` runs the same build and check on every pull
 request that touches the site, and on `main` in dev7a/rotorfs it publishes

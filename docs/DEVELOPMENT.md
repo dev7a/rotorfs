@@ -189,7 +189,7 @@ The Agent from the old copy notices that its app was replaced. It keeps going
 until nothing is using it, and then exits, and launchd starts the new Agent.
 A RotorFS volume on this Mac, or another Mac's session on a folder this Mac
 shares, holds it for as long as it lasts. Other work in flight, such as a
-trust exchange or an access change, holds it for six minutes at most. A
+pairing or an access change, holds it for six minutes at most. A
 share that only listens does not hold it. Until it exits, the app says RotorFS
 is finishing an update, and what it is waiting for. An Agent with no team
 identifier, from an ad hoc signed or unsigned build, never retires this way.
@@ -297,8 +297,8 @@ Extensions → File System Extensions**. A run that stops after step 3 and
 before step 7 tries to register the Agent again for whichever app is
 installed before it exits.
 
-Shares, saved connections, trusts, and their transactions persist in the App
-Group container across the replacement, and a build that moves the
+Shares, saved connections, trust records and their transactions persist in
+the App Group container across the replacement, and a build that moves the
 configuration schema forward migrates them; see
 [Configuration format changes](#configuration-format-changes). A configuration
 RotorFS cannot read is left untouched. This Mac's card, the menu bar and
@@ -392,9 +392,9 @@ share server :19820+ <--- session setup ---> credential broker / FSKit
   loads its inventory, so share a folder through the app.
 - One peer-control server, hosted on an agent thread, listens on fixed TCP
   port `19819` and advertises `_rotorfs._tcp` over Bonjour, on Ethernet and
-  Wi-Fi only while this Mac trusts another Mac, or is finishing the removal
-  of one (at most 24 hours). Each share takes its own TCP port, the next free
-  one from `19820` up to `19999`.
+  Wi-Fi only while this Mac is paired with another Mac, or is finishing
+  unpairing from one (at most 24 hours). Each share takes its own TCP port,
+  the next free one from `19820` up to `19999`.
 - `RotorFSAgent` hosts each running share's server and each explicit saved
   connection's session on threads of its own and supervises peer control. It
   never mounts a saved connection automatically.
