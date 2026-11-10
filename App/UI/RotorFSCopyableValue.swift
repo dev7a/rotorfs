@@ -71,11 +71,28 @@ struct RotorFSCopyableValue: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            if canonical == displayed {
+            if canonical == displayed, let spoken {
+                // The spoken form goes on a container that stands in for
+                // the text, never on the text: see the branch below.
+                HStack(spacing: 0) {
+                    Text(displayed)
+                        .font(.callout.monospaced())
+                        .textSelection(.enabled)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(spoken)
+                .accessibilityAddTraits(.isStaticText)
+            } else if canonical == displayed {
+                // No label of its own: selectable text reads what it shows.
+                // A label on selectable text crashes the app. Asked for its
+                // title by VoiceOver, or any accessibility client, once its
+                // pane has been reached by switching Settings tabs, SwiftUI
+                // looks the label up through the text view, which asks
+                // SwiftUI again, without end (macOS 27.2). script/test.sh
+                // refuses the pair anywhere in the app.
                 Text(displayed)
                     .font(.callout.monospaced())
                     .textSelection(.enabled)
-                    .accessibilityLabel(spoken ?? Text(displayed))
             } else {
                 // Selecting a transformed display form would copy it
                 // verbatim; only the button and menu produce the

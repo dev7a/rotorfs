@@ -991,6 +991,18 @@ if ! swift_has 'reduceMotion ? .held : .pulsing' "$APP_UI/RotorFSLinkView.swift"
   echo "The App's views lost a hookup: Reduce Motion, the notification switch, Settings…, a dismissal's error, the rows' modal gate, or Show in Finder" >&2
   exit 1
 fi
+# Selectable text carries no accessibility label of its own. Asked for its
+# title once its Settings pane has been reached by a tab switch, SwiftUI
+# looks the label up through the text view without end, and RotorFS
+# crashes under VoiceOver (macOS 27.2).
+for file in "$APP_UI"/*.swift; do
+  if (( $(/usr/bin/tr -d '[:space:]' <"$file" |
+        /usr/bin/grep -o -F '.textSelection(.enabled).accessibilityLabel(' |
+        /usr/bin/wc -l) != 0 )); then
+    echo "Selectable text carries an accessibility label, which crashes the App under VoiceOver: ${file##*/}" >&2
+    exit 1
+  fi
+done
 # The window draws each Mac as its model's picture; only the menu bar
 # extra's rows, where macOS tints, keep the family's symbol tile.
 GLYPH_TILE_FILES="$({ /usr/bin/grep -l -F 'RotorFSDeviceGlyphView(' \
