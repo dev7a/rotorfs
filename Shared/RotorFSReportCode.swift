@@ -45,9 +45,13 @@ struct RotorFSReportCode: Equatable, Sendable {
         return String(sentence[range])
     }
 
+    /// The sentence as a person reads it: itself, or the authored one that
+    /// stands in for a sentence the background service wrote for a log.
+    /// Never the code. A surface that reports a problem draws the code
+    /// beside the sentence, as something to press, and a report is
+    /// assembled from the catalog, not from this.
     static func display(_ sentence: String) -> String {
-        guard let entry = matching(sentence) else { return sentence }
-        return "\(sentence) \(entry.code)"
+        matching(sentence).flatMap { shownAs[$0.code] } ?? sentence
     }
 
     /// The route is a vocabulary, never an address or an interface name.
@@ -139,10 +143,17 @@ extension RotorFSReportCode {
         _ interruption: RotorFSConnectionInterruption,
         trustRemoved: Bool, mac: String
     ) -> String {
+        // Who ended it, where that is known: a connection the other Mac
+        // closed is not one that dropped, and calling it unexpected put a
+        // fault on this Mac's screen for something a person there chose
+        // to do. A pairing that is gone keeps the unexpected form, whose
+        // advice is to pair again.
+        let lead = interruption.cause == .serverEnded && !trustRemoved
+            ? "\(mac) ended the connection." : "Disconnected unexpectedly."
         if interruption.mountOutcome == .exactPresent && interruption.resumable {
             return interruption.reconnectsAutomatically
-                ? "Disconnected unexpectedly. RotorFS keeps trying to reconnect it."
-                : "Disconnected unexpectedly. Reconnect to use it again."
+                ? "\(lead) RotorFS keeps trying to reconnect it."
+                : "\(lead) Reconnect to use it again."
         }
         // A restart is not an unexpected disconnect: it is RotorFS's own,
         // and the volume it left is the user's to eject. A trust that is
@@ -160,13 +171,13 @@ extension RotorFSReportCode {
         let advice: String
         switch interruption.mountOutcome {
         case .exactAbsent:
-            advice = trustRemoved ? "Trusting \(mac) again makes its folders available." : "Connect to open it again."
+            advice = trustRemoved ? "Pairing with \(mac) again makes its folders available." : "Connect to open it again."
         case .exactPresent:
-            advice = trustRemoved ? "Eject it in Finder; trusting \(mac) again makes its folders available." : "Eject it in Finder, then connect again."
+            advice = trustRemoved ? "Eject it in Finder; pairing with \(mac) again makes its folders available." : "Eject it in Finder, then connect again."
         case .unproved:
-            advice = trustRemoved ? "If it is still in Finder, eject it; trusting \(mac) again makes its folders available." : "If it is still in Finder, eject it, then connect again."
+            advice = trustRemoved ? "If it is still in Finder, eject it; pairing with \(mac) again makes its folders available." : "If it is still in Finder, eject it, then connect again."
         }
-        return "Disconnected unexpectedly. \(advice)"
+        return "\(lead) \(advice)"
     }
 
     static func readableMessage(_ message: String) -> String {

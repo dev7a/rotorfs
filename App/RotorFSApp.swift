@@ -71,10 +71,29 @@ private final class RotorFSHostDelegate: NSObject, NSApplicationDelegate {
     /// The policy the app is in. Every recompute compares against it so a
     /// burst of window notifications calls `setActivationPolicy` once.
     private var presence = RotorFSAppPresence.accessory
+    /// Whether one of RotorFS's own windows is open, as of the last pass
+    /// made while the app was not hidden (RotorFSAppPresence.hasOpenWindow).
+    private var hasOpenAppWindow = false
     private var pendingServiceActivationSheetID: UUID?
+    /// Launch has run its checks and set the app up. A folder dropped on
+    /// the Dock icon of a RotorFS that is not running arrives before
+    /// that, so it waits here until then.
+    private var hasFinishedLaunching = false
+    private var foldersDroppedBeforeLaunch: [URL] = []
+    /// RotorFS is quitting because it may not run where it is: no notice
+    /// about sharing belongs on the way out.
+    private var isRefusingToRun = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard checkInstallationLocation() else { return }
+        defer {
+            hasFinishedLaunching = true
+            if !foldersDroppedBeforeLaunch.isEmpty {
+                let urls = foldersDroppedBeforeLaunch
+                foldersDroppedBeforeLaunch = []
+                shareDroppedFolder(urls)
+            }
+        }
         // Read now, before an update can replace the app: a copy replaced
         // while it runs knows only by comparing the code it launched with
         // what stands at its place later.
@@ -174,7 +193,7 @@ private final class RotorFSHostDelegate: NSObject, NSApplicationDelegate {
             alert.alertStyle = .warning
             // The title says what is wrong; the text says what to do, and
             // names the disk image only when that is where RotorFS runs.
-            alert.messageText = "RotorFS Isn’t in Applications"
+            alert.messageText = "RotorFS isn’t in the Applications folder."
             alert.informativeText = Bundle.main.bundlePath.hasPrefix("/Volumes/")
                 ? "Quit RotorFS, move it to \(rotorFSInstalledApplicationPath), eject the disk image, and open the installed copy."
                 : "Quit RotorFS, move it to \(rotorFSInstalledApplicationPath), and open the installed copy."
@@ -186,6 +205,7 @@ private final class RotorFSHostDelegate: NSObject, NSApplicationDelegate {
             alert.accessoryView = copy
             alert.addButton(withTitle: "Quit")
             alert.runModal()
+            isRefusingToRun = true
             NSApplication.shared.terminate(nil)
             return false
         }
@@ -193,15 +213,16 @@ private final class RotorFSHostDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// The Dock icon and the main menu follow the app's own windows: the
-    /// Map or Settings on screen makes RotorFS a regular app, and closing,
-    /// minimising or hiding the last one puts it back in the menu bar
-    /// alone.
+    /// RotorFS window or Settings open makes RotorFS a regular app, and
+    /// closing the last one puts it back in the menu bar alone. A window
+    /// in the Dock and the windows of a hidden app are still open
+    /// (RotorFSAppPresence).
     ///
     /// Which window it is, and what opened it, make no difference: the menu
     /// bar's `Settings…` asks for the Settings scene and activates the app,
     /// and the window that appears is an app window here, so the Dock icon
     /// and the main menu come up with it exactly as they do behind
-    /// `Open RotorFS…`.
+    /// `Open RotorFS`.
     private func observeAppWindows() {
         let center = NotificationCenter.default
         for name in [
@@ -253,10 +274,13 @@ private final class RotorFSHostDelegate: NSObject, NSApplicationDelegate {
     /// Idempotent: the policy is set only when it actually changes, so the
     /// several notifications one window open sends cost one call.
     private func updatePresence() {
-        let hasVisibleAppWindow = NSApp.windows.contains { window in
-            window.isVisible && !window.isMiniaturized &&
-                RotorFSAppWindows.kind(of: window) != nil
-        }
+        hasOpenAppWindow = RotorFSAppPresence.hasOpenWindow(
+            previous: hasOpenAppWindow,
+            onScreenOrMiniaturized: NSApp.windows.contains { window in
+                (window.isVisible || window.isMiniaturized) &&
+                    RotorFSAppWindows.kind(of: window) != nil
+            },
+            isAppHidden: NSApp.isHidden)
         // The RotorFS window, which the store's trust request sheet is
         // presented on and which a scene's `onAppear` cannot answer for: a
         // miniaturised window and a hidden app both leave the view in the
@@ -273,13 +297,8 @@ private final class RotorFSHostDelegate: NSObject, NSApplicationDelegate {
         if hasVisibleRotorFSWindow {
             lifecycle.managementWindowShown()
         }
-        // Hiding the app orders its windows out, which AppKit reports as
-        // not visible; `isHidden` states the same fact directly, so the
-        // policy follows Cmd-H even if an ordered-out window still
-        // answered `isVisible`.
         let resolved = RotorFSAppPresence.resolve(
-            hasVisibleAppWindow: hasVisibleAppWindow || lifecycle.awaitsManagementWindow,
-            isAppHidden: NSApp.isHidden,
+            hasOpenAppWindow: hasOpenAppWindow || lifecycle.awaitsManagementWindow,
             showsMenuBarExtra: RotorFSMenuBarPreference.isShown())
         // A cold Services launch can request activation before SwiftUI
         // creates the window. Retry once after it appears, including when
@@ -328,6 +347,71 @@ private final class RotorFSHostDelegate: NSObject, NSApplicationDelegate {
               NSWorkspace.shared.frontmostApplication?.bundleIdentifier ==
                 "com.apple.finder" else { return }
         NSApp.activate()
+    }
+
+    /// The first Quit with a folder still shared or open says that it
+    /// stays so, once (`RotorFSQuitNotice`). Every other Quit quits.
+    func applicationShouldTerminate(
+        _ sender: NSApplication
+    ) -> NSApplication.TerminateReply {
+        // RotorFS's own Quit — the menu's, ⌘Q, the panel's — calls
+        // terminate directly, with no Apple event in hand. A quit that
+        // arrives as an event was asked for by something else.
+        let isQuitFromRotorFS =
+            NSAppleEventManager.shared().currentAppleEvent == nil
+        let snapshot = store.snapshot
+        guard !isRefusingToRun, RotorFSQuitNotice.isDue(
+            hasSharingToContinue:
+                snapshot.shares.contains(where: \.switchIsOn) ||
+                snapshot.hasLiveConnection,
+            isQuitFromRotorFS: isQuitFromRotorFS) else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = RotorFSQuitNotice.title
+        alert.informativeText = RotorFSQuitNotice.message
+        alert.addButton(withTitle: "Quit")
+        alert.addButton(withTitle: "Cancel")
+        // Quit from the panel with no window open leaves RotorFS behind
+        // whatever app is in front; the alert has to come forward to be
+        // answered.
+        NSApp.activate()
+        let reply = alert.runModal()
+        // Said once it has been answered, not before: an alert nobody
+        // saw has told nobody.
+        RotorFSQuitNotice.markShown()
+        return reply == .alertFirstButtonReturn
+            ? .terminateNow : .terminateCancel
+    }
+
+    /// A folder dropped on the Dock icon: the same Share a Folder a folder
+    /// dropped on the window starts, in the window, which comes forward to
+    /// show it. One folder, as from Finder's Services menu.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard hasFinishedLaunching else {
+            foldersDroppedBeforeLaunch += urls
+            return
+        }
+        shareDroppedFolder(urls)
+    }
+
+    private func shareDroppedFolder(_ urls: [URL]) {
+        var transferred = false
+        defer {
+            if !transferred {
+                for url in urls { url.stopAccessingSecurityScopedResource() }
+            }
+        }
+        guard urls.count == 1, let url = urls.first,
+              RotorFSFolderDrop.isFolder(url) else { return }
+        if store.beginShareFolder(from: url) {
+            transferred = true
+            pendingServiceActivationSheetID = store.shareFolderSheet?.id
+        }
+        // Forward either way: with a dialog already open the window is
+        // where the dialog to finish is, as it is for Finder's service.
+        if !store.isChoosingShareFolder {
+            lifecycle.handleReopen()
+            NSApp.activate()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -499,9 +583,10 @@ private struct RotorFSHost: App {
                 .background { RotorFSWindowTag(kind: .settings) }
         }
 
-        // The scene keeps RotorFS as its own name: that is what the Window
-        // menu lists and what `openWindow(id:)` targets, while the title
-        // bar names the view the sidebar has selected. Nothing keys off
+        // The scene keeps RotorFS as its own name: that is what its item
+        // in the Window menu is called (`RotorFSOpenWindowCommand`) and
+        // what `openWindow(id:)` targets, while the window's own title
+        // is the view the toolbar's switcher has selected. Nothing keys off
         // the title — every window rule reads the tag the root view puts
         // on its window — so the activation sweep and the visibility
         // signal survive a title that follows the selection.
@@ -511,9 +596,9 @@ private struct RotorFSHost: App {
                 performance: appDelegate.performance)
                 .background { RotorFSWindowTag(kind: .management) }
         }
-        // 200 pt of sidebar and the 920 pt the Map has always taken, and
-        // 640 pt of page under the 52 pt toolbar.
-        .defaultSize(width: 1120, height: 692)
+        // The 920 pt the Map's three columns take, and 640 pt of page under
+        // the 52 pt toolbar.
+        .defaultSize(width: 920, height: 692)
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
         .windowResizability(.contentMinSize)
@@ -543,15 +628,39 @@ private struct RotorFSHost: App {
             CommandGroup(after: .newItem) {
                 RotorFSShareFolderCommand(store: appDelegate.store)
             }
-            // View: the three pages, then Show Sidebar, which the pages
-            // stay reachable without.
+            // Folder and Mac: the rows' and the cards' own verbs, for
+            // whatever a click on the Map last selected.
+            CommandMenu("Folder") {
+                RotorFSMapCommands(
+                    store: appDelegate.store,
+                    groups: RotorFSMapCommand.folderMenu)
+            }
+            CommandMenu("Mac") {
+                RotorFSMapCommands(
+                    store: appDelegate.store,
+                    groups: RotorFSMapCommand.macMenu)
+            }
+            // View: the two pages, ahead of Enter Full Screen. The window
+            // has no sidebar, so there is no Show Sidebar to list; the
+            // group is placed before the sidebar's rather than in its
+            // place, because that placement is also where the system puts
+            // Enter Full Screen.
             CommandGroup(before: .sidebar) {
                 RotorFSPageCommands()
             }
-            SidebarCommands()
-            // RotorFS has no help book, so the default "RotorFS Help"
-            // item would only say help is unavailable; there is none.
-            CommandGroup(replacing: .help) {}
+            // Window: the RotorFS window by name. SwiftUI lists no item
+            // for this scene, so with the window closed and the menu bar
+            // item off, Share Folder… was the only command that brought
+            // the window back.
+            CommandGroup(before: .windowList) {
+                RotorFSOpenWindowCommand()
+            }
+            // Help: RotorFS has no help book, so the default "RotorFS
+            // Help" item would only say help is unavailable. The guide is
+            // on the website, and these items open it in the browser.
+            CommandGroup(replacing: .help) {
+                RotorFSHelpCommands()
+            }
             CommandGroup(replacing: .appTermination) {
                 Button("Quit RotorFS") {
                     NSApplication.shared.terminate(nil)
@@ -609,6 +718,45 @@ private struct RotorFSShareFolderCommand: View {
         }
         .keyboardShortcut("n", modifiers: .command)
         .disabled(!store.canBeginShareFolder)
+    }
+}
+
+/// Window › RotorFS (Cmd-0): opens the RotorFS window, or brings it to the
+/// front, whichever page it is on.
+private struct RotorFSOpenWindowCommand: View {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button("RotorFS") {
+            openWindow(id: RotorFSSceneID.management)
+            NSApp.activate()
+        }
+        .keyboardShortcut("0", modifiers: .command)
+        Divider()
+    }
+}
+
+/// Where the Help menu's items go. The website's address is written once
+/// for the site, as `SITE_URL` in `site/build.py`; these are the two pages
+/// under it that the app opens.
+enum RotorFSHelpLink {
+    static let guide = "https://dev7a.github.io/rotorfs/guide/"
+    static let troubleshooting =
+        "https://dev7a.github.io/rotorfs/troubleshooting/"
+}
+
+/// Help › RotorFS Help (Cmd-?) and Troubleshooting, each a page of the
+/// website opened in the default browser.
+private struct RotorFSHelpCommands: View {
+    var body: some View {
+        Button("RotorFS Help") { open(RotorFSHelpLink.guide) }
+            .keyboardShortcut("?", modifiers: .command)
+        Button("Troubleshooting") { open(RotorFSHelpLink.troubleshooting) }
+    }
+
+    private func open(_ address: String) {
+        guard let url = URL(string: address) else { return }
+        NSWorkspace.shared.open(url)
     }
 }
 

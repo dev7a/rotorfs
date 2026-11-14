@@ -201,22 +201,22 @@ private enum RotorFSUITests {
                 !RotorFSTrustState(.revoked).isTrusted,
             "only active peer epochs authorize connection actions")
         check(
-            RotorFSTrustState.prepared.title == "Trust incomplete" &&
+            RotorFSTrustState.prepared.title == "Pairing incomplete" &&
                 RotorFSTrustState.prepared.systemImage ==
                     "shield.lefthalf.filled" &&
                 RotorFSTrustState.activePendingConfirmation.title ==
-                    "Confirming trust" &&
+                    "Confirming pairing" &&
                 RotorFSTrustState.activePendingConfirmation.systemImage ==
                     "clock.badge.exclamationmark" &&
-                RotorFSTrustState.active.title == "Trusted" &&
+                RotorFSTrustState.active.title == "Paired" &&
                 RotorFSTrustState.active.systemImage ==
                     "checkmark.shield.fill" &&
-                RotorFSTrustState.revoking.title == "Removing trust" &&
+                RotorFSTrustState.revoking.title == "Unpairing" &&
                 RotorFSTrustState.revoking.systemImage == "xmark.shield" &&
-                RotorFSTrustState.revoked.title == "Trust removed" &&
+                RotorFSTrustState.revoked.title == "Unpaired" &&
                 RotorFSTrustState.revoked.systemImage == "xmark.shield.fill" &&
                 RotorFSTrustState.unavailable.title ==
-                    "Trust status unavailable" &&
+                    "Pairing status unavailable" &&
                 RotorFSTrustState.unavailable.systemImage == "shield.slash",
             "trust lifecycle states use truthful state-derived text and symbols")
 
@@ -240,7 +240,7 @@ private enum RotorFSUITests {
             state: .running, trustedMacs: 2, detail: nil)
         let accessChange = RotorFSAccessChangeState(share: localShare)
         check(
-            accessChange.warningMessage.contains("every trusted Mac") &&
+            accessChange.warningMessage.contains("every paired Mac") &&
                 accessChange.warningMessage.contains("only “Projects”") &&
                 accessChange.warningMessage.contains("Other shared folders stay connected"),
             "share-wide access warns about exact session scope")
@@ -260,10 +260,10 @@ private enum RotorFSUITests {
             activeSessionCount: 0, sessionTransports: [],
             sessionInventoryStale: false)
         check(
-            preparedTrust.stateTitle == "Trust incomplete" &&
+            preparedTrust.stateTitle == "Pairing incomplete" &&
                 preparedTrust.stateDate ==
                     Date(timeIntervalSince1970: 1_700_000_000) &&
-                !preparedTrust.accessibilitySummary.contains("Trusted") &&
+                !preparedTrust.accessibilitySummary.contains("Paired") &&
                 !preparedTrust.remoteRevocationAcknowledgmentPending,
             "prepared trust reports an incomplete preparation without claiming trust")
 
@@ -277,10 +277,10 @@ private enum RotorFSUITests {
             activeSessionCount: 0, sessionTransports: [],
             sessionInventoryStale: false)
         check(
-            pendingActivation.stateTitle == "Confirming trust" &&
+            pendingActivation.stateTitle == "Confirming pairing" &&
                 pendingActivation.stateDate ==
                     Date(timeIntervalSince1970: 1_700_000_000) &&
-                !pendingActivation.accessibilitySummary.contains("Trusted") &&
+                !pendingActivation.accessibilitySummary.contains("Paired") &&
                 !pendingActivation.remoteRevocationAcknowledgmentPending,
             "pending activation reports its preparation date without claiming trust")
 
@@ -295,11 +295,11 @@ private enum RotorFSUITests {
             activeSessionCount: 0, sessionTransports: [],
             sessionInventoryStale: false)
         check(
-            pendingRevoke.stateTitle == "Removing trust" &&
+            pendingRevoke.stateTitle == "Unpairing" &&
                 pendingRevoke.stateDate ==
                     Date(timeIntervalSince1970: 1_700_000_010) &&
                 !pendingRevoke.remoteRevocationAcknowledgmentPending &&
-                !pendingRevoke.accessibilitySummary.contains("Trust removed") &&
+                !pendingRevoke.accessibilitySummary.contains("Unpaired") &&
                 !pendingRevoke.accessibilitySummary.contains(
                     "remote revocation acknowledgment pending"),
             "revoking remains an in-progress state without a completion claim")
@@ -315,7 +315,7 @@ private enum RotorFSUITests {
             activeSessionCount: 0, sessionTransports: [],
             sessionInventoryStale: false)
         check(
-            revokedTombstone.stateTitle == "Trust removed" &&
+            revokedTombstone.stateTitle == "Unpaired" &&
                 revokedTombstone.stateDate ==
                     Date(timeIntervalSince1970: 1_700_000_020) &&
                 revokedTombstone.remoteRevocationAcknowledgmentPending &&
@@ -334,7 +334,7 @@ private enum RotorFSUITests {
             sessionTransports: [.rdma, .authenticatedTCP],
             sessionInventoryStale: false)
         check(
-            activeMac.stateTitle == "Trusted" &&
+            activeMac.stateTitle == "Paired" &&
                 activeMac.stateDate ==
                     Date(timeIntervalSince1970: 1_700_000_010) &&
                 !activeMac.remoteRevocationAcknowledgmentPending &&
@@ -640,7 +640,7 @@ private enum RotorFSUITests {
 
         let forgotten = RotorFSDestructiveConfirmation.forgetConnection(mount)
         check(
-            forgotten.message.contains("The trust between the Macs") &&
+            forgotten.message.contains("The pairing between the Macs") &&
                 forgotten.message.contains("remain unchanged"),
             "Forget preserves trust")
         // Forgetting stops the connection first, so a mounted one has to be
@@ -648,14 +648,15 @@ private enum RotorFSUITests {
         check(
             forgotten.message.contains(
                 "\u{201C}Files\u{201D} is still mounted. Eject it in Finder") &&
-                forgotten.title == "Eject \u{201C}Files\u{201D} First" &&
+                forgotten.title == "Eject \u{201C}Files\u{201D} first." &&
                 !forgotten.destructiveIsAvailable,
             "Forget tells the user to eject a mounted volume and offers no button that would fail")
         let forgetStopped =
             RotorFSDestructiveConfirmation.forgetConnection(startingMount)
         check(
             !forgetStopped.message.contains("Eject") &&
-                forgetStopped.title == "Forget Connection?" &&
+                forgetStopped.title ==
+                    "Forget the connection to \u{201C}\(startingMount.shareName)\u{201D}?" &&
                 forgetStopped.destructiveIsAvailable,
             "Forget promises no eject for a connection with no volume on disk")
 
@@ -730,7 +731,7 @@ private enum RotorFSUITests {
             )[0].attentionLine ==
                 "Disconnected unexpectedly. If it is still in Finder, eject it, then connect again." &&
                 confirmedUnmount.attentionLine ==
-                    "Disconnected unexpectedly. Connect to open it again." &&
+                    "\(mount.peerName) ended the connection. Connect to open it again." &&
                 confirmedPresent.attentionLine ==
                     "Disconnected unexpectedly. Reconnect to use it again." &&
                 idleFailure.attentionLine == failureDetail &&
@@ -739,11 +740,80 @@ private enum RotorFSUITests {
                 [unknownMount, confirmedUnmount, confirmedPresent]
                     .compactMap(\.attentionLine)
                     .allSatisfy { !$0.contains("RotorFS unmounted") },
-            "the one-sentence attention line distinguishes the three interruption outcomes without claiming an unmount")
+            "the one-sentence attention line distinguishes the three interruption outcomes without claiming an unmount, and says who ended a connection the other Mac closed")
+        // A connection the other Mac closed says so, as its notification
+        // does; one whose pairing is gone keeps the form whose advice is
+        // to pair again, and a link that dropped is still unexpected.
+        check(
+            RotorFSReportCode.interruptionSentence(
+                absentInterruption, trustRemoved: false, mac: "Studio") ==
+                "Studio ended the connection. Connect to open it again." &&
+                RotorFSReportCode.interruptionSentence(
+                    absentInterruption, trustRemoved: true, mac: "Studio") ==
+                "Disconnected unexpectedly. Pairing with Studio again makes its folders available." &&
+                RotorFSReportCode.interruptionSentence(
+                    presentInterruption, trustRemoved: false, mac: "Studio") ==
+                "Disconnected unexpectedly. Reconnect to use it again." &&
+                RotorFSReportCode.matching(
+                    "Studio ended the connection. Connect to open it again.") == nil,
+            "a row says the other Mac ended the connection where it did, with no report code, and calls only a dropped link unexpected")
+        // Every outcome of a connection the other Mac ended, with the
+        // pairing kept and with it gone. Kept, the row names that Mac and
+        // gives the outcome's own advice, and carries no report code: the
+        // other Mac closing a connection is not this Mac's failure to
+        // report. Gone, it keeps the unexpected form and its code.
+        func serverEnded(
+            _ outcome: RotorFSConnectionInterruptionMountOutcome, resumable: Bool
+        ) -> RotorFSConnectionInterruption {
+            RotorFSConnectionInterruption(
+                eventID: uuid(64), connectionID: mount.id,
+                occurredAt: Date(timeIntervalSince1970: 1_700_000_043),
+                previousTransport: "rdma",
+                cause: .serverEnded, mountOutcome: outcome,
+                detail: "The other Mac ended the session.",
+                resumable: resumable,
+                diagnosticReason: .extensionTerminalReport)
+        }
+        let endedHere: [(RotorFSConnectionInterruption, String)] = [
+            (serverEnded(.exactPresent, resumable: false),
+             "Studio ended the connection. Eject it in Finder, then connect again."),
+            (serverEnded(.exactAbsent, resumable: false),
+             "Studio ended the connection. Connect to open it again."),
+            (serverEnded(.unproved, resumable: false),
+             "Studio ended the connection. If it is still in Finder, eject it, then connect again."),
+        ]
+        check(
+            endedHere.allSatisfy { interruption, sentence in
+                RotorFSReportCode.interruptionSentence(
+                    interruption, trustRemoved: false, mac: "Studio") ==
+                    sentence &&
+                    RotorFSReportCode.matching(sentence) == nil
+            },
+            "a connection the other Mac ended names that Mac for every outcome, with the outcome's own advice and no report code")
+        let resumed = RotorFSReportCode.interruptionSentence(
+            serverEnded(.exactPresent, resumable: true),
+            trustRemoved: false, mac: "Studio")
+        check(
+            ["Studio ended the connection. Reconnect to use it again.",
+             "Studio ended the connection. RotorFS keeps trying to reconnect it."]
+                .contains(resumed),
+            "a resumable connection the other Mac ended names that Mac and how it comes back")
+        check(
+            endedHere.allSatisfy { interruption, _ in
+                let sentence = RotorFSReportCode.interruptionSentence(
+                    interruption, trustRemoved: true, mac: "Studio")
+                return sentence.hasPrefix("Disconnected unexpectedly. ") &&
+                    sentence.lowercased().contains(
+                        "pairing with studio again") &&
+                    RotorFSReportCode.matching(sentence) != nil
+            },
+            "with the pairing gone the same endings keep the unexpected form, its advice to pair again and its report code")
 
         testShareRecoveryPresentation()
         testMapProjection()
         testLiveConnectionNamesItsMac()
+        testShareUse()
+        testRequestStandsForItsMac()
         testMapSecondOrderStates()
         testOffCableConnectAndReconnect()
         testRestartPresentation()
@@ -753,7 +823,7 @@ private enum RotorFSUITests {
         testSheetStates()
         testAlertStates()
         testRouteValue()
-        testNetworkGroups()
+        testMonitoringNamesItsLink()
         testFasterLinkPlural()
         testUpgradeOffer()
         testSessionsAndSharedFolders()
@@ -869,7 +939,7 @@ private enum RotorFSUITests {
             eventID: uuid(80), connectionID: uuid(60),
             occurredAt: Date(timeIntervalSince1970: 1_700_000_041),
             previousTransport: "rdma",
-            cause: .serverEnded, mountOutcome: .exactPresent,
+            cause: .transportLost, mountOutcome: .exactPresent,
             detail: "The exact mount is present.",
             resumable: true,
             diagnosticReason: .extensionTerminalReport)
@@ -959,7 +1029,7 @@ private enum RotorFSUITests {
                 interruption: RotorFSConnectionInterruption(
                     eventID: uuid(80), connectionID: uuid(60),
                     occurredAt: Date(timeIntervalSince1970: 1_700_000_041),
-                    previousTransport: "rdma", cause: .serverEnded,
+                    previousTransport: "rdma", cause: .transportLost,
                     mountOutcome: outcome,
                     detail: "The session ended.", resumable: false,
                     diagnosticReason: .extensionTerminalReport))
@@ -970,24 +1040,24 @@ private enum RotorFSUITests {
         let revokedRow = revokedStranded.macCards()[0].folders[0]
         check(
             revokedRow.attentionLine ==
-                "Disconnected unexpectedly. Eject it in Finder; trusting Studio again makes its folders available." &&
+                "Disconnected unexpectedly. Eject it in Finder; pairing with Studio again makes its folders available." &&
                 revokedRow.interruptionWarning ==
-                    "RotorFS Connection Needs Attention. The connection ended and \u{201C}Projects\u{201D} is still mounted. Eject it in Finder; trusting Studio again makes its folders available. Some in-progress changes might not have been saved." &&
+                    "RotorFS Connection Needs Attention. The connection ended and \u{201C}Projects\u{201D} is still mounted. Eject it in Finder; pairing with Studio again makes its folders available. Some in-progress changes might not have been saved." &&
                 !revokedRow.offersConnect && !revokedRow.offersReconnect &&
                 revokedRow.mustEjectToDisconnect,
             "a stranded row whose trust was removed names the trust as the way back rather than a Connect")
         check(
             strandedByRevocation(.unproved, trust: .revoking).attentionLine ==
-                "Disconnected unexpectedly. If it is still in Finder, eject it; trusting Studio again makes its folders available." &&
+                "Disconnected unexpectedly. If it is still in Finder, eject it; pairing with Studio again makes its folders available." &&
                 strandedByRevocation(.unproved, trust: .revoking)
                     .interruptionWarning ==
-                    "RotorFS Connection Needs Attention. The connection ended and RotorFS could not tell whether \u{201C}Projects\u{201D} is still mounted. If it is still in Finder, eject it; trusting Studio again makes its folders available. Some in-progress changes might not have been saved." &&
+                    "RotorFS Connection Needs Attention. The connection ended and RotorFS could not tell whether \u{201C}Projects\u{201D} is still mounted. If it is still in Finder, eject it; pairing with Studio again makes its folders available. Some in-progress changes might not have been saved." &&
                 strandedByRevocation(.exactAbsent, trust: .revoked)
                     .attentionLine ==
-                    "Disconnected unexpectedly. Trusting Studio again makes its folders available." &&
+                    "Disconnected unexpectedly. Pairing with Studio again makes its folders available." &&
                 strandedByRevocation(.exactAbsent, trust: .revoked)
                     .interruptionWarning ==
-                    "RotorFS Connection Was Interrupted. \u{201C}Projects\u{201D} is no longer mounted. Trusting Studio again makes its folders available. Some in-progress changes might not have been saved.",
+                    "RotorFS Connection Was Interrupted. \u{201C}Projects\u{201D} is no longer mounted. Pairing with Studio again makes its folders available. Some in-progress changes might not have been saved.",
             "a trust on its way out reads the same, and a volume that is gone names the trust in place of the Connect")
         // Only a record the Agent presented says the epoch is gone. A
         // trust the app could not read, and one still being prepared,
@@ -1040,7 +1110,7 @@ private enum RotorFSUITests {
             RotorFSConnectionInterruption(
                 eventID: uuid(80), connectionID: uuid(60),
                 occurredAt: Date(timeIntervalSince1970: 1_700_000_041),
-                previousTransport: "rdma", cause: .serverEnded,
+                previousTransport: "rdma", cause: .transportLost,
                 mountOutcome: outcome,
                 detail: "The session ended.", resumable: resumable,
                 diagnosticReason: .extensionTerminalReport,
@@ -1235,14 +1305,14 @@ private enum RotorFSUITests {
             "a restart that could not read the mount table keeps the unproved sentences")
         check(
             revokedPresent.attentionLine ==
-                "Disconnected unexpectedly. Eject it in Finder; trusting Studio again makes its folders available." &&
+                "Disconnected unexpectedly. Eject it in Finder; pairing with Studio again makes its folders available." &&
                 revokedPresent.interruptionWarning ==
-                    "RotorFS Connection Needs Attention. The connection ended and \u{201C}Projects\u{201D} is still mounted. Eject it in Finder; trusting Studio again makes its folders available." +
+                    "RotorFS Connection Needs Attention. The connection ended and \u{201C}Projects\u{201D} is still mounted. Eject it in Finder; pairing with Studio again makes its folders available." +
                         writeWarning &&
                 revokedEjected.attentionLine ==
-                    "Disconnected unexpectedly. Trusting Studio again makes its folders available." &&
+                    "Disconnected unexpectedly. Pairing with Studio again makes its folders available." &&
                 revokedEjected.interruptionWarning ==
-                    "RotorFS Connection Was Interrupted. \u{201C}Projects\u{201D} is no longer mounted. Trusting Studio again makes its folders available." +
+                    "RotorFS Connection Was Interrupted. \u{201C}Projects\u{201D} is no longer mounted. Pairing with Studio again makes its folders available." +
                         writeWarning,
             "a restart under a trust that is gone keeps the trust's sentences, which name the way back")
         let fixtures = [
@@ -1404,7 +1474,7 @@ private enum RotorFSUITests {
                 60, share: share, state: state, mounted: true,
                 interruption: RotorFSConnectionInterruption(
                     eventID: uuid(80), connectionID: uuid(60), occurredAt: interruptedAt,
-                    previousTransport: "rdma", cause: .serverEnded,
+                    previousTransport: "rdma", cause: .transportLost,
                     mountOutcome: .exactPresent,
                     detail: "The session ended.", resumable: resumable,
                     diagnosticReason: .extensionTerminalReport,
@@ -1555,7 +1625,7 @@ private enum RotorFSUITests {
         check(
             RotorFSActionErrorPresentation(
                 code: "peer_unavailable", step: "peer_trust",
-                message: "m", recovery: "r").stepTitle == "Trust the Mac",
+                message: "m", recovery: "r").stepTitle == "Pair with the Mac",
             "a failed trust-only verb names its step")
         // Every step the store hands `runServiceAction` or
         // `removeConfiguredItem` has a title here, so a typo between the
@@ -1568,14 +1638,14 @@ private enum RotorFSUITests {
             ("share_start", "Share the folder"),
             ("share_stop", "Stop sharing the folder"),
             ("share_removal", "Remove the shared folder"),
-            ("peer_trust", "Trust the Mac"),
+            ("peer_trust", "Pair with the Mac"),
             ("peer_connect_share", "Connect to the shared folder"),
             ("connection", "Mount the shared folder"),
             ("connection_failure_dismissal", "Dismiss the failure warning"),
             ("connection_interruption_dismissal",
              "Dismiss the interruption warning"),
             ("connection_removal", "Forget the connection"),
-            ("trust_revocation", "Remove trust"),
+            ("trust_revocation", "Unpair the Mac"),
             ("configuration_reset", "Reset RotorFS"),
         ] {
             check(
@@ -2390,11 +2460,10 @@ private enum RotorFSUITests {
             var classed = served
             classed.shares = [servedShare(transport: .authenticatedTCP, linkClass: link)]
             let cards = classed.macCards()
-            let groups = RotorFSUISnapshot.networkGroups(cards: cards)
             check(classed.route(studio)?.title == title &&
-                    cards[0].route?.link == link && groups.first?.link == link &&
+                    cards[0].route?.link == link &&
                     classed.route(studio)?.folderLinks.isEmpty == true,
-                  "an inbound-only \(title) session names the Map and Network route without counting a mounted folder")
+                  "an inbound-only \(title) session names the Map's route without counting a mounted folder")
             classed.shares.append(servedShare(transport: .authenticatedTCP,
                                               linkClass: .ethernet))
             check(classed.route(studio)?.link == .ethernet,
@@ -2477,7 +2546,7 @@ private enum RotorFSUITests {
             eventID: uuid(62), connectionID: projectsMount.id,
             occurredAt: Date(timeIntervalSince1970: 1_700_000_041),
             previousTransport: "rdma",
-            cause: .serverEnded, mountOutcome: .exactAbsent,
+            cause: .transportLost, mountOutcome: .exactAbsent,
             detail: "The exact mount is absent.",
             resumable: false,
             diagnosticReason: .extensionTerminalReport)
@@ -2521,7 +2590,7 @@ private enum RotorFSUITests {
                 eventID: uuid(63), connectionID: projectsMount.id,
                 occurredAt: Date(timeIntervalSince1970: 1_700_000_041),
                 previousTransport: "rdma",
-                cause: .serverEnded, mountOutcome: .exactPresent,
+                cause: .transportLost, mountOutcome: .exactPresent,
                 detail: "The exact mount is present.",
                 resumable: true,
                 diagnosticReason: .extensionTerminalReport))]
@@ -2541,9 +2610,9 @@ private enum RotorFSUITests {
             "an offline Mac's volume left behind names the Reconnect that resumes it")
 
         for (state, line) in [
-            (RotorFSTrustState.prepared, "Trust incomplete"),
-            (.activePendingConfirmation, "Confirming trust…"),
-            (.revoking, "Removing trust…"),
+            (RotorFSTrustState.prepared, "Pairing incomplete"),
+            (.activePendingConfirmation, "Confirming pairing…"),
+            (.revoking, "Unpairing…"),
         ] {
             var pendingTrust = snapshot
             pendingTrust.trustedMacs = [trustedStudio(
@@ -2577,10 +2646,10 @@ private enum RotorFSUITests {
                 revokedCards[0].fingerprint == studioFingerprint &&
                 revokedCards[0].glyph == "macbook" &&
                 revokedCards[0].trustState == .revoked &&
-                revokedCards[0].stateLine == "Trust removed" &&
+                revokedCards[0].stateLine == "Unpaired" &&
                 revokedCards[0].trustedSince ==
                     Date(timeIntervalSince1970: 1_700_000_020) &&
-                revokedCards[0].accessibilitySummary.contains("Trust removed"),
+                revokedCards[0].accessibilitySummary.contains("Unpaired"),
             "a saved connection whose trust was removed keeps a card that says so and knows the Mac")
         check(
             revokedCards[0].folders.count == 1 &&
@@ -2724,11 +2793,11 @@ private enum RotorFSUITests {
             discoveredCards[0].isOnline && discoveredCards[0].canTrust &&
                 discoveredCards[0].trustDisabledReason == nil &&
                 discoveredCards[0].stateLine ==
-                    "Found on Thunderbolt · Not trusted yet",
+                    "On the cable · Not paired yet",
             "a discovered Mac on the cable can be trusted and says it is not yet")
         check(
             labCode != nil && discoveredCards[0].pairingCode == labCode,
-            "a discovered card shows the code before anyone presses Trust")
+            "a discovered card shows the code before anyone presses Pair")
         check(
             discoveredCards[0].folders.isEmpty &&
                 discoveredCards[0].folderFooter == nil &&
@@ -2737,7 +2806,7 @@ private enum RotorFSUITests {
         check(
             discovered.trustEligibility(of: lab) == (true, nil) &&
                 discovered.isOnline(lab),
-            "the card's Trust rule is the snapshot's own, for the Trust sheet to share")
+            "the card's Pair rule is the snapshot's own, for the pairing sheet to share")
         var staleDiscovery = discovered
         staleDiscovery.physicalPeerInventoryStale = true
         let staleFound = staleDiscovery.macCards()[0]
@@ -2828,7 +2897,7 @@ private enum RotorFSUITests {
                 orphanCards[0].displayName == "Studio" &&
                 orphanCards[0].trustID == uuid(77) &&
                 orphanCards[0].trustState == .unavailable &&
-                orphanCards[0].stateLine == "Trust status unavailable" &&
+                orphanCards[0].stateLine == "Pairing status unavailable" &&
                 orphanCards[0].pairingCode == nil &&
                 orphanCards[0].folders.count == 1 &&
                 orphanCards[0].folders[0].canReveal &&
@@ -2901,6 +2970,157 @@ private enum RotorFSUITests {
     /// that Mac, and that Mac's session on a folder this Mac shares — and,
     /// before either half, the card's own `isOnline(_:)`, so no segment
     /// draws rates beside a card reading `Not connected`.
+    /// Who a share's switch would cut off: the question the share row's
+    /// quiet line and the Stop Sharing alert both answer from. The rule
+    /// that matters most is the last one a reader would think of: a
+    /// running share RotorFS cannot describe is not a share nobody is
+    /// using, so its switch still asks.
+    private static func testShareUse() {
+        func mac(_ id: UUID, _ name: String, _ fingerprint: String)
+            -> RotorFSTrustedMacPresentation
+        {
+            RotorFSTrustedMacPresentation(
+                id: id, displayName: name, fingerprint: fingerprint,
+                state: .active,
+                createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+                activatedAt: Date(timeIntervalSince1970: 1_700_000_010),
+                revokedAt: nil, remoteRevocationAcknowledgedAt: nil,
+                activeSessionCount: 1, sessionTransports: [.rdma],
+                sessionInventoryStale: false)
+        }
+        func session(_ trust: UUID, _ fingerprint: String,
+                     _ access: RotorFSAccess)
+            -> RotorFSRuntimeSessionPresentation
+        {
+            RotorFSRuntimeSessionPresentation(
+                shareID: uuid(30), trustID: trust,
+                clientFingerprint: fingerprint, access: access,
+                transport: .rdma)
+        }
+        func share(
+            access: RotorFSAccess = .readWrite,
+            state: RotorFSRunState = .running,
+            sessions: [RotorFSRuntimeSessionPresentation]
+        ) -> RotorFSSharePresentation {
+            RotorFSSharePresentation(
+                id: uuid(30), name: "Projects", path: "/Users/tester/Projects",
+                port: 19_820, access: access,
+                desiredState: state == .stopped ? .stopped : .running,
+                state: state, trustedMacs: 2, detail: nil,
+                runtimeSessionsAvailable: true, runtimeSessions: sessions)
+        }
+        let otherFingerprint = String(repeating: "c", count: 64)
+        var snapshot = RotorFSUISnapshot()
+        snapshot.trustedMacs = [
+            mac(uuid(41), "Studio", studioFingerprint),
+            mac(uuid(42), "MacBook", otherFingerprint),
+        ]
+
+        check(snapshot.use(of: share(sessions: [])) == .none &&
+                RotorFSShareUse.none.note == nil,
+              "a running share with no session is used by nobody, and its row says nothing")
+        // Two sessions from one Mac are one Mac, and a Mac reading a
+        // folder it could write to has nothing unsaved to lose: the
+        // session's own access decides, as SESSIONS prints it.
+        let reader = snapshot.use(of: share(sessions: [
+            session(uuid(41), studioFingerprint, .readOnly),
+            session(uuid(41), studioFingerprint, .readOnly),
+        ]))
+        check(reader == .macs(["Studio"], canWrite: false) &&
+                reader.note == "Studio is using it." &&
+                reader.stopMessage ==
+                    "Studio is using this folder and will be disconnected.",
+              "one Mac with two sessions is named once, and a session that only reads loses nothing")
+        let writers = snapshot.use(of: share(sessions: [
+            session(uuid(41), studioFingerprint, .readOnly),
+            session(uuid(42), otherFingerprint, .readWrite),
+        ]))
+        check(writers == .macs(["Studio", "MacBook"], canWrite: true) &&
+                writers.note == "2 Macs are using it." &&
+                writers.stopMessage ==
+                    "2 Macs are using this folder and will be disconnected. Some in-progress changes might not be saved.",
+              "more Macs are counted in the order their sessions are listed, and one that can write adds what stopping may cost")
+        check(RotorFSShareUse.macs(["Studio"], canWrite: true).stopMessage ==
+                "Studio is using this folder and will be disconnected. Some in-progress changes might not be saved.",
+              "one Mac that can write is named, with what stopping may cost it")
+
+        // Sessions RotorFS cannot vouch for are not an empty list. The row
+        // stays quiet, since SESSIONS already says they are unavailable,
+        // but the switch must still ask.
+        let stale = share(sessions: [
+            session(uuid(41), studioFingerprint, .readOnly),
+        ]).withStaleRuntimeSessions(nil)
+        let unknown = snapshot.use(of: stale)
+        check(unknown == .unknown(canWrite: true) && unknown.note == nil &&
+                unknown.stopMessage ==
+                    "A Mac might be using this folder, and would be disconnected. Some in-progress changes might not be saved." &&
+                snapshot.use(of: share(access: .readOnly, sessions: [])
+                    .withStaleRuntimeSessions(nil)) == .unknown(canWrite: false) &&
+                RotorFSShareUse.unknown(canWrite: false).stopMessage ==
+                    "A Mac might be using this folder, and would be disconnected.",
+              "a running share whose sessions are not current may be in use: the row says nothing and the alert says might")
+        check(snapshot.use(of: share(sessions: [
+                session(uuid(99), otherFingerprint, .readOnly),
+              ])) == .unknown(canWrite: true),
+              "a session that names no trusted Mac is still somebody, though nobody RotorFS can name")
+        check(snapshot.use(of: share(state: .stopped, sessions: [])
+                .withStaleRuntimeSessions(nil)) == .none &&
+                snapshot.use(of: share(state: .failed, sessions: [])
+                    .withStaleRuntimeSessions(nil)) == .none,
+              "a share that is not running serves nobody, whatever its last session list said")
+    }
+
+    /// A Mac asking to trust this one leads the menu bar's list on a row
+    /// of its own, and that row is the Mac's row while the question
+    /// stands. The card it stands for is the pending one the request
+    /// names, and only while that card has no folder rows to head.
+    private static func testRequestStandsForItsMac() {
+        let fingerprint = String(repeating: "a", count: 64)
+        func request(_ trust: UUID) -> RotorFSTrustRequestState {
+            RotorFSTrustRequestState(
+                trustID: trust, displayName: "MacBook",
+                peerFingerprint: fingerprint,
+                localFingerprint: String(repeating: "d", count: 64),
+                code: "7K2F9Q", hardwareModel: nil, previousVolumeName: nil)
+        }
+        var asking = RotorFSUISnapshot()
+        asking.trustedMacs = [RotorFSTrustedMacPresentation(
+            id: uuid(38), displayName: "MacBook", fingerprint: fingerprint,
+            state: .prepared,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            activatedAt: nil, revokedAt: nil,
+            remoteRevocationAcknowledgedAt: nil,
+            activeSessionCount: 0, sessionTransports: [],
+            sessionInventoryStale: false)]
+        let pendingCards = asking.macCards()
+        check(pendingCards.count == 1 && pendingCards[0].kind == .pending &&
+                pendingCards[0].folders.isEmpty &&
+                pendingCards[0].trustID == uuid(38),
+              "a prepared trust is one pending card with no folder rows")
+        let pending = pendingCards[0]
+        check(pending.isStoodFor(by: [request(uuid(38))]) &&
+                !pending.isStoodFor(by: []) &&
+                !pending.isStoodFor(by: [request(uuid(39))]),
+              "a request stands in for the pending card it names, and for no other Mac's")
+
+        var holding = RotorFSUISnapshot()
+        holding.mounts = [RotorFSMountPresentation(
+            id: uuid(60), peerTrustID: uuid(77), remoteShareID: uuid(31),
+            name: "Projects", peerName: "Studio", shareName: "Projects",
+            mountPath: "/Volumes/Projects", access: .readWrite,
+            catalogObservedAt: Date(timeIntervalSince1970: 1_700_000_030),
+            state: .running, mounted: true, transport: .rdma,
+            routeClass: nil,
+            trust: .unavailable, detail: nil)]
+        let heldCards = holding.macCards()
+        check(heldCards.count == 1 && heldCards[0].kind == .pending &&
+                heldCards[0].trustID == uuid(77) &&
+                !heldCards[0].folders.isEmpty,
+              "a connection whose trust record is missing is a pending card with a folder row")
+        check(!heldCards[0].isStoodFor(by: [request(uuid(77))]),
+              "a pending card with folder rows keeps its own row, which those rows need over them")
+    }
+
     private static func testLiveConnectionNamesItsMac() {
         let otherTrust = uuid(42)
         let otherFingerprint = String(repeating: "c", count: 64)
@@ -3265,11 +3485,11 @@ private enum RotorFSUITests {
         let preparedCard = prepared.macCards()[0]
         check(
             preparedCard.kind == .pending &&
-                preparedCard.stateLine == "Trust incomplete" &&
+                preparedCard.stateLine == "Pairing incomplete" &&
                 preparedCard.canTrust && preparedCard.offersTrustResume &&
                 !preparedCard.offersTrustRequest &&
                 preparedCard.trustDisabledReason == nil,
-            "an unfinished trust nobody is waiting on keeps Trust while the Mac is on the cable, rather than becoming a card with no verb")
+            "an unfinished trust nobody is waiting on keeps Pair while the Mac is on the cable, rather than becoming a card with no verb")
 
         // The same prepared epoch with a confirmation waiting on it reads
         // as the half it is, and offers no resume from either side: the
@@ -3282,11 +3502,11 @@ private enum RotorFSUITests {
         let askingCard = asking.macCards()[0]
         check(
             askingCard.kind == .pending &&
-                askingCard.stateLine == "Wants to trust this Mac" &&
+                askingCard.stateLine == "Wants to pair with this Mac" &&
                 askingCard.offersTrustRequest &&
                 !askingCard.offersTrustResume && !askingCard.canTrust &&
                 askingCard.accessibilitySummary.contains(
-                    "Wants to trust this Mac"),
+                    "Wants to pair with this Mac"),
             "an epoch the other Mac is asking about leads with the question and offers no resume")
         var waiting = prepared
         waiting.trustedMacs = [trustedStudio(
@@ -3452,7 +3672,7 @@ private enum RotorFSUITests {
             sharing.mode == .sharing &&
                 sharing.headline == "Needs attention" &&
                 sharing.headlineNeedsUser &&
-                sharing.caption == "Sharing" &&
+                sharing.caption == "Shared from this Mac" &&
                 sharing.banner?.item.kind == .finderIntegration &&
                 sharing.banner?.title ==
                     "Finder integration needs your approval" &&
@@ -3486,7 +3706,7 @@ private enum RotorFSUITests {
         let ready = snapshot.setupChecklist()
         check(
             ready.mode == .ready && ready.allDone && ready.headline == "Ready" &&
-                ready.caption == "Sharing" && ready.banner == nil &&
+                ready.caption == "Shared from this Mac" && ready.banner == nil &&
                 ready.remainingCount == 0 &&
                 ready.items.allSatisfy(\.isDone) &&
                 ready.items[1].detail == "Allowed",
@@ -3670,10 +3890,10 @@ private enum RotorFSUITests {
         let newerReset = RotorFSConfigurationResetState(problem: .newerVersion)
         check(
             RotorFSConfigurationResetState.alertTitle ==
-                "Reset RotorFS on This Mac?" &&
+                "Reset RotorFS on this Mac?" &&
                 RotorFSConfigurationResetState.actionTitle == "Reset RotorFS" &&
                 reset.message ==
-                    "RotorFS will forget the folders this Mac shares, its saved connections, and the Macs it trusts. Your folders and their files aren’t changed. Before another Mac trusts this one again, choose Remove Trust… for this Mac on that Mac." &&
+                    "RotorFS will forget the folders this Mac shares, its saved connections, and the Macs it is paired with. Your folders and their files aren’t changed. Before another Mac pairs with this one again, choose Unpair… for this Mac on that Mac." &&
                 reset.message.split(separator: " ").count <= 45 &&
                 newerReset.message ==
                     "The configuration on this Mac was saved by a newer version of RotorFS. To keep it, install the latest version instead. " +
@@ -3903,15 +4123,15 @@ private enum RotorFSUITests {
                 !pairing.isTrusting && pairing.error == nil,
             "a fresh pairing sheet is ready to trust")
         check(
-            pairing.title == "Trust Mac 7?" &&
+            pairing.title == "Pair with Mac 7?" &&
                 pairing.message(localDisplayName: "Studio") ==
-                    "Studio and Mac 7 will trust each other." &&
+                    "Studio and Mac 7 will be able to open each other’s shared folders." &&
                 pairing.message(localDisplayName: nil) ==
-                    "This Mac and Mac 7 will trust each other.",
+                    "This Mac and Mac 7 will be able to open each other’s shared folders.",
             "the pairing sheet names both Macs, falling back to This Mac")
         check(
             pairing.codeInstruction ==
-                "Mac 7 shows the same code while this sheet is open. Trust it only if the codes match." &&
+                "Mac 7 shows the same code while this sheet is open. Pair only if the codes match." &&
                 RotorFSPairingSheetState.consequence.contains(
                     "now and later") &&
                 pairing.showsConsequence &&
@@ -3958,7 +4178,7 @@ private enum RotorFSUITests {
                                linkCount: 2),
                     localFingerprint: localFingerprint).linkExpectation ==
                     .single,
-            "the Trust request does not carry what the sheet's line says, and only that")
+            "the pairing request does not carry what the sheet's line says, and only that")
         // While the sheet is ready it follows its own Mac's card, so a
         // second cable plugged in under it, or a Mac that moved to another
         // port, moves the line under the code. The code describes one pair
@@ -3989,10 +4209,10 @@ private enum RotorFSUITests {
         check(
             !pairing.canTrust && pairing.isTrusting &&
                 pairing.showsConsequence,
-            "Trust is disabled while trusting")
+            "Pair is disabled while trusting")
         pairing.phase = .peerDisappeared
         check(!pairing.canTrust && pairing.showsConsequence,
-              "Trust is disabled once the Mac left the cable")
+              "Pair is disabled once the Mac left the cable")
         let failure = RotorFSActionErrorPresentation(
             code: "peer_unavailable", step: "peer_trust",
             message: "The Mac did not answer.", recovery: "Retry.")
@@ -4021,7 +4241,7 @@ private enum RotorFSUITests {
                 pairing.showsConsequence &&
                 pairing.waitingNotice ==
                     "Waiting for Mac 7 to confirm. Compare the codes.",
-            "the wait counts as trusting, disables Trust, and says what both people are comparing")
+            "the wait counts as trusting, disables Pair, and says what both people are comparing")
         // A sheet with no code says why instead of showing a code
         // instruction over an empty code with a disabled Trust and no
         // other route: the notice is the store's, and the fallback covers
@@ -4046,17 +4266,17 @@ private enum RotorFSUITests {
                 request.hardwareModel == "Mac15,14",
             "the decision sheet is the epoch being asked about, with the code both Macs derive in either order")
         check(
-            request.title == "Trust Studio?" &&
+            request.title == "Pair with Studio?" &&
                 request.message ==
-                    "Studio shows the same code. Trust it only if the codes match.",
-            "the decision sheet asks the Trust sheet's own question and says what the code is for")
+                    "Studio shows the same code. Pair only if the codes match.",
+            "the decision sheet asks the pairing sheet's own question and says what the code is for")
         // A volume this Mac still holds from that Mac's revoked epoch:
         // the Agent refuses the answer until it is ejected, so the sheet
         // states the refusal in the Agent's own words and withholds
         // Trust. Don't Trust is never withheld.
         check(
             request.canApprove && request.refusal == nil,
-            "the decision sheet withheld Trust with nothing mounted from a previous trust")
+            "the decision sheet withheld Pair with nothing mounted from a previous trust")
         let fenced = RotorFSTrustRequestState(
             trustID: uuid(41), displayName: "Studio",
             peerFingerprint: studioFingerprint,
@@ -4068,11 +4288,11 @@ private enum RotorFSUITests {
         check(
             !fenced.canApprove &&
                 fenced.refusal?.message ==
-                    "\u{201C}media\u{201D} is still mounted from the previous trust." &&
+                    "\u{201C}media\u{201D} is still mounted from the previous pairing." &&
                 fenced.refusal?.recovery ==
-                    "Eject it in Finder, then trust again." &&
+                    "Eject it in Finder, then pair again." &&
                 fenced.refusal?.code == "peer_trust_volume_mounted",
-            "the decision sheet offered Trust over a volume the Agent would refuse, or lost the refusal's own words")
+            "the decision sheet offered Pair over a volume the Agent would refuse, or lost the refusal's own words")
 
         var noIdentity = RotorFSPairingSheetState(
             peer: lab, localFingerprint: nil,
@@ -4082,7 +4302,7 @@ private enum RotorFSUITests {
                 !noIdentity.canTrust && noIdentity.codeInstruction == nil &&
                 noIdentity.codeUnavailableNotice ==
                     "RotorFS is still creating this Mac's identity.",
-            "without a local identity there is no code, no Trust, no code instruction, and a notice saying why")
+            "without a local identity there is no code, no Pair, no code instruction, and a notice saying why")
         let unexplained = RotorFSPairingSheetState(
             peer: lab, localFingerprint: nil)
         check(
@@ -4096,7 +4316,7 @@ private enum RotorFSUITests {
                 noIdentity.code == expected && noIdentity.canTrust &&
                 noIdentity.codeUnavailableNotice == nil &&
                 noIdentity.codeInstruction != nil,
-            "the identity arriving after the sheet opened derives the code and enables Trust")
+            "the identity arriving after the sheet opened derives the code and enables Pair")
         noIdentity.updateLocalIdentity(
             fingerprint: nil, notice: "The identity is unavailable.")
         check(
@@ -4104,7 +4324,7 @@ private enum RotorFSUITests {
                 !noIdentity.canTrust &&
                 noIdentity.codeUnavailableNotice ==
                     "The identity is unavailable.",
-            "the identity going away clears the code and Trust and says why")
+            "the identity going away clears the code and Pair and says why")
         noIdentity.phase = .failed(failure)
         noIdentity.updateLocalIdentity(
             fingerprint: localFingerprint, notice: nil)
@@ -4113,7 +4333,7 @@ private enum RotorFSUITests {
                 noIdentity.error == failure,
             "a failed sheet takes the code without leaving its failure")
         noIdentity.retry()
-        check(noIdentity.canTrust, "Try Again on it then offers Trust with the code")
+        check(noIdentity.canTrust, "Try Again on it then offers Pair with the code")
         let uncanonical = RotorFSPairingSheetState(
             peer: lab, localFingerprint: "ABC")
         check(
@@ -4133,7 +4353,7 @@ private enum RotorFSUITests {
                 sheet.error == nil &&
                 RotorFSShareFolderSheetState.title == "Share a Folder" &&
                 sheet.accessFootnote ==
-                    "Trusted Macs can open files in this folder but can’t change them.",
+                    "Paired Macs can open files in this folder but can’t change them.",
             "the share sheet opens empty, read only, and cannot share yet")
         sheet.folder = RotorFSShareFolderSelection(
             path: "/Users/tester/notes", name: "notes", grant: Data([0x01]))
@@ -4141,7 +4361,7 @@ private enum RotorFSUITests {
         check(
             sheet.canCreate &&
                 sheet.accessFootnote ==
-                    "Trusted Macs can change and delete files in this folder. You can switch to Read only at any time.",
+                    "Paired Macs can change and delete files in this folder. You can switch to Read only at any time.",
             "Share needs the folder grant only; Read & write is explained, not confirmed")
         sheet.phase = .creating
         check(sheet.isCreating && sheet.canCreate, "creating keeps the folder")
@@ -4166,29 +4386,29 @@ private enum RotorFSUITests {
         let studio = trustedStudio(catalog: nil)
         let quiet = RotorFSTrustRevocationState(mac: studio)
         check(
-            quiet.alertTitle == "Remove Trust for “Studio”?" &&
+            quiet.alertTitle == "Unpair “Studio”?" &&
                 quiet.mountedFolderCount == 0 &&
                 quiet.savedConnectionCount == 0 &&
                 quiet.message == RotorFSTrustRevocationState.consequence &&
                 quiet.message ==
-                    "Every folder open between the Macs closes, and neither Mac can open the other’s folders until they trust each other again.",
-            "Remove Trust over a Mac with nothing saved states what it does and stops there")
+                    "Every folder open between the Macs closes, and neither Mac can open the other’s folders until they are paired again.",
+            "Unpair over a Mac with nothing saved states what it does and stops there")
         let saved = RotorFSTrustRevocationState(
             mac: studio, savedConnectionCount: 1)
         check(
             saved.message ==
-                "Every folder open between the Macs closes, and neither Mac can open the other’s folders until they trust each other again. RotorFS also forgets the saved connections to this Mac’s folders." &&
+                "Every folder open between the Macs closes, and neither Mac can open the other’s folders until they are paired again. RotorFS also forgets the saved connections to this Mac’s folders." &&
                 saved.message.hasSuffix(
                     RotorFSTrustRevocationState.forgottenConnections),
-            "Remove Trust over a Mac with a saved connection says the connection goes with the trust")
+            "Unpair over a Mac with a saved connection says the connection goes with the trust")
         let mounted = RotorFSTrustRevocationState(
             mac: studio, mountedFolderCount: 1, savedConnectionCount: 1)
         check(
             mounted.message ==
-                "Every folder open between the Macs closes, and neither Mac can open the other’s folders until they trust each other again. RotorFS also forgets the saved connections to this Mac’s folders. A folder still in Finder stays, with its saved connection, until you eject it." &&
+                "Every folder open between the Macs closes, and neither Mac can open the other’s folders until they are paired again. RotorFS also forgets the saved connections to this Mac’s folders. A folder still in Finder stays, with its saved connection, until you eject it." &&
                 mounted.message.hasSuffix(
                     RotorFSTrustRevocationState.mountedConsequence),
-            "Remove Trust over a mounted volume names the eject step RotorFS cannot take, and the record it keeps with it")
+            "Unpair over a mounted volume names the eject step RotorFS cannot take, and the record it keeps with it")
 
         // The Agent's configuration failures carry its own taxonomy in
         // front of the sentence; a row shows the sentence.
@@ -4603,23 +4823,21 @@ private enum RotorFSUITests {
         // A session names the route the way it names the segment, so a Mac
         // reading a folder here over the cable while its own folder is open
         // over Ethernet is reached over Thunderbolt and counts that folder
-        // as one on a lesser link: the row says so, and the group is the
-        // route's.
+        // as one on a lesser link, which the cable's label says under its
+        // name.
         var mixed = inbound
         mixed.physicalPeerInventoryStale = true
         mixed.mounts = [mount(
             67, share: projects, state: .running, mounted: true,
             transport: .authenticatedTCP, routeClass: .ethernet)]
-        let mixedGroupsByRoute = RotorFSUISnapshot.networkGroups(
-            cards: mixed.macCards())
         check(
             mixed.route(mac)?.link == .thunderbolt &&
                 mixed.route(mac)?.folderLinks == [.ethernet] &&
                 mixed.route(mac)?.openFolders == 1 &&
                 mixed.route(mac)?.lesserLinkLine == "1 over Ethernet" &&
-                mixedGroupsByRoute.first?.link == .thunderbolt &&
-                mixedGroupsByRoute.count == 1,
-            "a Mac read over the cable with its own folder open over Ethernet is grouped by the route and counts the folder as one over Ethernet")
+                mixed.macCards().first?.route?.lesserLinkLine ==
+                    "1 over Ethernet",
+            "a Mac read over the cable with its own folder open over Ethernet is named by the cable and counts the folder as one over Ethernet")
 
         check(
             RotorFSMacRoute.openFoldersLine(0, toEject: 0) == "No folders open" &&
@@ -4653,10 +4871,9 @@ private enum RotorFSUITests {
             "a revoked epoch's volume is still in Finder and is not a folder open")
     }
 
-    /// The Network list: who is in it, what heads each group, and in what
-    /// order. The cards are the Map column's own, so the two views can
-    /// never disagree about which Macs exist.
-    private static func testNetworkGroups() {
+    /// What Monitoring calls the link, from the Map column's own cards:
+    /// the one trusted Mac online by name, how many where there are more.
+    private static func testMonitoringNamesItsLink() {
         let fixture = routeFixture()
         let projects = fixture.projects
         let laptop = trustedStudio(
@@ -4672,39 +4889,14 @@ private enum RotorFSUITests {
                 mounted: true, transport: .authenticatedTCP,
                 routeClass: .ethernet),
         ]
-        // The cable scan speaks for the first Mac alone, and neither
-        // folder travels it, so both are named by the link they run over.
-        let groups = RotorFSUISnapshot.networkGroups(cards: snapshot.macCards())
-        check(
-            groups.map(\.title) == ["Ethernet", "Wi-Fi"] &&
-                groups.map(\.link) == [.ethernet, .wifi] &&
-                groups.map(\.id) == ["ethernet", "wifi"] &&
-                groups[0].macs.map(\.trustID) == [laptop.id] &&
-                groups[1].macs.map(\.trustID) == [fixture.mac.id],
-            "groups are ordered by link rank and captioned with the link's own name")
-
         var offline = snapshot
         offline.physicalPeers = []
         offline.mounts = [mount(
             72, share: projects, trustID: laptop.id, state: .running,
             mounted: true, transport: .authenticatedTCP,
             routeClass: .ethernet)]
-        let withOffline = RotorFSUISnapshot.networkGroups(
-            cards: offline.macCards())
-        check(
-            withOffline.map(\.title) == ["Ethernet", "Not connected"] &&
-                withOffline.map(\.link) == [.ethernet, nil] &&
-                withOffline.last?.id == "offline" &&
-                withOffline.last?.title ==
-                    RotorFSMacCardPresentation.notConnectedLine &&
-                withOffline.last?.macs.map(\.trustID) == [fixture.mac.id] &&
-                withOffline.last?.macs.first?.stateLine ==
-                    RotorFSMacCardPresentation.notConnectedLine,
-            "the Macs nothing reaches come last, under the words their own cards use")
-
-        // Every Mac is in exactly one group, and only a trusted one is in
-        // any: a trust being confirmed and a Mac merely found on the
-        // cable are the Map's, and neither has a route to group by.
+        // A trust being confirmed and a Mac merely found on the cable are
+        // cards too, and neither counts as a Mac on the link.
         var mixed = offline
         mixed.trustedMacs = [
             fixture.mac,
@@ -4720,17 +4912,8 @@ private enum RotorFSUITests {
             mappingState: .ready, disabledReason: nil, trustedPeerID: nil,
             hardwareModel: "Mac16,10")]
         let cards = mixed.macCards()
-        let mixedGroups = RotorFSUISnapshot.networkGroups(cards: cards)
-        check(
-            cards.count == 4 &&
-                cards.filter(\.isTrusted).count == 2 &&
-                mixedGroups.flatMap(\.macs).count == 2 &&
-                Set(mixedGroups.flatMap(\.macs).map(\.id)).count == 2 &&
-                mixedGroups.allSatisfy { $0.macs.allSatisfy(\.isTrusted) },
-            "only trusted cards are listed, each in exactly one group")
-        check(
-            RotorFSUISnapshot.networkGroups(cards: []).isEmpty,
-            "a link with no Mac gets no group, and no Mac at all gets none")
+        check(cards.count == 4 && cards.filter(\.isTrusted).count == 2,
+              "the mixed fixture is two trusted Macs, one trust being confirmed and one Mac found on the cable")
         // Monitoring names its link after the Macs on it: the one online
         // trusted Mac by name, how many where there are more, and RotorFS
         // while none is. A trust being confirmed and a Mac merely found on
@@ -4758,7 +4941,7 @@ private enum RotorFSUITests {
                 interruption: interrupted ? RotorFSConnectionInterruption(
                     eventID: uuid(81), connectionID: uuid(73),
                     occurredAt: Date(timeIntervalSince1970: 1_700_000_400),
-                    previousTransport: "rdma", cause: .serverEnded,
+                    previousTransport: "rdma", cause: .transportLost,
                     mountOutcome: .exactPresent,
                     detail: "The session ended.", resumable: true,
                     diagnosticReason: .extensionTerminalReport,
@@ -5081,17 +5264,17 @@ private enum RotorFSUITests {
                 RotorFSSessionRow(
                     shareID: uuid(30), trustID: studioTrust, folder: "notes",
                     mac: "Studio", access: "Read & write",
-                    transport: "Thunderbolt RDMA"),
+                    transport: "Thunderbolt"),
                 RotorFSSessionRow(
                     shareID: uuid(30), trustID: laptopTrust, folder: "notes",
                     mac: "Studio", access: "Read & write",
-                    transport: "Authenticated TCP"),
+                    transport: "Network"),
                 RotorFSSessionRow(
                     shareID: uuid(31), trustID: studioTrust,
                     folder: "Project-Data", mac: "Studio",
-                    access: "Read only", transport: "Thunderbolt RDMA"),
+                    access: "Read only", transport: "Thunderbolt"),
             ]) && serving.sessionsTable.line == nil,
-            "the table lists a session per share in share order, with the four cells a session carries")
+            "the table lists a session per share in share order, with the four cells a session carries and the link in the Map's own words")
         check(
             serving.sharedFolderRow?.names == ["notes"] &&
                 serving.sharedFolderRow?.title == "notes" &&
@@ -5158,7 +5341,7 @@ private enum RotorFSUITests {
             stopped.sessionsTable == .rows([RotorFSSessionRow(
                 shareID: uuid(31), trustID: studioTrust,
                 folder: "Project-Data", mac: "Studio",
-                access: "Read only", transport: "Thunderbolt RDMA")]),
+                access: "Read only", transport: "Thunderbolt")]),
             "a stopped share has no sessions to describe and makes no outage of it")
 
         var quiet = snapshot
@@ -5171,7 +5354,7 @@ private enum RotorFSUITests {
             quiet.sessionsTable == .rows([]) &&
                 quiet.sessionsTable.line ==
                     RotorFSSessionsTable.noSessionsLine &&
-                quiet.sessionsTable.line == "Nothing is being read right now." &&
+                quiet.sessionsTable.line == "No other Mac is using this Mac’s folders." &&
                 quiet.sharedFolderRow == nil,
             "a Mac whose folders nobody is reading says so rather than showing an empty table")
 

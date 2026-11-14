@@ -121,7 +121,7 @@ private struct RotorFSPhysicalPeerRetentionRecord {
             bridgeMember: peer.bridgeMember, rdmaDevice: peer.rdmaDevice,
             mappingState: .recentlyUnavailable,
             disabledReason:
-                "Plug the Macs together again to set up trust.",
+                "Plug the Macs together again to pair them.",
             // The trust association is derived, not observed, so it is not
             // frozen here: `reassociatePhysicalPeers()` recomputes it for
             // the retained row from the current trust records, as it does
@@ -148,7 +148,8 @@ final class RotorFSUIStore {
     private(set) var trustRequest: RotorFSTrustRequestState?
     /// The Share a Folder sheet: Folder and Access only.
     var shareFolderSheet: RotorFSShareFolderSheetState?
-    /// Remove Share… and Forget Connection…, waiting on their confirmation.
+    /// Remove Share…, Forget Connection… and a share's switch turned off
+    /// while a Mac has the folder open, waiting on their confirmation.
     /// The alert is the window's, like Remove Trust and Change Access, so the
     /// state is the store's: a confirmation held on the row itself was
     /// invisible to `windowIsModal`, and the menu bar — clickable while the
@@ -210,6 +211,10 @@ final class RotorFSUIStore {
     /// shows it until the extension is allowed.
     private(set) var fileSystemExtensionSettingsInstruction: String?
     private(set) var isRefreshing = false
+    /// The row or card a click chose on the Map: what the Folder and Mac
+    /// menus act on. Nil until something is clicked, and again when the
+    /// thing it named leaves the Map.
+    var selection: RotorFSMapSelection?
     /// Appearance › Folder color as last read, so the folder tiles follow
     /// it (`RotorFSPalette.folderColor(named:)`). macOS posts nothing an
     /// app can observe for it, so it is read with every poll, which is
@@ -584,12 +589,6 @@ final class RotorFSUIStore {
             now: catalogClock())
     }
 
-    /// The Network list, over the same cards the Map column draws: one
-    /// projection, read twice, so the two views can never disagree about
-    /// which Macs exist or what reaches them.
-    var networkGroups: [RotorFSNetworkGroup] {
-        RotorFSUISnapshot.networkGroups(cards: macCards)
-    }
 
     /// This Mac's setup checklist, with the store's identity failure and
     /// the System Settings instruction the Finder integration item shows.
@@ -612,12 +611,12 @@ final class RotorFSUIStore {
 
     /// The RotorFS window already presents something modal, or owes an answer
     /// on something it asked: one of those sheets, one of the window's
-    /// alerts — Remove Trust, Change Access, Remove Share, Forget
-    /// Connection, or the failure any of them leaves behind — or a verb
+    /// alerts — Remove Trust, Change Access, Remove Share, Stop Sharing,
+    /// Forget Connection, or the failure any of them leaves behind — or a verb
     /// confirmed in one of those alerts that is still running. Every flow
     /// that would present a second one waits: this is the one predicate
     /// `canBeginShareFolder`, `beginPairing(with:)`, `beginAccessChange`,
-    /// `beginTrustRevocation` and both destructive confirmations read, and
+    /// `beginTrustRevocation` and the destructive confirmations read, and
     /// the one the disabled reasons are drawn from.
     private var windowIsModal: Bool {
         windowPresentsSheet || trustRevocation != nil ||
@@ -640,13 +639,14 @@ final class RotorFSUIStore {
     static let windowAlertActionReason =
         RotorFSReportCode.rfs133.message
 
-    /// Why Change Access…, Remove Trust… and the two destructive
-    /// confirmations are refused right now: the window already presents a
-    /// sheet or an alert, or is still running the verb its last alert
-    /// confirmed, and the alert each of them asks in is that same window's,
-    /// so pressing them would ask nothing at all. All four are reachable
-    /// from the menu bar while the window is modal, so all four disable by
-    /// this and their `begin…` verbs refuse by the same predicate.
+    /// Why Change Access…, Remove Trust… and the destructive confirmations
+    /// — Remove Share…, Forget Connection… and a share's switch — are
+    /// refused right now: the window already presents a sheet or an alert,
+    /// or is still running the verb its last alert confirmed, and the alert
+    /// each of them asks in is that same window's, so pressing them would
+    /// ask nothing at all. All of them are reachable from the menu bar
+    /// while the window is modal, so all of them disable by this and their
+    /// `begin…` verbs refuse by the same predicate.
     var windowModalActionReason: String? {
         if isPerformingWindowAlertAction { return Self.windowAlertActionReason }
         return windowIsModal ? Self.windowModalConnectReason : nil
@@ -1245,7 +1245,7 @@ final class RotorFSUIStore {
     /// keeps access to the chosen folder for as long as it is shared. The
     /// app yields activation so the dialog opens in front. Cancelling the
     /// task closes the dialog.
-    private func launchShareFolderChoice() {
+    private func launchShareFolderChoice(closesEmptySheet: Bool) {
         guard shareFolderChoiceTask == nil,
               let sheetID = shareFolderSheet?.id else { return }
         isChoosingShareFolder = true
@@ -1262,8 +1262,10 @@ final class RotorFSUIStore {
             }
             do {
                 let folder = try await Self.chooseShareFolderOnThread()
-                guard let self, !Task.isCancelled, let folder else { return }
-                self.applyShareFolderChoice(folder, sheetID: sheetID)
+                guard let self, !Task.isCancelled else { return }
+                self.finishShareFolderChoice(
+                    folder, sheetID: sheetID,
+                    closesEmptySheet: closesEmptySheet)
             } catch {
                 guard let self, !Task.isCancelled,
                       !(error is CancellationError) else { return }
@@ -1322,6 +1324,26 @@ final class RotorFSUIStore {
         }
     }
 
+    /// The folder dialog has closed. A chosen folder lands on the sheet.
+    /// The dialog Share Folder… opened by itself, cancelled, closes the
+    /// sheet with it: nothing was chosen, so there is nothing on it to
+    /// confirm, and leaving it up made the user cancel twice to back out.
+    /// A dialog the user opened with Choose… on the sheet is theirs to
+    /// cancel, and leaves the sheet and whatever it holds as they were.
+    func finishShareFolderChoice(
+        _ folder: RotorFSChosenShareFolder?, sheetID: UUID,
+        closesEmptySheet: Bool
+    ) {
+        if let folder {
+            applyShareFolderChoice(folder, sheetID: sheetID)
+            return
+        }
+        guard closesEmptySheet,
+              let sheet = shareFolderSheet, sheet.id == sheetID,
+              sheet.phase == .editing, sheet.folder == nil else { return }
+        shareFolderSheet = nil
+    }
+
     /// The chosen folder lands on the sheet while it is still editing; a
     /// sheet past Share keeps what it has.
     private func applyShareFolderChoice(
@@ -1357,7 +1379,7 @@ final class RotorFSUIStore {
 
     func chooseShareFolder() {
         guard canChooseShareFolder else { return }
-        launchShareFolderChoice()
+        launchShareFolderChoice(closesEmptySheet: false)
     }
 
     /// Asks the Agent for this Mac's identity and refreshes; `ensureIdentity`
@@ -1854,7 +1876,7 @@ final class RotorFSUIStore {
                         code: "trust_inactive",
                         step: resuming ? "connection_reconnect" : "connection",
                         message: RotorFSReportCode.rfs402.message,
-                        recovery: "Open the Mac’s details from its card to review trust before reconnecting.")
+                        recovery: "Open the Mac’s details from its card to review the pairing before reconnecting.")
                 }
                 // A mounted volume alone does not prove its session is ready.
                 if mount.canReveal, mount.state == .running {
@@ -2431,7 +2453,7 @@ final class RotorFSUIStore {
                     }
                 }
                 try Task.checkCancellation()
-                self.record(.success, "Trusted \(result.peer.displayName).")
+                self.record(.success, "Paired with \(result.peer.displayName).")
                 await self.refreshAfterMutation()
                 // Status carries the catalog the Agent persisted with the
                 // trust; the served copy fills in if the refresh did not.
@@ -2468,7 +2490,7 @@ final class RotorFSUIStore {
                         $0.state == .active &&
                             $0.fingerprint == state.peer.fingerprint
                     }?.displayName ?? state.peer.displayName
-                    self.record(.success, "Trusted \(name).")
+                    self.record(.success, "Paired with \(name).")
                     self.pairing = nil
                     return
                 }
@@ -2486,7 +2508,7 @@ final class RotorFSUIStore {
                     self.pairing = current
                 }
                 self.record(
-                    .failure, "Trust failed: \(error.localizedDescription)")
+                    .failure, "Pairing failed: \(error.localizedDescription)")
             }
         }
     }
@@ -2551,8 +2573,8 @@ final class RotorFSUIStore {
             return "RotorFS, \(snapshot.serviceHealth.title)"
         }
         return waiting == 1
-            ? "RotorFS, \(snapshot.serviceHealth.title), 1 Mac wants to trust this Mac"
-            : "RotorFS, \(snapshot.serviceHealth.title), \(waiting) Macs want to trust this Mac"
+            ? "RotorFS, \(snapshot.serviceHealth.title), 1 Mac wants to pair with this Mac"
+            : "RotorFS, \(snapshot.serviceHealth.title), \(waiting) Macs want to pair with this Mac"
     }
 
     /// Why Trust… in the menu bar is disabled: the window is asking
@@ -2713,7 +2735,7 @@ final class RotorFSUIStore {
                         : "peer_trust_decline_rejected",
                     step: "peer_trust_request",
                     message: reply.message ??
-                        "The RotorFS service rejected the answer to the trust request.",
+                        "RotorFS couldn’t send your answer to the pairing request.",
                     recovery: reply.recovery ??
                         "Resolve the service issue, then answer the request again.")
             }
@@ -2730,7 +2752,7 @@ final class RotorFSUIStore {
                 .success,
                 approve
                     ? "Approved \(request.displayName)’s request."
-                    : "Did not trust \(request.displayName).")
+                    : "Did not pair with \(request.displayName).")
         } catch {
             staleInventoriesAfterFailedAlertAction(error)
             if !mirrored {
@@ -2742,7 +2764,7 @@ final class RotorFSUIStore {
             }
             record(
                 .failure,
-                "Answering the trust request failed: \(error.localizedDescription)")
+                "Answering the pairing request failed: \(error.localizedDescription)")
         }
     }
 
@@ -2915,7 +2937,7 @@ final class RotorFSUIStore {
     func beginShareFolder() {
         guard canBeginShareFolder else { return }
         shareFolderSheet = RotorFSShareFolderSheetState()
-        launchShareFolderChoice()
+        launchShareFolderChoice(closesEmptySheet: true)
     }
 
     /// Finder has already chosen the folder. Reserve the existing sheet
@@ -3318,12 +3340,24 @@ final class RotorFSUIStore {
     /// way Change Access… and Remove Trust… do.
     func beginRemoveShare(_ share: RotorFSSharePresentation) {
         guard !windowIsModal else { return }
-        destructiveConfirmation = .removeShare(share)
+        destructiveConfirmation = .removeShare(
+            share, use: snapshot.use(of: share))
     }
 
     func beginForgetConnection(_ mount: RotorFSMountPresentation) {
         guard !windowIsModal else { return }
         destructiveConfirmation = .forgetConnection(mount)
+    }
+
+    /// A share's switch turned off while a Mac has the folder open, or
+    /// may have: stopping it ends their sessions, so the window asks
+    /// first, and names who from the snapshot as it stands now rather than
+    /// from what a row drew. A share nobody is using opens nothing here
+    /// and stops straight from its switch.
+    func beginStopShare(_ share: RotorFSSharePresentation) {
+        let use = snapshot.use(of: share)
+        guard !windowIsModal, use != .none else { return }
+        destructiveConfirmation = .stopShare(share, use: use)
     }
 
     func cancelDestructiveConfirmation() {
@@ -3348,8 +3382,9 @@ final class RotorFSUIStore {
             presentDeferredTrustRequest()
         }
         switch confirmation {
-        case .removeShare(let share): await removeShare(share)
+        case .removeShare(let share, _): await removeShare(share)
         case .forgetConnection(let mount): await forgetConnection(mount)
+        case .stopShare(let share, _): await stopShare(share)
         }
     }
 
@@ -3515,7 +3550,7 @@ final class RotorFSUIStore {
             accessChange = nil
             record(
                 .success,
-                "Changed \(share.name) to \(access.title) for every trusted Mac.")
+                "Changed \(share.name) to \(access.title) for every paired Mac.")
             isPerformingServiceAction = false
             await refreshAfterMutation()
         } catch {
@@ -3613,9 +3648,9 @@ final class RotorFSUIStore {
             if result.peer.remoteRevocationAcknowledgedAt == nil {
                 record(
                     .warning,
-                    "Local trust for \(mac.displayName) was removed. Remote confirmation is pending.")
+                    "Unpaired \(mac.displayName) here. \(mac.displayName) hasn’t confirmed yet.")
             } else {
-                record(.success, "Removed trust for \(mac.displayName).")
+                record(.success, "Unpaired \(mac.displayName).")
             }
             isPerformingServiceAction = false
             await refreshAfterMutation()
@@ -3624,10 +3659,10 @@ final class RotorFSUIStore {
             staleInventoriesAfterFailedAlertAction(error)
             sheetActionError = actionError(
                 error, step: "trust_revocation",
-                recovery: "Open the Mac’s details from its card to review trust, then retry removing it.")
+                recovery: "Open the Mac’s details from its card, then try unpairing again.")
             sheetActionError?.reportMac = mac.displayName
             sheetActionError?.reportRoute = reportRoute
-            record(.failure, "Remove trust failed: \(error.localizedDescription)")
+            record(.failure, "Unpairing failed: \(error.localizedDescription)")
         }
     }
 
@@ -4117,7 +4152,7 @@ final class RotorFSUIStore {
         }
         if invalidSession {
             problems.append(
-                "A live share session did not match its share, one exact active trust fingerprint, or a supported transport.")
+                "RotorFS found a connection it can’t match to a paired Mac.")
         }
         if status.connections.contains(where: { item in
             item.connection.runtimeTransport.map {
@@ -4132,8 +4167,12 @@ final class RotorFSUIStore {
 
         snapshot.agentProcessIdentifier = status.agentProcessIdentifier
         snapshot.serviceAvailable = true
+        // Each problem as a person reads it, before they are joined: one
+        // sentence standing in for a joined run would show the first
+        // problem's and drop the rest.
         snapshot.inventoryError = problems.isEmpty
-            ? nil : problems.joined(separator: " ")
+            ? nil
+            : problems.map(RotorFSReportCode.display).joined(separator: " ")
         snapshot.configurationProblem = status.inventoryError == nil
             ? nil : status.configurationProblem
         // A status whose identity inventory failed carries no identity at
@@ -4331,7 +4370,7 @@ final class RotorFSUIStore {
                 return values
             }
             let mappingError = sessionMappingFailed
-                ? "A live session did not match this share and one exact active trust fingerprint."
+                ? "RotorFS found a session it can’t match to this folder and a paired Mac."
                 : nil
             let sessionError = item.runtimeSessionError ?? mappingError
             let hasCurrentTruth = mapped != nil && sessionError == nil
@@ -4571,5 +4610,228 @@ final class RotorFSUITurn {
         guard let index = waiters.firstIndex(where: { $0.ticket == ticket })
         else { return }
         waiters.remove(at: index).continuation.resume(returning: false)
+    }
+}
+
+// MARK: - The Folder and Mac menus
+
+/// What a click on the Map selects: a folder this Mac shares, a folder on
+/// another Mac, or a Mac.
+enum RotorFSMapSelection: Hashable, Sendable {
+    case share(UUID)
+    case folder(trustID: UUID, shareID: UUID)
+    case mac(String)
+}
+
+/// A command in the Folder or the Mac menu. Every one of them is also on
+/// the row or the card it acts on: the menus are the same verbs for a
+/// selection, where the menu bar is where a Mac user looks for them and
+/// where a shortcut can live.
+enum RotorFSMapCommand: String, CaseIterable, Identifiable, Sendable {
+    case connect, useFasterLink, showInFinder, copyPath, changeAccess
+    case toggleSharing, forgetConnection, removeShare
+    case pair, connectAll, copyPairingCode, unpair
+
+    var id: String { rawValue }
+
+    static let folderMenu: [[Self]] = [
+        [.connect, .useFasterLink, .showInFinder, .copyPath],
+        [.changeAccess, .toggleSharing],
+        [.forgetConnection, .removeShare],
+    ]
+    static let macMenu: [[Self]] = [
+        [.pair, .connectAll, .copyPairingCode], [.unpair],
+    ]
+}
+
+extension RotorFSUIStore {
+    /// The share the selection names, while it is still one of this Mac's.
+    var selectedShare: RotorFSSharePresentation? {
+        guard case .share(let id) = selection else { return nil }
+        return snapshot.shares.first { $0.id == id }
+    }
+
+    /// The other Mac's folder the selection names, with the card it is on.
+    var selectedFolder: (row: RotorFSMacFolderRow, card: RotorFSMacCardPresentation)? {
+        guard case .folder(let trustID, let shareID) = selection else {
+            return nil
+        }
+        for card in macCards {
+            if let row = card.folders.first(where: {
+                $0.trustID == trustID && $0.shareID == shareID
+            }) { return (row, card) }
+        }
+        return nil
+    }
+
+    /// The Mac the selection names: its own card, or the card of the
+    /// folder that is selected, so the Mac menu acts on a folder's Mac too.
+    var selectedMac: RotorFSMacCardPresentation? {
+        if case .mac(let id) = selection {
+            return macCards.first { $0.id == id }
+        }
+        return selectedFolder?.card
+    }
+
+    /// As on a folder row: nothing acts while the window is asking, the
+    /// service is away or the inventory has no current truth.
+    private var folderCommandsHeld: Bool {
+        isPerformingServiceAction || !snapshot.serviceAvailable ||
+            !snapshot.mountInventoryState.hasCurrentTruth ||
+            windowModalActionReason != nil
+    }
+
+    private var shareCommandsHeld: Bool {
+        isPerformingServiceAction || !snapshot.serviceAvailable ||
+            !snapshot.shareInventoryState.hasCurrentTruth ||
+            windowModalActionReason != nil
+    }
+
+    /// The command's title for the selection as it stands: Connect is
+    /// Reconnect on a folder that offers that, and the sharing command
+    /// names the way the switch would go.
+    func title(of command: RotorFSMapCommand) -> String {
+        switch command {
+        case .connect:
+            return selectedFolder?.row.offersReconnect == true
+                ? "Reconnect" : "Connect"
+        case .useFasterLink: return "Use Faster Link"
+        case .showInFinder: return "Show in Finder"
+        case .copyPath: return "Copy Path"
+        case .changeAccess: return "Change Access…"
+        case .toggleSharing:
+            return selectedShare?.switchIsOn == false
+                ? "Start Sharing" : "Stop Sharing"
+        case .forgetConnection: return "Forget Connection…"
+        case .removeShare: return "Remove Share…"
+        case .pair: return "Pair…"
+        case .connectAll: return "Connect All"
+        case .copyPairingCode: return "Copy Pairing Code"
+        case .unpair: return "Unpair…"
+        }
+    }
+
+    /// Whether the command can act on the selection now, by the rule the
+    /// row or the card applies to its own copy of it.
+    func isEnabled(_ command: RotorFSMapCommand) -> Bool {
+        let folder = selectedFolder?.row
+        let share = selectedShare
+        switch command {
+        case .connect:
+            guard let folder, windowModalActionReason == nil else { return false }
+            return folder.offersConnect || folder.offersReconnect
+        case .useFasterLink:
+            return folder?.offersUpgrade == true &&
+                windowModalActionReason == nil
+        case .showInFinder:
+            return folder?.canReveal == true || share?.canOpenInFinder == true
+        case .copyPath:
+            return folder?.mountPath != nil || share != nil
+        case .changeAccess, .removeShare:
+            guard let share else { return false }
+            return !shareCommandsHeld && !share.state.isTransitioning
+        case .toggleSharing:
+            guard let share else { return false }
+            return !shareCommandsHeld && !share.state.isTransitioning
+        case .forgetConnection:
+            guard let folder, folder.mount != nil else { return false }
+            return folder.canForget && !folderCommandsHeld &&
+                !folder.connectionState.isTransitioning
+        case .pair:
+            guard let mac = selectedMac else { return false }
+            // The card's own three cases: a Mac just found, a Mac asking
+            // to pair with this one, and a pairing this Mac began and can
+            // take up again.
+            if mac.offersTrustRequest {
+                return windowModalActionReason == nil &&
+                    pendingTrustRequests.contains { $0.trustID == mac.trustID }
+            }
+            guard mac.kind == .discovered || mac.offersTrustResume else {
+                return false
+            }
+            return connectDisabledReason(for: mac) == nil
+        case .connectAll:
+            guard let mac = selectedMac else { return false }
+            return RotorFSMacCard.offersConnectAll(mac) &&
+                windowModalActionReason == nil
+        case .copyPairingCode:
+            return selectedMac?.pairingCode != nil
+        case .unpair:
+            guard let mac = selectedMac, mac.kind == .trusted,
+                  let trusted = snapshot.trustedMacs.first(where: {
+                      $0.id == mac.trustID
+                  }) else { return false }
+            return trusted.canRemoveTrust && !isPerformingServiceAction &&
+                snapshot.trustInventoryState.hasCurrentTruth &&
+                windowModalActionReason == nil
+        }
+    }
+
+    /// Runs the command on the selection, through the verb the row or the
+    /// card uses, so a menu and a button cannot do different things.
+    func perform(_ command: RotorFSMapCommand) {
+        guard isEnabled(command) else { return }
+        let folder = selectedFolder
+        let share = selectedShare
+        switch command {
+        case .connect:
+            guard let folder else { return }
+            if folder.row.offersReconnect {
+                reconnect(folder.row, of: folder.card)
+            } else {
+                connect(folder.row, of: folder.card)
+            }
+        case .useFasterLink:
+            if let folder { upgrade(folder.row, of: folder.card) }
+        case .showInFinder:
+            if let folder { showInFinder(folder.row) } else if let share {
+                reveal(share)
+            }
+        case .copyPath:
+            if let path = folder?.row.mountPath ?? share?.path {
+                RotorFSPasteboard.copy(path)
+            }
+        case .changeAccess:
+            if let share { beginAccessChange(share) }
+        case .toggleSharing:
+            guard let share else { return }
+            if share.switchIsOn, snapshot.use(of: share) != .none {
+                beginStopShare(share)
+            } else {
+                Task {
+                    if share.switchIsOn {
+                        await stopShare(share)
+                    } else {
+                        await startShare(share)
+                    }
+                }
+            }
+        case .forgetConnection:
+            if let mount = folder?.row.mount { beginForgetConnection(mount) }
+        case .removeShare:
+            if let share { beginRemoveShare(share) }
+        case .pair:
+            if selectedMac?.offersTrustRequest == true,
+               let request = pendingTrustRequests.first(where: {
+                   $0.trustID == selectedMac?.trustID
+               }) {
+                showTrustRequest(request)
+            } else if let peer = snapshot.physicalPeers.first(where: {
+                $0.id == selectedMac?.discoveryID
+            }) { beginPairing(with: peer) }
+        case .connectAll:
+            guard let mac = selectedMac else { return }
+            for row in mac.folders where row.offersConnect {
+                connect(row, of: mac)
+            }
+        case .copyPairingCode:
+            if let code = selectedMac?.pairingCode {
+                RotorFSPasteboard.copy(RotorFSPairingCode.display(code))
+            }
+        case .unpair:
+            if let trusted = snapshot.trustedMacs.first(where: {
+                $0.id == selectedMac?.trustID
+            }) { beginTrustRevocation(trusted) }
+        }
     }
 }

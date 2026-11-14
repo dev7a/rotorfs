@@ -70,7 +70,7 @@ struct RotorFSMenuBarIcon: View {
 /// The menu bar extra: the Map's Macs in a 340 pt column. Each trusted Mac
 /// leads with its name and live rate, then the folders it serves; a Mac
 /// found on the cable is one row with Connect…; this Mac's shares follow;
-/// Share Folder… and Open RotorFS… bring up the window. Nothing here is
+/// Share Folder… and Open RotorFS bring up the window. Nothing here is
 /// capped or summarized — the column scrolls once it outgrows the screen.
 struct RotorFSMenuBarView: View {
     static let width: CGFloat = 340
@@ -190,20 +190,23 @@ struct RotorFSMenuBarView: View {
     private var inventorySections: some View {
         VStack(alignment: .leading, spacing: 0) {
             // The one thing in this menu that asks something of the
-            // reader leads the whole inventory; the Mac it names keeps its
-            // own block below, in the order status lists the Macs.
+            // reader leads the whole inventory. That row is the Mac's row
+            // while the question stands: drawn again in its own block
+            // below, the same Mac said the same sentence twice, one under
+            // the other. A Mac that still carries folder rows keeps its
+            // block, since those rows need a name over them.
             let requests = store.pendingTrustRequests
             ForEach(requests) { request in
                 pendingTrustRequestRow(request)
             }
-            let cards = store.macCards
+            let cards = store.macCards.filter { !$0.isStoodFor(by: requests) }
             ForEach(Array(cards.enumerated()), id: \.element.id) { index, card in
                 macSection(card, isFirst: index == 0 && requests.isEmpty)
             }
             // With no Mac at all the menu would open on this Mac's shares
             // alone and say nothing about the other half of the Map, which
             // the window covers with its placeholder card.
-            if cards.isEmpty {
+            if store.macCards.isEmpty {
                 // Trust records this Mac could not read are not trusts it
                 // does not have, so the placeholder says which it is.
                 MenuPlaceholder(store.snapshot.macsPlaceholder(
@@ -226,9 +229,9 @@ struct RotorFSMenuBarView: View {
 
     /// A Mac asking to trust this one: what it wants, the code to compare
     /// it by, and Trust…, which opens the Map onto the decision sheet. It
-    /// carries the badge's own shield rather than the Mac's glyph — the
-    /// Mac has its block below, and this line is what the badge in the
-    /// menu bar means.
+    /// carries the badge's own shield rather than the Mac's glyph, since
+    /// this line is what the badge in the menu bar means, and it stands in
+    /// for the Mac's own row while the question is open.
     private func pendingTrustRequestRow(
         _ request: RotorFSTrustRequestState
     ) -> some View {
@@ -237,7 +240,7 @@ struct RotorFSMenuBarView: View {
         let spokenCode = RotorFSPairingCode.spoken(request.code)
         // The sentence the two lines make between them, for a reader who
         // hears the row rather than seeing it: nothing truncates there.
-        let title = "\(request.displayName) wants to trust this Mac"
+        let title = "\(request.displayName) wants to pair with this Mac"
         let reason = store.trustRequestActionReason(for: request)
         return HStack(spacing: 10) {
             // A row's tile at the size the Macs wear, so the one row that
@@ -278,7 +281,7 @@ struct RotorFSMenuBarView: View {
                     .accessibilityLabel(Text("Pairing code \(spokenCode)"))
             }
             Spacer(minLength: 8)
-            Button("Trust…") {
+            Button("Pair…") {
                 // The window first: the decision sheet is the window's,
                 // and a sheet already up wants only that window.
                 openRotorFS()
@@ -292,7 +295,7 @@ struct RotorFSMenuBarView: View {
             // forward onto the question it is already asking.
             .disabled(reason != nil)
             .rotorFSHelp(reason)
-            .accessibilityLabel("Trust \(request.displayName)")
+            .accessibilityLabel("Pair with \(request.displayName)")
             .accessibilityHint("Shows the pairing code and the decision.")
             .accessibilityIdentifier("menu-trust-request-\(identifier)")
         }
@@ -322,7 +325,7 @@ struct RotorFSMenuBarView: View {
         case .trusted:
             trustedMacHeader(card)
             menuDivider
-            MenuCaption("Folders from \(card.displayName)")
+            MenuCaption("Folders on \(card.displayName)")
             if card.folders.isEmpty {
                 // Online is not the same as read: a Mac online only
                 // because it is reading a folder here may never have been
@@ -396,7 +399,7 @@ struct RotorFSMenuBarView: View {
     /// any delta is known, so a rate of nothing is no rate: the header of
     /// an idle mounted folder reads "Thunderbolt", not "Thunderbolt ·
     /// ↓ 0 B/s · ↑ 0 B/s". Spoken, the arrows and dots are words, as the
-    /// Network row and the Map say the rates.
+    /// Map says the rates.
     private func trustedMacLine(
         _ card: RotorFSMacCardPresentation, spoken: Bool = false
     ) -> String {
@@ -429,8 +432,11 @@ struct RotorFSMenuBarView: View {
                         .foregroundStyle(card.isFaded ? .secondary : .primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                    // The card's own words for a Mac on the cable, cut
+                    // to the half the panel has room for; the button
+                    // beside it says the Mac is not paired.
                     Text(card.isOnline
-                        ? "Found on Thunderbolt"
+                        ? "On the cable"
                         : card.stateLine ?? "No longer on the cable")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -450,8 +456,9 @@ struct RotorFSMenuBarView: View {
     /// A trust being prepared, confirmed, or removed: faded, with its
     /// state line. Confirming and Removing are the Agent's own work and
     /// offer nothing, so those rows end in the shield; a request this Mac
-    /// owes an answer to leads the menu on its own line, so this row ends
-    /// in the shield too, and a transaction this Mac started and nobody is
+    /// owes an answer to leads the menu on its own line, which stands in
+    /// for this row unless it has folder rows to head, and then it ends in
+    /// the shield too; and a transaction this Mac started and nobody is
     /// waiting on carries the same guarded Connect… the card does.
     private func pendingMacRow(
         _ card: RotorFSMacCardPresentation
@@ -467,7 +474,7 @@ struct RotorFSMenuBarView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     RotorFSReportText(sentence: card.pendingStateLine, mac: card.displayName,
-                        route: .init(card.route?.title))
+                        route: .init(card.route?.title), showsCode: false)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -504,7 +511,7 @@ struct RotorFSMenuBarView: View {
         for card: RotorFSMacCardPresentation
     ) -> some View {
         VStack(alignment: .trailing, spacing: 4) {
-            Button("Connect…") {
+            Button("Pair…") {
                 guard let peer = store.snapshot.physicalPeers.first(where: {
                     $0.id == card.discoveryID
                 }) else { return }
@@ -516,12 +523,12 @@ struct RotorFSMenuBarView: View {
             .controlSize(.small)
             .disabled(store.connectDisabledReason(for: card) != nil)
             .rotorFSHelp(store.connectDisabledReason(for: card))
-            .accessibilityLabel("Connect \(card.displayName)")
-            .accessibilityHint("Shows the pairing code to compare before you trust \(card.displayName).")
+            .accessibilityLabel("Pair with \(card.displayName)")
+            .accessibilityHint("Shows the pairing code to compare before you pair with \(card.displayName).")
             .accessibilityIdentifier("menu-connect-mac-\(card.id)")
             if let reason = store.connectDisabledReason(for: card) {
                 RotorFSReportText(sentence: reason, mac: card.displayName,
-                    route: .init(card.route?.title))
+                    route: .init(card.route?.title), showsCode: false)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -536,7 +543,7 @@ struct RotorFSMenuBarView: View {
 
     @ViewBuilder
     private var sharingSection: some View {
-        MenuCaption("Sharing from this Mac")
+        MenuCaption("Shared from this Mac")
         // A share inventory still loading, or one the Agent could not
         // read, holds no rows either; saying no folder is shared there
         // contradicts the notice above and makes saved shares look gone.
@@ -574,8 +581,9 @@ struct RotorFSMenuBarView: View {
             .disabled(!store.canBeginShareFolder)
             .rotorFSHelp(store.shareFolderDisabledReason)
 
+            // No ellipsis: the window opens and asks nothing more.
             menuAction(
-                "Open RotorFS…", systemImage: "macwindow",
+                "Open RotorFS", systemImage: "macwindow",
                 identifier: "menu-action-open-window"
             ) {
                 openRotorFS()
@@ -590,34 +598,23 @@ struct RotorFSMenuBarView: View {
         _ title: String, systemImage: String, identifier: String,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
-            Label {
-                Text(title)
-            } icon: {
-                Image(systemName: systemImage)
-                    .frame(width: 22)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: 28)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 8)
-        .accessibilityIdentifier(identifier)
+        RotorFSMenuActionRow(
+            title: title, systemImage: systemImage, action: action)
+            .accessibilityIdentifier(identifier)
     }
 
     /// Settings… and Quit RotorFS, in full contrast like the actions.
     private var footer: some View {
         HStack {
             RotorFSSettingsEntryPoint()
-                .buttonStyle(.plain)
+                .buttonStyle(RotorFSMenuFooterButtonStyle())
                 .accessibilityIdentifier("menu-settings")
             Spacer()
             Button("Quit RotorFS") {
                 NSApplication.shared.terminate(nil)
             }
             .keyboardShortcut("q")
-            .buttonStyle(.plain)
+            .buttonStyle(RotorFSMenuFooterButtonStyle())
             .help("Background sharing stays on")
             .accessibilityIdentifier("menu-quit")
         }
@@ -632,7 +629,71 @@ struct RotorFSMenuBarView: View {
     }
 }
 
-/// "Folders from mac-laptop", "Sharing from this Mac": 11 pt semibold, grey.
+/// Settings… and Quit RotorFS at the foot of the panel: words, as they
+/// were, on a ground that shows under the pointer and while pressed, so
+/// every command in the panel answers the pointer.
+private struct RotorFSMenuFooterButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Label(configuration: configuration)
+    }
+
+    private struct Label: View {
+        let configuration: Configuration
+        @State private var isHovered = false
+
+        var body: some View {
+            configuration.label
+                .padding(.horizontal, 6)
+                .frame(height: 24)
+                .background(
+                    configuration.isPressed
+                        ? AnyShapeStyle(.tertiary)
+                        : isHovered ? AnyShapeStyle(.quaternary)
+                        : AnyShapeStyle(.clear),
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(Rectangle())
+                .onHover { isHovered = $0 }
+        }
+    }
+}
+
+/// One of the menu's own verbs, drawn as a menu draws an item: the row
+/// under the pointer fills with the selection colour and its words turn
+/// white, so the panel answers the pointer the way every menu beside it
+/// in the menu bar does. A row that cannot act stays as it is.
+private struct RotorFSMenuActionRow: View {
+    let title: String
+    let systemImage: String
+    let action: () -> Void
+    @State private var isHovered = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        let isLit = isHovered && isEnabled
+        Button(action: action) {
+            Label {
+                Text(title)
+            } icon: {
+                Image(systemName: systemImage)
+                    .frame(width: 22)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: 28)
+            .padding(.horizontal, 4)
+            .foregroundStyle(isLit ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
+            .background(
+                isLit ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.clear),
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 4)
+        .onHover { isHovered = $0 }
+    }
+}
+
+/// "Folders on mac-laptop", "Shared from this Mac", the cards' own
+/// headers: 11 pt semibold, grey.
 private struct MenuCaption: View {
     private let text: String
 

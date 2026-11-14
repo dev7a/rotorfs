@@ -13,14 +13,29 @@ enum RotorFSMenuBarPreference {
     }
 }
 
-/// Settings' General pane: store-free, so it renders on its own. Open at
-/// login is the main app's login registration; Show in menu bar is the
-/// menu bar item's presence; Show notifications is the App
-/// Group preference the Agent reads before it publishes any notification,
-/// and `notificationAuthorization` is what macOS says about delivering
-/// them at all. The Status pane beside it is this Mac's setup, which only
-/// the store can answer for, so it lives with the tabs that join the two.
+/// Settings' three panes of switches: store-free, so each renders on its
+/// own. General is the app itself — Open at login is the main app's login
+/// registration, Show in menu bar is the menu bar item's presence, Show
+/// notifications is the App Group preference the Agent reads before it
+/// publishes any notification, and `notificationAuthorization` is what
+/// macOS says about delivering them at all. Connections is how folders
+/// reconnect and which links they use. Advanced is the switches that trade
+/// processor time for speed or freshness, which most people never open.
+/// The Status pane beside them is this Mac's setup, which only the store
+/// can answer for, so it lives with the tabs that join them.
+///
+/// Every switch that costs something says what in a line or two under it,
+/// and no more: ten switches under paragraphs of up to ninety words each
+/// were one pane taller than a MacBook's screen.
 struct RotorFSAppSettingsView: View {
+    enum Pane: String, Sendable {
+        case general
+        case connections
+        case advanced
+    }
+
+    /// Which of the three panes this is.
+    var pane = Pane.general
     /// What macOS answered about RotorFS notifications, as the Agent
     /// reported it in the service status — the Agent posts them, so the
     /// system authorizes its bundle and not the App's. Nil is an Agent
@@ -67,6 +82,8 @@ struct RotorFSAppSettingsView: View {
 
     var body: some View {
         Form {
+            switch pane {
+            case .general:
             Section {
                 Toggle(
                     "Open at login",
@@ -85,7 +102,9 @@ struct RotorFSAppSettingsView: View {
                     if loginItemFailed {
                         RotorFSAttentionLine(sentence: Self.loginItemFailure)
                     } else if registrationState == .requiresApproval {
-                        RotorFSReportText(sentence: RotorFSReportCode.rfs156.message)
+                        RotorFSReportText(
+                            sentence: RotorFSReportCode.rfs156.message,
+                            showsCode: false)
                     } else {
                         Text("Shared folders and connections keep running even when RotorFS isn't open.")
                     }
@@ -129,14 +148,15 @@ struct RotorFSAppSettingsView: View {
                         button: Self.notificationsUnaskedButton,
                         action: turnOnNotifications)
                 default:
-                    Text("When another Mac asks to trust this one or a connection is interrupted.")
+                    Text("When another Mac asks to pair with this one or a connection is interrupted.")
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            // The footer says what the switch does, when RotorFS tries, and
-            // what turning it off leaves: the press. The Agent reads it at
-            // every attempt, so the next one follows the switch.
+            case .connections:
+            // The footer says what the switch does and what turning it off
+            // leaves: the press. The Agent reads it at every attempt, so
+            // the next one follows the switch.
             Section {
                 Toggle("Reconnect folders automatically", isOn: Binding(
                     get: { autoReconnect },
@@ -172,13 +192,12 @@ struct RotorFSAppSettingsView: View {
                         RotorFSMultiLinkPreference.setEnabled(enabled)
                         multiLink = RotorFSMultiLinkPreference.isEnabled()
                     }))
-            } header: {
-                Text("Advanced")
             } footer: {
-                Text("When a Mac is connected by more than one Thunderbolt cable, folders from it read and write over up to four of them at once. Changes apply after you eject and connect again.")
+                Text(Self.multiLinkFooter)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            case .advanced:
             // The footer says what the switch costs: the cores it takes,
             // and only while another Mac reads. The Agent's read lanes read
             // it as they start a read, so nothing has to connect again.
@@ -190,7 +209,7 @@ struct RotorFSAppSettingsView: View {
                         fastReads = RotorFSFastReadsPreference.isEnabled()
                     }))
             } footer: {
-                Text("When another Mac reads a folder this Mac shares, RotorFS prepares the data on up to two more processor cores for each Thunderbolt link. Reads are faster; this Mac uses more CPU. Changes apply right away.")
+                Text(Self.fastReadsFooter)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -206,7 +225,7 @@ struct RotorFSAppSettingsView: View {
                         smallReads = RotorFSSmallReadsPreference.isEnabled()
                     }))
             } footer: {
-                Text("While an app reads many small pieces of a folder on another Mac, RotorFS keeps a processor core ready for that folder's next read. Those reads are about 10% faster; this Mac uses one more core for each folder an app reads this way. Changes apply right away.")
+                Text(Self.smallReadsFooter)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -228,8 +247,8 @@ struct RotorFSAppSettingsView: View {
                 // Below macOS 27.2 the switch is off and disabled, and the
                 // footer says why before what it would do.
                 Text(RotorFSFolderUpdatesPreference.isSupported
-                    ? "When an app looks for an item before another Mac adds it, RotorFS finds the item within seconds, except at the top level of a shared folder. With this off, it can stay missing until you eject and connect again. Rechecking takes a little extra work on both Macs, and the first look into a refreshed folder takes a little longer. Changes apply right away."
-                    : "Requires macOS 27.2 or later. When an app looks for an item before another Mac adds it, RotorFS finds the item within seconds, except at the top level of a shared folder. With this off, it can stay missing until you eject and connect again. Rechecking takes a little extra work on both Macs, and the first look into a refreshed folder takes a little longer. Changes apply right away.")
+                    ? Self.folderUpdatesFooter
+                    : "Requires macOS 27.2 or later. \(Self.folderUpdatesFooter)")
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -247,12 +266,16 @@ struct RotorFSAppSettingsView: View {
                         removals = RotorFSRemovalsPreference.isEnabled()
                     }))
             } footer: {
-                Text("When another Mac deletes, moves or replaces an item, RotorFS has this Mac forget it within about 5 seconds, so you can make a new item with that name, unless an app on this Mac still has the old one open. With this off, making a new folder with that name can fail until this Mac notices the old item is gone. While a folder from another Mac is connected, this Mac checks it every 5 seconds, which takes a little work on both Macs. Changes apply right away.")
+                Text(Self.removalsFooter)
                     .fixedSize(horizontal: false, vertical: true)
             }
-
+            }
         }
         .formStyle(.grouped)
+        // Each pane is as tall as what it holds, so the window fits the
+        // tab: a fixed height left General half empty and made Advanced
+        // scroll for its fourth switch.
+        .fixedSize(horizontal: false, vertical: true)
         .frame(width: 480)
         .onAppear(perform: refreshSettings)
         .onChange(of: scenePhase) { _, phase in
@@ -261,11 +284,29 @@ struct RotorFSAppSettingsView: View {
         }
     }
 
+    // What each switch does, what it costs, and what turning it off
+    // leaves, in a line or two. The user guide has the long form.
+
     static let autoReconnectFooter =
-        "When a connection ends and the folder is still in Finder, RotorFS tries to reconnect it: within seconds, then less often for an hour, and again whenever a cable or network comes back. With this off, folders wait for you to click Reconnect. Changes apply from the next attempt."
+        "When a connection ends and the folder is still in Finder, RotorFS reconnects it. With this off, folders wait for you to click Reconnect."
 
     static let autoFasterLinkFooter =
-        "When a faster way to reach a Mac comes up, such as a Thunderbolt cable, a second cable or Ethernet instead of Wi-Fi, RotorFS upgrades the connection to each folder from that Mac. Apps using a folder pause for a few seconds while RotorFS upgrades its connection. With this off, click Use Faster Link on the folder instead."
+        "When a faster link to a Mac comes up, RotorFS upgrades the connection to each of its folders. Apps using a folder pause for a few seconds. With this off, click Use Faster Link on the folder."
+
+    static let multiLinkFooter =
+        "Folders from a Mac on more than one Thunderbolt cable use up to four of them at once. Applies after you eject and connect again."
+
+    static let fastReadsFooter =
+        "Other Macs read this Mac\u{2019}s folders faster. Uses up to two more processor cores for each Thunderbolt link while they read."
+
+    static let smallReadsFooter =
+        "About 10% faster when an app reads a folder on another Mac in many small pieces. Uses one more processor core for each such folder."
+
+    static let folderUpdatesFooter =
+        "Finds an item another Mac adds after an app has looked for it, within seconds, except at the top level of a shared folder. Takes a little extra work on both Macs."
+
+    static let removalsFooter =
+        "Forgets an item another Mac deletes, moves or replaces within about 5 seconds, so its name can be used again. Checks every 5 seconds while a folder is connected."
 
     /// Said in the footer of the switch it contradicts, so the two read
     /// as one statement: RotorFS would notify, and the system will not.
@@ -354,14 +395,14 @@ struct RotorFSAppSettingsView: View {
 /// RotorFS window is already in front.
 ///
 /// The panel closes because the app comes to the foreground, exactly as it
-/// does behind `Open RotorFS…` and `Share Folder…`, neither of which
+/// does behind `Open RotorFS` and `Share Folder…`, neither of which
 /// dismisses it either.
 struct RotorFSSettingsEntryPoint: View {
     @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         Button("Settings…") {
-            // The order `Open RotorFS…` uses: the window is asked for,
+            // The order `Open RotorFS` uses: the window is asked for,
             // then the cooperative activation raises it. Both orders were
             // measured to bring the window up key from an inactive
             // accessory app, so the one this panel already uses is kept.

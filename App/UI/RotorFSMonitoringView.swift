@@ -1,37 +1,35 @@
 import Accessibility
+import AppKit
 import Charts
 import SwiftUI
 
 /// The link's activity: the aggregate, the split it aggregates under it,
 /// then what this Mac's folders are serving. Its toolbar carries the time
 /// range, the one control that is this page's alone, before the Share
-/// Folder… every page carries; the sidebar and the View menu reach the
-/// page itself.
+/// Folder… every page carries; the toolbar's switcher and the View menu
+/// reach the page itself.
 ///
 /// The page promises no sum. The aggregate is the link's and the BY MAC
 /// rows are what each Mac owns; a folder two or more Macs have open at
 /// once belongs to no one Mac, and the current part of that remainder is
 /// the one row under SHARED BY TWO OR MORE MACS.
 struct RotorFSMonitoringView: View {
-    /// What SESSIONS is, under its table.
-    static let footer =
-        "The Macs using this Mac\u{2019}s shared folders right now."
+    /// What the sessions table lists, as the header over it.
+    static let sessionsCaption = "Using this Mac\u{2019}s folders now"
     /// The columns the sessions table draws, and their ideal widths.
     /// Everything a session carries is four cells and not six: there is no
     /// start time and no per-session byte count.
     static let sessionColumns: [(title: String, width: CGFloat?)] = [
-        ("Folder", 200), ("Mac", 200), ("Access", 160), ("Transport", nil),
+        ("Folder", 200), ("Mac", 200), ("Access", 160), ("Link", nil),
     ]
-    /// The dials' column: a dial and the words beside it — the direction
-    /// with its line swatch, and the scale — and no wider, so the chart
-    /// keeps the rest of the card. At 168 the swatch left `Write` too
-    /// little room and it broke mid-word.
-    static let dialColumnWidth: CGFloat = 192
-    /// The band the dials and the chart share: two dials one above the
+    /// The gauges' column: a gauge with its direction and its reference
+    /// under it, and no wider, so the chart keeps the rest of the card.
+    static let dialColumnWidth: CGFloat = 150
+    /// The band the gauges and the chart share: two gauges one above the
     /// other, and the chart's plot with its time labels under it. The
     /// chart is the page's reason to exist, so it takes the height and
     /// the sessions card waits below the window's edge for a scroll.
-    static let chartHeight: CGFloat = 212
+    static let chartHeight: CGFloat = 286
     /// The table does not scroll inside the page: it is as tall as its
     /// header and rows, so the page's own scroll is the only one.
     static let sessionHeaderHeight: CGFloat = 28
@@ -42,9 +40,15 @@ struct RotorFSMonitoringView: View {
     static let bytesColumn: CGFloat = 190
 
     @Bindable var model: RotorFSPerformanceModel
-    @SceneStorage("monitoring-range-seconds") private var seconds = 60
+    /// The range is the reader's choice and outlives the window: the
+    /// window does not restore its scene, so scene storage forgot it at
+    /// every reopen.
+    @AppStorage(Self.rangeKey) private var seconds = 60
+    /// Where the range is kept, for the View menu's copy of the command.
+    static let rangeKey = "RotorFSMonitoringRangeSeconds"
     @State private var sessionOrder = [RotorFSSessionOrder(column: .folder)]
     @State private var selectedSessions = Set<RotorFSSessionRow.ID>()
+    @Environment(\.rotorFSLinkColors) private var linkColors
 
     private var selectedHistory: RotorFSMonitoringHistory? {
         guard model.monitoring?.seconds == UInt64(seconds) else { return nil }
@@ -90,22 +94,24 @@ struct RotorFSMonitoringView: View {
         VStack(alignment: .leading, spacing: 12) {
             header
             HStack(alignment: .top, spacing: 20) {
-                // The dials stand against the plot and stop short of the
-                // time labels under it, so each is level with the part of
-                // the chart it reads.
-                VStack(alignment: .leading, spacing: 0) {
+                // Each gauge fills towards the most its own direction
+                // reached in the range shown, and says so under it. On
+                // the chart's shared axis a write of 200 MB/s beside a
+                // read of 7 GB/s was a dot.
+                VStack(spacing: 0) {
                     RotorFSMonitoringDial(
                         title: "Read", systemImage: "arrow.down",
                         value: model.readBytesPerSecond,
-                        scale: scale, tint: .blue)
-                    Spacer(minLength: 12)
+                        peak: peak(\.readBytesPerSecond),
+                        tint: linkColors.read)
+                    Spacer(minLength: 8)
                     RotorFSMonitoringDial(
                         title: "Write", systemImage: "arrow.up",
                         value: model.writeBytesPerSecond,
-                        scale: scale, tint: .purple, isDashed: true)
+                        peak: peak(\.writeBytesPerSecond),
+                        tint: linkColors.write, isDashed: true)
                 }
-                .padding(.bottom, 20)
-                .frame(width: Self.dialColumnWidth, alignment: .leading)
+                .frame(width: Self.dialColumnWidth)
                 Divider()
                 RotorFSMonitoringChart(
                     points: selectedHistory?.link.points ?? [],
@@ -135,20 +141,41 @@ struct RotorFSMonitoringView: View {
                 RotorFSCardCaption("Shared by two or more Macs")
                 sharedRow(shared)
             }
-            // Under the rows it explains: the aggregate above them can
-            // hold bytes no row claims.
-            Text("Traffic that no single Mac owns counts only in the total above.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            // Under the rows it explains, and only while there is some:
+            // the aggregate above them can hold bytes no row claims.
+            if store.snapshot.sharedFolderRow != nil ||
+                model.unattributedRate != .zero {
+                Text("Traffic that no single Mac owns counts only in the total above.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
         }
         .rotorFSCard(width: nil)
     }
 
+    /// The most one direction reached in the range shown, which is what
+    /// its gauge fills towards; nil until the range's history has loaded.
+    private func peak(
+        _ rate: KeyPath<RotorFSPerformancePoint, Double>
+    ) -> Double? {
+        selectedHistory?.link.points.map { $0[keyPath: rate] }.max()
+    }
+
+    /// Whether the chart has a hole in it: more than one run of samples
+    /// in the range. The sentence about gaps is drawn only then.
+    private var historyHasGaps: Bool {
+        guard let history = selectedHistory else { return false }
+        return RotorFSPerformanceHistoryGeometry.runs(
+            points: history.link.points,
+            windowEndNanoseconds: history.endNanoseconds,
+            windowSeconds: UInt64(seconds)).count > 1
+    }
+
     /// The ranges the Time Range menu offers, in seconds.
-    private static let ranges = [60, 300, 600, 1800, 3600]
+    static let ranges = [60, 300, 600, 1800, 3600]
 
     /// A range as the menu names it: "1 minute", "10 minutes", "1 hour".
-    private static func rangeTitle(_ seconds: Int) -> LocalizedStringKey {
+    static func rangeTitle(_ seconds: Int) -> LocalizedStringKey {
         switch seconds {
         case ...60: "1 minute"
         case 3600...: "1 hour"
@@ -196,11 +223,7 @@ struct RotorFSMonitoringView: View {
     private var rangeFooter: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let history = selectedHistory {
-                HStack {
-                    Text("Read \(RotorFSPerformanceUnits.bytes(history.link.readBytes)) · Written \(RotorFSPerformanceUnits.bytes(history.link.writtenBytes)) in \(rangePhrase)")
-                    Spacer()
-                    Text("Peak \(RotorFSPerformanceUnits.rate(history.link.peak))")
-                }
+                Text("\(RotorFSPerformanceUnits.compactBytes(history.link.readBytes)) read and \(RotorFSPerformanceUnits.compactBytes(history.link.writtenBytes)) written in \(rangePhrase).")
             } else {
                 if case .stale = model.state {
                     Text("History unavailable. Waiting for RotorFS’s background service…")
@@ -208,10 +231,15 @@ struct RotorFSMonitoringView: View {
                     Text("Loading history…")
                 }
             }
+            // A note is drawn where it applies and nowhere else: a range
+            // longer than a minute is sampled, and a chart with a hole in
+            // it has a hole in its totals too.
             if seconds > 60 { Text("Chart shows sampled peaks.") }
-            Text("Totals count complete intervals. Gaps mean missing history.")
+            if historyHasGaps {
+                Text("Gaps are times RotorFS has no history for, and the totals leave them out.")
+            }
         }
-        .font(.caption)
+        .font(.subheadline)
         .foregroundStyle(.secondary)
         .monospacedDigit()
         .accessibilityIdentifier("monitoring-range-summary")
@@ -314,8 +342,8 @@ struct RotorFSMonitoringView: View {
     static func movedLines(
         read: UInt64, written: UInt64
     ) -> (read: String, written: String) {
-        ("Read \(RotorFSPerformanceUnits.bytes(read))",
-         "Written \(RotorFSPerformanceUnits.bytes(written))")
+        ("Read \(RotorFSPerformanceUnits.compactBytes(read))",
+         "Written \(RotorFSPerformanceUnits.compactBytes(written))")
     }
 
     /// This Mac's folders that two or more Macs are reading at once, as
@@ -352,15 +380,9 @@ struct RotorFSMonitoringView: View {
 
     private func ratePair(_ rate: RotorFSPerformanceRate) -> some View {
         HStack(spacing: 0) {
-            RotorFSRatePair(
-                systemImage: "arrow.down", tint: .blue,
-                rate: rate.readBytesPerSecond,
-                accessibilityPrefix: "Reading")
+            RotorFSRatePair(series: .read, rate: rate.readBytesPerSecond)
                 .frame(width: Self.rateColumn, alignment: .leading)
-            RotorFSRatePair(
-                systemImage: "arrow.up", tint: .purple,
-                rate: rate.writeBytesPerSecond,
-                accessibilityPrefix: "Writing")
+            RotorFSRatePair(series: .write, rate: rate.writeBytesPerSecond)
                 .frame(width: Self.rateColumn, alignment: .leading)
         }
     }
@@ -390,16 +412,10 @@ struct RotorFSMonitoringView: View {
 
     private var sessionsCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            RotorFSCardCaption("Sessions")
+            // The header says what the table lists, so nothing has to
+            // say it again under the table.
+            RotorFSCardCaption(Self.sessionsCaption)
             table
-            // What the table lists, said under the table: over the line
-            // that stands in for it, it describes rows that are not there.
-            if store.snapshot.sessionsTable.line == nil {
-                Text(Self.footer)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
         }
         .rotorFSCard(width: nil)
         // A session that ends leaves the selection, so a later session
@@ -547,26 +563,54 @@ struct RotorFSSessionOrder: SortComparator, Hashable, Sendable {
     }
 }
 
-/// One direction's live rate as a dial on the chart's own scale: three
-/// quarters of a ring from the lower left round to the lower right, filled
-/// to the rate, with the rate in its middle and the direction and the
-/// scale beside it. The chart beside the dials is drawn to the same scale,
-/// so a dial and the newest sample of its line are one reading.
+/// One direction's live rate as a gauge: three quarters of a ring from the
+/// lower left round to the lower right, with the rate in its middle and the
+/// direction and the gauge's reference under it.
+///
+/// The ring fills towards the most this direction reached in the range
+/// shown, and the line under it says so: "of 18.1 GB/s peak". The chart's
+/// axis is a round number over both directions, so as the gauge's scale it
+/// would read as a limit the link does not have and leave the smaller
+/// direction a dot. Before the range's history has loaded, and
+/// while the direction has moved nothing in it, the ring is empty and the
+/// line says so instead.
 struct RotorFSMonitoringDial: View {
-    static let size: CGFloat = 84
-    static let lineWidth: CGFloat = 7
+    static let size: CGFloat = 104
+    static let lineWidth: CGFloat = 9
 
     let title: String
     let systemImage: String
     let value: Double
-    let scale: Double
+    /// The most this direction reached in the range shown; nil while the
+    /// range has no history to say.
+    let peak: Double?
     let tint: Color
     /// Whether this direction's line in the chart is dashed: write's is.
     var isDashed = false
 
+    /// What the ring fills towards: the range's peak, or the rate itself
+    /// when it has just passed a peak the history has not caught up with.
+    private var reference: Double { max(peak ?? 0, value) }
+
+    /// The line under the direction: what a full ring would be. Nil
+    /// while the range's history has not loaded — the card says that once,
+    /// under the chart, and a peak named before it is known would be the
+    /// rate's own echo.
+    static func referenceLine(peak: Double?, value: Double) -> String? {
+        guard let peak else { return nil }
+        let reference = max(peak, value)
+        guard reference > 0 else { return "Nothing in this range" }
+        return "of \(RotorFSPerformanceUnits.compactRate(reference)) peak"
+    }
+
     var body: some View {
-        let parts = RotorFSPerformanceUnits.rateParts(value)
-        Gauge(value: min(value, scale), in: 0...max(scale, 1)) {
+        let parts = RotorFSPerformanceUnits.compactRateParts(value)
+        // Empty until the range's history says what full is: the rate
+        // against itself would be a full ring at every rate.
+        Gauge(
+            value: peak == nil ? 0 : min(value, reference),
+            in: 0...max(reference, 1)
+        ) {
             Label {
                 HStack(spacing: 6) {
                     Text(title)
@@ -580,33 +624,38 @@ struct RotorFSMonitoringDial: View {
             }
         } currentValueLabel: {
             VStack(spacing: 0) {
-                Text(parts.value).font(.title3.weight(.medium))
+                Text(parts.value)
+                    .font(.system(.title, design: .rounded, weight: .semibold))
                 Text(parts.unit).font(.caption).foregroundStyle(.secondary)
             }
             .monospacedDigit()
         } minimumValueLabel: {
-            // Gauge wants both ends; the dial draws only the scale.
+            // Gauge wants both ends; the gauge draws only the reference.
             Text("0")
         } maximumValueLabel: {
-            Text("of \(RotorFSPerformanceUnits.axisRate(scale))")
+            // A space holds the line's place while there is nothing to
+            // say, so the gauges do not move when the history arrives.
+            Text(Self.referenceLine(peak: peak, value: value) ?? " ")
         }
         .gaugeStyle(RotorFSDialGaugeStyle(tint: tint))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(title) speed")
         .accessibilityValue(
-            "\(RotorFSPerformanceUnits.rate(value)) of \(RotorFSPerformanceUnits.axisRate(scale))")
+            [RotorFSPerformanceUnits.compactRate(value),
+             Self.referenceLine(peak: peak, value: value)]
+                .compactMap { $0 }.joined(separator: ", "))
     }
 }
 
-/// The dial's drawing: the ring's track, the filled part of it, and the
-/// current value inside, with the label and the scale to its right.
+/// The gauge's drawing: the ring's track, the filled part of it and the
+/// current value inside, with the direction and the reference under it.
 struct RotorFSDialGaugeStyle: GaugeStyle {
     let tint: Color
 
     func makeBody(configuration: Configuration) -> some View {
         let stroke = StrokeStyle(
             lineWidth: RotorFSMonitoringDial.lineWidth, lineCap: .round)
-        return HStack(spacing: 12) {
+        return VStack(spacing: 2) {
             ZStack {
                 Self.arc(to: 1).stroke(.quaternary, style: stroke)
                 Self.arc(to: configuration.value).stroke(tint, style: stroke)
@@ -615,12 +664,15 @@ struct RotorFSDialGaugeStyle: GaugeStyle {
             .frame(
                 width: RotorFSMonitoringDial.size,
                 height: RotorFSMonitoringDial.size)
-            VStack(alignment: .leading, spacing: 2) {
-                configuration.label
-                configuration.maximumValueLabel
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
+            configuration.label
+                // The ring is open at the bottom, and the direction sits
+                // in the opening.
+                .padding(.top, -10)
+            configuration.maximumValueLabel
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize()
         }
     }
 
@@ -661,6 +713,14 @@ struct RotorFSMonitoringChart: View {
     /// Keyboard focus on the chart: Left and Right step the readout from
     /// sample to sample, so the readout does not need a pointer.
     @FocusState private var isFocused: Bool
+    /// Whether the chart can hold keyboard focus yet: at once where Tab
+    /// moves between controls (Keyboard Navigation in System Settings),
+    /// and otherwise only once it has been clicked. It is the one
+    /// focusable view on the page, so a window that opened on Monitoring
+    /// gave it the focus, and drew the focus ring round the chart, before
+    /// anyone had touched it.
+    @State private var takesFocus = NSApplication.shared.isFullKeyboardAccessEnabled
+    @Environment(\.rotorFSLinkColors) private var linkColors
 
     var body: some View {
         let window = Double(windowSeconds)
@@ -687,7 +747,7 @@ struct RotorFSMonitoringChart: View {
                     y: .value("Rate", sample.value),
                     series: .value("Series", "\(sample.series)-\(sample.run)"),
                     stacking: .unstacked)
-                    .foregroundStyle(Self.wash(sample.series))
+                    .foregroundStyle(wash(sample.series))
                     .alignsMarkStylesWithPlotArea()
                     .interpolationMethod(.monotone)
                 LineMark(
@@ -725,16 +785,17 @@ struct RotorFSMonitoringChart: View {
                 PointMark(
                     x: .value("Time", selected.secondsAgo),
                     y: .value("Rate", selected.point.readBytesPerSecond))
-                    .foregroundStyle(Color.blue)
+                    .foregroundStyle(linkColors.read)
                     .symbolSize(48)
                 PointMark(
                     x: .value("Time", selected.secondsAgo),
                     y: .value("Rate", selected.point.writeBytesPerSecond))
-                    .foregroundStyle(Color.purple)
+                    .foregroundStyle(linkColors.write)
                     .symbolSize(48)
             }
         }
-        .chartForegroundStyleScale(["Read": Color.blue, "Write": Color.purple])
+        .chartForegroundStyleScale(
+            ["Read": linkColors.read, "Write": linkColors.write])
         .chartLegend(.hidden)
         .chartXScale(domain: -window...0)
         .chartYScale(domain: 0...upper)
@@ -788,15 +849,26 @@ struct RotorFSMonitoringChart: View {
                     // focuses the chart, so Escape and the arrows reach
                     // the pin.
                     .onTapGesture { location in
-                        isFocused = true
+                        // Focus on the next turn: the chart only becomes
+                        // focusable once this change is drawn.
+                        takesFocus = true
+                        Task { @MainActor in isFocused = true }
                         pinnedNanoseconds = pinnedNanoseconds == nil
                             ? sample(at: location, proxy: proxy, geometry: geometry)
                             : nil
                     }
             }
         }
-        .focusable()
+        .focusable(takesFocus)
         .focused($isFocused)
+        // Keyboard Navigation is switched in System Settings, so RotorFS
+        // is in the background when it changes.
+        .onReceive(NotificationCenter.default.publisher(
+            for: NSApplication.didBecomeActiveNotification)) { _ in
+            if NSApplication.shared.isFullKeyboardAccessEnabled {
+                takesFocus = true
+            }
+        }
         .onMoveCommand { direction in step(direction) }
         // Space or Return does what a click does, so a pin needs no
         // pointer: it pins the sample the arrows chose, or lets a pin go.
@@ -888,8 +960,8 @@ struct RotorFSMonitoringChart: View {
     }
 
     /// A line's wash: its colour at the top of the plot, gone by zero.
-    private static func wash(_ series: String) -> LinearGradient {
-        let tint = series == "Read" ? Color.blue : Color.purple
+    private func wash(_ series: String) -> LinearGradient {
+        let tint = series == "Read" ? linkColors.read : linkColors.write
         return LinearGradient(
             colors: [tint.opacity(0.26), tint.opacity(0)],
             startPoint: .top, endPoint: .bottom)
@@ -1017,13 +1089,13 @@ struct RotorFSMonitoringChart: View {
             .foregroundStyle(.secondary)
             Grid(alignment: .leading, horizontalSpacing: 6, verticalSpacing: 3) {
                 GridRow {
-                    RotorFSLineSwatch(tint: .blue, isDashed: false)
+                    RotorFSLineSwatch(tint: linkColors.read, isDashed: false)
                     Text("Read").foregroundStyle(.secondary)
                     Text(RotorFSPerformanceUnits.rate(
                         selected.point.readBytesPerSecond))
                 }
                 GridRow {
-                    RotorFSLineSwatch(tint: .purple, isDashed: true)
+                    RotorFSLineSwatch(tint: linkColors.write, isDashed: true)
                     Text("Write").foregroundStyle(.secondary)
                     Text(RotorFSPerformanceUnits.rate(
                         selected.point.writeBytesPerSecond))

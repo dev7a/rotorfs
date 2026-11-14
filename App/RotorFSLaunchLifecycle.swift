@@ -76,28 +76,67 @@ final class RotorFSAppLifecycle {
     }
 }
 
-/// RotorFS is a regular app — Dock icon and main menu — exactly while one
-/// of its own windows is on screen or asked for and not yet shown
+/// RotorFS is a regular app — Dock icon, Command-Tab entry and main menu —
+/// while one of its own windows is open, or asked for and not yet shown
 /// (RotorFSAppLifecycle.awaitsManagementWindow), and lives in the menu bar
 /// alone the rest of the time.
 ///
-/// Hiding the app (Cmd-H) orders every window off screen without closing
-/// or miniaturising it; AppKit then reports those windows as not visible,
-/// so the window count alone already answers. `isAppHidden` is defence in
-/// depth for a window that refuses to hide (`canHide == false`), which
-/// RotorFS has none of today: such a window would still take the Dock icon
-/// away with the rest of the app.
+/// Quitting RotorFS stops none of what it set up: the background service
+/// keeps this Mac's folders shared and other Macs' folders open, which is
+/// the point of it and not what Quit means anywhere else. So the first
+/// Quit with something still running says so, once, and offers a way back.
+/// It is never said again: a second time it would be a hurdle.
+enum RotorFSQuitNotice {
+    static let key = "RotorFSQuitNoticeShown"
+    static let title = "Shared folders stay on after you quit RotorFS."
+    static let message =
+        "RotorFS’s background service keeps sharing this Mac’s folders and keeps folders from other Macs open. To stop sharing a folder, turn off its switch. To close a folder from another Mac, eject it in Finder."
+
+    /// Whether this Quit is the one that says it: something is shared or
+    /// open, nobody has been told yet, and the Quit came from RotorFS's own
+    /// menu, its ⌘Q or its panel. A quit another process asks for — macOS
+    /// logging out or restarting, the Dock, a script — is never held up:
+    /// there may be nobody at the screen to answer, and an installer that
+    /// asks RotorFS to quit would wait on an alert and spend the notice.
+    static func isDue(
+        hasSharingToContinue: Bool, isQuitFromRotorFS: Bool,
+        in defaults: UserDefaults = .standard
+    ) -> Bool {
+        hasSharingToContinue && isQuitFromRotorFS &&
+            !defaults.bool(forKey: key)
+    }
+
+    static func markShown(in defaults: UserDefaults = .standard) {
+        defaults.set(true, forKey: key)
+    }
+}
+
+/// Open is not the same as on screen. A window in the Dock is open, and so
+/// is every window of a hidden app: Minimize and Hide are undone from the
+/// Dock and the app switcher, so both have to leave RotorFS there. Only
+/// closing its last window sends it back to the menu bar.
 enum RotorFSAppPresence: Equatable {
     case regular
     case accessory
 
     /// With the menu bar item turned off the Dock icon is the one way back
-    /// to RotorFS, so the app stays regular whatever is on screen.
+    /// to RotorFS, so the app stays regular whatever is open.
     static func resolve(
-        hasVisibleAppWindow: Bool, isAppHidden: Bool,
-        showsMenuBarExtra: Bool = true
+        hasOpenAppWindow: Bool, showsMenuBarExtra: Bool = true
     ) -> RotorFSAppPresence {
         guard showsMenuBarExtra else { return .regular }
-        return hasVisibleAppWindow && !isAppHidden ? .regular : .accessory
+        return hasOpenAppWindow ? .regular : .accessory
+    }
+
+    /// Whether an app window is open, from what AppKit reports now and
+    /// what was true before. Hiding the app (Cmd-H) orders every window
+    /// off screen without closing it, and AppKit then reports each one as
+    /// neither visible nor miniaturised, exactly as it reports a closed
+    /// window. So while the app is hidden the last answer stands: nothing
+    /// can be closed or opened by hand in a hidden app.
+    static func hasOpenWindow(
+        previous: Bool, onScreenOrMiniaturized: Bool, isAppHidden: Bool
+    ) -> Bool {
+        isAppHidden ? previous : onScreenOrMiniaturized
     }
 }

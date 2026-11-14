@@ -960,13 +960,17 @@ if ! swift_has 'store.requestWindow = { [lifecycle] in
   echo "The App's entry point lost a hookup: the trust-request window, window presence, reopen, Share Folder…, asking for notifications only on request, or the replaced-app check" >&2
   exit 1
 fi
-# Reduce Motion holds the link's pulse; Settings' notification switch asks
+# Reduce Motion holds the link's pulse, and so does a window nobody can
+# see; Settings' notification switch asks
 # macOS when turned on, through the store; Settings… activates RotorFS
 # after opening the scene; a dismissal's error leaves with the interruption
 # or failure it was about; no row verb acts while the window is asking;
 # and Show in Finder activates RotorFS before yielding to Finder.
 APP_ROWS="$APP_UI/RotorFSRows.swift"
-if ! swift_has 'reduceMotion ? .held : .pulsing' "$APP_UI/RotorFSLinkView.swift" ||
+if ! swift_has 'reduceMotion || !isOnScreen ? .held : .pulsing' \
+      "$APP_UI/RotorFSLinkView.swift" ||
+   ! swift_has 'guard nodeMotion == .pulsing else { return nil }' \
+      "$APP_UI/RotorFSLinkView.swift" ||
    ! swift_has 'if isEnabled { requestNotificationAuthorization() }' \
       "$APP_UI/RotorFSAppSettingsView.swift" ||
    ! swift_has 'requestNotificationAuthorization: {
@@ -991,6 +995,18 @@ if ! swift_has 'reduceMotion ? .held : .pulsing' "$APP_UI/RotorFSLinkView.swift"
   echo "The App's views lost a hookup: Reduce Motion, the notification switch, Settings…, a dismissal's error, the rows' modal gate, or Show in Finder" >&2
   exit 1
 fi
+# Selectable text carries no accessibility label of its own. Asked for its
+# title once its Settings pane has been reached by a tab switch, SwiftUI
+# looks the label up through the text view without end, and RotorFS
+# crashes under VoiceOver (macOS 27.2).
+for file in "$APP_UI"/*.swift; do
+  if (( $(/usr/bin/tr -d '[:space:]' <"$file" |
+        /usr/bin/grep -o -F '.textSelection(.enabled).accessibilityLabel(' |
+        /usr/bin/wc -l) != 0 )); then
+    echo "Selectable text carries an accessibility label, which crashes the App under VoiceOver: ${file##*/}" >&2
+    exit 1
+  fi
+done
 # The window draws each Mac as its model's picture; only the menu bar
 # extra's rows, where macOS tints, keep the family's symbol tile.
 GLYPH_TILE_FILES="$({ /usr/bin/grep -l -F 'RotorFSDeviceGlyphView(' \

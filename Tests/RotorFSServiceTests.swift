@@ -3152,7 +3152,7 @@ private enum RotorFSServiceTests {
         try check(
             !unanswerable.success &&
                 unanswerable.message?.contains(
-                    "peer-control service is not running") == true &&
+                    "isn’t listening for other Macs") == true &&
                 !peerControlRetrySupervisor.declinePendingTrust(
                     trustID: answeredTrustID).success,
             "an Agent whose peer-control server holds no answers refuses to answer a trust request")
@@ -3201,7 +3201,7 @@ private enum RotorFSServiceTests {
                     "approve:\(answeredTrustID.uuidString.lowercased())",
                     "decline:\(answeredTrustID.uuidString.lowercased())",
                 ],
-            "the Agent's Trust and Don't Trust verbs run the server's own answers, and a request already gone is not a failure")
+            "the Agent's Pair and Decline verbs run the server's own answers, and a request already gone is not a failure")
         peerControlContext.trustRequestAnswersChanged(nil)
 
         // The App's readiness, share, connection and identity verbs run
@@ -3674,7 +3674,7 @@ private enum RotorFSServiceTests {
         try check(
             notificationDescriptor == RotorFSTrustNotificationDescriptor(
                 identifier: firstTrustID.uuidString.lowercased(),
-                title: "MacBook Wants to Trust This Mac",
+                title: "MacBook Wants to Pair with This Mac",
                 subtitle:
                     "Pairing code \(RotorFSPairingCode.display(pairingCode))",
                 body: "Open RotorFS to compare the code and decide."),
@@ -3797,13 +3797,13 @@ private enum RotorFSServiceTests {
         try check(
             revokedAbsentInterruption.title == "Connection Interrupted" &&
                 revokedAbsentInterruption.body ==
-                    "The volume is no longer mounted. Trusting Studio again makes its folders available." &&
+                    "The volume is no longer mounted. Pairing with Studio again makes its folders available." &&
                 revokedResumableNotice.title ==
                     "Connection Needs Attention" &&
                 revokedResumableNotice.body ==
-                    "The connection ended and the volume is still mounted. Eject it in Finder; trusting Studio again makes its folders available. Some in-progress changes might not have been saved." &&
+                    "The connection ended and the volume is still mounted. Eject it in Finder; pairing with Studio again makes its folders available. Some in-progress changes might not have been saved." &&
                 revokedStrandedNotice.body ==
-                    "The connection ended and the volume is still mounted. Eject it in Finder; trusting Studio again makes its folders available." &&
+                    "The connection ended and the volume is still mounted. Eject it in Finder; pairing with Studio again makes its folders available." &&
                 // The one outcome that names no press says the same
                 // whatever the trust is doing: it sends the reader to
                 // the row, which carries the whole answer.
@@ -3912,9 +3912,9 @@ private enum RotorFSServiceTests {
                 serverEndedUnresolved.body ==
                     "Studio ended the connection and RotorFS could not tell whether the volume is still mounted. Open RotorFS for details." &&
                 serverEndedRevokedAbsent.body ==
-                    "Studio ended the connection. The volume is no longer mounted. Trusting Studio again makes its folders available." &&
+                    "Studio ended the connection. The volume is no longer mounted. Pairing with Studio again makes its folders available." &&
                 serverEndedRevokedPresent.body ==
-                    "Studio ended the connection and the volume is still mounted. Eject it in Finder; trusting Studio again makes its folders available." &&
+                    "Studio ended the connection and the volume is still mounted. Eject it in Finder; pairing with Studio again makes its folders available." &&
                 [readOnlyInterruption, presentInterruptionNotice,
                  unresolvedInterruption, strandedInterruptionNotice,
                  revokedAbsentInterruption, revokedResumableNotice]
@@ -3999,7 +3999,7 @@ private enum RotorFSServiceTests {
                 oneRestartWriting.body == oneRestart.body +
                     " Some in-progress changes might not have been saved." &&
                 oneRestartRevoked.body ==
-                    "RotorFS restarted and the volume is still mounted. Eject it in Finder; trusting Studio again makes its folders available." &&
+                    "RotorFS restarted and the volume is still mounted. Eject it in Finder; pairing with Studio again makes its folders available." &&
                 oneRestartRevoked.subtitle == oneRestart.subtitle,
             "one volume a restart found names its folder and Mac, and a trust that is gone ends the sentence at the eject")
         try check(
@@ -4031,8 +4031,7 @@ private enum RotorFSServiceTests {
                 ["RFS-362", "RFS-362", "RFS-364", "RFS-363", "RFS-365"])
                 .allSatisfy { notice, code in
                     RotorFSReportCode.matching(notice.body)?.code == code &&
-                        RotorFSReportCode.display(notice.body) ==
-                            notice.body + " " + code
+                        RotorFSReportCode.display(notice.body) == notice.body
                 } &&
                 RotorFSReportCode.rfs364.mac(in: oneRestartRevoked.body) ==
                     "Studio",
@@ -9214,7 +9213,7 @@ private enum RotorFSServiceTests {
             id: connection.id, eventID: interruption.eventID)
         try check(
             !refused.success && refused.message ==
-                "Trust with Studio has been removed, so RotorFS cannot reconnect \u{201C}Studio Files\u{201D}. Eject it in Finder; trusting Studio again makes its folders available.",
+                "Studio is no longer paired with this Mac, so RotorFS cannot reconnect \u{201C}Studio Files\u{201D}. Eject it in Finder; pairing with Studio again makes its folders available.",
             "a revoked epoch refuses the resume by naming the trust that has to come before any Connect")
         try savedPeers.write(to: peersURL, options: .atomic)
         try check(supervisor.reload().success,
@@ -10880,16 +10879,16 @@ private enum RotorFSServiceTests {
                 RotorFSTrustedPeerState.revoking,
                 RotorFSConnectionInterruptionTrust.removed(
                     peerName: "Studio"),
-                "RotorFS restarted and the volume is still mounted. Eject it in Finder; trusting Studio again makes its folders available. Some in-progress changes might not have been saved.",
-                "The connection ended and the volume is still mounted. Eject it in Finder; trusting Studio again makes its folders available. Some in-progress changes might not have been saved.",
+                "RotorFS restarted and the volume is still mounted. Eject it in Finder; pairing with Studio again makes its folders available. Some in-progress changes might not have been saved.",
+                "The connection ended and the volume is still mounted. Eject it in Finder; pairing with Studio again makes its folders available. Some in-progress changes might not have been saved.",
                 "a trust on its way out"
             ),
             (
                 RotorFSTrustedPeerState.revoked,
                 RotorFSConnectionInterruptionTrust.removed(
                     peerName: "Studio"),
-                "RotorFS restarted and the volume is still mounted. Eject it in Finder; trusting Studio again makes its folders available. Some in-progress changes might not have been saved.",
-                "The connection ended and the volume is still mounted. Eject it in Finder; trusting Studio again makes its folders available. Some in-progress changes might not have been saved.",
+                "RotorFS restarted and the volume is still mounted. Eject it in Finder; pairing with Studio again makes its folders available. Some in-progress changes might not have been saved.",
+                "The connection ended and the volume is still mounted. Eject it in Finder; pairing with Studio again makes its folders available. Some in-progress changes might not have been saved.",
                 "a revoked trust"
             ),
             (

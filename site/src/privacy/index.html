@@ -24,53 +24,53 @@
 <p>RotorFS is developed by Alessandro Bologna (dev7a). For questions about this policy, see <a href="#contact">Contact</a>.</p>
 
 <h2 id="connections">Who RotorFS connects to</h2>
-<p>RotorFS connects only to other Macs running RotorFS: over Thunderbolt cables, and, once two Macs trust each other, over the Ethernet or Wi-Fi network they share. It contacts no server on the internet.</p>
+<p>RotorFS connects only to other Macs running RotorFS: over Thunderbolt cables, and, once two Macs are paired, over the Ethernet or Wi-Fi network they share. It contacts no server on the internet.</p>
 <p>macOS itself may go online for the app, for example to check its notarization when you first open it. That is macOS, not RotorFS, and Apple’s privacy policy covers it.</p>
 
 <h2 id="announce">What your Mac announces on the local network</h2>
 <p>So that your Macs can find each other, RotorFS announces each Mac over Bonjour while you’re logged in. The announcements aren’t encrypted, and any device on the same network can read them.</p>
 <ul>
   <li><strong>On a Thunderbolt cable</strong>, where pairing happens, the announcement contains the Mac’s name, as set in <strong>System Settings → General → About</strong>; the fingerprint of the Mac’s RotorFS identity, which stays the same everywhere and after you reinstall RotorFS; the Mac’s model identifier, such as Mac15,14, which also tells which chip family it has; the hardware addresses of its Thunderbolt ports; and the RotorFS protocol version. It goes out on that cable only.</li>
-  <li><strong>On Ethernet and Wi-Fi</strong>, RotorFS announces nothing unless this Mac trusts another Mac, or is finishing the removal of one, for at most 24 hours. While it does, the announcement carries only the protocol version and a random tag that changes each time you log in or join a network. Your trusted Macs recognize the tag; any other device learns only that a Mac there runs RotorFS.</li>
+  <li><strong>On Ethernet and Wi-Fi</strong>, RotorFS announces nothing unless this Mac is paired with another Mac, or is finishing unpairing from one, for at most 24 hours. While it does, the announcement carries only the protocol version and a random tag that changes each time you log in or join a network. Your paired Macs recognize the tag; any other device learns only that a Mac there runs RotorFS.</li>
 </ul>
 <p>Like every Bonjour service, the announcements also point to the Mac’s local host name, such as Example-Mac.local, which macOS itself announces on every network. If your Mac’s name includes your name, so do the cable announcement and, by default, the local host name. You can change both in System Settings.</p>
 <p>A device that connects to one of RotorFS’s network ports can also read the Mac’s identity fingerprint from the encrypted connection’s certificate, before RotorFS refuses it. The port of each folder you share is open on every network while you share it, and port 19819 is open on Ethernet and Wi-Fi under the same condition as the announcement.</p>
 
 <h2 id="between-macs">What travels between your Macs</h2>
-<p><strong>Before two Macs trust each other</strong>, and only over a Thunderbolt cable, each can see the other’s name, local host name, model and identity fingerprint, and the names and access of the folders it shares. It can’t see the folders’ contents or where they are on the disk. Macs that trust each other can see the same details over Ethernet and Wi-Fi too.</p>
+<p><strong>Before two Macs are paired</strong>, and only over a Thunderbolt cable, each can see the other’s name, local host name, model and identity fingerprint, and the names and access of the folders it shares. It can’t see the folders’ contents or where they are on the disk. Paired Macs can see the same details over Ethernet and Wi-Fi too.</p>
 <p><strong>When two Macs pair</strong>, they exchange their identities, a one-time challenge that proves which Mac is on the cable, the network addresses they use to reach each other, and the hardware address of the Thunderbolt port the asking Mac pairs over, or of each of its ports in Thunderbolt Bridge.</p>
 <p><strong>After pairing</strong>, a Mac that opens a shared folder receives what any app needs from a disk: the names, sizes, dates, permissions, owner and group numbers and file numbers of the files and folders in it, their contents, and the volume’s total and free space. Files you write into a read-and-write folder go to the sharing Mac.</p>
 <p><strong>Encryption.</strong> Every connection over TCP, on the cable or over Ethernet or Wi-Fi, runs inside TLS 1.3, and after pairing each Mac checks the other’s identity on every connection. File data, the read and write requests that carry it, and the file details returned when a write finishes (the file’s type, size, permissions, owner and group numbers, file number, link count and modification date) are not encrypted when they move over RDMA on the Thunderbolt cable: RotorFS relies on the direct cable between your Macs.</p>
 
 <h2 id="stored">What stays on each Mac</h2>
 <ul>
-  <li><strong>Configuration:</strong> the folders this Mac shares, with their locations on disk; the Macs it trusts, with their names, fingerprints, models and network addresses, the hardware address of the Thunderbolt port each pairing used, and the names and access of the folders they share; and its saved connections to other Macs’ folders, with the names of the Mac and the folder. When you stop trusting a Mac, RotorFS keeps a record that you did, with that Mac’s name, fingerprint, model and network addresses. The configuration is stored in RotorFS’s app containers, which only your macOS user can read.</li>
+  <li><strong>Configuration:</strong> the folders this Mac shares, with their locations on disk; the Macs it is paired with, with their names, fingerprints, models and network addresses, the hardware address of the Thunderbolt port each pairing used, and the names and access of the folders they share; and its saved connections to other Macs’ folders, with the names of the Mac and the folder. When you unpair a Mac, RotorFS keeps a record that you did, with that Mac’s name, fingerprint, model and network addresses. The configuration is stored in RotorFS’s app containers, which only your macOS user can read.</li>
   <li><strong>Identity:</strong> a private key and certificate in your Keychain that identify this Mac to your other Macs. Neither is synced to iCloud Keychain, and the private key never leaves this Mac: backups and migrations don’t move it. The certificate names no person or Mac.</li>
   <li><strong>Preferences:</strong> your settings, and the location of the folder you last chose to share.</li>
   <li><strong>Logs:</strong> RotorFS writes diagnostic entries to the macOS log, which keeps them until macOS removes old entries. Names of Macs, folders and files appear there only as <code>&lt;private&gt;</code>.</li>
-  <li><strong>Activity:</strong> the background service keeps the transfer rates shown on the Monitoring page in memory for up to an hour, and forgets them when it stops at logout.</li>
+  <li><strong>Activity:</strong> the background service keeps the transfer rates shown in Monitoring in memory for up to an hour, and forgets them when it stops at logout.</li>
 </ul>
 <p>None of this leaves your Mac, except what this policy lists under <a href="#announce">What your Mac announces</a> and <a href="#between-macs">What travels between your Macs</a>.</p>
 
 <h2 id="permissions">Permissions RotorFS asks for</h2>
 <ul>
   <li><strong>Local network</strong>, to find and connect to your other Macs.</li>
-  <li><strong>Notifications</strong>, optional, to tell you when a Mac asks to trust this one or a connection is interrupted. They are local notifications from your Mac.</li>
+  <li><strong>Notifications</strong>, optional, to tell you when a Mac asks to pair with this one or a connection is interrupted. They are local notifications from your Mac.</li>
   <li><strong>Login Items and File System Extensions</strong>, to share folders in the background and show other Macs’ folders in Finder.</li>
-  <li><strong>Folders you choose</strong>: RotorFS can reach only the folders you share, and a trusted Mac can reach only what is inside them.</li>
+  <li><strong>Folders you choose</strong>: RotorFS can reach only the folders you share, and a paired Mac can reach only what is inside them.</li>
 </ul>
 
 <h2 id="delete">Deleting your data</h2>
 <ul>
-  <li>To stop sharing a folder, trusting a Mac or keeping a saved connection, use <strong>Remove Share…</strong>, <strong>Remove Trust…</strong> or <strong>Forget Connection…</strong> in the app. Removing trust also forgets the saved connections to that Mac’s folders.</li>
+  <li>To stop sharing a folder, unpair a Mac or remove a saved connection, use <strong>Remove Share…</strong>, <strong>Unpair…</strong> or <strong>Forget Connection…</strong> in the app. Unpairing also forgets the saved connections to that Mac’s folders.</li>
   <li>To remove RotorFS and its configuration, uninstall it and delete its configuration folders, as <a href="../guide/#uninstall">Uninstall RotorFS</a> describes.</li>
   <li>Your RotorFS identity stays in the Keychain after that, and RotorFS has no command that removes it. Keychain Access doesn’t list it. It contains no personal information, but if you install RotorFS again, the Mac keeps the same fingerprint.</li>
-  <li>On each of your other Macs, <strong>Remove Trust…</strong> for this Mac ends the trust, but that Mac keeps a record that it stopped trusting this one, with this Mac’s name, fingerprint, model and network addresses. The record goes only when you delete RotorFS’s configuration folders on that Mac, which also removes everything else RotorFS saved there.</li>
+  <li>On each of your other Macs, <strong>Unpair…</strong> for this Mac ends the pairing, but that Mac keeps a record that it unpaired this one, with this Mac’s name, fingerprint, model and network addresses. The record goes only when you delete RotorFS’s configuration folders on that Mac, which also removes everything else RotorFS saved there.</li>
   <li>RotorFS’s entries in the macOS log stay until macOS removes old entries.</li>
 </ul>
 
 <h2 id="website">This website</h2>
-<p>This website is hosted on GitHub Pages, and downloads come from GitHub Releases. GitHub may log visitors’ IP addresses for security, as <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub’s privacy statement</a> describes. The site itself sets no cookies, runs no analytics and loads nothing from other websites.</p>
+<p>This website is hosted on GitHub Pages, and downloads come from GitHub Releases. GitHub may log visitors’ IP addresses for security, as <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub’s privacy statement</a> describes. The site itself sets no cookies, runs no analytics and loads nothing from other websites. The app’s Help menu opens this site’s guide and troubleshooting pages in your browser.</p>
 
 <h2 id="github">GitHub Issues</h2>
 <p>Support requests go through <a href="https://github.com/dev7a/rotorfs/issues">GitHub Issues</a>, which are public and governed by GitHub’s terms and privacy statement. Don’t include personal information in an issue. Security problems go through GitHub’s private vulnerability reporting, which only the developer can read.</p>

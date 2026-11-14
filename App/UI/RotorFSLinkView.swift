@@ -103,8 +103,8 @@ enum RotorFSMapLinkState: Equatable, Sendable {
                 ? "No Mac on the cable" : "No Mac on the cable yet"
         case .discovered: return "Cable connected"
         case .trusted(let openFolders, let toEject):
-            // The route writes this sentence, and the Network row reads
-            // the same forms from it: one writer.
+            // The route writes this sentence: one writer for every
+            // surface that counts a Mac's folders.
             return RotorFSMacRoute.openFoldersLine(
                 openFolders, toEject: toEject)
         case .live: return nil
@@ -113,31 +113,37 @@ enum RotorFSMapLinkState: Equatable, Sendable {
     }
 }
 
-/// A cable between This Mac and a Mac card: a line with the node in the
-/// middle, dashed until trust exists, solid after, and carrying the live
-/// rate and the last minute's sparkline while bytes move.
+/// The link between This Mac and a Mac card: one cable with the node in
+/// the middle, dashed until the two Macs trust each other, solid in the
+/// app's own colours after, and carrying the live rates while bytes move.
 ///
 /// One view draws both shapes the Map has. With one card it is the single
-/// link, and every one of the members below keeps its default, so that Map
-/// is drawn by exactly the code it was drawn by before segments existed.
-/// With more than one card `RotorFSMapLinkColumn` draws one of these per
-/// card, naming the Mac it belongs to: then the rate, the history and the
-/// label are that Mac's own, and the cable begins at its elbow.
+/// link, the centre of the window: the two rates are its largest figures,
+/// and the last minute is drawn under them. With more than one card
+/// `RotorFSMapLinkColumn` draws one of these per card, naming the Mac it
+/// belongs to: then the rates and the label are that Mac's own, the
+/// figures are a size smaller, the minute is Monitoring's to draw, and the
+/// cable begins at its elbow.
 struct RotorFSLinkView: View {
-    static let width: CGFloat = 220
-    /// Where a cable sits inside a segment: its 22 pt of top padding plus
-    /// half the 42 pt the node and its resting ring occupy — a breathing
-    /// ring widens over the cable and is laid out at neither width. The
-    /// spine that joins the segments is drawn against this, so the drop
-    /// leaves one cable and the elbows land on the others exactly on the
-    /// 2 pt band.
-    nonisolated static let cableCenter: CGFloat = 43
+    static let width: CGFloat = 240
+    /// The space over the node, which puts the cable level with the
+    /// middle of the picture in a card's header.
+    static let topPadding: CGFloat = 16
+    /// Where a cable sits inside a segment: the padding over the node plus
+    /// half the node's resting ring — a breathing ring widens over the
+    /// cable and is laid out at neither width. A card's header puts the
+    /// middle of its picture at the same 40 pt, and the spine that joins
+    /// the segments is drawn against this, so the drop leaves one cable and
+    /// the elbows land on the others.
+    nonisolated static let cableCenter: CGFloat = 40
+    /// The single link's history: wider and twice as tall as a row's.
+    static let historySize = CGSize(width: 208, height: 66)
 
     let link: RotorFSMapLinkState
     let performance: RotorFSPerformanceModel
-    /// The Mac this segment belongs to: its own rate and its own history,
-    /// never the link's. Nil is the single link, which draws the aggregate
-    /// because there is only one Mac to attribute it to.
+    /// The Mac this segment belongs to: its own rate, never the link's.
+    /// Nil is the single link, which draws the aggregate because there is
+    /// only one Mac to attribute it to.
     var trustID: UUID?
     /// The Mac this segment is aligned to, so VoiceOver reads it as that
     /// Mac's cable rather than as "the link".
@@ -161,37 +167,95 @@ struct RotorFSLinkView: View {
     /// column and under the middle of its own label, as the multi-Mac
     /// layout places it.
     var cableInset: CGFloat = 0
+    /// Which way this Mac's traffic with the Mac under this cable runs,
+    /// where it can only run one way (`RotorFSLinkFlow.basis`). Nil where
+    /// it cannot be told, and then the cable carries no highlight: a
+    /// streak travelling the wrong way would be worse than none.
+    var flowBasis: RotorFSLinkFlow.Basis?
     var identifier = "link-view"
     var ratesIdentifier = "link-rates"
-    var sparklineIdentifier = "performance-sparkline"
+    /// The highlight as drawn. It starts and stops with the bytes at
+    /// once, and changes its pace or its direction only once the new one
+    /// has held for a few seconds, so a rate hovering at a step does not
+    /// restart it every second.
+    @State private var shownFlow: RotorFSLinkFlow?
+    static let flowSettleSeconds = 3.0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.rotorFSWindowIsOnScreen) private var isOnScreen
 
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             cable
             Text(title)
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(link.isSolid ? .primary : .secondary)
                 .accessibilityLabel(spokenTitle)
-            if link == .live {
+            // Folders of this Mac's that run over a lesser link than the
+            // one the cable is named for: "1 over Wi-Fi". The Map is the
+            // one place that names a Mac's links.
+            if let lesser = route?.lesserLinkLine {
+                Text(lesser)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, -4)
+                    .accessibilityIdentifier("link-lesser")
+            }
+            if isSingleLink {
+                // The single link's rates and history keep their place
+                // while nothing is open, drawn clear. The Map sits in the
+                // middle of the window, and a column that grew when the
+                // first folder opened moved both cards with it.
+                ZStack(alignment: .top) {
+                    VStack(spacing: 8) {
+                        rates
+                            .padding(.top, 6)
+                        RotorFSSparkline(
+                            model: performance, size: Self.historySize)
+                            .padding(.top, 6)
+                        Text("Last 60 seconds")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, -2)
+                    }
+                    .opacity(link == .live ? 1 : 0)
+                    .accessibilityHidden(link != .live)
+                    if link != .live { subtitle }
+                }
+            } else if link == .live {
                 rates
-                sparkline
-                Text("Last 60 seconds")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            } else if let subtitle = link.subtitle {
-                Text(subtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 180)
+            } else {
+                subtitle
             }
         }
         .frame(width: Self.width)
-        .padding(.top, 22)
+        .padding(.top, Self.topPadding)
+        .task(id: flow) {
+            let next = flow
+            guard next != nil, shownFlow != nil else {
+                shownFlow = next
+                return
+            }
+            try? await Task.sleep(for: .seconds(Self.flowSettleSeconds))
+            if !Task.isCancelled { shownFlow = next }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(accessibilitySummary)
         .accessibilityIdentifier(identifier)
+    }
+
+    /// Whether this is the Map's one link rather than one Mac's segment.
+    private var isSingleLink: Bool { trustID == nil }
+
+    /// What a link that carries nothing says under its name.
+    @ViewBuilder private var subtitle: some View {
+        if let subtitle = link.subtitle {
+            Text(subtitle)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 200)
+                .padding(.top, -4)
+        }
     }
 
     /// The transport the cable under this label is reached by: the card's
@@ -258,16 +322,30 @@ struct RotorFSLinkView: View {
         return "Thunderbolt, \(thunderboltLinks) links"
     }
 
+    /// The cable and its node. A trusted link is one solid line from card
+    /// to card, under the node; a link with no trust on it is a dashed
+    /// line either side of an outline, which is hollow and so keeps the
+    /// dashes out of its middle. The solid line arrives by drawing itself
+    /// out from the node, which is what the moment two Macs pair looks
+    /// like on the Map.
     private var cable: some View {
-        HStack(spacing: 0) {
-            RotorFSMapLinkLine(
-                isSolid: link.isSolid, tint: tint, fadesTowardsLeading: true)
+        ZStack {
+            if link.isSolid {
+                RotorFSMapCable(flow: shownFlow)
+                    .transition(reduceMotion ? .identity : .rotorFSCableDraw)
+            } else {
+                HStack(spacing: 0) {
+                    RotorFSMapDashedLine()
+                    Color.clear.frame(width: RotorFSMapLinkNode.discDiameter)
+                    RotorFSMapDashedLine()
+                }
+            }
             RotorFSMapLinkNode(
-                isSolid: link.isSolid, tint: tint, linkClass: glyphLink,
+                isSolid: link.isSolid, linkClass: glyphLink,
                 motion: nodeMotion)
-            RotorFSMapLinkLine(
-                isSolid: link.isSolid, tint: tint, fadesTowardsLeading: false)
         }
+        .animation(
+            reduceMotion ? nil : .smooth(duration: 0.6), value: link.isSolid)
         .frame(height: RotorFSMapLinkNode.ringDiameter)
         .mask(alignment: .leading) {
             HStack(spacing: 0) {
@@ -296,12 +374,23 @@ struct RotorFSLinkView: View {
     }
 
     /// What the node's ring does under this cable. It breathes while this
-    /// Mac is moving bytes; a user who has asked for less motion gets the
-    /// breath's wide end held still instead, so the same state still
-    /// shows without anything moving.
+    /// Mac is moving bytes and the window is on screen to show it; a user
+    /// who has asked for less motion gets the breath's wide end held still
+    /// instead, so the same state still shows without anything moving,
+    /// and so does a window nobody can see.
     private var nodeMotion: RotorFSLinkNodeMotion {
         guard isMovingBytes else { return .rest }
-        return reduceMotion ? .held : .pulsing
+        return reduceMotion || !isOnScreen ? .held : .pulsing
+    }
+
+    /// The highlight on the cable: which way most of the bytes are going,
+    /// and how fast it travels. It runs on the terms the breath does, and
+    /// where the breath is held there is no highlight at all — a streak
+    /// standing still on the line would say nothing.
+    private var flow: RotorFSLinkFlow? {
+        guard nodeMotion == .pulsing else { return nil }
+        return RotorFSLinkFlow(
+            basis: flowBasis, read: rate.read, write: rate.write)
     }
 
     /// Whether the Mac under this cable is moving bytes right now. The
@@ -316,14 +405,6 @@ struct RotorFSLinkView: View {
         guard link == .live else { return false }
         guard trustID != nil else { return performance.state == .active }
         return rate.read > 0 || rate.write > 0
-    }
-
-    private var tint: Color {
-        switch link {
-        case .noCable, .offline: return .secondary
-        case .discovered: return RotorFSPalette.accent.opacity(0.55)
-        case .trusted, .live: return RotorFSPalette.accent
-        }
     }
 
     /// The two numbers under the label: this Mac's own rate where a
@@ -341,37 +422,20 @@ struct RotorFSLinkView: View {
     }
 
     private var rates: some View {
-        HStack(spacing: 14) {
-            RotorFSRatePair(
-                systemImage: "arrow.down", tint: .blue,
-                rate: rate.read,
-                accessibilityPrefix: "Reading")
-            RotorFSRatePair(
-                systemImage: "arrow.up", tint: .purple,
-                rate: rate.write,
-                accessibilityPrefix: "Writing")
+        HStack(alignment: .top, spacing: isSingleLink ? 22 : 14) {
+            RotorFSRateFigure(
+                series: .read, rate: rate.read,
+                size: isSingleLink ? .single : .segment)
+            RotorFSRateFigure(
+                series: .write, rate: rate.write,
+                size: isSingleLink ? .single : .segment)
         }
         .accessibilityIdentifier(ratesIdentifier)
     }
 
-    /// The last minute under the cable: this Mac's own samples, scaled to
-    /// its own peak, so a segment is read against itself rather than
-    /// flattened by a busier Mac beside it.
-    @ViewBuilder
-    private var sparkline: some View {
-        if let trustID {
-            RotorFSSparkline(
-                history: performance.history(for: trustID),
-                windowEndNanoseconds: performance.historyWindowEndNanoseconds,
-                scale: max(1, performance.peakBytesPerSecond(for: trustID)),
-                identifier: sparklineIdentifier)
-        } else {
-            RotorFSSparkline(model: performance)
-        }
-    }
-
     private var accessibilitySummary: String {
-        let head = [macName, spokenTitle].compactMap { $0 }.joined(separator: ", ")
+        let head = [macName, spokenTitle, route?.lesserLinkLine]
+            .compactMap { $0 }.joined(separator: ", ")
         switch link {
         case .live:
             return "\(head), reading \(RotorFSPerformanceUnits.compactRate(rate.read)), writing \(RotorFSPerformanceUnits.compactRate(rate.write))"
@@ -382,50 +446,303 @@ struct RotorFSLinkView: View {
     }
 }
 
+// MARK: - Rates
+
+/// One of the two things a link carries. The arrow, its colour, the word
+/// and what VoiceOver says of a rate are one decision wherever RotorFS
+/// prints one.
+enum RotorFSRateSeries: Sendable {
+    case read
+    case write
+
+    var systemImage: String { self == .read ? "arrow.down" : "arrow.up" }
+    func tint(_ colors: RotorFSLinkColors) -> Color {
+        self == .read ? colors.read : colors.write
+    }
+    var title: String { self == .read ? "Read" : "Write" }
+    var spokenPrefix: String { self == .read ? "Reading" : "Writing" }
+}
+
 /// "↓ 5.63 GB/s": the arrow in the series colour, the number in tabular
-/// digits, in the compact form the menu's Mac line uses too. Drawn under
-/// the Map's cable, down the Network list and down Analytics' BY MAC
-/// rows, so the tint, the symbol and the VoiceOver prefix of a rate are
-/// one decision wherever RotorFS prints one.
+/// digits, in the compact form the menu's Mac line uses too. Drawn down
+/// Monitoring's By Mac rows.
 struct RotorFSRatePair: View {
-    let systemImage: String
-    let tint: Color
+    let series: RotorFSRateSeries
     let rate: Double
-    let accessibilityPrefix: String
+    @Environment(\.rotorFSLinkColors) private var colors
 
     var body: some View {
         HStack(spacing: 4) {
-            Image(systemName: systemImage)
+            Image(systemName: series.systemImage)
                 .font(.caption.weight(.bold))
-                .foregroundStyle(tint)
+                .foregroundStyle(series.tint(colors))
                 .accessibilityHidden(true)
             Text(RotorFSPerformanceUnits.compactRate(rate))
                 .font(.callout.monospacedDigit())
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(
-            "\(accessibilityPrefix) \(RotorFSPerformanceUnits.compactRate(rate))")
+            "\(series.spokenPrefix) \(RotorFSPerformanceUnits.compactRate(rate))")
     }
 }
 
-/// Half of the cable: a 2 pt line, dashed or solid, fading away from the
-/// node in the middle.
-private struct RotorFSMapLinkLine: View {
-    let isSolid: Bool
-    let tint: Color
-    let fadesTowardsLeading: Bool
+/// A rate as the Map's figure: the number in the rounded face, its unit
+/// small beside it. The single link's are the largest type in the window,
+/// with the arrow and the word under each; a segment's are a size down,
+/// with the arrow in front, so three Macs' rates fit one column.
+///
+/// The digits roll to a new value where the system lets them. A user who
+/// has asked for less motion gets the new number in place of the old.
+struct RotorFSRateFigure: View {
+    enum Size: Sendable {
+        case single
+        case segment
+    }
 
+    let series: RotorFSRateSeries
+    let rate: Double
+    var size = Size.single
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.rotorFSLinkColors) private var colors
+
+    var body: some View {
+        let parts = RotorFSPerformanceUnits.compactRateParts(rate)
+        Group {
+            switch size {
+            case .single:
+                VStack(spacing: 1) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        number(parts.value, style: .largeTitle)
+                        unit(parts.unit)
+                    }
+                    HStack(spacing: 4) {
+                        arrow
+                        Text(series.title)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            case .segment:
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    arrow
+                    number(parts.value, style: .title2)
+                    unit(parts.unit)
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(
+            "\(series.spokenPrefix) \(RotorFSPerformanceUnits.compactRate(rate))")
+    }
+
+    private var arrow: some View {
+        Image(systemName: series.systemImage)
+            .font(.caption.weight(.bold))
+            .foregroundStyle(series.tint(colors))
+    }
+
+    private func number(_ value: String, style: Font.TextStyle) -> some View {
+        Text(value)
+            .font(.system(style, design: .rounded, weight: .semibold))
+            .monospacedDigit()
+            .lineLimit(1)
+            .fixedSize()
+            .contentTransition(
+                reduceMotion ? .identity : .numericText(value: rate))
+            .animation(
+                reduceMotion ? nil : .snappy(duration: 0.3), value: value)
+    }
+
+    private func unit(_ unit: String) -> some View {
+        Text(unit)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .fixedSize()
+    }
+}
+
+// MARK: - The cable
+
+/// Which way most of a link's bytes are going, and how quickly the
+/// highlight on its cable travels. Outward is away from This Mac, towards
+/// the card on the right: another Mac reading a folder this one shares,
+/// or this Mac writing to a folder it has open.
+///
+/// The pace has three steps and not a curve, so the highlight changes its
+/// speed a few times in a transfer rather than once a second, and every
+/// step is slow: the highlight says that bytes are moving, and the figures
+/// under it say how many.
+struct RotorFSLinkFlow: Hashable, Sendable {
+    enum Direction: Hashable, Sendable {
+        case outward
+        case inward
+    }
+
+    enum Pace: Hashable, Sendable {
+        case slow
+        case steady
+        case quick
+
+        /// How long the highlight takes to travel its own length.
+        var seconds: Double {
+            switch self {
+            case .slow: return 2.8
+            case .steady: return 2.0
+            case .quick: return 1.4
+            }
+        }
+    }
+
+    /// What this Mac is to the other, where it is only one thing. A read
+    /// and a write say what was done to a folder, not which way its bytes
+    /// went: a Mac serving its own folders sends what the other reads,
+    /// and a Mac with the other's folders open receives what it reads.
+    /// The rates the app is given are sums over both, so the direction
+    /// is known only while one of the two is all there is.
+    enum Basis: Hashable, Sendable {
+        /// The other Mac has folders of this Mac's open, and this Mac has
+        /// none of its.
+        case serving
+        /// This Mac has folders of the other Mac's open, and it has none
+        /// of this Mac's.
+        case opening
+    }
+
+    let direction: Direction
+    let pace: Pace
+
+    /// Nil while nothing moves, and where the direction cannot be told.
+    /// As much read as written is drawn the way the reads go: it has to
+    /// be one of them.
+    init?(basis: Basis?, read: Double, write: Double) {
+        let bytesPerSecond = read + write
+        guard let basis, bytesPerSecond > 0 else { return nil }
+        switch basis {
+        case .serving: direction = read >= write ? .outward : .inward
+        case .opening: direction = read >= write ? .inward : .outward
+        }
+        switch bytesPerSecond {
+        case ..<(100 * RotorFSPerformanceUnits.bytesPerMegabyte):
+            pace = .slow
+        case ..<(2 * RotorFSPerformanceUnits.bytesPerGigabyte):
+            pace = .steady
+        default:
+            pace = .quick
+        }
+    }
+}
+
+extension RotorFSLinkFlow {
+    /// What this Mac is to the Mac on `card`, from what is open between
+    /// them now: the folders of this Mac's that Mac has open, and the
+    /// folders of that Mac's open here. Nil with neither, and nil with
+    /// both, since the rates do not say how much went each way.
+    static func basis(
+        for card: RotorFSMacCardPresentation?,
+        shares: [RotorFSSharePresentation]
+    ) -> Basis? {
+        guard let card, let trustID = card.trustID else { return nil }
+        let serves = shares.contains { share in
+            share.runtimeSessions.contains { $0.trustID == trustID }
+        }
+        let opens = card.folders.contains(where: \.occupiesSessionOrVolume)
+        switch (serves, opens) {
+        case (true, false): return .serving
+        case (false, true): return .opening
+        default: return nil
+        }
+    }
+}
+
+/// A trusted link's cable: one line from card to card in the app icon's
+/// colours, cyan at This Mac and violet at the other, whatever the user's
+/// accent. A link made of two Thunderbolt cables is still one line; its
+/// label counts them. While bytes move a highlight travels along it, the
+/// way most of them are going.
+private struct RotorFSMapCable: View {
+    static let thickness: CGFloat = 4
+
+    /// Nil draws the line and nothing on it.
+    let flow: RotorFSLinkFlow?
+    @Environment(\.rotorFSLinkColors) private var colors
+
+    /// Square at both ends: the cable runs from one card's edge to the
+    /// other's, and a further segment's is cut where its elbow meets it.
+    var body: some View {
+        Rectangle()
+            .fill(LinearGradient(
+                colors: colors.cable,
+                startPoint: .leading, endPoint: .trailing))
+            .overlay {
+                if let flow {
+                    // A highlight handed another flow is another
+                    // highlight, and starts over: an animation in flight
+                    // cannot be given a new speed or turned round.
+                    RotorFSMapCableHighlight(flow: flow)
+                        .id(flow)
+                }
+            }
+            .clipped()
+            .frame(maxWidth: .infinity)
+            .frame(height: Self.thickness)
+    }
+}
+
+/// The highlight on a cable: a soft streak every 56 pt, travelling one of
+/// those lengths and starting again, so the line it leaves is the line it
+/// began with and the loop has no seam. Like the node's ring it begins at
+/// rest and is moved once it is on screen.
+private struct RotorFSMapCableHighlight: View {
+    static let length: CGFloat = 56
+
+    let flow: RotorFSLinkFlow
+    @State private var hasTravelled = false
+    @Environment(\.rotorFSLinkColors) private var colors
+
+    var body: some View {
+        GeometryReader { proxy in
+            let count = Int((proxy.size.width / Self.length).rounded(.up)) + 1
+            HStack(spacing: 0) {
+                ForEach(0..<count, id: \.self) { _ in
+                    LinearGradient(
+                        colors: [
+                            colors.cableHighlight.opacity(0),
+                            colors.cableHighlight.opacity(
+                                colors.cableHighlightStrength),
+                            colors.cableHighlight.opacity(0),
+                        ],
+                        startPoint: .leading, endPoint: .trailing)
+                        .frame(width: Self.length)
+                }
+            }
+            .frame(width: proxy.size.width, alignment: .leading)
+            .offset(x: offset)
+        }
+        .onAppear {
+            withAnimation(
+                .linear(duration: flow.pace.seconds)
+                    .repeatForever(autoreverses: false)
+            ) { hasTravelled = true }
+        }
+    }
+
+    /// One length to the left of where it ends, whichever way it goes.
+    private var offset: CGFloat {
+        switch flow.direction {
+        case .outward: return hasTravelled ? 0 : -Self.length
+        case .inward: return hasTravelled ? -Self.length : 0
+        }
+    }
+}
+
+/// Half of a cable nothing is trusted on: a 2 pt dashed line in grey.
+private struct RotorFSMapDashedLine: View {
     var body: some View {
         RotorFSMapLinkLineShape()
             .stroke(
-                LinearGradient(
-                    colors: fadesTowardsLeading
-                        ? [tint.opacity(isSolid ? 0.2 : 0.35), tint]
-                        : [tint, tint.opacity(isSolid ? 0.2 : 0.35)],
-                    startPoint: .leading, endPoint: .trailing),
-                style: StrokeStyle(
-                    lineWidth: 2, lineCap: .round,
-                    dash: isSolid ? [] : [5, 5]))
+                .tertiary,
+                style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [5, 5]))
             .frame(maxWidth: .infinity)
             .frame(height: 2)
     }
@@ -440,6 +757,33 @@ private struct RotorFSMapLinkLineShape: Shape {
     }
 }
 
+/// How a solid cable arrives: drawn out from the node to both cards.
+private struct RotorFSCableDraw: ViewModifier {
+    let progress: CGFloat
+
+    func body(content: Content) -> some View {
+        content.mask {
+            Rectangle().scaleEffect(x: progress, y: 1, anchor: .center)
+        }
+    }
+}
+
+extension AnyTransition {
+    static var rotorFSCableDraw: AnyTransition {
+        .modifier(
+            active: RotorFSCableDraw(progress: 0),
+            identity: RotorFSCableDraw(progress: 1))
+    }
+}
+
+/// Whether the window a view is drawn in can be seen. Motion that only
+/// says "bytes are moving" has nobody to say it to in a window that is
+/// minimized or behind every other, so it stops there. True wherever
+/// nothing sets it, which is every surface but the RotorFS window.
+extension EnvironmentValues {
+    @Entry var rotorFSWindowIsOnScreen = true
+}
+
 /// What the node's ring is doing. The cable decides it: a Mac moving
 /// bytes breathes, a Mac that has stopped rests, and a user who has asked
 /// for less motion is held at the breath's wide end rather than animated,
@@ -450,25 +794,28 @@ enum RotorFSLinkNodeMotion: Hashable, Sendable {
     case held
 }
 
-/// The node in the middle of the cable, wearing the link's glyph: filled
-/// with a soft ring once the link is trusted, an outline while it is not.
-/// The Trust sheet draws the same node between the two Macs it joins.
+/// The node in the middle of the cable, wearing the link's glyph: a disc
+/// in the cable's colours with a soft ring once the link is trusted, an
+/// outline while it is not. The Trust sheet draws the same node between
+/// the two Macs it joins.
 ///
-/// The ring is the one thing here that moves. While the Mac under this
-/// cable is moving bytes it eases one step wider and one step stronger
-/// and back again, over and over, on a two-second breath; the glyph never
-/// moves, and the node is laid out at its resting width in every state,
-/// so a breath widens over the cable rather than pushing it about.
+/// The ring is the one part of the node that moves. While the Mac under
+/// this cable is moving bytes it eases one step wider and one step
+/// stronger and back again, over and over, on a slow breath; the glyph
+/// never moves, and the node is laid out at its resting width in every
+/// state, so a breath widens over the cable rather than pushing it about.
 struct RotorFSMapLinkNode: View {
+    /// The disc the glyph sits on.
+    nonisolated static let discDiameter: CGFloat = 36
     /// The ring at rest, which is also the node's laid-out size, and the
     /// one step wider a breath reaches.
-    nonisolated static let ringDiameter: CGFloat = 42
-    nonisolated static let pulseRingDiameter: CGFloat = 48
+    nonisolated static let ringDiameter: CGFloat = 48
+    nonisolated static let pulseRingDiameter: CGFloat = 54
     /// The ring's own weight at rest and at the top of the breath.
     nonisolated static let ringOpacity = 0.18
     nonisolated static let pulseRingOpacity = 0.34
     /// One breath: out and back.
-    nonisolated static let pulseSeconds = 2.0
+    nonisolated static let pulseSeconds = 2.4
 
     /// The Ethernet glyph this system actually holds. The cable connector
     /// is the picture the link deserves, and the name it goes by has
@@ -486,7 +833,6 @@ struct RotorFSMapLinkNode: View {
     }()
 
     let isSolid: Bool
-    let tint: Color
     /// The link this node stands for, which chooses its glyph. Nil is the
     /// cable itself — every state labelled `Thunderbolt` whatever is on
     /// it — and draws the bolt.
@@ -494,6 +840,7 @@ struct RotorFSMapLinkNode: View {
     /// What the ring does: nothing, breathe, or stand at the breath's
     /// wide end. The cable decides it; the Trust sheet's node rests.
     var motion: RotorFSLinkNodeMotion = .rest
+    @Environment(\.rotorFSLinkColors) private var colors
 
     var body: some View {
         ZStack {
@@ -504,23 +851,25 @@ struct RotorFSMapLinkNode: View {
                 // motion part-way through a transfer, both get a ring
                 // standing still from the next frame rather than one
                 // still breathing under a drawing that says it is held.
-                RotorFSMapLinkNodeRing(tint: tint, motion: motion)
+                RotorFSMapLinkNodeRing(motion: motion)
                     .id(motion)
                 Circle()
-                    .fill(tint)
-                    .frame(width: 30, height: 30)
+                    .fill(LinearGradient(
+                        colors: colors.cable,
+                        startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .frame(width: Self.discDiameter, height: Self.discDiameter)
                 Image(systemName: Self.glyph(for: linkClass))
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(colors.nodeGlyph)
             } else {
                 Circle()
                     .strokeBorder(
-                        tint,
+                        .secondary,
                         style: StrokeStyle(lineWidth: 1.5, dash: [3, 3]))
-                    .frame(width: 30, height: 30)
+                    .frame(width: Self.discDiameter, height: Self.discDiameter)
                 Image(systemName: "bolt")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(tint)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(.secondary)
             }
         }
         .frame(width: Self.ringDiameter, height: Self.ringDiameter)
@@ -550,11 +899,10 @@ struct RotorFSMapLinkNode: View {
 /// frame a view is inserted, so a node that arrives while its Mac is
 /// already moving bytes would stand at the wide end for good — a halo
 /// that never breathes, which is the one thing this is not. Both of the
-/// ways back to the Map insert one: returning from Network or Analytics
-/// builds the Map again, and so does reopening a window while the bytes
+/// ways back to the Map insert one: returning from Monitoring builds
+/// the Map again, and so does reopening a window while the bytes
 /// are moving.
 private struct RotorFSMapLinkNodeRing: View {
-    let tint: Color
     /// What this ring does. The node identifies the ring by it, so a ring
     /// handed a different one is a different ring and starts over.
     let motion: RotorFSLinkNodeMotion
@@ -562,10 +910,11 @@ private struct RotorFSMapLinkNodeRing: View {
     /// every cycle, and where a held ring stands. It is the value the
     /// breath moves, which is why it begins where every ring begins.
     @State private var isWide = false
+    @Environment(\.rotorFSLinkColors) private var colors
 
     var body: some View {
         Circle()
-            .fill(tint)
+            .fill(colors.cableMiddle)
             .opacity(
                 isWide
                     ? RotorFSMapLinkNode.pulseRingOpacity
@@ -581,12 +930,11 @@ private struct RotorFSMapLinkNodeRing: View {
     }
 
     /// Where this ring goes when it appears, and whether it moves to get
-    /// there. The breath, and the only animation RotorFS runs: half a
-    /// cycle out, reversed back, repeating. It is declared for a ring
-    /// that is pulsing and for nothing else, so a held ring — what a
-    /// request for less motion leaves of the breath while the bytes move
-    /// — is simply set at the wide end and never moves, and a resting
-    /// ring is already where it belongs.
+    /// there: half a cycle out, reversed back, repeating. The breath is
+    /// declared for a ring that is pulsing and for nothing else, so a held
+    /// ring — what a request for less motion leaves of the breath while
+    /// the bytes move — is simply set at the wide end and never moves,
+    /// and a resting ring is already where it belongs.
     private func settle() {
         switch motion {
         case .rest:
@@ -605,49 +953,48 @@ private struct RotorFSMapLinkNodeRing: View {
 // MARK: - A segment per card
 
 /// The Map's right side once more than one Mac is on the cable: a row per
-/// card, each holding the segment that belongs to it and the card itself,
-/// all in one scroller. A segment aligned to its card has to move with it,
-/// which is why the link and the cards share a scroller here where a
-/// single link stands still beside its own.
+/// card, each holding the segment that belongs to it and the card itself.
+/// A segment is aligned to its card, so the two are laid out as one row.
 ///
-/// The further Macs hang off the first cable. A drop leaves it 24 pt from
-/// This Mac — where a segment draws nothing — runs down through the 16 pt
-/// row gap, and turns into each further segment with a 12 pt elbow, the way
-/// a tree connector branches. The spine is structure rather than a live
-/// cable, so it stays grey whatever the segments do, and a further
-/// segment's own cable begins at its elbow so no cable starts in the
-/// background.
+/// The further Macs hang off the first cable. A drop leaves it 10 pt from
+/// This Mac, runs down through the 16 pt row gap, and turns into each
+/// further segment with a 12 pt elbow, the way a tree connector branches.
+/// The spine is structure rather than a live cable, so it keeps one quiet
+/// colour whatever the segments do, and a further segment's own cable
+/// begins at its elbow so no cable starts in the background.
 ///
-/// The column is the same 520 pt the 220 pt link and the 300 pt Mac column
-/// take between them, so the window's content is the width it always was.
+/// The column is the same 540 pt the 240 pt link and the 300 pt Mac column
+/// take between them, so the window's content is one width however many
+/// Macs it holds.
 struct RotorFSMapLinkColumn: View {
     /// How far from This Mac the drop leaves the first cable.
-    nonisolated static let dropX: CGFloat = 24
+    nonisolated static let dropX: CGFloat = 10
     /// The radius of the corner that turns the drop into a segment.
     nonisolated static let elbowRadius: CGFloat = 12
     /// The gap between rows, which the drop crosses.
     static let rowSpacing: CGFloat = 16
-    /// A Mac card's width, as `rotorFSMapColumn()` gives it.
+    /// A Mac card's width.
     static let cardWidth: CGFloat = 300
 
     @Bindable var store: RotorFSUIStore
     let performance: RotorFSPerformanceModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.rotorFSLinkColors) private var colors
 
     var body: some View {
         let cards = store.macCards
-        ScrollView(.vertical) {
-            VStack(spacing: Self.rowSpacing) {
-                ForEach(Array(cards.enumerated()), id: \.element.id) {
-                    index, card in
-                    row(
-                        card, isFirst: index == 0,
-                        isLast: index == cards.count - 1)
-                }
+        VStack(spacing: Self.rowSpacing) {
+            ForEach(Array(cards.enumerated()), id: \.element.id) {
+                index, card in
+                row(
+                    card, isFirst: index == 0,
+                    isLast: index == cards.count - 1)
+                    .transition(.rotorFSArrival(reduceMotion))
             }
-            .padding(.bottom, Self.rowSpacing)
         }
-        .scrollIndicators(.automatic)
-        .scrollEdgeEffectStyle(.soft, for: .bottom)
+        .animation(
+            reduceMotion ? nil : .smooth(duration: 0.35),
+            value: cards.map(\.id))
         .frame(width: RotorFSLinkView.width + Self.cardWidth)
         .accessibilityIdentifier("mac-column")
     }
@@ -666,7 +1013,10 @@ struct RotorFSMapLinkColumn: View {
         // drop to reach the row below.
         .background(alignment: .topLeading) {
             RotorFSMapLinkSpine(isFirst: isFirst, isLast: isLast)
-                .stroke(Color.secondary.opacity(0.5), lineWidth: 2)
+                .stroke(
+                    colors.spine,
+                    style: StrokeStyle(
+                        lineWidth: RotorFSMapCable.thickness, lineCap: .round))
                 .padding(.bottom, -Self.rowSpacing)
                 .accessibilityHidden(true)
         }
@@ -686,9 +1036,10 @@ struct RotorFSMapLinkColumn: View {
             route: card.route,
             thunderboltLinks: card.thunderboltLinks,
             cableInset: isFirst ? 0 : Self.dropX + Self.elbowRadius,
+            flowBasis: RotorFSLinkFlow.basis(
+                for: card, shares: store.snapshot.shares),
             identifier: "link-segment-\(card.id)",
-            ratesIdentifier: "link-rates-\(card.id)",
-            sparklineIdentifier: "performance-sparkline-\(card.id)")
+            ratesIdentifier: "link-rates-\(card.id)")
     }
 }
 

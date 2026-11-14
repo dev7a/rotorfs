@@ -119,7 +119,6 @@
 		1F0000000000000000000004 /* RotorFSLinkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F0000000000000000000004 /* RotorFSLinkView.swift */; };
 		1F0000000000000000000005 /* RotorFSMapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F0000000000000000000005 /* RotorFSMapView.swift */; };
 		1F000000000000000000000A /* RotorFSWindowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F000000000000000000000A /* RotorFSWindowView.swift */; };
-		1F000000000000000000000B /* RotorFSNetworkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F000000000000000000000B /* RotorFSNetworkView.swift */; };
 		1F000000000000000000000C /* RotorFSMonitoringView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F000000000000000000000C /* RotorFSMonitoringView.swift */; };
 		1F0000000000000000000006 /* RotorFSFingerprintText.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F0000000000000000000006 /* RotorFSFingerprintText.swift */; };
 		1F0000000000000000000007 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2F0000000000000000000007 /* Assets.xcassets */; };
@@ -289,7 +288,6 @@
 		2F0000000000000000000004 /* RotorFSLinkView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSLinkView.swift; sourceTree = "<group>"; };
 		2F0000000000000000000005 /* RotorFSMapView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSMapView.swift; sourceTree = "<group>"; };
 		2F000000000000000000000A /* RotorFSWindowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSWindowView.swift; sourceTree = "<group>"; };
-		2F000000000000000000000B /* RotorFSNetworkView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSNetworkView.swift; sourceTree = "<group>"; };
 		2F000000000000000000000C /* RotorFSMonitoringView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSMonitoringView.swift; sourceTree = "<group>"; };
 		2F0000000000000000000006 /* RotorFSFingerprintText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSFingerprintText.swift; sourceTree = "<group>"; };
 		2F0000000000000000000007 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -542,7 +540,6 @@
 				2F0000000000000000000004 /* RotorFSLinkView.swift */,
 				2F0000000000000000000005 /* RotorFSMapView.swift */,
 				2F000000000000000000000A /* RotorFSWindowView.swift */,
-				2F000000000000000000000B /* RotorFSNetworkView.swift */,
 				2F000000000000000000000C /* RotorFSMonitoringView.swift */,
 				2F0000000000000000000006 /* RotorFSFingerprintText.swift */,
 				3A0000000000000000000001 /* RotorFSPairingSheet.swift */,
@@ -742,7 +739,6 @@
 				1F0000000000000000000004 /* RotorFSLinkView.swift in Sources */,
 				1F0000000000000000000005 /* RotorFSMapView.swift in Sources */,
 				1F000000000000000000000A /* RotorFSWindowView.swift in Sources */,
-				1F000000000000000000000B /* RotorFSNetworkView.swift in Sources */,
 				1F000000000000000000000C /* RotorFSMonitoringView.swift in Sources */,
 				1F0000000000000000000006 /* RotorFSFingerprintText.swift in Sources */,
 				1B0000000000000000000001 /* RotorFSPairingSheet.swift in Sources */,

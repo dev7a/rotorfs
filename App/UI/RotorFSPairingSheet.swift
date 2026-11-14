@@ -7,7 +7,10 @@ import SwiftUI
 /// nothing to type.
 struct RotorFSPairingSheet: View {
     static let width: CGFloat = 560
-    static let height: CGFloat = 430
+    /// The least the sheet is: what the code, its instruction and the
+    /// buttons take, so the sheet is the size of what it says. It was 70 pt
+    /// taller, which was blank between the last line and the buttons.
+    static let height: CGFloat = 360
     /// The sheet never grows past this, so a window at its 600 pt minimum
     /// still draws the whole of it. Expanding the fingerprints is the one
     /// thing that adds height, and they are laid side by side to stay
@@ -141,7 +144,7 @@ struct RotorFSPairingSheet: View {
                 ProgressView()
                     .controlSize(.small)
                     .accessibilityHidden(true)
-                Text("Trusting…")
+                Text("Pairing…")
                     .font(.body)
             }
             .accessibilityElement(children: .combine)
@@ -242,7 +245,7 @@ struct RotorFSPairingSheet: View {
             .keyboardShortcut(.cancelAction)
             switch state.phase {
             case .ready, .trusting, .waitingForPeer:
-                Button("Trust") { store.trust() }
+                Button("Pair") { store.trust() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!state.canTrust)
@@ -397,42 +400,42 @@ struct RotorFSTrustRequestSheet: View {
         }
     }
 
-    /// Don't Trust, Not Now and Trust. Nothing is the default: this sheet
+    /// Decline, Later and Pair. Nothing is the default: this sheet
     /// can come up while the reader is typing in another app, and a
-    /// Return meant for that app must not trust a Mac whose code nobody
-    /// has read. Trust is a click, after the comparison. Not Now is the
+    /// Return meant for that app must not pair with a Mac whose code nobody
+    /// has read. Pair is a click, after the comparison. Later is the
     /// sheet's cancel — Escape as well — and answers nothing: the request
     /// stays pending on the badge, the card and the menu bar, and this
     /// window does not raise it again on its own. Neither answer asks
     /// anything further — the sheet showed the code and said what a
     /// mismatch means, which is the confirmation an alert would repeat.
     ///
-    /// Don't Trust sits at the leading edge, away from Trust, and says so
+    /// Decline sits at the leading edge, away from Pair, and says so
     /// in red. `ButtonRole.destructive` colours a menu
     /// item and an alert's button and nothing else on macOS, and this is
     /// the app's one destructive verb that runs on the first click, ten
     /// points from the default one, so the label is tinted outright rather
     /// than left to the role.
     ///
-    /// `Trust` is withheld while a volume from this Mac's previous trust
+    /// `Pair` is withheld while a volume from this Mac's previous trust
     /// with the same Mac is still mounted here: the Agent refuses that
     /// answer, and the sheet says so above rather than offering a press
-    /// that cannot succeed. `Don't Trust` is never withheld — refusing
+    /// that cannot succeed. `Decline` is never withheld — refusing
     /// asks nothing of the mount table.
     private func footer(
         _ request: RotorFSTrustRequestState
     ) -> some View {
         HStack(spacing: 10) {
-            Button("Don’t Trust", role: .destructive) {
+            Button("Decline", role: .destructive) {
                 Task { await store.declineTrustRequest(request) }
             }
             .foregroundStyle(.red)
             .accessibilityIdentifier("trust-request-decline")
             Spacer()
-            Button("Not Now") { store.postponeTrustRequest(request) }
+            Button("Later") { store.postponeTrustRequest(request) }
                 .keyboardShortcut(.cancelAction)
                 .accessibilityIdentifier("trust-request-not-now")
-            Button("Trust") { Task { await store.approveTrustRequest(request) } }
+            Button("Pair") { Task { await store.approveTrustRequest(request) } }
                 .disabled(!request.canApprove)
                 .rotorFSHelp(request.refusal?.message)
                 .accessibilityIdentifier("trust-request-approve")
@@ -441,24 +444,24 @@ struct RotorFSTrustRequestSheet: View {
 }
 
 /// The two Macs joined by the cable: their 64 pt pictures either side of
-/// a solid line with the bolt in the middle.
+/// the Map's own line, in the same colours, with the bolt in the middle.
 struct RotorFSMapPairGlyphs: View {
     let localModelCode: String?
     let peerModelCode: String?
+    @Environment(\.rotorFSLinkColors) private var colors
 
     var body: some View {
         HStack(spacing: 0) {
             RotorFSMacPicture(modelCode: localModelCode, size: 64)
-            HStack(spacing: 0) {
-                Rectangle()
-                    .fill(RotorFSPalette.accent)
-                    .frame(height: 2)
-                RotorFSMapLinkNode(isSolid: true, tint: RotorFSPalette.accent)
-                Rectangle()
-                    .fill(RotorFSPalette.accent)
-                    .frame(height: 2)
+            ZStack {
+                Capsule()
+                    .fill(LinearGradient(
+                        colors: colors.cable,
+                        startPoint: .leading, endPoint: .trailing))
+                    .frame(height: 4)
+                RotorFSMapLinkNode(isSolid: true)
             }
-            .frame(width: 90)
+            .frame(width: 96)
             RotorFSMacPicture(modelCode: peerModelCode, size: 64)
         }
         .padding(.top, 6)

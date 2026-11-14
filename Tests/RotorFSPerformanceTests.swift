@@ -1138,9 +1138,9 @@ private enum RotorFSPerformanceTests {
                      "1,000.00 MB/s", "1.00 GB/s"] &&
                     [0, 999, 1_000, 999_999, 1_000_000, 999_999_999, 1_000_000_000].map(
                         RotorFSPerformanceUnits.compactRate) ==
-                        ["0 B/s", "999 B/s", "1.00 kB/s", "1,000 kB/s", "1.00 MB/s",
-                         "1,000 MB/s", "1.00 GB/s"],
-                "each rate form changes unit at the same boundaries it always has")
+                        ["0 B/s", "999 B/s", "1.00 kB/s", "1.00 MB/s", "1.00 MB/s",
+                         "1.00 GB/s", "1.00 GB/s"],
+                "the two-decimal form changes unit where it always has, and the compact form keeps three significant digits across the edge: a rate that rounds to a thousand of one unit is one of the next")
             check(
                 RotorFSPerformanceUnits.axisTicks(scale: 10_000_000_000) ==
                     [0, 2_500_000_000, 5_000_000_000, 7_500_000_000, 10_000_000_000] &&

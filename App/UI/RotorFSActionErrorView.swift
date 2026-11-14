@@ -21,10 +21,13 @@ struct RotorFSActionErrorView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
-            RotorFSReportCopyButton(
-                sentence: error.message, mac: mac, route: route, recovery: error.recovery)
-                .buttonStyle(.borderless)
-                .controlSize(.small)
+            // The code, as the chip every other surface draws: the sheet
+            // is in the window, where a chip can go.
+            if let entry = RotorFSReportCode.matching(error.message) {
+                RotorFSReportChip(
+                    entry: entry, mac: mac, route: route,
+                    recovery: error.recovery)
+            }
         }
     }
 }

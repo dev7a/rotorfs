@@ -894,15 +894,15 @@ enum RotorFSMultiLinkConnectionFailure: String, Error, LocalizedError, CaseItera
     var recovery: String {
         switch self {
         case .trustRequired:
-            return "Review trust from the Mac's card, then connect again."
+            return "Review the pairing on the Mac's card, then connect again."
         case .inconsistentLinks:
-            return "Check the Thunderbolt links, or turn off “Use multiple Thunderbolt links” in Settings → General, then connect again."
+            return "Check the Thunderbolt links, or turn off “Use multiple Thunderbolt links” in Settings → Connections, then connect again."
         }
     }
 
     var reconnectRecovery: String {
         if self == .trustRequired { return recovery }
-        return "Check the Thunderbolt links. To change the multi-link setting, eject the folder in Finder, change “Use multiple Thunderbolt links” in Settings → General, then connect again."
+        return "Check the Thunderbolt links. To change the multi-link setting, eject the folder in Finder, change “Use multiple Thunderbolt links” in Settings → Connections, then connect again."
     }
 
     var errorDescription: String? { message }
@@ -952,10 +952,10 @@ struct RotorFSPeerTrustPreviousVolumeMounted: LocalizedError, Equatable,
     /// it, so the refusal is written as that pair: what is in the way,
     /// then what to do about it.
     var message: String {
-        "\u{201C}\(volumeName)\u{201D} is still mounted from the previous trust."
+        "\u{201C}\(volumeName)\u{201D} is still mounted from the previous pairing."
     }
 
-    var recovery: String { "Eject it in Finder, then trust again." }
+    var recovery: String { "Eject it in Finder, then pair again." }
 
     var errorDescription: String? { message }
     var recoverySuggestion: String? { recovery }

@@ -1,15 +1,14 @@
 import SwiftUI
 
-/// The Map's left column: this Mac's card, scrolling once its SHARING list
-/// outgrows the window. Without the scroller a Mac sharing enough folders
-/// pushes its lower rows past the bottom of a 600 pt window, where nothing
-/// can reach them.
+/// The Map's left column: this Mac's card. The card grows with its list
+/// of shared folders, and the Map is what scrolls once it outgrows the
+/// window, so a Mac sharing many folders still has every row in reach.
 struct RotorFSThisMacColumn: View {
     @Bindable var store: RotorFSUIStore
 
     var body: some View {
         RotorFSThisMacCard(store: store)
-            .rotorFSMapColumn()
+            .frame(width: RotorFSMapLinkColumn.cardWidth)
             .accessibilityIdentifier("this-mac-column")
     }
 }
@@ -18,7 +17,7 @@ struct RotorFSThisMacColumn: View {
 /// shares. Until setup is done and before any folder is shared the body is
 /// the checklist; once a folder is shared the SHARING list takes over and
 /// anything still missing becomes a banner above it. The card grows with
-/// its list; `RotorFSThisMacColumn` is what keeps it inside the window.
+/// its list; the Map scrolls once it is taller than the window.
 /// Share Folder… is not on the card: it is the window's toolbar item, on
 /// every page, as ⌘N is.
 ///
@@ -37,9 +36,16 @@ struct RotorFSThisMacCard: View {
     /// that a system alert follows the press.
     static let notificationsOfferTitle = "Turn on notifications"
     static let notificationsOfferDetail =
-        "RotorFS notifies you when another Mac asks to trust this one or a connection is interrupted."
+        "RotorFS notifies you when another Mac asks to pair with this one or a connection is interrupted."
     static let notificationsOfferButton = "Turn On…"
+    /// The first thing a first run reads, over the checklist: what to do,
+    /// and the one thing about RotorFS a window cannot show — that closing
+    /// it stops nothing.
+    static let welcomeTitle = "Welcome to RotorFS"
+    static let welcomeDetail =
+        "Set up this Mac, then join another with a Thunderbolt cable. RotorFS stays in the menu bar and keeps sharing after you close this window."
     @Bindable var store: RotorFSUIStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let checklist = store.setupChecklist
@@ -47,6 +53,18 @@ struct RotorFSThisMacCard: View {
             header(checklist)
             switch checklist.mode {
             case .checklist:
+                if showsWelcome(checklist) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(Self.welcomeTitle)
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                        Text(Self.welcomeDetail)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .accessibilityIdentifier("this-mac-welcome")
+                }
                 RotorFSCardCaption(checklist.caption)
                 RotorFSSetupChecklistView(checklist: checklist, store: store)
             case .sharing:
@@ -74,6 +92,25 @@ struct RotorFSThisMacCard: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(accessibilitySummary(checklist))
         .accessibilityIdentifier("this-mac-card")
+    }
+
+    /// A Mac being set up for the first time: the checklist is the card,
+    /// no Mac has ever been paired, and RotorFS is not merely finishing an
+    /// update, after which the card can fall back to the checklist on a
+    /// Mac that has been in use for months. A Mac found on the cable and
+    /// not paired yet changes nothing: the second Mac of a pair is set up
+    /// with the first already plugged in.
+    private func showsWelcome(_ checklist: RotorFSSetupChecklist) -> Bool {
+        Self.showsWelcome(
+            checklist, hasPairedBefore: store.snapshot.hasEverTrustedAMac ||
+                store.macCards.contains { $0.kind != .discovered })
+    }
+
+    static func showsWelcome(
+        _ checklist: RotorFSSetupChecklist, hasPairedBefore: Bool
+    ) -> Bool {
+        checklist.mode == .checklist && !checklist.headlineIsUpdating &&
+            !hasPairedBefore
     }
 
     /// The Map's one card header: the glyph, then a text column whose first
@@ -126,11 +163,17 @@ struct RotorFSThisMacCard: View {
                 ForEach(store.snapshot.shares) { share in
                     RotorFSShareRowView(
                         share: share, style: .card, store: store)
+                        .transition(.rotorFSArrival(reduceMotion))
                     if share.id != store.snapshot.shares.last?.id {
                         Divider()
                     }
                 }
             }
+            // A folder just shared is seen to arrive, and one removed to
+            // go, rather than the list jumping a row.
+            .animation(
+                reduceMotion ? nil : .smooth(duration: 0.3),
+                value: store.snapshot.shares.map(\.id))
         }
     }
 
@@ -219,7 +262,16 @@ private struct RotorFSSetupItemRow: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.title)
                     .font(.body)
-                RotorFSReportText(sentence: item.detail)
+                if !item.isDone {
+                    Text(item.kind.purpose)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                // A code beside a step that has failed, and not beside
+                // one that is merely not done yet.
+                RotorFSReportText(
+                    sentence: item.detail, showsCode: item.state == .failed)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -232,7 +284,9 @@ private struct RotorFSSetupItemRow: View {
         }
         .padding(.vertical, 9)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(item.title), \(item.detail)")
+        .accessibilityLabel(item.isDone
+            ? "\(item.title), \(item.detail)"
+            : "\(item.title), \(item.kind.purpose) \(item.detail)")
         .accessibilityIdentifier("setup-item-\(item.kind.rawValue)")
     }
 
@@ -371,7 +425,8 @@ struct RotorFSSetupBannerView: View {
                 Text(banner.title)
                     .font(.callout.weight(.semibold))
                     .fixedSize(horizontal: false, vertical: true)
-                RotorFSReportText(sentence: banner.message)
+                RotorFSReportText(
+                    sentence: banner.message, showsCode: banner.isProblem)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -384,18 +439,18 @@ struct RotorFSSetupBannerView: View {
         }
         .padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
         .background(tint.opacity(0.14), in: Self.shape)
-        // A concentric shape cannot be inset, so its edge is stroked on
-        // the outline: half a point over the fill and half outside it.
-        .overlay { Self.shape.stroke(tint.opacity(0.35), lineWidth: 1) }
+        .overlay { Self.shape.strokeBorder(tint.opacity(0.35), lineWidth: 1) }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(banner.title). \(banner.message)")
         .accessibilityIdentifier("setup-banner")
     }
 
-    /// Concentric with the card it sits in, and never tighter than 10 pt:
-    /// at the card's 18 pt inset the concentric radius alone would be 2.
-    private static let shape = ConcentricRectangle(
-        corners: .concentric(minimum: .fixed(10)), isUniform: true)
+    /// A fixed 12 pt corner. A shape concentric with the card resolves to
+    /// 2 pt at the card's 18 pt inset, and the 10 pt minimum asked of
+    /// `ConcentricRectangle` did not hold there: the banner drew as a
+    /// square-cornered box inside a card with 20 pt corners.
+    private static let shape = RoundedRectangle(
+        cornerRadius: 12, style: .continuous)
 
     /// Orange for an alarm; blue for an update RotorFS is finishing, the
     /// colour the menu's notice gives news.

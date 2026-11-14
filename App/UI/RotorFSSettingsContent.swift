@@ -1,8 +1,8 @@
 import SwiftUI
 
-/// The Settings window: General, the store-free pane, and Status, this
-/// Mac's setup. Two panes make it a `TabView`, which is the shape macOS
-/// Settings windows take.
+/// The Settings window: General, Connections and Advanced, the store-free
+/// panes of switches, and Status, this Mac's setup. It is a `TabView`,
+/// which is the shape macOS Settings windows take.
 ///
 /// Settings is where the store meets a view that has none: General is
 /// handed the two things it cannot know — what macOS answered about
@@ -18,7 +18,7 @@ struct RotorFSSettingsContent: View {
     /// The pane Settings was last left on, which is the one it reopens on.
     @AppStorage("RotorFSSettingsPane") private var pane = Pane.general
 
-    enum Pane: String { case general, status }
+    enum Pane: String { case general, connections, advanced, status }
 
     var body: some View {
         TabView(selection: $pane) {
@@ -29,6 +29,14 @@ struct RotorFSSettingsContent: View {
                     requestNotificationAuthorization: {
                         store.requestNotificationAuthorization()
                     })
+            }
+            Tab("Connections", systemImage: "arrow.left.arrow.right",
+                value: Pane.connections) {
+                RotorFSAppSettingsView(pane: .connections)
+            }
+            Tab("Advanced", systemImage: "gearshape.2",
+                value: Pane.advanced) {
+                RotorFSAppSettingsView(pane: .advanced)
             }
             Tab("Status", systemImage: "checklist", value: Pane.status) {
                 RotorFSSettingsStatusView(store: store)
@@ -90,6 +98,7 @@ struct RotorFSSettingsStatusView: View {
             }
         }
         .formStyle(.grouped)
+        .fixedSize(horizontal: false, vertical: true)
         .frame(width: 480)
         .accessibilityIdentifier("settings-status")
     }

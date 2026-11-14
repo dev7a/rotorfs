@@ -12,6 +12,13 @@ private enum RotorFSUIViewTests {
     private static let connectionID = uuid(3)
 
     static func main() async throws {
+        // Appearance › Folder color is a global preference, and this
+        // binary's own domain sits over it. A value stranded there by an
+        // earlier run that ended part-way through
+        // `testFolderTilesFollowFinder` would colour the folder tiles of
+        // every capture below, whatever the Mac's own setting.
+        UserDefaults.standard.removeObject(
+            forKey: RotorFSPalette.folderColorKey)
         try testPublicReportCodes()
         testFileSystemExtensionSettingsRoutes()
         try testServiceV5Mapping()
@@ -69,11 +76,13 @@ private enum RotorFSUIViewTests {
         try testMacCardHeaderKeepsTheSubtitleOnOneLine()
         try testMapColumnsScroll()
         try testMapDrawsALinkPerMacCard()
+        try testTheLinkIsTheMapsCentre()
+        try testFirstFiveMinutes()
+        try testMenusActOnTheSelection()
         try testMapSheetsRender()
-        try testNetworkListsTheMacsByTheirLink()
         try testMoreThunderboltLinksHint()
-        try testWindowSidebarAndPagesRender()
-        testSidebarFitsTheWindowWidth()
+        try testWindowAndPagesRender()
+        testWindowKeepsThePagesFloor()
         testMonitoringRowTotalsFitTheirColumn()
         try testWindowPresentsAFlowRaisedOnAnyPage()
         try testMenuBarRenders()
@@ -98,12 +107,12 @@ private enum RotorFSUIViewTests {
         for apostrophe in ["'", "’"] {
             let sentence = "Other Mac isn\(apostrophe)t reachable on the cable or the network."
             check(RotorFSReportCode.matching(sentence)?.code == "RFS-119" &&
-                  RotorFSReportCode.display(sentence) == sentence + " RFS-119",
+                  RotorFSReportCode.display(sentence) == sentence,
                   "both existing unreachable spellings retain the sentence and same public code")
         }
         for (entry, sentence) in [
             (RotorFSReportCode.rfs119, "Alex’s Mac isn't reachable on the cable or the network."),
-            (RotorFSReportCode.rfs129, "Alex’s Mac did not trust this Mac."),
+            (RotorFSReportCode.rfs129, "Alex’s Mac did not pair with this Mac."),
             (RotorFSReportCode.rfs130, "Alex’s Mac did not confirm in time.")
         ] {
             let peer = entry.mac(in: sentence)
@@ -113,8 +122,8 @@ private enum RotorFSUIViewTests {
                   "public reports preserve the matched remote Mac, including its apostrophe")
         }
         check(RotorFSReportCode.rfs129.mac(in:
-              "Remote Mac did not trust this Mac. Lab did not trust this Mac.") ==
-              "Remote Mac did not trust this Mac. Lab",
+              "Remote Mac did not pair with this Mac. Lab did not pair with this Mac.") ==
+              "Remote Mac did not pair with this Mac. Lab",
               "a Mac name containing the template suffix is captured in full")
         let mount = interruptedConnection(mountPath: "/Volumes/private")
         let confirmation = RotorFSDestructiveConfirmation.forgetConnection(mount)
@@ -125,8 +134,9 @@ private enum RotorFSUIViewTests {
               !forgetReport.line.contains("Local Mac") && !forgetReport.line.contains(mount.mountPath),
               "the mounted-folder refusal reports the remote Mac and retained route, never the mount path")
         let entry = RotorFSReportCode.rfs215
-        check(RotorFSReportCode.display(entry.message) == entry.message + " RFS-215",
-              "the public code follows the unchanged multi-link sentence")
+        check(RotorFSReportCode.matching(entry.message)?.code == "RFS-215" &&
+              RotorFSReportCode.display(entry.message) == entry.message,
+              "the multi-link sentence keeps its public code and is shown unchanged")
         let report = entry.report(build: "build-123", mac: "Studio", route: .thunderbolt,
                                   time: Date(timeIntervalSince1970: 0))
         check(report == "RFS-215 · " + entry.message + " · " + entry.recovery +
@@ -225,7 +235,9 @@ private enum RotorFSUIViewTests {
             allowsRecordActions: true, cableIsAvailable: false, ethernetIsAvailable: false,
             isPending: false, error: error)
         let rowImage = folderRowCapture(row, height: 210)
-        try checkVisibleReport(rowImage, code: "RFS-215", sentence: entry.message)
+        // A folder row draws the sentence alone: its code is in the
+        // row menu's Copy Report item, not after the words.
+        try checkVisibleReport(rowImage, code: "RFS-215", sentence: entry.message, drawsCode: false)
         saveCapture(rowImage, as: "report-code-row", "coded refusal row renders")
         let sheetStore = RotorFSUIStore()
         sheetStore.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [cabledStudioMac()]))
@@ -234,22 +246,27 @@ private enum RotorFSUIViewTests {
         state.phase = .failed(error)
         let sheetImage = capture(RotorFSPairingSheet(state: state, store: RotorFSUIStore()),
                                  width: 560, height: 500)
-        try checkVisibleReport(sheetImage, code: "RFS-215", sentence: entry.message, requiresCopy: true)
+        try checkVisibleReport(sheetImage, code: "RFS-215", sentence: entry.message)
         saveCapture(sheetImage, as: "report-code-sheet", "coded refusal sheet renders")
     }
 
     /// `appearance` is the one `bitmap` was captured in, nil for the
     /// session's, as `capture` takes it.
     private static func checkVisibleReport(
-        _ bitmap: NSBitmapImageRep?, code: String, sentence: String, requiresCopy: Bool = false,
+        _ bitmap: NSBitmapImageRep?, code: String, sentence: String, drawsCode: Bool = true,
         appearance: NSAppearance.Name? = nil
     ) throws {
         guard sessionHasGraphicAccess else { return }
         guard let image = bitmap?.cgImage else { fail("the coded surface must draw") }
         guard let text = try recognizedText(image, appearance: appearance) else { return }
-        if requiresCopy { check(text.contains("Copy"), "the coded surface visibly offers Copy: \(text)") }
-        check(text.contains(code), "rendered surface visibly draws \(code): \(text)")
-        check(text.contains(sentence), "rendered surface keeps the sentence beside its code: \(text)")
+        if drawsCode {
+            // The code is the chip under the sentence, the one thing on
+            // the surface that copies the report.
+            check(text.contains(code), "rendered surface visibly draws \(code) as its chip: \(text)")
+        } else {
+            check(!text.contains(code), "rendered surface leaves \(code) out of the sentence: \(text)")
+        }
+        check(text.contains(sentence), "rendered surface draws the sentence whole: \(text)")
     }
 
     /// An offer draws its words and no report code: nothing is wrong. The
@@ -628,7 +645,7 @@ private enum RotorFSUIViewTests {
         check(store.trustRevocation != nil &&
                 store.windowModalActionReason ==
                     RotorFSUIStore.windowModalConnectReason,
-              "the Remove Trust alert is up and names the reason the row's Connect carries")
+              "the Unpair alert is up and names the reason the row's Connect carries")
         store.connect(store.macCards[0].folders[1], of: store.macCards[0])
         check(store.pendingFolders.isEmpty && store.folderErrors.isEmpty,
               "Connect pressed while the window asks starts nothing and leaves no error behind")
@@ -1530,7 +1547,7 @@ private enum RotorFSUIViewTests {
         // The Agent's own sentence for a press that raced the revocation,
         // as it writes it: the eject, and the trust that has to come
         // before any Connect.
-        let refusal = "Trust with Studio Mac has been removed, so RotorFS cannot reconnect \u{201C}Engineering\u{201D}. Eject it in Finder; trusting Studio Mac again makes its folders available."
+        let refusal = "Studio Mac is no longer paired with this Mac, so RotorFS cannot reconnect \u{201C}Engineering\u{201D}. Eject it in Finder; pairing with Studio Mac again makes its folders available."
         refused.reconnectConnectionCall = { id, event, _ in
             probe.noteReconnect(id: id, eventID: event)
             return RotorFSServiceReply(
@@ -2105,7 +2122,7 @@ private enum RotorFSUIViewTests {
         try await settleAdmission()
         check(trustProbe.started.isEmpty &&
                 withTrust.pairing?.phase == .trusting,
-              "Trust pressed while a Connect is with the Agent waits its turn with the sheet trusting")
+              "Pair pressed while a Connect is with the Agent waits its turn with the sheet trusting")
         connectProbe.release(rendersShare.id)
         try await waitUntil(
             trustProbe.started == [uuid(9)],
@@ -2467,13 +2484,13 @@ private enum RotorFSUIViewTests {
 
         open(peer(9, fingerprint: "e", trustedPeerID: trustID))
         check(store.pairing == nil,
-              "a Mac that a trust record already claims gets no Trust sheet")
+              "a Mac that a trust record already claims gets no pairing sheet")
         open(peer(9, fingerprint: "e", mappingState: .incompatibleVersion))
         check(store.pairing == nil,
-              "a Mac that is not selectable gets no Trust sheet")
+              "a Mac that is not selectable gets no pairing sheet")
         open(peer(9, fingerprint: "c"))
         check(store.pairing == nil,
-              "a Mac whose fingerprint a non-revoked trust carries gets no Trust sheet")
+              "a Mac whose fingerprint a non-revoked trust carries gets no pairing sheet")
         // A Mac the card's rule has withdrawn Trust from opens a sheet
         // that already says why, rather than one whose Trust is refused on
         // the press.
@@ -2482,28 +2499,28 @@ private enum RotorFSUIViewTests {
         check(store.pairing?.error?.message ==
                 RotorFSUISnapshot.serviceUnavailableTrustDisabledReason &&
                 store.pairing?.canTrust == false,
-              "a sheet opened after the card withdrew Trust carries the card's own reason")
+              "a sheet opened after the card withdrew Pair carries the card's own reason")
         store.cancelPairing()
         store.snapshot.serviceAvailable = true
 
         open(peer(9, fingerprint: "e"))
         guard let pairing = store.pairing else {
-            fail("a selectable untrusted Mac opens the Trust sheet")
+            fail("a selectable untrusted Mac opens the pairing sheet")
         }
         check(pairing.phase == .ready && pairing.canTrust &&
                 pairing.peer.id == uuid(9) &&
                 pairing.localFingerprint == fingerprint("a") &&
                 pairing.code ==
                     RotorFSPairingCode.derive(fingerprint("a"), fingerprint("e")) &&
-                pairing.title == "Trust MacBook?" &&
+                pairing.title == "Pair with MacBook?" &&
                 pairing.message(localDisplayName: "Studio")
-                    == "Studio and MacBook will trust each other.",
-              "the Trust sheet carries the peer, both fingerprints, and the code both Macs show")
+                    == "Studio and MacBook will be able to open each other’s shared folders.",
+              "the pairing sheet carries the peer, both fingerprints, and the code both Macs show")
         store.beginPairing(with: peer(10, fingerprint: "d"))
         check(store.pairing?.peer.id == uuid(9),
-              "one Trust sheet at a time")
+              "one pairing sheet at a time")
         store.cancelPairing()
-        check(store.pairing == nil, "Cancel closes the Trust sheet")
+        check(store.pairing == nil, "Cancel closes the pairing sheet")
     }
 
     /// A `.prepared` epoch nobody is waiting on is the durable first step
@@ -2526,7 +2543,7 @@ private enum RotorFSUIViewTests {
             store.snapshot.physicalPeers = [discovered]
             store.beginPairing(with: discovered)
             check((store.pairing != nil) == (state == "prepared"),
-                  "only an unfinished trust the Agent resumes opens a Trust sheet again (\(state))")
+                  "only an unfinished trust the Agent resumes opens a pairing sheet again (\(state))")
             store.cancelPairing()
         }
 
@@ -2558,10 +2575,10 @@ private enum RotorFSUIViewTests {
                     !card.offersTrustResume &&
                     card.offersTrustRequest ==
                         (approval == .awaitingLocalApproval),
-                  "a prepared epoch waiting on a confirmation opens no Trust sheet and offers no resume (\(approval.rawValue))")
+                  "a prepared epoch waiting on a confirmation opens no pairing sheet and offers no resume (\(approval.rawValue))")
             check(card.pendingStateLine == (
                 approval == .awaitingLocalApproval
-                    ? "Wants to trust this Mac"
+                    ? "Wants to pair with this Mac"
                     : "Waiting for Studio Mac"),
                   "and its card says which half of the confirmation it is (\(approval.rawValue))")
         }
@@ -2781,9 +2798,9 @@ private enum RotorFSUIViewTests {
                 request.displayName == "Studio Mac" &&
                 request.peerFingerprint == fingerprint("c") &&
                 request.localFingerprint == fingerprint("a") &&
-                request.title == "Trust Studio Mac?" &&
+                request.title == "Pair with Studio Mac?" &&
                 request.message ==
-                    "Studio Mac shows the same code. Trust it only if the codes match.",
+                    "Studio Mac shows the same code. Pair only if the codes match.",
               "the decision sheet names the Mac, both fingerprints, and the code both Macs derive")
         check(arriving.windowModalActionReason ==
                 RotorFSUIStore.windowModalConnectReason,
@@ -2793,7 +2810,7 @@ private enum RotorFSUIViewTests {
                 RotorFSUIStore.pendingTrustRequestBadgeSystemImage ==
                     "shield.lefthalf.filled" &&
                 arriving.menuBarAccessibilityLabel ==
-                    "RotorFS, Ready, 1 Mac wants to trust this Mac",
+                    "RotorFS, Ready, 1 Mac wants to pair with this Mac",
               "an unanswered request badges the menu bar with the prepared shield and says what it counts")
         // The service outranks the question: a RotorFS that needs
         // attention cannot act on a trust either, and the 18 pt glyph holds
@@ -2806,7 +2823,7 @@ private enum RotorFSUIViewTests {
                 troubled.menuBarBadgeSystemImage ==
                     "exclamationmark.circle.fill" &&
                 troubled.menuBarAccessibilityLabel ==
-                    "RotorFS, \(RotorFSServiceHealth.actionRequired("").title), 1 Mac wants to trust this Mac",
+                    "RotorFS, \(RotorFSServiceHealth.actionRequired("").title), 1 Mac wants to pair with this Mac",
               "a service that needs attention badges the menu bar over a waiting request, which the label still counts")
         troubled.applyServiceFailure("The RotorFS service stopped answering.")
         check(troubled.menuBarBadgeSystemImage == "xmark.circle.fill" &&
@@ -2858,7 +2875,7 @@ private enum RotorFSUIViewTests {
                 arriving.pendingTrustRequests.count == 1 &&
                 arriving.menuBarBadgeSystemImage ==
                     RotorFSUIStore.pendingTrustRequestBadgeSystemImage,
-              "Not Now closes the sheet and leaves the request pending on the badge")
+              "Later closes the sheet and leaves the request pending on the badge")
         arriving.apply(requestReply)
         check(arriving.trustRequest == nil,
               "and the next status does not put a postponed question back")
@@ -2871,7 +2888,7 @@ private enum RotorFSUIViewTests {
         }
         arriving.showTrustRequest(postponed)
         check(arriving.trustRequest?.trustID == trustID,
-              "Trust… raises the postponed question on request")
+              "Pair… raises the postponed question on request")
         arriving.dismissTrustRequest()
         arriving.apply(requestReply)
         check(arriving.trustRequest?.trustID == trustID,
@@ -2887,7 +2904,7 @@ private enum RotorFSUIViewTests {
         }
         check(card.kind == .pending && card.offersTrustRequest &&
                 !card.offersTrustResume && !card.canTrust &&
-                card.pendingStateLine == "Wants to trust this Mac" &&
+                card.pendingStateLine == "Wants to pair with this Mac" &&
                 card.pairingCode == expected,
               "the card of a Mac asking to trust this one leads with the question and its code")
 
@@ -2904,7 +2921,7 @@ private enum RotorFSUIViewTests {
                 approver.menuBarBadgeSystemImage == nil &&
                 approver.snapshot.trustedMacs.first?.state == .active &&
                 approver.sheetActionError == nil,
-              "Trust approves the epoch, retires the sheet, and takes the badge with it")
+              "Pair approves the epoch, retires the sheet, and takes the badge with it")
 
         // Don't Trust asks nothing further: the sheet showed the code and
         // said what a mismatch means, and the Agent aborts the epoch
@@ -2919,7 +2936,7 @@ private enum RotorFSUIViewTests {
                 decliner.pendingTrustRequests.isEmpty &&
                 decliner.snapshot.trustedMacs.isEmpty &&
                 decliner.sheetActionError == nil,
-              "Don't Trust aborts the epoch through the decline verb, with no second alert")
+              "Decline aborts the epoch through the decline verb, with no second alert")
 
         // One press lands once. The epoch stays prepared until the other
         // Mac commits, so the five-second poll would raise the same
@@ -2950,13 +2967,13 @@ private enum RotorFSUIViewTests {
         refused.windowVisibilityChanged(to: true)
         refusing.answer(with: RotorFSServiceReply(
             success: false,
-            message: "The RotorFS peer-control service is not running, so the trust request cannot be answered here.",
+            message: "RotorFS’s background service isn’t listening for other Macs, so the pairing request can’t be answered here.",
             status: requestReply.status))
         await refused.approveTrustRequest(request)
         check(refused.trustRequest == nil &&
                 refused.sheetActionError?.step == "peer_trust_request" &&
                 refused.sheetActionError?.message ==
-                    "The RotorFS peer-control service is not running, so the trust request cannot be answered here." &&
+                    "RotorFS’s background service isn’t listening for other Macs, so the pairing request can’t be answered here." &&
                 refused.sheetActionError?.recovery ==
                     "Resolve the service issue, then answer the request again." &&
                 refused.pendingTrustRequests.count == 1 &&
@@ -3063,13 +3080,13 @@ private enum RotorFSUIViewTests {
             fail("the closed store still has the request waiting")
         }
         check(closing.trustRequestActionReason(for: waiting) == nil,
-              "the menu bar's Trust… is live while the window asks nothing else")
+              "the menu bar's Pair… is live while the window asks nothing else")
         // The menu opens the Map first and the visibility signal follows a
         // moment later, so the press presents the question rather than
         // waiting for the window to report itself.
         closing.showTrustRequest(waiting)
         check(closing.trustRequest?.trustID == trustID,
-              "Trust… presents the question on the window the menu has just opened")
+              "Pair… presents the question on the window the menu has just opened")
         check(closing.trustRequestActionReason(for: waiting) == nil,
               "and stays live over its own sheet, where the press only brings the Map forward")
         closing.dismissTrustRequest()
@@ -3091,7 +3108,7 @@ private enum RotorFSUIViewTests {
         }
         check(busy.trustRequestActionReason(for: queued) ==
                 RotorFSUIStore.windowModalConnectReason,
-              "Trust… over a window asking something else carries the store's reason")
+              "Pair… over a window asking something else carries the store's reason")
         busy.showTrustRequest(queued)
         check(busy.trustRequest == nil,
               "and presents nothing over it")
@@ -3272,15 +3289,15 @@ private enum RotorFSUIViewTests {
         let sheeted = deferringStore()
         sheeted.beginPairing(with: cabledPeer(sheeted))
         check(sheeted.pairing != nil,
-              "the Trust sheet is up before the request arrives")
+              "the pairing sheet is up before the request arrives")
         requested(sheeted)
         check(sheeted.trustRequest == nil && sheeted.pairing != nil &&
                 sheeted.pendingTrustRequests.count == 1,
-              "a request that lands under the Trust sheet raises no second sheet, and is not lost")
+              "a request that lands under the pairing sheet raises no second sheet, and is not lost")
         sheeted.cancelPairing()
         check(sheeted.pairing == nil &&
                 sheeted.trustRequest?.trustID == trustID,
-              "cancelling the Trust sheet asks the waiting question again, without another status")
+              "cancelling the pairing sheet asks the waiting question again, without another status")
 
         // An alert of the window's own holds it the same way, and its
         // Cancel gives the window back the same way.
@@ -3359,7 +3376,7 @@ private enum RotorFSUIViewTests {
         waiting.trustPeerCall = { _, _, call in try probe.trust(call) }
         press(waiting)
         guard let inFlight = waiting.pairingTask else {
-            fail("Trust starts the Agent call")
+            fail("Pair starts the Agent call")
         }
         try await waitUntil(probe.isHolding, "the held trust call starts")
         check(waiting.pairing?.phase == .trusting,
@@ -3374,7 +3391,7 @@ private enum RotorFSUIViewTests {
                 !sheet.canTrust &&
                 sheet.waitingNotice ==
                     "Waiting for MacBook to confirm. Compare the codes.",
-              "this Mac's own awaiting-remote epoch turns the sheet into the wait, with Trust disabled")
+              "this Mac's own awaiting-remote epoch turns the sheet into the wait, with Pair disabled")
         guard let card = waiting.macCards.first(where: {
             $0.fingerprint == fingerprint("e")
         }) else {
@@ -3397,7 +3414,7 @@ private enum RotorFSUIViewTests {
         for (code, message, recovery) in [
             (
                 "peer_trust_declined",
-                "MacBook did not trust this Mac.",
+                "MacBook did not pair with this Mac.",
                 "Ask the person at MacBook and try again."
             ),
             (
@@ -3414,7 +3431,7 @@ private enum RotorFSUIViewTests {
             }
             press(answered)
             guard let task = answered.pairingTask else {
-                fail("Trust starts the Agent call (\(code))")
+                fail("Pair starts the Agent call (\(code))")
             }
             await task.value
             check(answered.pairing?.error?.code == code &&
@@ -3432,7 +3449,7 @@ private enum RotorFSUIViewTests {
             answered.retryPairing()
             check(answered.pairing?.phase == .ready &&
                     answered.pairing?.canTrust == true,
-                  "and Retry offers Trust again with the code still on the sheet (\(code))")
+                  "and Retry offers Pair again with the code still on the sheet (\(code))")
         }
 
         // Both people pressed Trust over the same code. The person here
@@ -3451,7 +3468,7 @@ private enum RotorFSUIViewTests {
             fingerprint: fingerprint("e")))
         press(mirroring)
         guard let mirrored = mirroring.pairingTask else {
-            fail("Trust starts the Agent call")
+            fail("Pair starts the Agent call")
         }
         try await waitUntil(mirrorProbe.isHolding, "the held trust call starts")
         mirroring.apply(trustPending(
@@ -3461,7 +3478,7 @@ private enum RotorFSUIViewTests {
             answers.approved == [trustID],
             "the mirror of this Mac's own press is approved without asking")
         check(mirroring.trustRequest == nil,
-              "and no decision sheet is raised behind the Trust sheet")
+              "and no decision sheet is raised behind the pairing sheet")
         mirroring.cancelPairing()
         await mirrored.value
 
@@ -3479,11 +3496,11 @@ private enum RotorFSUIViewTests {
         refusing.approveTrustRequestCall = { try refusedMirror.approve($0) }
         refusedMirror.answer(with: RotorFSServiceReply(
             success: false,
-            message: "The RotorFS peer-control service is not running, so the trust request cannot be answered here.",
+            message: "RotorFS’s background service isn’t listening for other Macs, so the pairing request can’t be answered here.",
             status: pendingMirror.status))
         press(refusing)
         guard let refusedTask = refusing.pairingTask else {
-            fail("Trust starts the Agent call")
+            fail("Pair starts the Agent call")
         }
         try await waitUntil(mirrorProbe.isHolding, "the held trust call starts")
         refusing.apply(pendingMirror)
@@ -3493,9 +3510,9 @@ private enum RotorFSUIViewTests {
         check(refusing.sheetActionError == nil &&
                 refusing.pairing != nil &&
                 refusing.trustRequest == nil,
-              "a refused mirror raises no alert under the Trust sheet it was answered beneath")
+              "a refused mirror raises no alert under the pairing sheet it was answered beneath")
         check(refusing.activity.first?.message ==
-                "Answering the trust request failed: The RotorFS peer-control service is not running, so the trust request cannot be answered here.",
+                "Answering the pairing request failed: RotorFS’s background service isn’t listening for other Macs, so the pairing request can’t be answered here.",
               "and the refusal is the activity log's to carry")
         // The press answers once. The refusal leaves the request pending,
         // and every poll behind the sheet would otherwise send the same
@@ -3560,7 +3577,7 @@ private enum RotorFSUIViewTests {
         }
         press(fencedMirror)
         guard let fencedMirrorTask = fencedMirror.pairingTask else {
-            fail("Trust starts the Agent call")
+            fail("Pair starts the Agent call")
         }
         try await waitUntil(mirrorProbe.isHolding, "the held trust call starts")
         for _ in 0..<3 {
@@ -3592,7 +3609,7 @@ private enum RotorFSUIViewTests {
         unrelated.approveTrustRequestCall = { try elsewhere.approve($0) }
         press(unrelated)
         guard let running = unrelated.pairingTask else {
-            fail("Trust starts the Agent call")
+            fail("Pair starts the Agent call")
         }
         try await waitUntil(mirrorProbe.isHolding, "the held trust call starts")
         unrelated.apply(trustPending(
@@ -3601,7 +3618,7 @@ private enum RotorFSUIViewTests {
         check(elsewhere.approved.isEmpty &&
                 unrelated.pendingTrustRequests.count == 1 &&
                 unrelated.trustRequest == nil,
-              "a request from another Mac is not answered by a Trust pressed for this one")
+              "a request from another Mac is not answered by a Pair pressed for this one")
         unrelated.cancelPairing()
         await running.value
     }
@@ -3721,7 +3738,7 @@ private enum RotorFSUIViewTests {
         check(store.pairing?.phase == .peerDisappeared &&
                 store.pairing?.disappearedNotice ==
                     "MacBook is no longer on the cable.",
-              "a missing peer turns the Trust sheet into its disappeared notice")
+              "a missing peer turns the pairing sheet into its disappeared notice")
 
         store.applyPhysicalPeerDiscovery(
             physicalDiscovery(peers: [discovered]),
@@ -3755,7 +3772,7 @@ private enum RotorFSUIViewTests {
             }
             store.beginPairing(with: peer)
             check(store.pairing?.canTrust == true,
-                  "the Trust sheet opens ready over the untrusted Mac")
+                  "the pairing sheet opens ready over the untrusted Mac")
             return store
         }
 
@@ -3784,7 +3801,7 @@ private enum RotorFSUIViewTests {
         trusting.apply(trusted)
         check(trusting.pairing?.phase == .trusting &&
                 trusting.pairing?.peer.id == uuid(9),
-              "a sheet mid-Trust is left for its own task to settle")
+              "a sheet mid-Pair is left for its own task to settle")
 
         // A prepared epoch is the durable first step of a transaction that
         // may still fail; it is not authorization, and a pending card
@@ -3812,11 +3829,11 @@ private enum RotorFSUIViewTests {
         committed.trustPeerCall = { _, _, _ in try gate.trust() }
         committed.trust()
         guard let task = committed.pairingTask else {
-            fail("Trust starts the Agent call")
+            fail("Pair starts the Agent call")
         }
         committed.apply(trusted)
         check(committed.pairing?.phase == .trusting,
-              "status landing mid-Trust leaves the sheet to its task")
+              "status landing mid-Pair leaves the sheet to its task")
         gate.release()
         await task.value
         // The record is the authority on the trust, so it names the Mac:
@@ -3824,10 +3841,10 @@ private enum RotorFSUIViewTests {
         // Mac, and one event must not be logged under both names.
         check(committed.pairing == nil &&
                 committed.activity.contains {
-                    $0.message == "Trusted Studio Mac."
+                    $0.message == "Paired with Studio Mac."
                 } &&
-                !committed.activity.contains { $0.message == "Trusted MacBook." } &&
-                !committed.activity.contains { $0.message.hasPrefix("Trust failed") },
+                !committed.activity.contains { $0.message == "Paired with MacBook." } &&
+                !committed.activity.contains { $0.message.hasPrefix("Pairing failed") },
               "a failure reported after the trust committed closes the sheet as a success, under the trusted record's own name")
     }
 
@@ -3902,7 +3919,7 @@ private enum RotorFSUIViewTests {
         check(store.pairing?.phase == .ready && store.pairing?.code == nil &&
                 store.pairing?.localFingerprint == nil &&
                 store.pairing?.canTrust == false,
-              "before the identity exists the sheet opens ready with no code and no Trust")
+              "before the identity exists the sheet opens ready with no code and no Pair")
 
         store.apply(configured)
         check(store.pairing?.peer.id == peer.id &&
@@ -3910,7 +3927,7 @@ private enum RotorFSUIViewTests {
                 store.pairing?.localFingerprint == fingerprint("a") &&
                 store.pairing?.code == expected &&
                 store.pairing?.canTrust == true,
-              "status reporting the identity gives the open sheet its code and enables Trust")
+              "status reporting the identity gives the open sheet its code and enables Pair")
 
         store.apply(missing)
         check(store.pairing?.code == nil && store.pairing?.canTrust == false,
@@ -3921,7 +3938,7 @@ private enum RotorFSUIViewTests {
         store.apply(missing)
         check(store.pairing?.code == expected &&
                 store.pairing?.localFingerprint == fingerprint("a"),
-              "a sheet mid-Trust keeps the code the user verified")
+              "a sheet mid-Pair keeps the code the user verified")
         store.pairing?.phase = .ready
         store.apply(missing)
         check(store.pairing?.code == nil,
@@ -3953,7 +3970,7 @@ private enum RotorFSUIViewTests {
         // enables Trust.
         pairing.retry()
         check(pairing.phase == .ready && pairing.canTrust,
-              "with its code the sheet offers Trust")
+              "with its code the sheet offers Pair")
     }
 
     /// Trust runs only while the discovered card would offer it, by the
@@ -4076,7 +4093,7 @@ private enum RotorFSUIViewTests {
         // the refusal below cannot follow a line this sheet never showed.
         store.trust()
         guard let unnamed = store.pairingTask else {
-            fail("Trust starts the Agent call")
+            fail("Pair starts the Agent call")
         }
         try await waitUntil(probe.isHolding, "the one-link trust call starts")
         check(probe.expectations == [.single],
@@ -4119,7 +4136,7 @@ private enum RotorFSUIViewTests {
 
         store.trust()
         guard let inFlight = store.pairingTask else {
-            fail("Trust starts the Agent call")
+            fail("Pair starts the Agent call")
         }
         try await waitUntil(probe.isHolding, "the held trust call starts")
         check(probe.expectations == [.single, .named("en5")],
@@ -4167,7 +4184,7 @@ private enum RotorFSUIViewTests {
               "the refusable sheet did not name the cable its press binds the trust to")
         refused.trust()
         guard let refusedTrust = refused.pairingTask else {
-            fail("Trust starts the Agent call")
+            fail("Pair starts the Agent call")
         }
         await refusedTrust.value
         check(refused.pairing?.error?.code == "peer_mapping_disabled" &&
@@ -4195,7 +4212,7 @@ private enum RotorFSUIViewTests {
               "Retry after the refusal does not come back on the link the next attempt would take")
         refused.trust()
         guard let retried = refused.pairingTask else {
-            fail("Retry's Trust starts the Agent call")
+            fail("Retry's Pair starts the Agent call")
         }
         await retried.value
         check(gonePort.expectations == [.named("en7"), .named("en5")],
@@ -4228,7 +4245,7 @@ private enum RotorFSUIViewTests {
               "the one-cable sheet did not bind its press to the one link it was opened over")
         appeared.trust()
         guard let refusedSingle = appeared.pairingTask else {
-            fail("Trust starts the Agent call")
+            fail("Pair starts the Agent call")
         }
         await refusedSingle.value
         check(appeared.pairing?.error?.code == "peer_mapping_disabled" &&
@@ -4255,7 +4272,7 @@ private enum RotorFSUIViewTests {
               "Retry after the refusal does not say which link the pairing runs over")
         appeared.trust()
         guard let namedAfterRetry = appeared.pairingTask else {
-            fail("Retry's Trust starts the Agent call")
+            fail("Retry's Pair starts the Agent call")
         }
         await namedAfterRetry.value
         check(secondLink.expectations == [.single, .named("en5")],
@@ -4300,7 +4317,7 @@ private enum RotorFSUIViewTests {
                 store.macCards.contains {
                     $0.discoveryID == peer.id && $0.canTrust
                 },
-              "the Trust sheet opens ready while the card offers Trust")
+              "the pairing sheet opens ready while the card offers Pair")
 
         store.snapshot.physicalPeerInventoryStale = true
         store.trust()
@@ -4315,7 +4332,7 @@ private enum RotorFSUIViewTests {
                         $0.trustDisabledReason ==
                             RotorFSUISnapshot.staleDiscoveryTrustDisabledReason
                 },
-              "Trust after a stale scan fails the sheet with the card's reason and never calls the Agent")
+              "Pair after a stale scan fails the sheet with the card's reason and never calls the Agent")
         store.retryPairing()
         check(store.pairing?.canTrust == false &&
                 store.pairing?.error?.message ==
@@ -4336,11 +4353,11 @@ private enum RotorFSUIViewTests {
         // on, so this failed phase is what the user sees: Retry, no Trust.
         check(store.pairing?.canTrust == false &&
                 store.pairing?.phase != .ready,
-              "the failed sheet the Map draws from the store offers no Trust")
+              "the failed sheet the Map draws from the store offers no Pair")
         store.trust()
         check(counter.calls == 0 && store.pairing?.error != nil &&
                 store.pairingTask == nil,
-              "Trust on a failed sheet does nothing")
+              "Pair on a failed sheet does nothing")
         store.pairing?.retry()
         store.snapshot.physicalPeerInventoryStale = true
         store.trust()
@@ -4355,7 +4372,7 @@ private enum RotorFSUIViewTests {
         store.snapshot.physicalPeers = []
         store.trust()
         check(counter.calls == 0 && store.pairing?.phase == .peerDisappeared,
-              "Trust for a Mac gone from the inventory is the disappeared notice")
+              "Pair for a Mac gone from the inventory is the disappeared notice")
 
         store.cancelPairing()
         store.snapshot.physicalPeers = [peer]
@@ -4364,11 +4381,11 @@ private enum RotorFSUIViewTests {
               "a current scan with the Mac present reopens the sheet ready")
         store.trust()
         guard let task = store.pairingTask else {
-            fail("Trust with a current scan starts the Agent call")
+            fail("Pair with a current scan starts the Agent call")
         }
         await task.value
         check(counter.calls == 1 && store.pairing?.error?.code == "test_refused",
-              "Trust with a current scan reaches the Agent once and shows its refusal")
+              "Pair with a current scan reaches the Agent once and shows its refusal")
     }
 
     /// Share Folder… needs the service and this Mac's identity, the thing a
@@ -4462,6 +4479,38 @@ private enum RotorFSUIViewTests {
                 busy.shareFolderSheet == existing &&
                 !busy.isPreparingSelectedShareFolder,
               "Finder cannot enter over another modal flow")
+
+        // The folder dialog cancelled before any folder was chosen leaves
+        // a sheet with nothing on it to confirm, so the sheet closes with
+        // the dialog. Choose… cancelled over a folder keeps the folder, and
+        // a dialog that answers for another sheet changes nothing.
+        let cancelled = readyStore()
+        let empty = RotorFSShareFolderSheetState()
+        cancelled.shareFolderSheet = empty
+        cancelled.finishShareFolderChoice(
+            nil, sheetID: UUID(), closesEmptySheet: true)
+        check(cancelled.shareFolderSheet == empty,
+              "a folder dialog that belongs to another sheet closes nothing")
+        // Choose… on the sheet is the user's own dialog: cancelling it
+        // leaves the sheet as it was, even with no folder on it yet, which
+        // is where a failed choice and Try Again leave it.
+        cancelled.finishShareFolderChoice(
+            nil, sheetID: empty.id, closesEmptySheet: false)
+        check(cancelled.shareFolderSheet == empty,
+              "cancelling a dialog opened with Choose… keeps the sheet, folder or no folder")
+        cancelled.finishShareFolderChoice(
+            nil, sheetID: empty.id, closesEmptySheet: true)
+        check(cancelled.shareFolderSheet == nil &&
+                cancelled.canBeginShareFolder,
+              "cancelling the dialog Share Folder… opened closes the sheet with it")
+        let filled = RotorFSShareFolderSheetState(
+            folder: RotorFSShareFolderSelection(
+                path: "/Users/tester/Other", name: "Other", grant: Data([1])))
+        cancelled.shareFolderSheet = filled
+        cancelled.finishShareFolderChoice(
+            nil, sheetID: filled.id, closesEmptySheet: true)
+        check(cancelled.shareFolderSheet == filled,
+              "a cancelled dialog never closes a sheet that has a folder")
     }
 
     /// Validate the original URL before bookmark construction can resolve
@@ -4615,22 +4664,22 @@ private enum RotorFSUIViewTests {
               "with nothing presented, both flows may begin")
 
         store.beginPairing(with: peer)
-        check(store.pairing != nil, "Connect… opens the Trust sheet")
+        check(store.pairing != nil, "Pair… opens the pairing sheet")
         store.beginShareFolder()
         check(!store.canBeginShareFolder && store.shareFolderSheet == nil &&
                 !store.isChoosingShareFolder &&
                 store.shareFolderDisabledReason ==
                     RotorFSUIStore.windowModalConnectReason &&
                 store.connectDisabledReason(for: discovered) ==
-                    "Finish or cancel the open Trust sheet first.",
-              "the open Trust sheet holds Share Folder…, which opens nothing, and names itself on Connect…")
+                    "Finish or cancel the open pairing sheet first.",
+              "the open pairing sheet holds Share Folder…, which opens nothing, and names itself on Pair…")
         store.beginAccessChange(localShare)
         store.beginTrustRevocation(trusted)
         check(store.accessChange == nil && store.trustRevocation == nil &&
                 store.pairing != nil &&
                 store.windowModalActionReason ==
                     RotorFSUIStore.windowModalConnectReason,
-              "the open Trust sheet refuses Change Access… and Remove Trust…, which would ask over a sheet, and gives them their reason")
+              "the open pairing sheet refuses Change Access… and Unpair…, which would ask over a sheet, and gives them their reason")
         store.cancelPairing()
 
         store.shareFolderSheet = RotorFSShareFolderSheetState()
@@ -4638,14 +4687,14 @@ private enum RotorFSUIViewTests {
         check(store.pairing == nil && !store.canBeginShareFolder &&
                 store.connectDisabledReason(for: discovered) ==
                     RotorFSUIStore.windowModalConnectReason,
-              "the open Share a Folder sheet refuses a Trust sheet and disables Connect… with its reason")
+              "the open Share a Folder sheet refuses a pairing sheet and disables Pair… with its reason")
         store.beginAccessChange(localShare)
         store.beginTrustRevocation(trusted)
         check(store.accessChange == nil && store.trustRevocation == nil &&
                 store.shareFolderSheet != nil &&
                 store.windowModalActionReason ==
                     RotorFSUIStore.windowModalConnectReason,
-              "the open Share a Folder sheet refuses Change Access… and Remove Trust… too, with the same reason")
+              "the open Share a Folder sheet refuses Change Access… and Unpair… too, with the same reason")
         store.cancelShareFolder()
         check(store.canBeginShareFolder && store.shareFolderSheet == nil &&
                 store.connectDisabledReason(for: discovered) == nil &&
@@ -4661,7 +4710,7 @@ private enum RotorFSUIViewTests {
                 store.accessChange == nil &&
                 store.connectDisabledReason(for: discovered) ==
                     RotorFSUIStore.windowModalConnectReason,
-              "the Remove Trust alert holds every flow and opens none")
+              "the Unpair alert holds every flow and opens none")
         store.cancelTrustRevocation()
 
         store.accessChange = RotorFSAccessChangeState(share: localShare)
@@ -4721,6 +4770,64 @@ private enum RotorFSUIViewTests {
         store.cancelDestructiveConfirmation()
         check(store.canBeginShareFolder && store.windowModalActionReason == nil,
               "cancelling the confirmation gives every flow back")
+
+        // A share's switch turned off while a Mac has the folder open asks
+        // in the same alert and names who is cut off, from the snapshot as
+        // it stands when the alert opens. With nobody there is nothing to
+        // ask, and the switch stops the share itself.
+        let use = store.snapshot.use(of: localShare)
+        guard case .macs(let users, _) = use, users == [trusted.displayName]
+        else {
+            fail("the catalog fixture's share has its one trusted Mac reading it")
+        }
+        store.beginStopShare(localShare)
+        check(store.destructiveConfirmation ==
+                .stopShare(localShare, use: use) &&
+                store.destructiveConfirmation?.id ==
+                    "stop-share-\(localShare.id.uuidString)" &&
+                store.destructiveConfirmation?.title ==
+                    "Stop sharing “\(localShare.name)”?" &&
+                store.destructiveConfirmation?.message == use.stopMessage &&
+                store.destructiveConfirmation?.destructiveTitle ==
+                    "Stop Sharing" &&
+                store.destructiveConfirmation?.destructiveIsAvailable == true &&
+                !store.canBeginShareFolder &&
+                store.windowModalActionReason ==
+                    RotorFSUIStore.windowModalConnectReason,
+              "a share in use asks before it stops, in the window's own alert, which holds every other flow")
+        store.beginRemoveShare(localShare)
+        check(store.destructiveConfirmation?.id ==
+                "stop-share-\(localShare.id.uuidString)",
+              "the open Stop Sharing confirmation refuses a second one over it")
+        store.cancelDestructiveConfirmation()
+        // Remove Share… cuts the same Mac off, so its alert names it too,
+        // ahead of what removing a share leaves alone. Its title is a
+        // sentence that names the folder, as every alert's is.
+        store.beginRemoveShare(localShare)
+        check(store.destructiveConfirmation ==
+                .removeShare(localShare, use: use) &&
+                store.destructiveConfirmation?.title ==
+                    "Remove “\(localShare.name)” from shared folders?" &&
+                store.destructiveConfirmation?.message.hasPrefix(
+                    use.stopMessage + " RotorFS will stop sharing") == true,
+              "Remove Share… on a folder a Mac has open says who is disconnected before what stays unchanged")
+        store.cancelDestructiveConfirmation()
+        store.accessChange = RotorFSAccessChangeState(share: localShare)
+        store.beginStopShare(localShare)
+        check(store.destructiveConfirmation == nil,
+              "an open alert refuses the Stop Sharing confirmation, which would ask over it")
+        store.cancelAccessChange()
+
+        let unused = RotorFSUIStore()
+        unused.apply(try catalogServiceReply(
+            connectionIsLive: false, sharesHaveSessions: false))
+        unused.setFileSystemExtensionState(.enabled)
+        let idleShare = unused.snapshot.shares[0]
+        unused.beginStopShare(idleShare)
+        check(unused.snapshot.use(of: idleShare) == .none &&
+                unused.destructiveConfirmation == nil &&
+                unused.windowModalActionReason == nil,
+              "a share nobody is using opens no confirmation, so its switch stops it")
     }
 
     /// A verb confirmed in one of the window's alerts and refused because
@@ -4771,9 +4878,9 @@ private enum RotorFSUIViewTests {
                 store.sheetActionError?.step == "trust_revocation" &&
                 store.snapshot.trustedMacs.count == 1 &&
                 !store.snapshot.trustInventoryStale,
-              "Remove Trust does the same rather than closing its alert over nothing")
+              "Unpair does the same rather than closing its alert over nothing")
         check(store.sheetActionError?.publicReport(build: "test-build", localMac: "Local Mac")?.mac == mac.displayName,
-              "a raced Remove Trust refusal retains the remote Mac in its copied report")
+              "a raced Unpair refusal retains the remote Mac in its copied report")
         store.dismissSheetActionError()
         check(!store.isPerformingWindowAlertAction,
               "neither refusal claims the window while nothing of theirs runs")
@@ -4855,16 +4962,16 @@ private enum RotorFSUIViewTests {
             fail("the discovery fixture maps one peer")
         }
         store.beginPairing(with: peer)
-        check(store.pairing?.canTrust == true, "the Trust sheet opens ready")
+        check(store.pairing?.canTrust == true, "the pairing sheet opens ready")
         store.cancelPairing()
         check(store.pairing == nil && store.pairingTask == nil,
-              "Cancel before Trust closes the sheet")
+              "Cancel before Pair closes the sheet")
 
         store.beginPairing(with: peer)
         let failuresBefore = trustFailures(store)
         store.trust()
         guard let inFlight = store.pairingTask else {
-            fail("Trust starts the Agent call")
+            fail("Pair starts the Agent call")
         }
         check(store.pairing?.isTrusting == true &&
                 store.pairing?.canTrust == false,
@@ -4884,7 +4991,7 @@ private enum RotorFSUIViewTests {
     }
 
     private static func trustFailures(_ store: RotorFSUIStore) -> Int {
-        store.activity.filter { $0.message.hasPrefix("Trust failed") }.count
+        store.activity.filter { $0.message.hasPrefix("Pairing failed") }.count
     }
 
     /// Background catalog browsing is for online active Macs only, once
@@ -6362,7 +6469,7 @@ private enum RotorFSUIViewTests {
             share.runtimeSessions.isEmpty &&
                 share.runtimeSessionsStale &&
                 share.runtimeSessionError?.contains(
-                    "one exact active trust fingerprint") == true &&
+                    "can’t match to this folder and a paired Mac") == true &&
                 mac.activeSessionCount == nil &&
                 mac.sessionInventoryStale &&
                 mac.sessionSummary == "Session status unavailable" &&
@@ -6394,7 +6501,7 @@ private enum RotorFSUIViewTests {
         }
         store.beginPairing(with: current)
         check(store.pairing?.phase == .ready,
-              "the Trust sheet opens for the peer on the cable")
+              "the pairing sheet opens for the peer on the cable")
         let disappearedAt = start.advanced(by: .seconds(1))
         store.applyPhysicalPeerDiscovery(
             physicalDiscovery(
@@ -6406,7 +6513,7 @@ private enum RotorFSUIViewTests {
                 retained?.mappingState == .recentlyUnavailable &&
                 retained?.isSelectable == false &&
                 retained?.disabledReason ==
-                    "Plug the Macs together again to set up trust.",
+                    "Plug the Macs together again to pair them.",
               "a missing physical peer remains briefly with truthful disabled detail that names no command RotorFS lacks")
         check(retained?.linkCount == 2 && retained?.portLabel == "Thunderbolt 4",
               "the record kept for a Mac off the link lost the cables it was found on")
@@ -6419,11 +6526,11 @@ private enum RotorFSUIViewTests {
                     "Plug the Macs together again") == true,
               "the vanished peer stays a dimmed discovered card that cannot be trusted")
         check(store.pairing?.phase == .peerDisappeared,
-              "the Trust sheet for the missing peer shows its disappeared notice")
+              "the pairing sheet for the missing peer shows its disappeared notice")
         store.trust()
         check(store.pairing?.phase == .peerDisappeared &&
                 store.pairing?.isTrusting == false,
-              "Trust is refused for a retained unavailable peer")
+              "Pair is refused for a retained unavailable peer")
         store.cancelPairing()
 
         let reappearedAt = disappearedAt.advanced(by: .seconds(2))
@@ -6531,13 +6638,12 @@ private enum RotorFSUIViewTests {
                 RotorFSPalette.folderColor(named: "Mauve") == RotorFSPalette.accent,
               "Automatic and a name this build does not know wear the accent")
         // The store's copy: set in this process's own domain, which sits over
-        // the global one the way a value set in Appearance would.
+        // the global one the way a value set in Appearance would. The key
+        // is taken out again and never put back: this domain has no value
+        // of its own to restore, and writing back what was read would
+        // save the global value, or a stranded one, here for good.
         let defaults = UserDefaults.standard
-        let before = defaults.string(forKey: RotorFSPalette.folderColorKey)
-        defer {
-            if let before { defaults.set(before, forKey: RotorFSPalette.folderColorKey) }
-            else { defaults.removeObject(forKey: RotorFSPalette.folderColorKey) }
-        }
+        defer { defaults.removeObject(forKey: RotorFSPalette.folderColorKey) }
         let store = RotorFSUIStore()
         defaults.set("Pink", forKey: RotorFSPalette.folderColorKey)
         store.readFolderColor()
@@ -6699,7 +6805,10 @@ private enum RotorFSUIViewTests {
 
         // The same folder with nothing left in Finder: the row that used
         // to offer Connect now offers Forget, which is all there is to do
-        // with a connection the other Mac no longer serves.
+        // with a connection the other Mac no longer serves. The button
+        // sits under the sentence that says the folder is gone, where its
+        // whole title fits; at the trailing edge of the 300 pt card it
+        // was cut to "Forget Connec…".
         let droppedIdle = RotorFSUIStore()
         droppedIdle.apply(try catalogServiceReply(
             catalogShares: [rendersShare],
@@ -6713,10 +6822,11 @@ private enum RotorFSUIViewTests {
                 !idleRow.occupiesSessionOrVolume && idleRow.canForget &&
                 idleRow.mount != nil,
               "a dropped row with nothing in Finder offers no Connect and can be forgotten")
-        checkLaysOut(
+        captureForReview(
             RotorFSMapView(store: droppedIdle, performance: performance),
-            width: 920,
-            "the dropped-folder Map lays out Forget Connection… where Connect used to be")
+            width: 920, height: 420,
+            as: "map-dropped-folder-forget",
+            "the dropped-folder Map renders Forget Connection… under the row's own sentence")
 
         let approval = RotorFSUIStore()
         approval.apply(try catalogServiceReply())
@@ -6927,7 +7037,7 @@ private enum RotorFSUIViewTests {
             peerState: "active_pending_confirmation"))
         pending.setFileSystemExtensionState(.enabled)
         check(pending.macCards.first?.kind == .pending &&
-                pending.macCards.first?.pendingStateLine == "Confirming trust…",
+                pending.macCards.first?.pendingStateLine == "Confirming pairing…",
               "a trust awaiting confirmation is a pending card")
         checkLaysOut(RotorFSMapView(store: pending, performance: performance),
                      width: 920,
@@ -6959,7 +7069,7 @@ private enum RotorFSUIViewTests {
               "a prepared trust on the cable is a pending card that can be resumed")
         checkLaysOut(RotorFSMapView(store: prepared, performance: performance),
                      width: 920,
-                     "the prepared-trust Map lays out its card with Connect…")
+                     "the prepared-trust Map lays out its card with Pair…")
 
         // The folder row, one value at a time.
         let revealRow = folderRow(
@@ -7113,14 +7223,15 @@ private enum RotorFSUIViewTests {
               "the location line is what a row label draws for its path")
     }
 
-    /// This Mac's card grows with its SHARING list, so at the window's
-    /// 920x600 minimum a Mac sharing fourteen folders would push its lower
-    /// rows below the window, out of reach. Its column scrolls the card
-    /// instead, under the footer's bar: the Map still renders, and the
-    /// column, whose card is taller than the window, takes less height than
-    /// the window has, which only a scroller can. A capture cannot show the
-    /// scroll: the bar's soft edge is the window's to draw, and off screen
-    /// a card cut by the bar looks the same as one spilling past it.
+    /// This Mac's card grows with its list of shared folders, so at the
+    /// window's 920x600 minimum a Mac sharing fourteen folders would push
+    /// its lower rows below the window, out of reach. The Map scrolls
+    /// instead, as one page: it still renders, and though its card is
+    /// taller than the window it takes less height than the window has,
+    /// which only a scroller can. The card alone does not scroll, so the
+    /// link beside it can never part from it. A capture cannot show the
+    /// scroll: off screen a card the window cuts looks the same as one
+    /// spilling past it.
     private static func testMapColumnsScroll() throws {
         guard sessionHasGraphicAccess else {
             print("SKIP: Map rendering needs a session with graphic access")
@@ -7132,9 +7243,13 @@ private enum RotorFSUIViewTests {
                 crowded.macCards.isEmpty,
               "a ready Mac sharing fourteen folders is the SHARING list alone")
         check(scrollsPastTheWindow(
+            RotorFSMapView(store: crowded, performance: performance),
+            width: 920),
+              "the Map scrolls a card taller than the window")
+        check(!scrollsPastTheWindow(
             RotorFSThisMacColumn(store: crowded),
             width: RotorFSMapLinkColumn.cardWidth),
-              "This Mac's column scrolls a card taller than the window")
+              "This Mac's column is its card and no scroller of its own")
         for (appearance, name) in appearances {
             let crowdedMap = capture(
                 RotorFSMapView(store: crowded, performance: performance),
@@ -7293,8 +7408,8 @@ private enum RotorFSUIViewTests {
 
         // The same Mac with a volume a restart found still mounted: no
         // folder is open, and the one waiting on its eject is what the
-        // segment, the single link and the Network row all count, from
-        // the one sentence the route writes.
+        // segment and the single link both count, from the one sentence
+        // the route writes.
         let quietReply = try catalogServiceReply(
             connectionIsLive: false, sharesHaveSessions: false)
         let adopted = RotorFSUIStore()
@@ -7346,17 +7461,15 @@ private enum RotorFSUIViewTests {
                 RotorFSMapLinkState.trusted(openFolders: 0, toEject: 1)
                     .isSolid,
               "a volume a restart left mounted is a folder to eject on the segment and the link, not a folder open")
-        // The route writes the sentence that counts them, and the link and
-        // the Network row both read it from there; its forms are the
-        // route's own, in RotorFSUITests.
+        // The route writes the sentence that counts them, and the link
+        // reads it from there; its forms are the route's own, in
+        // RotorFSUITests.
         check([(0, 1), (0, 3), (2, 1)].allSatisfy { open, eject in
                 RotorFSMapLinkState.trusted(
                     openFolders: open, toEject: eject).subtitle ==
                     RotorFSMacRoute.openFoldersLine(open, toEject: eject)
-            } &&
-                RotorFSNetworkRow.parts(for: adoptedCard).first ==
-                    RotorFSMacRoute.openFoldersLine(0, toEject: 1),
-              "the segment, the single link and the Network row count folders in the route's own sentence")
+            },
+              "the segment and the single link count folders in the route's own sentence")
 
         // A Mac reached only over the network, with a folder open. Its
         // route is the one that keeps it online, and that is the word its
@@ -7513,12 +7626,12 @@ private enum RotorFSUIViewTests {
               "a segment and its card take the 520 pt the link and the Mac column took between them")
 
         // A further segment's cable begins at its elbow, and it is hidden
-        // up to there rather than laid out short: a cable given 36 pt less
-        // width centres its bolt 18 pt right of the first one's, so the
+        // up to there rather than laid out short: a cable given 22 pt less
+        // width centres its bolt 11 pt right of the first one's, so the
         // bolts would step across the column and sit off-centre under
         // their own labels, where the MultiMac artboards draw them on one
         // vertical line. Measured: past the elbow the two segments are the
-        // same drawing, pixel for pixel.
+        // same drawing.
         let elbowEnd =
             RotorFSMapLinkColumn.dropX + RotorFSMapLinkColumn.elbowRadius
         func segmentCable(inset: CGFloat) -> NSBitmapImageRep? {
@@ -7544,8 +7657,7 @@ private enum RotorFSUIViewTests {
         // authenticated TCP draws a different word from one over the
         // cable.
         // A route carrying the one thing a cable's label reads, its name.
-        // How many folders are open is the link state's here, and the
-        // link of each of them is the Network row's.
+        // How many folders are open is the link state's here.
         func labelRoute(_ title: String) -> RotorFSMacRoute {
             RotorFSMacRoute(
                 link: RotorFSLinkClass.allCases.first {
@@ -7645,8 +7757,8 @@ private enum RotorFSUIViewTests {
                     liveCable?.tiffRepresentation,
             "a live single link is labelled by its Mac's own route, by the samples' own title where it carries more than one transport or where the route has no name, and by the cable's name where it has neither")
 
-        // Two Macs and three are captured below, for review and against the
-        // footer; the Mac off the cable is laid out here.
+        // Two Macs and three are captured below, for review; the Mac off
+        // the cable is laid out here.
         checkLaysOut(
             RotorFSMapView(store: parted, performance: liveModel),
             width: 920,
@@ -7727,7 +7839,7 @@ private enum RotorFSUIViewTests {
         func ringCapture(_ motion: RotorFSLinkNodeMotion) -> NSBitmapImageRep? {
             capture(
                 RotorFSMapLinkNode(
-                    isSolid: true, tint: RotorFSPalette.accent,
+                    isSolid: true,
                     linkClass: .thunderbolt, motion: motion),
                 width: ringBox, height: ringBox, appearance: .darkAqua,
                 colorFloor: 4)
@@ -7835,7 +7947,7 @@ private enum RotorFSUIViewTests {
         func glyphCapture(_ linkClass: RotorFSLinkClass?) -> NSBitmapImageRep? {
             capture(
                 RotorFSMapLinkNode(
-                    isSolid: true, tint: RotorFSPalette.accent,
+                    isSolid: true,
                     linkClass: linkClass, motion: .rest),
                 width: ringBox, height: ringBox, appearance: .darkAqua,
                 colorFloor: 4)
@@ -7853,6 +7965,16 @@ private enum RotorFSUIViewTests {
                     cableNode?.tiffRepresentation,
               "an Ethernet cable and a Wi-Fi cable draw their own glyph, and a link with no name draws the cable's own bolt")
 
+        // The Map most people have: one Mac, and the link in the middle
+        // of the window with its two large figures and its minute.
+        let minute = minuteModel(trust: firstTrust)
+        for (appearance, name) in appearances {
+            captureForReview(
+                RotorFSMapView(store: one, performance: minute),
+                width: 920, height: 640, appearance: appearance,
+                as: "map-single-live-\(name)",
+                "the \(name) Map with one Mac moving bytes captures for comparison against the Map artboard")
+        }
         captureForReview(
             RotorFSMapView(store: two, performance: liveModel),
             width: 920, height: 640, appearance: .darkAqua,
@@ -7864,11 +7986,11 @@ private enum RotorFSUIViewTests {
             as: "map-multi-mac-live",
             "the two-connected-Macs Map captures for comparison against the MultiMacLive artboard")
 
-        // The segments scroll with their cards under the footer's bar.
+        // The segments scroll with their cards, as part of the one page.
         check(scrollsPastTheWindow(
-            RotorFSMapLinkColumn(store: three, performance: liveModel),
-            width: RotorFSLinkView.width + RotorFSMapLinkColumn.cardWidth),
-              "the segments scroll with three cards taller than the window")
+            RotorFSMapView(store: three, performance: liveModel),
+            width: 920),
+              "the Map scrolls three cards taller than the window, segments and all")
         for (appearance, name) in appearances {
             let crowded = capture(
                 RotorFSMapView(store: three, performance: liveModel),
@@ -7876,6 +7998,616 @@ private enum RotorFSUIViewTests {
             saveCapture(
                 crowded, as: "map-multi-mac-crowded-\(name)",
                 "the \(name) Map with three Macs captures at its minimum size")
+        }
+    }
+
+    /// The Folder and Mac menus are the rows' and the cards' own verbs for
+    /// whatever a click selected: every command is listed once, enabled by
+    /// the rule its row applies, and run through the verb its row runs.
+    private static func testMenusActOnTheSelection() throws {
+        let listed = (RotorFSMapCommand.folderMenu +
+            RotorFSMapCommand.macMenu).flatMap { $0 }
+        check(Set(listed).count == listed.count &&
+                Set(listed) == Set(RotorFSMapCommand.allCases),
+              "every command is in the Folder menu or the Mac menu, once")
+
+        let store = RotorFSUIStore()
+        store.apply(try catalogServiceReply(
+            connectionIsLive: false, sharesHaveSessions: false))
+        store.setFileSystemExtensionState(.enabled)
+        store.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        guard let card = store.macCards.first, card.kind == .trusted,
+              let share = store.snapshot.shares.first,
+              let open = card.folders.first(where: \.offersConnect) else {
+            fail("the idle fixture is one paired Mac with a folder to connect, and a share")
+        }
+        check(RotorFSMapCommand.allCases.allSatisfy {
+            !store.isEnabled($0) && !store.title(of: $0).isEmpty
+        }, "with nothing selected every command is listed and none can act")
+
+        // A folder this Mac shares: the sharing commands, and none of a
+        // folder on another Mac or of a Mac.
+        store.selection = .share(share.id)
+        check(store.selectedShare == share && store.selectedMac == nil &&
+                store.isEnabled(.changeAccess) &&
+                store.isEnabled(.removeShare) &&
+                store.isEnabled(.toggleSharing) &&
+                store.isEnabled(.copyPath) &&
+                store.title(of: .toggleSharing) ==
+                    (share.switchIsOn ? "Stop Sharing" : "Start Sharing") &&
+                !store.isEnabled(.connect) &&
+                !store.isEnabled(.forgetConnection) &&
+                !store.isEnabled(.unpair) && !store.isEnabled(.pair),
+              "a selected share enables the sharing commands and nothing of another Mac's")
+        // The window asking something holds the commands its rows hold.
+        store.perform(.changeAccess)
+        check(store.accessChange?.share == share &&
+                !store.isEnabled(.removeShare) &&
+                !store.isEnabled(.toggleSharing),
+              "Change Access… from the menu asks in the window's alert, which holds the other commands as it holds the rows")
+        store.cancelAccessChange()
+
+        // A folder on another Mac: Connect, and the Mac menu acts on the
+        // Mac it is on.
+        store.selection = .folder(
+            trustID: open.trustID, shareID: open.shareID)
+        check(store.selectedFolder?.row == open &&
+                store.selectedMac == card &&
+                store.isEnabled(.connect) &&
+                store.title(of: .connect) == "Connect" &&
+                !store.isEnabled(.changeAccess) &&
+                !store.isEnabled(.pair) &&
+                card.pairingCode != nil &&
+                store.isEnabled(.copyPairingCode) &&
+                store.isEnabled(.connectAll),
+              "a selected folder enables Connect, and the Mac menu acts on the Mac it is on: its code to copy, and Connect All for its two idle folders")
+        // Unpair… asks in the window's alert, through the card's verb.
+        guard let trusted = store.snapshot.trustedMacs.first(where: {
+            $0.id == card.trustID
+        }), trusted.canRemoveTrust else {
+            fail("the idle fixture's paired Mac can be unpaired")
+        }
+        check(store.isEnabled(.unpair), "a paired Mac that can be unpaired enables Unpair…")
+        store.perform(.unpair)
+        check(store.trustRevocation?.mac.id == card.trustID &&
+                !store.isEnabled(.unpair) && !store.isEnabled(.connect),
+              "Unpair… from the menu asks in the window's alert, which holds the other commands")
+        store.cancelTrustRevocation()
+
+        // A Mac that is not paired: Pair…, through the card's own verb.
+        let found = readyStore()
+        found.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [physicalPeer(id: uuid(9))]))
+        guard let stranger = found.macCards.first else {
+            fail("the discovered fixture is one card")
+        }
+        found.selection = .mac(stranger.id)
+        check(found.isEnabled(.pair) ==
+                (found.connectDisabledReason(for: stranger) == nil) &&
+                !found.isEnabled(.unpair) && !found.isEnabled(.connectAll),
+              "a Mac that is not paired offers Pair… by the card's rule, and nothing of a paired Mac")
+        found.perform(.pair)
+        check(found.pairing != nil && !found.isEnabled(.pair),
+              "Pair… from the menu opens the pairing sheet, which then holds it")
+
+        // A share another Mac has open: Stop Sharing and Remove Share…
+        // ask first, as the switch and the row's menu do.
+        let busy = RotorFSUIStore()
+        busy.apply(try catalogServiceReply())
+        busy.setFileSystemExtensionState(.enabled)
+        guard let used = busy.snapshot.shares.first,
+              busy.snapshot.use(of: used) != .none else {
+            fail("the live fixture's share has a Mac using it")
+        }
+        busy.selection = .share(used.id)
+        check(busy.title(of: .toggleSharing) == "Stop Sharing",
+              "a share that is on offers Stop Sharing")
+        busy.perform(.toggleSharing)
+        check(busy.destructiveConfirmation ==
+                .stopShare(used, use: busy.snapshot.use(of: used)),
+              "Stop Sharing from the menu on a folder in use asks before it stops")
+        busy.cancelDestructiveConfirmation()
+        busy.perform(.removeShare)
+        check(busy.destructiveConfirmation ==
+                .removeShare(used, use: busy.snapshot.use(of: used)),
+              "Remove Share… from the menu asks, naming who is using the folder")
+        busy.cancelDestructiveConfirmation()
+
+        // A selection whose row has left the Map selects nothing.
+        store.selection = .share(uuid(250))
+        check(store.selectedShare == nil &&
+                !store.isEnabled(.toggleSharing),
+              "a selection that names nothing on the Map enables nothing")
+    }
+
+    /// What a new user meets, in order: a welcome over a checklist whose
+    /// items say what they are for, a found Mac whose one button is the
+    /// card's width, and — once the two Macs are paired — a card that says
+    /// so on the Map and offers every folder at once.
+    private static func testFirstFiveMinutes() throws {
+        // Monitoring's gauges read against the most their own direction
+        // reached in the range, and say so; before the range has loaded
+        // they name no peak, and a direction that moved nothing says that.
+        check(RotorFSMonitoringDial.referenceLine(
+                peak: 18.1e9, value: 17.3e9) == "of 18.1 GB/s peak" &&
+                RotorFSMonitoringDial.referenceLine(
+                    peak: 7e9, value: 7.2e9) == "of 7.20 GB/s peak" &&
+                RotorFSMonitoringDial.referenceLine(peak: nil, value: 7e9)
+                    == nil &&
+                RotorFSMonitoringDial.referenceLine(peak: 0, value: 0) ==
+                    "Nothing in this range",
+              "a gauge names the peak it fills towards, never one the history has not shown, and says when its direction moved nothing")
+        // One number format on the page: three significant digits.
+        check(RotorFSPerformanceUnits.compactBytes(1_020_000_000_000) ==
+                "1.02 TB" &&
+                RotorFSPerformanceUnits.compactBytes(393_000_000_000) ==
+                "393 GB" &&
+                RotorFSPerformanceUnits.compactBytes(12_400_000) ==
+                "12.4 MB" &&
+                RotorFSPerformanceUnits.compactBytes(512) == "512 B" &&
+                RotorFSMonitoringView.movedLines(
+                    read: 283_580_000_000, written: 5_940_000_000) ==
+                    (read: "Read 284 GB", written: "Written 5.94 GB"),
+              "totals are written at three significant digits, as the rates are")
+        // A session's link is said in the Map's words, and the table's
+        // header says what it lists.
+        check(RotorFSTransport.rdma.linkTitle == "Thunderbolt" &&
+                RotorFSTransport.authenticatedTCP.linkTitle == "Network" &&
+                RotorFSMonitoringView.sessionColumns.map(\.title) ==
+                    ["Folder", "Mac", "Access", "Link"] &&
+                RotorFSMonitoringView.sessionsCaption ==
+                    "Using this Mac\u{2019}s folders now",
+              "the sessions table is headed by what it lists and names each session's link as the Map does")
+
+        // A drop on the window or the Dock icon takes a folder, and not a
+        // file or a package, which Finder shows as one thing.
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rotorfs-drop-\(UUID().uuidString)")
+        let package = scratch.appendingPathComponent("Thing.app")
+        let file = scratch.appendingPathComponent("note.txt")
+        try FileManager.default.createDirectory(
+            at: package, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        check(RotorFSFolderDrop.isFolder(scratch) &&
+                !RotorFSFolderDrop.isFolder(file) &&
+                !RotorFSFolderDrop.isFolder(package) &&
+                !RotorFSFolderDrop.isFolder(
+                    scratch.appendingPathComponent("missing")) &&
+                !RotorFSFolderDrop.isFolder(
+                    URL(string: "https://example.com/folder/")!),
+              "a drop is taken when it is one real folder, and not a file, a package, something missing or a web address")
+
+        // Each setup item says what it buys, in words of its own, and the
+        // welcome says the one thing a window cannot show.
+        let purposes = RotorFSSetupItemKind.allCases.map(\.purpose)
+        check(Set(purposes).count == RotorFSSetupItemKind.allCases.count &&
+                purposes.allSatisfy { $0.hasSuffix(".") && $0.count > 20 } &&
+                RotorFSThisMacCard.welcomeDetail.contains("menu bar") &&
+                RotorFSThisMacCard.welcomeDetail.contains("Thunderbolt"),
+              "every setup item says what it is for, and the welcome names the cable and the menu bar")
+
+        // A Mac paired within the minute says so; after it, the day.
+        let fresh = RotorFSUIStore()
+        fresh.apply(try catalogServiceReply())
+        fresh.setFileSystemExtensionState(.enabled)
+        fresh.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        guard let paired = fresh.macCards.first,
+              let since = paired.trustedSince else {
+            fail("the catalog fixture is one paired Mac with the day it was paired")
+        }
+        check(RotorFSMacCard.subtitle(
+                for: paired, now: since.addingTimeInterval(5)) ==
+                "Paired just now" &&
+                RotorFSMacCard.subtitle(
+                    for: paired,
+                    now: since.addingTimeInterval(
+                        RotorFSMacCard.pairedJustNowSeconds + 1)) ==
+                "Paired since \(RotorFSDateText.shortDate(since))" &&
+                RotorFSMacCard.subtitle(
+                    for: paired, now: since.addingTimeInterval(-5)) ==
+                "Paired since \(RotorFSDateText.shortDate(since))" &&
+                RotorFSMacCard.pairedRingSeconds <
+                    RotorFSMacCard.pairedJustNowSeconds,
+              "a Mac says it was paired just now for its first minute and names the day after it, and the ring is gone before the words are")
+
+        // Connect All has something to say only where a row's Connect
+        // does not: two folders or more to open, and none open or coming.
+        // The live fixture has one of its two folders open already.
+        check(paired.folders.count == 2 &&
+                paired.folders.contains(where: \.occupiesSessionOrVolume) &&
+                !RotorFSMacCard.offersConnectAll(paired),
+              "a Mac with a folder already open offers no Connect All: a row's own Connect does what is left")
+        let offline = RotorFSUIStore()
+        offline.apply(try catalogServiceReply(
+            connectionIsLive: false, sharesHaveSessions: false))
+        offline.setFileSystemExtensionState(.enabled)
+        offline.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        guard let idle = offline.macCards.first else {
+            fail("the idle fixture is one paired Mac")
+        }
+        check(idle.folders.filter(\.offersConnect).count == 2 &&
+                !idle.folders.contains(where: \.occupiesSessionOrVolume) &&
+                RotorFSMacCard.offersConnectAll(idle),
+              "a paired Mac with two folders to open and none open offers Connect All")
+        let found = readyStore()
+        found.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [physicalPeer(id: uuid(9))]))
+        check(found.macCards.first.map(RotorFSMacCard.offersConnectAll) == false,
+              "a Mac that is not paired offers no Connect All")
+
+        guard sessionHasGraphicAccess else {
+            print("SKIP: first-run rendering needs a session with graphic access")
+            return
+        }
+        // The welcome is drawn on a Mac that has never been set up, and
+        // not on one whose setup is done.
+        let unset = RotorFSUIStore()
+        unset.snapshot.serviceAvailable = true
+        unset.snapshot.serviceHealth = .ready
+        unset.snapshot.shareInventoryAvailable = true
+        unset.snapshot.mountInventoryAvailable = true
+        unset.snapshot.trustInventoryAvailable = true
+        unset.snapshot.lastUpdated = Date()
+        unset.setFileSystemExtensionState(.requiresApproval)
+        check(unset.setupChecklist.mode == .checklist,
+              "a Mac with Finder integration still to allow is on its checklist")
+        // The welcome is for a first run: the checklist is the card and no
+        // Mac is known. A Mac that has paired before, and a Mac whose
+        // setup is done, get none.
+        check(RotorFSThisMacCard.showsWelcome(
+                unset.setupChecklist, hasPairedBefore: false) &&
+                !RotorFSThisMacCard.showsWelcome(
+                    unset.setupChecklist, hasPairedBefore: true) &&
+                !RotorFSThisMacCard.showsWelcome(
+                    readyStore().setupChecklist, hasPairedBefore: false),
+              "the welcome is drawn over the checklist of a Mac that has never paired, and nowhere else")
+        for (appearance, name) in appearances {
+            captureForReview(
+                RotorFSMapView(
+                    store: unset, performance: RotorFSPerformanceModel()),
+                width: 920, height: 640, appearance: appearance,
+                as: "map-welcome-\(name)",
+                "the \(name) Map on a Mac being set up captures for review")
+            captureForReview(
+                RotorFSMapView(
+                    store: offline, performance: RotorFSPerformanceModel()),
+                width: 920, height: 640, appearance: appearance,
+                as: "map-connect-all-\(name)",
+                "the \(name) Map with a paired Mac and nothing open captures for review")
+        }
+    }
+
+    /// The link is what the window is about: it wears the app's own
+    /// colours whatever the user's accent, the single link's two rates are
+    /// the largest figures on the Map with the minute under them, and the
+    /// highlight on a cable travels the way most of its bytes are going.
+    /// The Map sits in the middle of the window while it fits there.
+    private static func testTheLinkIsTheMapsCentre() throws {
+        // Which way, and how fast. The rates the app is given are sums
+        // over the folders this Mac shares and the folders it has open, so
+        // the direction is known only while a Mac is one of the two to
+        // this one: serving, a read leaves this Mac; opening, a read
+        // reaches it. Nothing moving, or a Mac that is both, is no
+        // highlight at all, and as much read as written goes the way the
+        // reads go.
+        let giga = RotorFSPerformanceUnits.bytesPerGigabyte
+        let mega = RotorFSPerformanceUnits.bytesPerMegabyte
+        let served = RotorFSLinkFlow(
+            basis: .serving, read: 3 * giga, write: 40 * mega)
+        let opened = RotorFSLinkFlow(
+            basis: .opening, read: 3 * mega, write: mega)
+        let uploading = RotorFSLinkFlow(
+            basis: .opening, read: mega, write: 500 * mega)
+        let takingWrites = RotorFSLinkFlow(
+            basis: .serving, read: mega, write: 500 * mega)
+        check(RotorFSLinkFlow(basis: .serving, read: 0, write: 0) == nil &&
+                RotorFSLinkFlow(basis: nil, read: giga, write: giga) == nil &&
+                served?.direction == .outward && served?.pace == .quick &&
+                opened?.direction == .inward && opened?.pace == .slow &&
+                uploading?.direction == .outward &&
+                uploading?.pace == .steady &&
+                takingWrites?.direction == .inward &&
+                RotorFSLinkFlow(basis: .serving, read: giga, write: giga)?
+                    .direction == .outward &&
+                RotorFSLinkFlow(basis: .opening, read: giga, write: giga)?
+                    .direction == .inward,
+              "a cable's highlight travels the way the bytes go for a Mac that only serves or only opens, in three paces, and there is none while nothing moves or the way cannot be told")
+        check(RotorFSLinkFlow.Pace.slow.seconds >
+                RotorFSLinkFlow.Pace.steady.seconds &&
+                RotorFSLinkFlow.Pace.steady.seconds >
+                RotorFSLinkFlow.Pace.quick.seconds &&
+                RotorFSLinkFlow.Pace.quick.seconds >= 1 &&
+                RotorFSLinkView.flowSettleSeconds >= 2,
+              "the highlight is slow at every pace, and a change of pace or direction waits to be sure of itself")
+
+        // What this Mac is to another, from what is open between them:
+        // the live fixture's Mac has this Mac's share open and this Mac
+        // has one of its folders open, which is both, so no direction;
+        // with only the share in use it is serving, with only a folder
+        // open it is opening, and with neither it is nothing.
+        let peer = uuid(31)
+        func basis(
+            live: Bool, sessions: Bool
+        ) throws -> RotorFSLinkFlow.Basis? {
+            let store = RotorFSUIStore()
+            store.apply(try catalogServiceReply(
+                connectionIsLive: live, sharesHaveSessions: sessions))
+            store.setFileSystemExtensionState(.enabled)
+            store.applyPhysicalPeerDiscovery(
+                physicalDiscovery(peers: [cabledStudioMac()]))
+            return RotorFSLinkFlow.basis(
+                for: store.macCards.first, shares: store.snapshot.shares)
+        }
+        let both = try basis(live: true, sessions: true)
+        let onlyServing = try basis(live: false, sessions: true)
+        let onlyOpening = try basis(live: true, sessions: false)
+        let neither = try basis(live: false, sessions: false)
+        check(both == nil && onlyServing == .serving &&
+                onlyOpening == .opening && neither == nil &&
+                RotorFSLinkFlow.basis(for: nil, shares: []) == nil,
+              "a Mac that only has this Mac's folders open is served, one whose folders are only open here is opened, and one that is both or neither gives the highlight no direction")
+
+        // The figure's number and unit are the compact rate's own, split.
+        check(RotorFSPerformanceUnits.compactRate(999.5 * mega) == "1.00 GB/s" &&
+                RotorFSPerformanceUnits.compactRate(99.95 * mega) == "100 MB/s" &&
+                RotorFSPerformanceUnits.compactRate(9.995 * mega) == "10.0 MB/s" &&
+                RotorFSPerformanceUnits.compactRate(999.6) == "1.00 kB/s" &&
+                RotorFSPerformanceUnits.compactRate(118 * mega) == "118 MB/s" &&
+                RotorFSPerformanceUnits.compactRate(5.63 * giga) == "5.63 GB/s" &&
+                RotorFSPerformanceUnits.compactRate(12) == "12 B/s" &&
+                RotorFSPerformanceUnits.compactBytes(999_500_000_000) ==
+                    "1.00 TB",
+              "a figure is three significant digits on both sides of a unit's edge")
+        for rate in [0, 12, 12_400, 118 * mega, 5.63 * giga, 17.2 * giga] {
+            let parts = RotorFSPerformanceUnits.compactRateParts(rate)
+            check("\(parts.value) \(parts.unit)" ==
+                    RotorFSPerformanceUnits.compactRate(rate),
+                  "a figure's number and unit are the compact rate's own")
+        }
+
+        // The link's colours are the app's, with a value for each
+        // appearance macOS can ask for, and each stands off the page it
+        // is drawn on by the 3 to 1 a graphic needs. Computed from the
+        // palette's own values, in the sRGB they are written in, against
+        // the ground a page paints: the one a text view has.
+        let appearanceNames: [NSAppearance.Name] = [
+            .aqua, .darkAqua, .accessibilityHighContrastAqua,
+            .accessibilityHighContrastDarkAqua,
+        ]
+        let palettes: [RotorFSLinkColors] = [
+            .init(scheme: .light, contrast: .standard),
+            .init(scheme: .dark, contrast: .standard),
+            .init(scheme: .light, contrast: .increased),
+            .init(scheme: .dark, contrast: .increased),
+        ]
+        func luminance(red: Double, green: Double, blue: Double) -> Double {
+            func linear(_ value: Double) -> Double {
+                value <= 0.03928
+                    ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(red) + 0.7152 * linear(green) +
+                0.0722 * linear(blue)
+        }
+        func pageLuminance(_ name: NSAppearance.Name) -> Double {
+            var value = 0.0
+            NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
+                guard let ground = NSColor.textBackgroundColor
+                    .usingColorSpace(.sRGB) else { return }
+                value = luminance(
+                    red: ground.redComponent, green: ground.greenComponent,
+                    blue: ground.blueComponent)
+            }
+            return value
+        }
+        let linkColors: [(String, KeyPath<RotorFSLinkColors, Color>)] = [
+            ("read", \.read), ("write", \.write),
+            ("the cable's near end", \.cableStart),
+            ("the cable's middle", \.cableMiddle),
+            ("the cable's far end", \.cableEnd),
+            ("the spine", \.spine),
+        ]
+        for (name, keyPath) in linkColors {
+            let values = palettes.map {
+                $0[keyPath: keyPath].resolve(in: EnvironmentValues())
+            }
+            check(Set(values.map { [$0.red, $0.green, $0.blue] }).count ==
+                    palettes.count,
+                  "\(name) has its own value in light, in dark and under Increase Contrast in both")
+            for (appearance, value) in zip(appearanceNames, values) {
+                let ground = pageLuminance(appearance)
+                let own = luminance(
+                    red: Double(value.red), green: Double(value.green),
+                    blue: Double(value.blue))
+                check((max(own, ground) + 0.05) /
+                        (min(own, ground) + 0.05) >= 3,
+                      "\(name) stands 3 to 1 off the page under \(appearance.rawValue)")
+            }
+        }
+        check(palettes.allSatisfy { $0.read != $0.write },
+              "read and write are two colours under every appearance")
+        check(RotorFSLinkColors(scheme: .light, contrast: .standard)
+                .cableHighlightStrength <
+                RotorFSLinkColors(scheme: .dark, contrast: .standard)
+                .cableHighlightStrength,
+              "the highlight is weaker on a light window, where at full strength it would read as a gap in the cable")
+
+        guard sessionHasGraphicAccess else {
+            print("SKIP: link rendering needs a session with graphic access")
+            return
+        }
+        // A view takes the link's colours from its environment, so a
+        // window under each appearance draws its own. Drawn and read
+        // back: the scheme is the window's, and Increase Contrast is the
+        // system's to set, so the test sets it the one way a test can.
+        // Only that the four differ is read from the pixels — a capture
+        // is in its screen's colour space, and a screen that cannot show
+        // a cyan this saturated moves it.
+        struct Swatch: View {
+            @Environment(\.rotorFSLinkColors) private var colors
+
+            var body: some View { Rectangle().fill(colors.read) }
+        }
+        let drawn = appearanceNames.compactMap { name in
+            capture(
+                Swatch().environment(
+                    \._colorSchemeContrast,
+                    name == .accessibilityHighContrastAqua ||
+                        name == .accessibilityHighContrastDarkAqua
+                        ? .increased : .standard),
+                width: 8, height: 8, appearance: name, colorFloor: 1
+            ).map { color(of: $0, x: 4, y: 4, width: 8) }
+        }
+        check(drawn.count == appearanceNames.count &&
+                Set(drawn.map {
+                    [channel($0.redComponent), channel($0.greenComponent),
+                     channel($0.blueComponent)]
+                }).count == appearanceNames.count,
+              "a view draws read in its own value under light, under dark and under Increase Contrast in both")
+
+        // The single link draws the minute under its figures; a Mac's
+        // segment leaves it to Monitoring, so three Macs fit one column.
+        let live = performanceModel(trusts: [peer])
+        let single = NSHostingView(
+            rootView: RotorFSLinkView(link: .live, performance: live))
+        let segment = NSHostingView(
+            rootView: RotorFSLinkView(
+                link: .live, performance: live, trustID: peer))
+        single.layoutSubtreeIfNeeded()
+        segment.layoutSubtreeIfNeeded()
+        check(single.fittingSize.width == RotorFSLinkView.width &&
+                segment.fittingSize.width == RotorFSLinkView.width &&
+                single.fittingSize.height >= segment.fittingSize.height +
+                    RotorFSLinkView.historySize.height,
+              "the single link draws its minute under two large figures, and a segment draws its two rates alone")
+
+        // The cable is the icon's colours, cyan at This Mac and violet at
+        // the other, and not the accent: read 20 pt from each end of a
+        // trusted link that is sitting still, so no highlight is on it.
+        guard let cable = capture(
+            RotorFSLinkView(
+                link: .trusted(openFolders: 1, toEject: 0),
+                performance: RotorFSPerformanceModel())
+                .frame(height: 120, alignment: .top)
+                .background(.background),
+            width: RotorFSLinkView.width, height: 120,
+            appearance: .darkAqua) else {
+            fail("an idle trusted link captures")
+        }
+        let near = color(
+            of: cable, x: 20, y: RotorFSLinkView.cableCenter,
+            width: RotorFSLinkView.width)
+        let far = color(
+            of: cable, x: RotorFSLinkView.width - 20,
+            y: RotorFSLinkView.cableCenter, width: RotorFSLinkView.width)
+        // Compared with each other, and loosely: a capture is in its
+        // screen's colour space. Cyan and violet are both strong in blue,
+        // and green is what the cable loses on its way across.
+        check(near.blueComponent > 0.8 && far.blueComponent > 0.8 &&
+                near.blueComponent > near.redComponent + 0.15 &&
+                far.blueComponent > far.greenComponent + 0.15 &&
+                near.greenComponent > far.greenComponent + 0.15,
+              "a trusted cable runs from the icon's cyan at This Mac to its violet at the other Mac")
+
+        // The highlight, watched: one cable kept on screen and read again
+        // and again, as the ring's breath is. Where the line is brightest
+        // travels away from This Mac while another Mac reads a folder
+        // this one shares, and towards it while this Mac reads a folder
+        // it has open. A Mac that has asked for less motion draws none,
+        // so there is nothing to watch there.
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            print("SKIP: the cable's highlight is not drawn under Reduce Motion")
+        } else {
+            let outwardSteps = highlightSteps(
+                over: live, trustID: peer, basis: .serving)
+            let inwardSteps = highlightSteps(
+                over: live, trustID: peer, basis: .opening)
+            check(outwardSteps.count >= 4 && inwardSteps.count >= 4 &&
+                    outwardSteps.filter { $0 > 0 }.count >
+                        outwardSteps.count * 2 / 3 &&
+                    inwardSteps.filter { $0 < 0 }.count >
+                        inwardSteps.count * 2 / 3,
+                  "the highlight travels away from This Mac while it serves a read and towards it while it reads")
+        }
+
+        // In the middle of the window while it fits, and from the top once
+        // it does not: where This Mac's card starts says which.
+        func cardTopEdge(_ store: RotorFSUIStore) -> CGFloat? {
+            guard let map = capture(
+                RotorFSMapView(
+                    store: store, performance: RotorFSPerformanceModel()),
+                width: 920, height: 640, appearance: .darkAqua)
+            else { return nil }
+            return cardTop(
+                in: map, x: 200,
+                ground: color(of: map, x: 20, y: 320, width: 920),
+                width: 920)
+        }
+        guard let fitting = cardTopEdge(readyStore()),
+              let crowded = cardTopEdge(crowdedStore()) else {
+            fail("This Mac's card is found on a Map that fits and on one that does not")
+        }
+        check(fitting > 120 && crowded < 60,
+              "the Map sits in the middle of the window while it fits, and starts at the top once it is taller")
+    }
+
+    /// How far the brightest point of a live cable moved between one
+    /// reading and the next, in points, positive away from This Mac. The
+    /// highlight is a streak every 56 pt, so a step is taken the short
+    /// way round that length. The cable is hosted once and kept on
+    /// screen, because the highlight starts moving when it appears.
+    private static func highlightSteps(
+        over model: RotorFSPerformanceModel, trustID: UUID,
+        basis: RotorFSLinkFlow.Basis,
+        samples: Int = 8, every interval: TimeInterval = 0.15
+    ) -> [CGFloat] {
+        _ = applicationConfigured
+        let width = RotorFSLinkView.width
+        let bounds = NSRect(x: 0, y: 0, width: width, height: 120)
+        let hosting = NSHostingView(
+            rootView: RotorFSLinkView(
+                link: .live, performance: model, trustID: trustID,
+                flowBasis: basis)
+                .frame(width: width, height: 120, alignment: .top)
+                .background(.background))
+        hosting.frame = bounds
+        let window = NSWindow(
+            contentRect: bounds, styleMask: [.titled],
+            backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = hosting
+        window.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        // The stretch of cable between This Mac and the node's ring.
+        let stretch = stride(from: CGFloat(4), to: 92, by: 1)
+        var peaks: [CGFloat] = []
+        for _ in 0..<samples {
+            RunLoop.main.run(until: Date().addingTimeInterval(interval))
+            hosting.layoutSubtreeIfNeeded()
+            guard let bitmap = hosting.bitmapImageRepForCachingDisplay(
+                in: bounds) else { return [] }
+            hosting.cacheDisplay(in: bounds, to: bitmap)
+            // The streak is near white on a cable that is strong in blue
+            // and weak in red, so red is what it adds most of.
+            let peak = stretch.max { lhs, rhs in
+                color(of: bitmap, x: lhs, y: RotorFSLinkView.cableCenter,
+                      width: width).redComponent <
+                    color(of: bitmap, x: rhs, y: RotorFSLinkView.cableCenter,
+                          width: width).redComponent
+            }
+            if let peak { peaks.append(peak) }
+        }
+        let length: CGFloat = 56
+        return zip(peaks, peaks.dropFirst()).map { before, after in
+            var step = (after - before).truncatingRemainder(
+                dividingBy: length)
+            if step > length / 2 { step -= length }
+            if step < -length / 2 { step += length }
+            return step
         }
     }
 
@@ -7962,7 +8694,7 @@ private enum RotorFSUIViewTests {
         let bounds = NSRect(x: 0, y: 0, width: ringBox, height: ringBox)
         func node(_ motion: RotorFSLinkNodeMotion) -> some View {
             RotorFSMapLinkNode(
-                isSolid: true, tint: RotorFSPalette.accent,
+                isSolid: true,
                 linkClass: .thunderbolt, motion: motion)
                 .frame(width: ringBox, height: ringBox)
         }
@@ -8067,6 +8799,32 @@ private enum RotorFSUIViewTests {
         return model
     }
 
+    /// A performance model with a whole minute behind it: one Mac reading
+    /// near 17 GB/s and writing near 7, a little uneven from second to
+    /// second, which is what the Map's history looks like in use. For the
+    /// captures a person reviews; nothing is compared against it.
+    private static func minuteModel(trust: UUID) -> RotorFSPerformanceModel {
+        let model = RotorFSPerformanceModel()
+        var read: UInt64 = 0
+        var written: UInt64 = 0
+        for second in 1...75 {
+            // A fixed wobble, so two runs draw the same line.
+            let wobble = UInt64((second * 37) % 11)
+            read += 16_600_000_000 + wobble * 120_000_000
+            written += 6_500_000_000 + wobble * 50_000_000
+            model.consume(RotorFSServicePerformanceSnapshot(
+                sampledAtNanoseconds: UInt64(second) * 1_000_000_000,
+                state: .available,
+                counters: [RotorFSServicePerformanceCounter(
+                    sourceID: uuid(240), sessionID: uuid(241),
+                    kind: .connection, readBytes: read, writtenBytes: written,
+                    completedAtNanoseconds: nil, isFinal: false,
+                    trustID: trust)],
+                transports: ["rdma"], detail: nil))
+        }
+        return model
+    }
+
     /// The pairing code on a Mac this one has not trusted yet, drawn the
     /// size the Trust sheet draws it. Both Macs derive the code from the
     /// two fingerprints alone, so it is on both cards the moment the cable
@@ -8094,7 +8852,7 @@ private enum RotorFSUIViewTests {
         let worstCase = RotorFSPairingCode.display(
             String(repeating: widest, count: RotorFSPairingCode.length))
         check(codeWidth(worstCase) <= 300 - 36,
-              "the widest code the alphabet can spell fits the card at the Trust sheet's own size")
+              "the widest code the alphabet can spell fits the card at the pairing sheet's own size")
 
         let discovered = readyStore()
         discovered.applyPhysicalPeerDiscovery(
@@ -8143,8 +8901,8 @@ private enum RotorFSUIViewTests {
         }
         refused.beginPairing(with: refusedPeer)
         check(refused.connectDisabledReason(for: refusedCard) ==
-                "Finish or cancel the open Trust sheet first.",
-              "an open Trust sheet is why Connect… on the card behind it is disabled")
+                "Finish or cancel the open pairing sheet first.",
+              "an open pairing sheet is why Pair… on the card behind it is disabled")
 
         guard sessionHasGraphicAccess else {
             print("SKIP: card rendering needs a session with graphic access")
@@ -8161,7 +8919,7 @@ private enum RotorFSUIViewTests {
                 .frame(width: 300))
         explained.layoutSubtreeIfNeeded()
         check(explained.fittingSize.height > unexplained.fittingSize.height,
-              "a disabled Connect… on the card says nothing under the button")
+              "a disabled Pair… on the card says nothing under the button")
         // The card at its own width, in both appearances, so the code can
         // be read against the rest of the card rather than against a
         // window's worth of other drawing.
@@ -8181,6 +8939,22 @@ private enum RotorFSUIViewTests {
                     withCode?.tiffRepresentation
                         != withoutCode?.tiffRepresentation,
                   "the \(name) discovered card draws its code plate, and drops it with no code to draw")
+            // The whole Map in the two states a first run passes
+            // through: nothing on the cable, then a Mac found on it.
+            captureForReview(
+                RotorFSMapView(
+                    store: readyStore(),
+                    performance: RotorFSPerformanceModel()),
+                width: 920, height: 640, appearance: appearance,
+                as: "map-first-run-\(name)",
+                "the \(name) Map with no Mac on the cable captures for review")
+            captureForReview(
+                RotorFSMapView(
+                    store: discovered,
+                    performance: RotorFSPerformanceModel()),
+                width: 920, height: 640, appearance: appearance,
+                as: "map-new-mac-\(name)",
+                "the \(name) Map with a Mac found on the cable captures for comparison against the new-Mac artboard")
         }
     }
 
@@ -8354,9 +9128,14 @@ private enum RotorFSUIViewTests {
 
             // The window beside This Mac's card, and the card's own fill
             // 6 pt below its top edge, where its 18 pt of padding leaves
-            // nothing but the fill. The columns start 50 pt in.
+            // nothing but the fill. The columns start 40 pt in, and the
+            // Map sits in the middle of the window, so the edge is found
+            // down the column rather than assumed.
             let ground = color(of: onlineMap, x: 20, y: 32, width: 920)
-            let card = color(of: onlineMap, x: 200, y: 32, width: 920)
+            guard let card = cardFill(
+                in: onlineMap, x: 200, ground: ground, width: 920) else {
+                fail("This Mac's card is found on the \(name) Map")
+            }
             grounds[name] = luminance(ground)
             check(ground.alphaComponent == 1,
                   "the \(name) Map paints its own ground rather than leaving the window to it")
@@ -8364,13 +9143,20 @@ private enum RotorFSUIViewTests {
                   "a card stands off the \(name) Map it sits on the way a grouped form's section does")
 
             // The same two points on the offline Map, plus the faded Mac
-            // card in the right column, which starts 570 pt in. Its fill
+            // card in the right column, which starts 580 pt in. Its fill
             // is the online card's: only its picture fades.
-            let fadedCard = color(of: offlineMap, x: 700, y: 32, width: 920)
-            let unfadedCard = color(of: offlineMap, x: 200, y: 32, width: 920)
+            let offlineGround =
+                color(of: offlineMap, x: 20, y: 32, width: 920)
+            guard let fadedCard = cardFill(
+                    in: offlineMap, x: 700, ground: offlineGround,
+                    width: 920),
+                  let unfadedCard = cardFill(
+                    in: offlineMap, x: 200, ground: offlineGround,
+                    width: 920) else {
+                fail("both cards are found on the \(name) offline Map")
+            }
             check(standsOff(
-                unfadedCard, color(of: offlineMap, x: 20, y: 32, width: 920),
-                appearance: appearance),
+                unfadedCard, offlineGround, appearance: appearance),
                   "the \(name) offline Map keeps its cards off its ground")
             check(abs(luminance(fadedCard) - luminance(unfadedCard)) < 0.004,
                   "an offline card keeps its \(name) fill")
@@ -8395,7 +9181,7 @@ private enum RotorFSUIViewTests {
         _ store: RotorFSUIStore, showsFingerprints: Bool = false
     ) -> RotorFSPairingSheet {
         guard let state = store.pairing else {
-            fail("the Trust sheet needs a pairing state to present")
+            fail("the pairing sheet needs a pairing state to present")
         }
         return RotorFSPairingSheet(
             state: state, store: store, showsFingerprints: showsFingerprints)
@@ -8433,8 +9219,8 @@ private enum RotorFSUIViewTests {
                 pairing.pairing?.canTrust == true &&
                 pairing.pairing?.code?.count == 6 &&
                 pairing.pairing?.code.map(RotorFSPairingCode.display)?.count == 9 &&
-                pairing.pairing?.title == "Trust MacBook?",
-              "Connect… on a discovered Mac opens the Trust sheet with the code derived")
+                pairing.pairing?.title == "Pair with MacBook?",
+              "Pair… on a discovered Mac opens the pairing sheet with the code derived")
         check(pairing.pairing?.linkLine == nil,
               "one cable to a Mac put a line about the cable on its sheet")
 
@@ -8499,14 +9285,14 @@ private enum RotorFSUIViewTests {
                 pairingSheet(twoLinks), width: 560, height: 430)
             check(oneLink != nil && bothLinks != nil &&
                     oneLink?.tiffRepresentation != bothLinks?.tiffRepresentation,
-                  "the Trust sheet draws the same thing with one cable and with two")
+                  "the pairing sheet draws the same thing with one cable and with two")
         }
         // Each phase the store puts the sheet in lays out; what Trust and
         // Retry may do in each is the sheet state's own, in RotorFSUITests.
         pairing.pairing?.phase = .trusting
         checkLaysOut(pairingSheet(pairing),
                      width: 560,
-                     "the Trust sheet lays out its progress")
+                     "the pairing sheet lays out its progress")
         // The wait on the other Mac's person: the same sheet, the same
         // code, a spinner and the sentence that keeps the comparison in
         // front of both of them, with Cancel live and Trust disabled.
@@ -8521,19 +9307,19 @@ private enum RotorFSUIViewTests {
                 height: RotorFSPairingSheet.height,
                 appearance: appearance,
                 as: "trust-waiting-\(name)",
-                "the \(name) Trust sheet captures its wait for the other Mac")
+                "the \(name) pairing sheet captures its wait for the other Mac")
         }
         pairing.pairing?.phase = .peerDisappeared
         checkLaysOut(pairingSheet(pairing),
                      width: 560,
-                     "the Trust sheet lays out the Mac having left the cable")
+                     "the pairing sheet lays out the Mac having left the cable")
         pairing.pairing?.phase = .failed(RotorFSActionErrorPresentation(
             code: "peer_unreachable", step: "peer_trust",
             message: "MacBook did not answer on the Thunderbolt link.",
             recovery: "Confirm the Thunderbolt cable and the code on the other Mac, then try again."))
         checkLaysOut(pairingSheet(pairing),
                      width: 560,
-                     "the Trust sheet lays out its failure and Retry")
+                     "the pairing sheet lays out its failure and Retry")
         // The failed sheet's own laid-out height, taken with the
         // fingerprints expanded so the measurement is the content's
         // rather than the 430 pt floor's. It is compared with the ready
@@ -8544,7 +9330,7 @@ private enum RotorFSUIViewTests {
         let failedHeight = failedSheet.fittingSize.height
         pairing.retryPairing()
         check(pairing.pairing?.phase == .ready,
-              "Retry returns the Trust sheet to ready")
+              "Retry returns the pairing sheet to ready")
         // Expanded, the sheet still fits the window it is presented on:
         // the two fingerprints sit side by side and the sheet is capped at
         // 560 pt, so the footer draws inside the frame rather than being
@@ -8561,7 +9347,7 @@ private enum RotorFSUIViewTests {
         expandedSheet.layoutSubtreeIfNeeded()
         check(expandedSheet.fittingSize.height <
                 RotorFSPairingSheet.maximumHeight,
-              "the expanded Trust sheet lays out inside its cap instead of being clamped to it")
+              "the expanded pairing sheet lays out inside its cap instead of being clamped to it")
         // The standing explanation leaves the sheet while a failure is on
         // it. The failure's message and recovery lay out within 2 pt of
         // the instruction they replace, so the two sheets are comparable:
@@ -8569,7 +9355,7 @@ private enum RotorFSUIViewTests {
         // 517, and one withholding it measures 475 — the paragraph's two
         // lines and the spacing above them.
         check(failedHeight + 20 < expandedSheet.fittingSize.height,
-              "the Trust sheet kept its standing explanation under the failure")
+              "the pairing sheet kept its standing explanation under the failure")
         // A failure long enough to want more than the cap is the one case
         // the cap cannot fit; the well scrolls it, so the sheet still
         // draws its title and its buttons.
@@ -8579,7 +9365,7 @@ private enum RotorFSUIViewTests {
             recovery: "Confirm the Thunderbolt cable and the code on the other Mac, then try again, and remove the trust on both Macs and pair them again if it still fails."))
         checkLaysOut(pairingSheet(pairing, showsFingerprints: true),
                      width: RotorFSPairingSheet.width,
-                     "the Trust sheet lays out a long failure under the expanded fingerprints")
+                     "the pairing sheet lays out a long failure under the expanded fingerprints")
         pairing.retryPairing()
 
         // The decision sheet on the Mac the other one is asking to trust:
@@ -8680,10 +9466,10 @@ private enum RotorFSUIViewTests {
         }
         check(!fencedRequest.canApprove &&
                 fencedRequest.refusal?.message ==
-                "\u{201C}media\u{201D} is still mounted from the previous trust." &&
+                "\u{201C}media\u{201D} is still mounted from the previous pairing." &&
                 fencedRequest.refusal?.recovery ==
-                "Eject it in Finder, then trust again.",
-              "the decision sheet offered Trust over a volume the Agent would refuse, or lost the refusal's own words")
+                "Eject it in Finder, then pair again.",
+              "the decision sheet offered Pair over a volume the Agent would refuse, or lost the refusal's own words")
         checkRenders(
             RotorFSTrustRequestSheet(request: fencedRequest, store: fenced),
             width: RotorFSTrustRequestSheet.width,
@@ -8752,7 +9538,7 @@ private enum RotorFSUIViewTests {
                     == true &&
                 online.trustRevocation?.message.hasSuffix(
                     RotorFSTrustRevocationState.mountedConsequence) == true,
-              "Remove Trust over a Mac with a folder in Finder takes both counts from its card, says the saved connection goes, and names the eject step")
+              "Unpair over a Mac with a folder in Finder takes both counts from its card, says the saved connection goes, and names the eject step")
         online.cancelTrustRevocation()
         checkLaysOut(RotorFSMacDetailsPopover(card: onlineCard, store: online),
                      width: 360,
@@ -9135,6 +9921,19 @@ private enum RotorFSUIViewTests {
                 !inbound.snapshot.physicalPeerInventoryAvailable &&
                 inbound.snapshot.mounts.allSatisfy { $0.state != .running },
               "a Mac reading this Mac's share is online in the menu with its session's route, with no scan and nothing mounted here")
+        // The share that Mac has open says so on its own row, which is
+        // what its switch asks about before it stops the share. The rule
+        // itself is checked without a window, in RotorFSUITests.
+        if let inUse = inbound.snapshot.shares.first(where: {
+            inbound.snapshot.use(of: $0).note != nil
+        }) {
+            captureForReview(
+                RotorFSShareRowView(share: inUse, style: .card, store: inbound)
+                    .padding(.horizontal, 18),
+                width: 300, height: 90,
+                as: "share-row-in-use",
+                "the share row renders who has the folder open under its access")
+        }
         captureForReview(
             RotorFSMenuBarView(store: inbound, performance: live),
             width: width, height: 420,
@@ -9153,9 +9952,17 @@ private enum RotorFSUIViewTests {
         check(asking.pendingTrustRequests.count == 1 &&
                 asking.pendingTrustRequests[0].displayName == "Studio Mac" &&
                 asking.macCards.first?.pendingStateLine ==
-                    "Wants to trust this Mac" &&
+                    "Wants to pair with this Mac" &&
                 asking.menuBarBadgeSystemImage == "shield.lefthalf.filled",
               "the fixture's request leads the menu and badges the menu bar")
+        // The request row is that Mac's row while the question stands:
+        // drawn again in a block of its own, the same Mac said the same
+        // sentence twice, one under the other.
+        check(asking.macCards[0].isStoodFor(
+                by: asking.pendingTrustRequests) &&
+                !asking.macCards[0].isStoodFor(by: []) &&
+                !inboundCard.isStoodFor(by: asking.pendingTrustRequests),
+              "the request at the head of the menu stands in for its own Mac's row, and never for a trusted Mac's")
         for (appearance, name) in appearances {
             captureForReview(
                 RotorFSMenuBarView(store: asking, performance: idle),
@@ -9231,7 +10038,7 @@ private enum RotorFSUIViewTests {
                 longName("a") != longName("b") &&
                 longName("a").count > 70 &&
                 RotorFSTrustRequestState.stateLine ==
-                    "Wants to trust this Mac" &&
+                    "Wants to pair with this Mac" &&
                 longA.macCards.first?.pendingStateLine ==
                     RotorFSTrustRequestState.stateLine &&
                 panel > 0 &&
@@ -9267,7 +10074,7 @@ private enum RotorFSUIViewTests {
             RotorFSMenuBarView(store: discovered, performance: idle),
             width: width, height: 300,
             as: "menu-discovered",
-            "the menu bar extra renders a Mac found on the cable with Connect…")
+            "the menu bar extra renders a Mac found on the cable with Pair…")
 
         // The menu has no tooltip a reader will go looking for, so a
         // disabled Connect… writes its reason under the button there too.
@@ -9282,13 +10089,13 @@ private enum RotorFSUIViewTests {
         }
         menuRefused.beginPairing(with: menuPeer)
         check(menuRefused.connectDisabledReason(for: menuCard) ==
-                "Finish or cancel the open Trust sheet first.",
-              "an open Trust sheet is why Connect… in the menu is disabled")
+                "Finish or cancel the open pairing sheet first.",
+              "an open pairing sheet is why Pair… in the menu is disabled")
         // The reason takes height the row did not need without one, which
         // is what proves it is drawn rather than only held: a button that
         // is merely dimmed leaves the row the height it always had.
         check(panelHeight(of: menuRefused) > panelHeight(of: discovered),
-              "a disabled Connect… in the menu says nothing under the button")
+              "a disabled Pair… in the menu says nothing under the button")
 
         // An interrupted trust the user can finish: the Agent's saved
         // first step, with that Mac back on the cable. The menu row carries
@@ -9305,14 +10112,14 @@ private enum RotorFSUIViewTests {
         check(incomplete.macCards.count == 1 &&
                 resumable.kind == .pending &&
                 resumable.trustState == .prepared &&
-                resumable.pendingStateLine == "Trust incomplete" &&
+                resumable.pendingStateLine == "Pairing incomplete" &&
                 incomplete.connectDisabledReason(for: resumable) == nil,
-              "a prepared trust whose Mac is back on the cable is one pending row with Connect… enabled")
+              "a prepared trust whose Mac is back on the cable is one pending row with Pair… enabled")
         captureForReview(
             RotorFSMenuBarView(store: incomplete, performance: idle),
             width: width, height: 300,
             as: "menu-trust-incomplete",
-            "the menu bar extra renders a resumable trust with Connect…")
+            "the menu bar extra renders a resumable trust with Pair…")
         // The same trust with that Mac never seen by this scan: the row
         // stays, its button says why it cannot finish yet.
         let unplugged = RotorFSUIStore()
@@ -9324,8 +10131,8 @@ private enum RotorFSUIViewTests {
         }
         check(away.kind == .pending && away.trustState == .prepared &&
                 unplugged.connectDisabledReason(for: away) ==
-                    "Plug the Macs together to finish setting up trust.",
-              "with that Mac away the row's Connect… is disabled and says why")
+                    "Plug the Macs together to finish pairing.",
+              "with that Mac away the row's Pair… is disabled and says why")
 
         // A revoked trust whose connection is still saved: a pending card
         // carrying a folder row. The menu drew the header and dropped the
@@ -9806,10 +10613,8 @@ private enum RotorFSUIViewTests {
                 offered.offersConnect == quiet.offersConnect &&
                 offered.offersReconnect == quiet.offersReconnect &&
                 offered.attentionLine == nil &&
-                RotorFSReportCode.display(RotorFSMacFolderRow.moreLinksLine) ==
-                    RotorFSMacFolderRow.moreLinksLine &&
-                RotorFSReportCode.display(RotorFSMacFolderRow.moreLinksEjectLine) ==
-                    RotorFSMacFolderRow.moreLinksEjectLine,
+                RotorFSReportCode.matching(RotorFSMacFolderRow.moreLinksLine) == nil &&
+                RotorFSReportCode.matching(RotorFSMacFolderRow.moreLinksEjectLine) == nil,
               "the offer moves neither Connect nor Reconnect, adds no attention line, and carries no report code")
         guard sessionHasGraphicAccess else { return }
         let quietCapture = folderRowCapture(quiet, height: 140)
@@ -9819,44 +10624,6 @@ private enum RotorFSUIViewTests {
         check(quietCapture != nil && offeredCapture != nil &&
                 quietCapture?.tiffRepresentation != offeredCapture?.tiffRepresentation,
               "the offer is drawn under the row")
-    }
-
-    /// A Network row's own line, which only this file can read: the
-    /// folders open, the lesser link a Mac's folders run over, and when it
-    /// was trusted, or when a Mac nothing reaches was last seen. Which
-    /// group each Mac is in, and the sentences the groups and their
-    /// placeholders share with the Map, are the snapshot's, and
-    /// RotorFSUITests checks them.
-    private static func testNetworkListsTheMacsByTheirLink() throws {
-        let groups = networkStore().networkGroups
-        guard groups.map({ $0.macs.map(\.displayName) }) == [
-            ["mac-laptop", "Lab Mac mini"], ["Sound Booth"], ["Edit Bay"],
-        ], let macbook = groups[0].macs.first,
-              let booth = groups[1].macs.first,
-              let editBay = groups[2].macs.first else {
-            fail("the fixture groups four Macs over three links, in the Mac column's own order")
-        }
-        // The days are the fixture's and their spelling is the locale's,
-        // so the expected lines are written by the formatter the rows use.
-        func since(_ month: Int, _ day: Int) -> String {
-            "Trusted since \(RotorFSDateText.shortDate(fixtureDate(2026, month, day)))"
-        }
-        check(RotorFSNetworkRow.subtitle(for: macbook) ==
-                "1 folder open · \(since(9, 5))",
-              "a Mac with one folder open reads the artboard's own line")
-        check(RotorFSNetworkRow.subtitle(for: booth) ==
-                "2 folders open · 1 over Wi-Fi · \(since(9, 9))",
-              "a Mac whose folders run over two links counts the lesser one")
-        // The time is the locale's too, so the sentence is measured rather
-        // than spelled.
-        guard let lastSeen = editBay.lastSeen else {
-            fail("the Mac nothing reaches is dated by when it was last seen")
-        }
-        check(RotorFSNetworkRow.subtitle(for: editBay) ==
-                "Last seen \(RotorFSDateText.lastSeenText(lastSeen)) · \(since(8, 30))" &&
-                RotorFSDateText.lastSeenText(lastSeen)
-                    .hasPrefix("yesterday at "),
-              "a Mac nothing reaches leads with when it was last seen, not with Not connected")
     }
 
     /// A Mac's row on Monitoring ends with what it moved in the window, one
@@ -9887,21 +10654,18 @@ private enum RotorFSUIViewTests {
         }
     }
 
-    /// The window narrower than the sidebar and a page side by side hides
-    /// the sidebar, and widening it shows the sidebar again, so a page is
-    /// never drawn narrower than its 920 pt, which is the window's floor.
-    /// The window is on screen, as the rule runs in a real one, and
-    /// transparent, so nothing shows. Hiding and showing the sidebar by
-    /// hand reach the rule only in an active app, which this suite is not,
-    /// so those are checked in an installed build.
-    private static func testSidebarFitsTheWindowWidth() {
+    /// The window has no sidebar, so its floor is a page's own: the 920 pt
+    /// the Map's three columns take and 600 pt of page. The window is on
+    /// screen, as the floor is a real window's, and transparent, so nothing
+    /// shows.
+    private static func testWindowKeepsThePagesFloor() {
         guard sessionHasGraphicAccess else {
-            print("SKIP: the window's sidebar needs a session with graphic access")
+            print("SKIP: the window's floor needs a session with graphic access")
             return
         }
         _ = applicationConfigured
         guard let screen = NSScreen.main?.visibleFrame else {
-            print("SKIP: the window's sidebar needs a screen")
+            print("SKIP: the window's floor needs a screen")
             return
         }
         let controller = NSHostingController(rootView: RotorFSWindowView(
@@ -9911,22 +10675,11 @@ private enum RotorFSUIViewTests {
         window.styleMask = [.titled, .resizable, .fullSizeContentView]
         window.isReleasedWhenClosed = false
         window.alphaValue = 0
-        window.setContentSize(NSSize(width: 1120, height: 692))
+        window.setContentSize(NSSize(width: 920, height: 692))
         window.setFrameOrigin(NSPoint(x: screen.minX, y: screen.minY))
         window.orderFront(nil)
         defer { window.orderOut(nil) }
 
-        func splitViewController(_ view: NSView) -> NSSplitViewController? {
-            if let split = view as? NSSplitView,
-               let controller = split.delegate as? NSSplitViewController {
-                return controller
-            }
-            return view.subviews.lazy.compactMap(splitViewController).first
-        }
-        func sidebarHidden() -> Bool? {
-            window.contentView.flatMap(splitViewController)?
-                .splitViewItems.first?.isCollapsed
-        }
         func settles(_ condition: () -> Bool) -> Bool {
             let deadline = Date().addingTimeInterval(5)
             while !condition(), Date() < deadline {
@@ -9934,43 +10687,36 @@ private enum RotorFSUIViewTests {
             }
             return condition()
         }
-        func resize(_ width: CGFloat) {
-            window.setContentSize(NSSize(width: width, height: 692))
+        func splitView(_ view: NSView) -> NSSplitView? {
+            (view as? NSSplitView) ??
+                view.subviews.lazy.compactMap(splitView).first
         }
-
-        check(settles { sidebarHidden() == false } &&
-                window.contentMinSize.width == RotorFSWindowView.pageWidth,
-              "the window opens with its sidebar and narrows to the page's 920 pt")
-        resize(1000)
-        check(settles { sidebarHidden() == true },
-              "a window narrower than the sidebar and the page hides the sidebar")
-        resize(1200)
-        check(settles { sidebarHidden() == false },
-              "widening the window shows the sidebar it hid")
-        resize(1119)
-        check(settles { sidebarHidden() == true },
-              "one point short of the sidebar and the page hides it again")
-        resize(800)
+        check(settles {
+                window.contentMinSize.width == RotorFSWindowView.pageWidth
+              } && RotorFSWindowView.pageWidth == 920 &&
+                RotorFSWindowView.pageHeight == 600,
+              "the window narrows to a page's 920 pt")
+        check(window.contentView.flatMap(splitView) == nil,
+              "the window is one page and no sidebar beside it")
+        window.setContentSize(NSSize(width: 700, height: 692))
         check(settles { window.frame.width == RotorFSWindowView.pageWidth },
               "the window stops at the page's 920 pt")
     }
 
-    /// The shell and its two new pages draw, in both appearances, and each
-    /// capture is the appearance it is named for: the sidebar is its own
-    /// surface beside the page's ground in both, and each page's cards
-    /// stand off that ground as a grouped form's sections do. Which of the
-    /// sidebar and the page reads lighter is the direction the Sidebar and
-    /// SidebarLight artboards take, and it
-    /// is checked by eye against those renders rather than pinned here —
-    /// the reason is with the checks themselves.
-    private static func testWindowSidebarAndPagesRender() throws {
+    /// The window and its two pages draw, in both appearances, and each
+    /// capture is the appearance it is named for. Each page paints its own
+    /// ground, and its cards stand off that ground as a grouped form's
+    /// sections do.
+    private static func testWindowAndPagesRender() throws {
         // The rules first, outside the graphic-access guard. The View menu
-        // reaches every page with ⌘1, ⌘2 and ⌘3, in the sidebar's order;
-        // and a copied session row stays four cells, since a tab or a
-        // line break inside a name becomes a space rather than a new
-        // column or row.
-        check(RotorFSWindowPage.allCases.map(\.shortcut) == ["1", "2", "3"],
-              "the View menu lists the three pages with ⌘1–⌘3")
+        // reaches both pages with ⌘1 and ⌘2, in the switcher's order; and
+        // a copied session row stays four cells, since a tab or a line
+        // break inside a name becomes a space rather than a new column or
+        // row.
+        check(RotorFSWindowPage.allCases.map(\.shortcut) == ["1", "2"] &&
+                RotorFSWindowPage.allCases.map(\.title) ==
+                    ["Map", "Monitoring"],
+              "the View menu lists the two pages with ⌘1 and ⌘2, in the switcher's order")
         check(RotorFSMonitoringView.tsvCell("Tab\there") == "Tab here" &&
                 RotorFSMonitoringView.tsvCell("Line\nbreak\r\nend") ==
                     "Line break end" &&
@@ -9982,8 +10728,8 @@ private enum RotorFSUIViewTests {
         }
         let store = networkStore()
         let model = livePerformance(artboardRates)
-        // The Map beside the sidebar is the Sidebar artboard's own: two
-        // trusted Macs on their own cables, each moving its own bytes.
+        // The Map in the window is two trusted Macs on their own cables,
+        // each moving its own bytes.
         let mapStore = RotorFSUIStore()
         mapStore.apply(try twoTrustedMacsReply())
         mapStore.setFileSystemExtensionState(.enabled)
@@ -9996,138 +10742,86 @@ private enum RotorFSUIViewTests {
         let mapCards = mapStore.macCards
         guard mapCards.count == 2, let firstTrust = mapCards[0].trustID,
               let secondTrust = mapCards[1].trustID else {
-            fail("the Sidebar artboard's fixture is two trusted cards")
+            fail("the window's Map fixture is two trusted cards")
         }
         let mapModel = livePerformance([
             (firstTrust, artboardRates[0].read, artboardRates[0].write),
             (secondTrust, artboardRates[1].read, artboardRates[1].write),
         ])
 
-        var sidebars: [String: CGFloat] = [:]
-        var panes: [String: CGFloat] = [:]
+        var windows: [String: CGFloat] = [:]
         for (appearance, name) in appearances {
             for page in RotorFSWindowPage.allCases {
                 let shell = RotorFSWindowView(
                     store: page == .map ? mapStore : store,
                     performance: page == .map ? mapModel : model,
                     page: page)
-                // The window over the Map is measured; over the other two
-                // pages it is for review, as their own captures below are
-                // what is measured.
+                // The window over the Map is measured; over Monitoring it
+                // is for review, as the page's own capture below is what
+                // is measured.
                 guard page == .map else {
                     captureForReview(
-                        shell, width: 1120, height: 640,
+                        shell, width: 920, height: 640,
                         appearance: appearance,
                         as: "window-\(page.rawValue)-\(name)",
                         "the \(name) window captures on \(page.title)")
                     continue
                 }
                 let window = capture(
-                    shell, width: 1120, height: 640, appearance: appearance)
+                    shell, width: 920, height: 640, appearance: appearance)
                 saveCapture(
                     window, as: "window-\(page.rawValue)-\(name)",
                     "the \(name) window captures on \(page.title)")
                 guard let window else {
                     fail("the \(name) window captures on \(page.title)")
                 }
-                // Inside the sidebar's 200 pt, under its three rows, and
-                // inside the pane past the divider, under This Mac's card,
-                // where the Map draws nothing but its ground. (900, 560)
-                // sat on the second Mac's card, on its mount path's text.
-                sidebars[name] = luminance(
-                    color(of: window, x: 100, y: 560, width: 1120))
-                panes[name] = luminance(
-                    color(of: window, x: 400, y: 500, width: 1120))
+                // Under This Mac's card, where the Map draws nothing but
+                // its ground.
+                windows[name] = luminance(
+                    color(of: window, x: 200, y: 500, width: 920))
             }
         }
-        guard let darkSidebar = sidebars["dark"],
-              let lightSidebar = sidebars["light"],
-              let darkPane = panes["dark"], let lightPane = panes["light"]
+        guard let darkWindow = windows["dark"],
+              let lightWindow = windows["light"]
         else { fail("the window captures in both appearances") }
-        // The sidebar is its own surface and not the page's ground, in
-        // both appearances. Which of the two reads lighter is the
-        // sidebar material's, and a material has nothing to blend with
-        // off screen — the captures draw the window's own colour there — so
-        // the direction the artboards take is checked by eye against
-        // Sidebar and SidebarLight rather than pinned to what an
-        // unblended capture happens to paint.
-        check(abs(darkSidebar - darkPane) > 0.004,
-              "the dark window's sidebar is its own surface beside the page's ground")
-        check(abs(lightSidebar - lightPane) > 0.004,
-              "the light window's sidebar is its own surface beside the page's ground")
-        check(darkPane + 0.3 < lightPane,
+        check(darkWindow + 0.3 < lightWindow,
               "the dark window is darker than the light one, so each capture took the appearance it asked for")
 
-        // The two new pages alone, at the width the Map is measured at.
+        // Monitoring alone, at the width the Map is measured at.
         var grounds: [String: CGFloat] = [:]
         for (appearance, name) in appearances {
-            let network = capture(
-                RotorFSNetworkView(store: store, performance: model),
-                width: 920, height: 640, appearance: appearance)
-            saveCapture(network, as: "network-\(name)",
-                        "the \(name) Network page captures with four Macs")
-            // A model of its own: a window captured above on Network or
-            // Monitoring opens a surface on `model`, which drops the
-            // Agent's projection until the next poll, and the page would
-            // draw an empty chart.
-            let analytics = capture(
+            // A model of its own: the window captured above on Monitoring
+            // opens a surface on `model`, which drops the Agent's
+            // projection until the next poll, and the page would draw an
+            // empty chart.
+            let monitoring = capture(
                 RotorFSMonitoringView(
                     model: livePerformance(artboardRates), store: store,
                     title: RotorFSActivityTitle.of(cards: store.macCards)),
                 width: 920, height: 640, appearance: appearance)
-            saveCapture(analytics, as: "monitoring-\(name)",
+            saveCapture(monitoring, as: "monitoring-\(name)",
                         "the \(name) Monitoring page captures with its sessions")
-            guard let network, let analytics else {
-                fail("the \(name) pages capture")
+            guard let monitoring else {
+                fail("the \(name) Monitoring page captures")
             }
             // The page's own ground beside the surface, and the surface's
-            // fill where nothing is drawn on it: Monitoring's Activity
-            // card 6 pt below its top edge, which starts 26 pt down and
-            // 40 pt in; on Network the first section's box 10 pt below its
-            // top, under its header and between a row's words and its
-            // rates. The form centres its sections, so x = 20 is ground.
-            for (page, drawn, cardY) in [
-                ("Network", network, CGFloat(56)),
-                ("Monitoring", analytics, CGFloat(32)),
-            ] {
-                let ground = color(of: drawn, x: 20, y: 32, width: 920)
-                let card = color(of: drawn, x: 460, y: cardY, width: 920)
-                check(ground.alphaComponent == 1,
-                      "the \(name) \(page) page paints its own ground rather than leaving the window to it")
-                check(standsOff(card, ground, appearance: appearance),
-                      "a card stands off the \(name) \(page) page the way a grouped form's section does")
-            }
-            grounds[name] = luminance(
-                color(of: network, x: 20, y: 32, width: 920))
+            // fill where nothing is drawn on it: the Activity card 6 pt
+            // below its top edge, which starts 26 pt down and 40 pt in.
+            let ground = color(of: monitoring, x: 20, y: 32, width: 920)
+            let card = color(of: monitoring, x: 460, y: 32, width: 920)
+            check(ground.alphaComponent == 1,
+                  "the \(name) Monitoring page paints its own ground rather than leaving the window to it")
+            check(standsOff(card, ground, appearance: appearance),
+                  "a card stands off the \(name) Monitoring page the way a grouped form's section does")
+            grounds[name] = luminance(ground)
         }
         guard let darkGround = grounds["dark"],
               let lightGround = grounds["light"] else {
-            fail("the pages capture in both appearances")
+            fail("the page captures in both appearances")
         }
         check(darkGround + 0.3 < lightGround,
-              "the dark pages are darker than the light ones, so each capture took the appearance it asked for")
+              "the dark page is darker than the light one, so each capture took the appearance it asked for")
 
-        // Network's two empty states, and Monitoring with no session to
-        // list: one line stands where the rows would be.
-        // A page holding one sentence draws few enough colours to pass a
-        // floor of its own, as the menu bar's one small glyph does: the
-        // ground, the section's box and the two lines of words.
-        let emptyPageFloor = 5
-        captureForReview(
-            RotorFSNetworkView(
-                store: networkStore(macs: false), performance: model),
-            width: 920, height: 640, appearance: .darkAqua,
-            colorFloor: emptyPageFloor,
-            as: "network-empty",
-            "Network captures with no Mac to list")
-        captureForReview(
-            RotorFSNetworkView(
-                store: networkStore(macs: false, macsStale: true),
-                performance: model),
-            width: 920, height: 640, appearance: .darkAqua,
-            colorFloor: emptyPageFloor,
-            as: "network-unreadable",
-            "Network captures with a trust inventory it could not read")
         // The sessions card is what the page scrolls to, so its captures
         // are taller than the window: at 640 the card is below the cut and
         // a capture of it would hold nothing to read. The line that stands
@@ -10159,7 +10853,7 @@ private enum RotorFSUIViewTests {
     }
 
     /// What the move of the seven presentations onto the shell is for. A
-    /// trust request that arrives while Network or Monitoring is selected
+    /// trust request that arrives while Monitoring is selected
     /// still reaches the store, and the window puts up its decision sheet
     /// with that page in front. Left on the Map the sheet would not be in
     /// the hierarchy at all, and `windowRequestedTrustIDs` — which the
@@ -10188,16 +10882,14 @@ private enum RotorFSUIViewTests {
               "the store raises Share a Folder from the menu bar")
 
         guard sessionHasGraphicAccess else { return }
-        for page in [RotorFSWindowPage.network, .monitoring] {
-            check(windowPresentsSheet(RotorFSWindowView(
-                store: requested(), performance: RotorFSPerformanceModel(),
-                page: page)),
-                  "the window puts up the decision sheet with \(page.title) selected")
-        }
+        check(windowPresentsSheet(RotorFSWindowView(
+            store: requested(), performance: RotorFSPerformanceModel(),
+            page: .monitoring)),
+              "the window puts up the decision sheet with Monitoring selected")
         check(windowPresentsSheet(RotorFSWindowView(
             store: asking, performance: RotorFSPerformanceModel(),
-            page: .network)),
-              "the window puts up Share a Folder with Network selected")
+            page: .monitoring)),
+              "the window puts up Share a Folder with Monitoring selected")
     }
 
     /// Hosts `view` as a window's content and waits for that window to put
@@ -10205,7 +10897,7 @@ private enum RotorFSUIViewTests {
     /// presents it, so no capture of the content can show one.
     private static func windowPresentsSheet<V: View>(_ view: V) -> Bool {
         _ = applicationConfigured
-        let bounds = NSRect(x: 0, y: 0, width: 1120, height: 640)
+        let bounds = NSRect(x: 0, y: 0, width: 920, height: 640)
         let window = NSWindow(
             contentRect: bounds, styleMask: [.titled],
             backing: .buffered, defer: false)
@@ -10325,18 +11017,36 @@ private enum RotorFSUIViewTests {
                 RotorFSAppSettingsView.notificationsUnaskedButton ==
                 "Turn On…",
             "the unasked footer says macOS has not been asked, and offers the card's own Turn On…")
-        // The automatic reconnect's footer says when RotorFS tries, what
-        // turning it off leaves, and when a change applies.
-        check(
-            RotorFSAppSettingsView.autoReconnectFooter ==
-                "When a connection ends and the folder is still in Finder, RotorFS tries to reconnect it: within seconds, then less often for an hour, and again whenever a cable or network comes back. With this off, folders wait for you to click Reconnect. Changes apply from the next attempt.",
-            "the automatic reconnect footer says when RotorFS tries and what the switch leaves")
-        // The faster-link footer names the links, the cost that makes it a
-        // switch, and what turning it off leaves.
-        check(
-            RotorFSAppSettingsView.autoFasterLinkFooter ==
-                "When a faster way to reach a Mac comes up, such as a Thunderbolt cable, a second cable or Ethernet instead of Wi-Fi, RotorFS upgrades the connection to each folder from that Mac. Apps using a folder pause for a few seconds while RotorFS upgrades its connection. With this off, click Use Faster Link on the folder instead.",
-            "the automatic faster-link footer names the links, the pause and what the switch leaves")
+        // Every switch that costs something says what it does, what it
+        // costs or what turning it off leaves, in a line or two: the
+        // sentence is short enough to read under a switch, and still
+        // names the thing a person would want to know before pressing.
+        let footers: [(String, [String])] = [
+            (RotorFSAppSettingsView.autoReconnectFooter,
+             ["still in Finder", "click Reconnect"]),
+            (RotorFSAppSettingsView.autoFasterLinkFooter,
+             ["upgrades the connection", "pause for a few seconds",
+              "Use Faster Link"]),
+            (RotorFSAppSettingsView.multiLinkFooter,
+             ["up to four", "eject and connect again"]),
+            (RotorFSAppSettingsView.fastReadsFooter,
+             ["two more processor cores"]),
+            (RotorFSAppSettingsView.smallReadsFooter,
+             ["10%", "one more processor core"]),
+            (RotorFSAppSettingsView.folderUpdatesFooter,
+             ["except at the top level", "both Macs"]),
+            (RotorFSAppSettingsView.removalsFooter,
+             ["about 5 seconds", "every 5 seconds"]),
+        ]
+        check(footers.allSatisfy { footer, facts in
+            footer.count <= 200 && footer.hasSuffix(".") &&
+                facts.allSatisfy(footer.contains)
+        }, "every Settings footer is a line or two and still says what the switch does and what it costs")
+        // The faster-link footer says upgrade, as the button's result and
+        // the setting do, and never that a folder moves or switches.
+        check(!RotorFSAppSettingsView.autoFasterLinkFooter.contains("switch") &&
+                !RotorFSAppSettingsView.autoFasterLinkFooter.contains("move"),
+              "the faster-link footer upgrades a connection and moves nothing")
         // The answer is what swaps the footer and puts each button there,
         // which a capture of any one state cannot tell apart: captured at
         // one size, the three answers draw three different panes.
@@ -10344,6 +11054,27 @@ private enum RotorFSUIViewTests {
         checkLaysOut(
             RotorFSAppSettingsView(), width: 480,
             "Settings lays out with the notification switch alone")
+        // Three panes of switches where there was one, and each lays out
+        // far shorter than the screen it has to fit on.
+        for pane in [RotorFSAppSettingsView.Pane.general, .connections,
+                     .advanced] {
+            let hosting = NSHostingView(
+                rootView: RotorFSAppSettingsView(pane: pane))
+            hosting.layoutSubtreeIfNeeded()
+            check(hosting.fittingSize.height > 0 &&
+                    hosting.fittingSize.height < 560,
+                  "Settings’ \(pane.rawValue) pane fits a small MacBook’s screen without scrolling")
+        }
+        for (appearance, name) in appearances {
+            for pane in [RotorFSAppSettingsView.Pane.general, .connections,
+                         .advanced] {
+                captureForReview(
+                    RotorFSAppSettingsView(pane: pane), width: 480,
+                    height: 520, appearance: appearance,
+                    as: "settings-\(pane.rawValue)-\(name)",
+                    "the \(name) \(pane.rawValue) pane of Settings captures for review")
+            }
+        }
         let panes: [Data?] = [
             RotorFSNotificationAuthorization.authorized, .notDetermined,
             .denied,
@@ -10371,8 +11102,8 @@ private enum RotorFSUIViewTests {
         // keeps a capitalised abbreviation whole.
         check(RotorFSCopyButton.sentenceCase("Copy Build Identifier") ==
                 "Copy build identifier" &&
-                RotorFSCopyButton.sentenceCase("Copy Trust ID") ==
-                "Copy trust ID",
+                RotorFSCopyButton.sentenceCase("Copy Pairing ID") ==
+                "Copy pairing ID",
               "a copy command's tooltip is its title in sentence case")
 
         let complete = readyStore()
@@ -10736,7 +11467,8 @@ private enum RotorFSUIViewTests {
                     build: "build-123", mac: "Studio", route: .notConnected,
                     recovery: entry.recoveryIn(stalled)
                 ).recovery == RotorFSReportCode.rfs366.recovery &&
-                RotorFSReportCode.display(local) == local + " RFS-375",
+                RotorFSReportCode.matching(local)?.code == "RFS-375" &&
+                RotorFSReportCode.display(local) == local,
               "the update's sentences carry RFS-375 and their own recovery into a report")
 
         // Without a marker another build is RFS-321, and a failure that
@@ -11231,7 +11963,7 @@ private enum RotorFSUIViewTests {
         check(requestSheet.contains(".keyboardShortcut(.cancelAction)") &&
                 !requestSheet.contains(".keyboardShortcut(.defaultAction)") &&
                 !requestSheet.contains(".keyboardShortcut(.return"),
-              "nothing on the decision sheet is the default, and Not Now is its cancel")
+              "nothing on the decision sheet is the default, and Later is its cancel")
         // The destructive confirmation has no default button either: Return
         // removes nothing, and Cancel is Escape through its role. The OK
         // that stands in for it when nothing can be removed is the default.
@@ -11266,6 +11998,23 @@ private enum RotorFSUIViewTests {
                 entry.contains(
                     "defer{ifpresence==.regular{RotorFSAppWindows.allowFullScreen()}}"),
               "the RotorFS window is the app's principal window, and every presence pass of a regular app gives it full screen")
+        // The View menu lists the two pages ahead of Enter Full Screen and
+        // nothing about a sidebar, since the window has none: the pages are
+        // placed before the sidebar's group and never in its place, which
+        // is where the system puts Enter Full Screen. The Window menu
+        // names the RotorFS window, which SwiftUI lists no item for, and
+        // Help opens the guide rather than standing empty.
+        check(entry.contains(
+                "CommandGroup(before:.sidebar){RotorFSPageCommands()}") &&
+                !entry.contains("SidebarCommands()") &&
+                !entry.contains("CommandGroup(replacing:.sidebar)") &&
+                entry.contains(
+                    "CommandGroup(before:.windowList){RotorFSOpenWindowCommand()}") &&
+                entry.contains(
+                    "CommandGroup(replacing:.help){RotorFSHelpCommands()}") &&
+                entry.contains(
+                    #"Button("RotorFSHelp"){open(RotorFSHelpLink.guide)}"#),
+              "the View menu lists the pages and keeps Enter Full Screen, the Window menu opens the RotorFS window, and Help opens the guide")
 
         let window = unspaced(try source("App/UI/RotorFSWindowView.swift"))
         let resetAlert = window.components(
@@ -11341,6 +12090,25 @@ private enum RotorFSUIViewTests {
         let rows = try source("App/UI/RotorFSRows.swift")
         let confirmationModifier = declaration(
             "RotorFSCardConfirmationAlert", in: rows)
+        // Forget Connection… is a line of its own under the folder row's
+        // words, where its title fits a 300 pt card: at the trailing edge
+        // it was cut to "Forget Connec…" inside its own button, so the
+        // trailing control must not grow one back.
+        let folderRow = unspaced(declaration("RotorFSFolderRowView", in: rows))
+            .components(separatedBy: "privatevartrailing:someView{")
+        check(folderRow.count == 2 &&
+                folderRow[0].contains(
+                    #"ifletmount=forgettableMount{Button("ForgetConnection…")"#) &&
+                !folderRow[1].components(
+                    separatedBy: "privatevarmenuItems:someView{")[0]
+                    .contains("ForgetConnection"),
+              "Forget Connection… sits under the folder row's words and not at its trailing edge")
+        // The share row's switch asks the store before it stops a folder
+        // a Mac has open, or may have: without this branch the switch
+        // would go straight to the stop that cuts that Mac off.
+        check(unspaced(declaration("RotorFSShareRowView", in: rows)).contains(
+                "if!value,use!=.none{openWindow?()store.beginStopShare(share)return}guardpendingSwitch.begin(value)else{return}"),
+              "turning a share's switch off asks first while the share is, or may be, in use")
         for path in try appSourcePaths() {
             let text = unspaced(path == "App/UI/RotorFSRows.swift"
                 ? rows.replacingOccurrences(of: confirmationModifier, with: "")
@@ -11954,9 +12722,13 @@ private enum RotorFSUIViewTests {
 
     /// Whether two captures of the same view at the same size draw the
     /// same thing from `fromX` on. Two segments differ only in what their
-    /// elbow hides, so everything past it has to match pixel for pixel —
+    /// elbow hides, so everything past it has to match —
     /// which is the same statement as "the bolts line up", made without
-    /// hunting for the bolt.
+    /// hunting for the bolt. A channel may differ by two levels of 255:
+    /// the cable is a gradient, the system dithers a gradient, and the
+    /// dither falls differently under a mask that hides something than
+    /// under one that hides nothing. A bolt one pixel out of place
+    /// differs by most of the scale.
     private static func capturesMatch(
         _ lhs: NSBitmapImageRep?, _ rhs: NSBitmapImageRep?,
         fromX: CGFloat, width: CGFloat
@@ -11970,12 +12742,13 @@ private enum RotorFSUIViewTests {
                         .usingColorSpace(.deviceRGB),
                       let right = rhs.colorAt(x: x, y: y)?
                         .usingColorSpace(.deviceRGB) else { return false }
-                guard channel(left.redComponent) ==
-                        channel(right.redComponent),
-                      channel(left.greenComponent) ==
-                        channel(right.greenComponent),
-                      channel(left.blueComponent) ==
-                        channel(right.blueComponent) else { return false }
+                func near(_ lhs: CGFloat, _ rhs: CGFloat) -> Bool {
+                    abs(Int(channel(lhs)) - Int(channel(rhs))) <= 2
+                }
+                guard near(left.redComponent, right.redComponent),
+                      near(left.greenComponent, right.greenComponent),
+                      near(left.blueComponent, right.blueComponent)
+                else { return false }
             }
         }
         return true
@@ -12045,6 +12818,35 @@ private enum RotorFSUIViewTests {
         let least = controller.sizeThatFits(
             in: CGSize(width: width, height: 1)).height
         return ideal > 600 && least < 600
+    }
+
+    /// A card's fill on a captured Map, 6 pt under its top edge, where
+    /// its padding leaves nothing but the fill. The Map sits in the middle
+    /// of its window, so where a card begins depends on what it holds:
+    /// the edge is the first point down column `x` that is not the
+    /// ground's colour.
+    private static func cardFill(
+        in rep: NSBitmapImageRep, x: CGFloat, ground: NSColor,
+        width: CGFloat
+    ) -> NSColor? {
+        cardTop(in: rep, x: x, ground: ground, width: width).map {
+            color(of: rep, x: x, y: $0 + 6, width: width)
+        }
+    }
+
+    /// How far down a captured Map the card in column `x` begins: the
+    /// first point that is not the ground's colour.
+    private static func cardTop(
+        in rep: NSBitmapImageRep, x: CGFloat, ground: NSColor,
+        width: CGFloat
+    ) -> CGFloat? {
+        let height = CGFloat(rep.pixelsHigh) * width / CGFloat(rep.pixelsWide)
+        var y: CGFloat = 2
+        while y < height - 8 {
+            if color(of: rep, x: x, y: y, width: width) != ground { return y }
+            y += 1
+        }
+        return nil
     }
 
     /// Whether a card's fill stands off the page under it as a grouped

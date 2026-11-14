@@ -822,7 +822,7 @@ struct RotorFSPeerControlServerTests {
                     .remoteRevocationAcknowledgedAt) != nil &&
                 Set(try localStore.load().connections.map(\.id)) ==
                     [fencedConnectionID, otherConnectionID],
-            "Remove Trust kept an unfenced saved connection, forgot the fenced one, or reached another Mac's records")
+            "Unpair kept an unfenced saved connection, forgot the fenced one, or reached another Mac's records")
 
         // The fence clears the way an eject clears it. Nothing else
         // revisits a fully acknowledged epoch, so the maintenance pass is
@@ -4960,7 +4960,7 @@ struct RotorFSPeerControlServerTests {
         _ = try service.approvePendingTrust(trustID: trustID)
         try check(
             announcements.get() == [asks, ends],
-            "Trust did not end the announcement once")
+            "Pair did not end the announcement once")
         service.withdrawUnpolledTrustRequests(at: Date())
         try check(
             announcements.get() == [asks, ends],
@@ -4973,10 +4973,10 @@ struct RotorFSPeerControlServerTests {
         try check(
             try service.declinePendingTrust(trustID: trustID) &&
                 !service.declinePendingTrust(trustID: trustID),
-            "Don't Trust did not remove the request it was given")
+            "Decline did not remove the request it was given")
         try check(
             announcements.get() == [asks, ends],
-            "Don't Trust did not end the announcement once")
+            "Decline did not end the announcement once")
 
         // The withdrawal of a request nobody is asking after any more: the
         // refusal the person would have made, made for them, so it ends
@@ -5072,7 +5072,7 @@ struct RotorFSPeerControlServerTests {
             try service.declinePendingTrust(trustID: trustID) &&
                 store.load().peerTrusts.isEmpty &&
                 store.load().peerTrustTransactions.isEmpty,
-            "Don't Trust did not remove the request and its epoch")
+            "Decline did not remove the request and its epoch")
         try check(
             try !service.declinePendingTrust(trustID: trustID),
             "declining a request that is already gone was not a no-op")
@@ -5967,7 +5967,7 @@ struct RotorFSPeerControlServerTests {
             (refusal as? RotorFSPeerTrustPreviousVolumeMounted)?
                 .volumeName == "media" &&
                 refusal?.localizedDescription ==
-                "\u{201C}media\u{201D} is still mounted from the previous trust." &&
+                "\u{201C}media\u{201D} is still mounted from the previous pairing." &&
                 approval() == .awaitingLocalApproval,
             "the answer was given over a mounted previous volume, or the refusal took the question with it")
         // A table RotorFS could not read is never an absence here either:

@@ -1607,17 +1607,17 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             $0.id == connection.peerTrustID
         }) else {
             return .refused(
-                "RotorFS could not read the trust for \u{201C}\(name)\u{201D}. Reload RotorFS, then reconnect.")
+                "RotorFS could not read the pairing for \u{201C}\(name)\u{201D}. Reload RotorFS, then reconnect.")
         }
         // A press that races the revocation is answered by naming the way
         // back rather than the eject alone: with the epoch gone there is
-        // no Connect either, and trusting the Mac again is what has to
+        // no Connect either, and pairing with the Mac again is what has to
         // come first. The row says the same of itself.
         guard peer.state == .active else {
             let peerName = connection.cachedPeerName
             return .refused(peer.state == .revoking || peer.state == .revoked
-                ? "Trust with \(peerName) has been removed, so RotorFS cannot reconnect \u{201C}\(name)\u{201D}. Eject it in Finder; trusting \(peerName) again makes its folders available."
-                : "Trust with \(peerName) is not active, so RotorFS cannot reconnect \u{201C}\(name)\u{201D}.")
+                ? "\(peerName) is no longer paired with this Mac, so RotorFS cannot reconnect \u{201C}\(name)\u{201D}. Eject it in Finder; pairing with \(peerName) again makes its folders available."
+                : "\(peerName) is not paired with this Mac right now, so RotorFS cannot reconnect \u{201C}\(name)\u{201D}.")
         }
         return .ready(
             connection: connection, interruption: interruption,
@@ -1895,7 +1895,7 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         guard let peer = trustedPeers?.first(where: {
             $0.id == connection.peerTrustID
         }), peer.state == .active else {
-            return "Trust with \(connection.cachedPeerName) is not active, so RotorFS cannot upgrade the connection to \u{201C}\(name)\u{201D}."
+            return "\(connection.cachedPeerName) is no longer paired with this Mac, so RotorFS cannot upgrade the connection to \u{201C}\(name)\u{201D}."
         }
         return nil
     }
@@ -6690,7 +6690,7 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             return queue.sync {
                 RotorFSServiceReply(
                     success: false,
-                    message: "The RotorFS peer-control service is not running, so the trust request cannot be answered here.",
+                    message: "RotorFS’s background service isn’t listening for other Macs, so the pairing request can’t be answered here.",
                     status: statusLocked())
             }
         }

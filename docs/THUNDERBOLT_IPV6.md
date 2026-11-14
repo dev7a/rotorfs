@@ -15,9 +15,9 @@ When two or more standalone ports join the same two Macs, a folder reads and
 writes over every Thunderbolt link that proves its RDMA route, up to four. One
 proved link is enough to open the folder. This multi-link mode is on by
 default. To turn it off, switch off **Use multiple Thunderbolt links** in
-**Settings → General**. A change applies after you eject the folder in Finder
-and connect again. Set up every port you will use on both Macs before you add
-a second cable.
+**Settings → Connections**. A change applies after you eject the folder in
+Finder and connect again. Set up every port you will use on both Macs before
+you add a second cable.
 
 ## Why configure a standalone port?
 
@@ -81,12 +81,12 @@ Then add a network service for the port with IPv4 off and IPv6 set to
 ## Verify and pair
 
 Open RotorFS on both Macs. Each Mac appears in the other's window before any
-folder is mounted. Select **Connect…** on the Mac card to open the Trust sheet. Compare
-its pairing code with the other Mac, and select **Trust** on both Macs. RotorFS
-verifies the TLS identity and completes its one-time RDMA proof before it
-activates trust. Open a shared folder and confirm that the app reports
-Thunderbolt. Use the volume in Finder or any other app. The share's Read Only
-or Read & Write setting still applies.
+folder is mounted. Select **Pair…** on the Mac's card to open the pairing
+sheet. Compare its pairing code with the other Mac, and select **Pair** on
+both Macs. RotorFS verifies the TLS identity and completes its one-time RDMA
+proof before the two Macs are paired. Open a shared folder and confirm that
+the app reports Thunderbolt. Use the volume in Finder or any other app. The
+share's Read Only or Read & Write setting still applies.
 
 Each standalone port announces RotorFS on that port alone. A Mac with two
 standalone ports therefore publishes one record per cable.
@@ -94,25 +94,25 @@ standalone ports therefore publishes one record per cable.
 You can leave both cables attached while you pair. Two cables between the same
 two Macs are two links to one Mac, so each Mac shows one card for the other.
 The card uses the link on this Mac's first port by interface name, such as
-`en5` before `en7`. With more than one link, the Trust sheet names that port,
-for example `Pairing over Thunderbolt 4.` The name is macOS's name for the
-port's network interface, as the Thunderbolt Bridge member list in Manage
+`en5` before `en7`. With more than one link, the pairing sheet names that
+port, for example `Pairing over Thunderbolt 4.` The name is macOS's name for
+the port's network interface, as the Thunderbolt Bridge member list in Manage
 Virtual Interfaces shows it. It is not the name of the network service
 RDMALink creates for the port. The number is the port's number on this Mac,
 not a Thunderbolt version. Where macOS gives the port no name, the sheet shows
-its interface name, such as `en5`. The pairing
-runs over the port the sheet names. If that port's cable is removed, or a
-second cable appears while the sheet is open, the request is refused. Select
-**Try Again**, and the sheet names the port the next attempt runs over.
-Pairing over one port does not limit the others: once the Macs trust each
-other, a folder can use every link, as the multi-link mode above describes.
+its interface name, such as `en5`. The pairing runs over the port the sheet
+names. If that port's cable is removed, or a second cable appears while the
+sheet is open, the request is refused. Select **Try Again**, and the sheet
+names the port the next attempt runs over. Pairing over one port does not
+limit the others: once the Macs are paired, a folder can use every link, as
+the multi-link mode above describes.
 
 If you move a cable to another port that is set up on both Macs, Connect uses
 the port the cable is in now. Nothing needs restarting. Give discovery a moment
 to find the new port first. Connect does not try a saved route on a port that
 is no longer up, so it does not wait on the port the cable left.
 
-Macs that already trust each other do not need to pair again. Connect and
+Macs that are already paired do not need to pair again. Connect and
 Reconnect look for fresh standalone routes even when an Ethernet route still
 answers. RotorFS saves a new standalone route only after it proves the RDMA
 route. A discovery failure on one port does not discard the routes found on
@@ -125,7 +125,7 @@ security model gives the full route rules.
 - **No IPv6 address:** check that the port's service is enabled, IPv6 is
   Link-local only, and the cable is active. An address that macOS marks
   tentative, duplicated or detached is not ready.
-- **Mac is missing or Trust is unavailable:** check both Macs' port
+- **Mac is missing or Pair… is unavailable:** check both Macs' port
   membership, RDMA availability and Local Network permission. RotorFS pairs
   only over a port it can prove is standalone, or over the Thunderbolt Bridge.
   An arbitrary Ethernet interface cannot be used for the first pairing.
@@ -162,9 +162,9 @@ same build on both Macs and note its build identifier from **Settings →
 Status**. Start with one cable. A second cable is needed only for multi-link
 reads and writes.
 
-1. Start with two Macs that do not trust each other. If they do, choose
-   **Remove Trust…** first. Check that each Mac discovers the other over
-   standalone IPv6. Compare the pairing code and confirm trust on both Macs.
+1. Start with two Macs that are not paired. If they are, choose **Unpair…**
+   first. Check that each Mac discovers the other over standalone IPv6.
+   Compare the pairing code and select **Pair** on both Macs.
 2. Browse the other Mac's shares and connect one. Read a file and compare its
    hash with the original.
 3. On a Read & Write share, create, overwrite, rename and remove files. On a
@@ -174,8 +174,8 @@ reads and writes.
    the interrupted volume.
 6. Move the cable to another configured port and connect again.
 7. Cancel a pairing on one Mac. Then start another and answer it with
-   **Don’t Trust** on the other Mac.
-8. Choose **Remove Trust…** while a folder from the other Mac is open.
+   **Decline** on the other Mac.
+8. Choose **Unpair…** while a folder from the other Mac is open.
 9. With the cable out, check that Connect falls back to the network.
 10. Check that a Mac with no volume mounted stays visible while the direct
     link is up.

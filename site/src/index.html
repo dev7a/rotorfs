@@ -108,10 +108,10 @@
         <h2 id="see">Every Mac, folder and link, on one map.</h2>
         <ol class="see-steps">
           <li><h3>Share</h3><div class="see-step-text"><p>Share a folder from the Mac that has it, <strong>Read Only</strong> or <strong>Read &amp; Write</strong>.</p></div></li>
-          <li><h3>Pair</h3><div class="see-step-text"><p>Plug in a Thunderbolt cable, and check that both Macs show the same pairing code before you trust the other Mac. You pair two Macs once.</p></div></li>
+          <li><h3>Pair</h3><div class="see-step-text"><p>Plug in a Thunderbolt cable, check that both Macs show the same pairing code, and click <strong>Pair</strong> on each. You pair two Macs once.</p></div></li>
           <li><h3>Open</h3><div class="see-step-text"><p>Click <strong>Connect</strong> on a folder another Mac shares. It opens in Finder as a volume that every app can use.</p></div></li>
-          <li><h3>Watch</h3><div class="see-step-text"><p>Each link shows its traffic as it happens: here about 17 GB/s one way and 6.5 GB/s the other, over two cables.</p></div></li>
-          <li><h3>Measure</h3><div class="see-step-text"><p>The Monitoring page adds it up: the rates, the totals over a time range you choose, from a minute to an hour, and which Macs use which folders.</p></div></li>
+          <li><h3>Watch</h3><div class="see-step-text"><p>Each link shows its traffic as it happens: here about 17 GB/s one way and 7 GB/s the other, over two cables.</p></div></li>
+          <li><h3>Measure</h3><div class="see-step-text"><p>Monitoring adds it up: the rates, the totals over a time range you choose, from a minute to an hour, and which Macs use which folders.</p></div></li>
         </ol>
       </div>
       <div class="see-frame">
@@ -119,16 +119,16 @@
           <figure class="shot see-shot">
             <picture>
               <source media="(prefers-color-scheme: light)" srcset="assets/shots/tour-map-light.png">
-              <img src="assets/shots/tour-map-dark.png" width="1640" height="1163" loading="lazy" alt="The MacBook Pro’s RotorFS window on the Map page, with each Mac drawn as its model. The MacBook Pro, this Mac, shares its Downloads folder, read and write. The Mac Studio, which it trusts, shares Downloads, read and write, and hub, read only, and both are open on the MacBook Pro at /Volumes/Downloads and /Volumes/hub. The pairing code for the two Macs is 4XY · GCT. The Thunderbolt connection between them uses two links and carries about 17 GB/s one way and 6.5 GB/s the other while the MacBook Pro reads from hub and writes into the Mac Studio’s Downloads.">
+              <img src="assets/shots/tour-map-dark.png" width="1640" height="1163" loading="lazy" alt="The MacBook Pro’s RotorFS window showing the Map, with each Mac drawn as its model. The MacBook Pro, this Mac, shares its Downloads folder, read and write. The Mac Studio, which it is paired with, shares Downloads, read and write, and hub, read only, and both are open on the MacBook Pro. The Thunderbolt connection between them uses two links and carries about 17 GB/s one way and 7 GB/s the other while the MacBook Pro reads from hub and writes into the Mac Studio’s Downloads.">
             </picture>
-            <figcaption>The Map on the MacBook Pro. It shows the Mac you’re using and the Macs it trusts, each drawn as its model, with the folders each one shares and the traffic on each link.</figcaption>
+            <figcaption>The Map on the MacBook Pro. It shows the Mac you’re using and the Macs it is paired with, each drawn as its model, with the folders each one shares and the traffic on each link.</figcaption>
           </figure>
           <figure class="shot see-shot">
             <picture>
               <source media="(prefers-color-scheme: light)" srcset="assets/shots/tour-monitoring-light.png">
-              <img src="assets/shots/tour-monitoring-dark.png" width="1640" height="1163" loading="lazy" alt="The MacBook Pro’s RotorFS Monitoring page during a two-cable read and write. The read gauge shows about 17 GB/s and the write gauge about 6.8 GB/s, of 20 GB/s; the one-minute chart stays near those rates; the Mac Studio’s row shows about 1 TB read and 390 GB written in the last minute; and the Sessions table lists the MacBook Pro’s Downloads, read and write, used by the Mac Studio over Thunderbolt RDMA.">
+              <img src="assets/shots/tour-monitoring-dark.png" width="1640" height="1163" loading="lazy" alt="The MacBook Pro’s RotorFS window showing Monitoring during a two-cable read and write. The read gauge shows about 17 GB/s and the write gauge about 6.8 GB/s; the one-minute chart stays near those rates; the Mac Studio’s row shows about 1 TB read and 400 GB written in the last minute; and a table lists the MacBook Pro’s Downloads, read and write, in use by the Mac Studio over Thunderbolt.">
             </picture>
-            <figcaption>The Monitoring page on the MacBook Pro as it reads a 50 GB model file from the Mac Studio’s <code>hub</code> folder and writes into the Mac Studio’s <code>Downloads</code> folder at the same time, over two cables.</figcaption>
+            <figcaption>Monitoring on the MacBook Pro as it reads a 50 GB model file from the Mac Studio’s <code>hub</code> folder and writes into the Mac Studio’s <code>Downloads</code> folder at the same time, over two cables.</figcaption>
           </figure>
           <div class="see-spot" aria-hidden="true"></div>
           <p class="see-chip" aria-hidden="true"></p>
@@ -269,15 +269,15 @@
       <li><h3>Both come out</h3><p>The volume stays in Finder, and RotorFS reconnects it by itself within seconds, over Ethernet or Wi-Fi inside TLS 1.3. A write in progress when the last cable came out fails.</p></li>
       <li><h3>Plugged back in</h3><p>A few seconds after the link comes up, RotorFS upgrades the connection back to RDMA, without an eject. The row says <strong>Upgrading the connection…</strong> meanwhile, and apps wait a few seconds.</p></li>
     </ol>
-    <p class="fine">To reconnect and upgrade only when you choose, turn off <strong>Reconnect folders automatically</strong> and <strong>Upgrade connections automatically</strong> in <strong>Settings → General</strong>. Losing one of several cables still downgrades the connection at once.</p>
+    <p class="fine">To reconnect and upgrade only when you choose, turn off <strong>Reconnect folders automatically</strong> and <strong>Upgrade connections automatically</strong> in <strong>Settings → Connections</strong>. Losing one of several cables still downgrades the connection at once.</p>
   </div>
 </section>
 
-<section class="section pair" aria-labelledby="trust">
+<section class="section pair" aria-labelledby="security">
   <div class="wrap pair-grid">
     <div class="section-head">
-      <p class="eyebrow">Trust</p>
-      <h2 id="trust">Paired once, by sight.</h2>
+      <p class="eyebrow">Security</p>
+      <h2 id="security">Paired once, by sight.</h2>
       <p>Two Macs pair over the cable, once, after you check that both show the same six-character code. On every connection after that, each Mac checks the other’s identity with mutual TLS 1.3. A Mac’s name or address never grants access.</p>
     </div>
     <div class="pair-scene">
@@ -327,7 +327,7 @@
     <div class="points">
       <div>
         <h3>No account, no server, nothing collected</h3>
-        <p>RotorFS connects only to your other Macs, and it has no analytics, crash reporting or update check. To let your Macs find each other, each Mac announces itself over Bonjour: by name on the Thunderbolt cable, and on Ethernet and Wi-Fi only with a random tag, while it trusts another Mac. The <a href="privacy/">privacy policy</a> lists everything RotorFS announces, sends and stores.</p>
+        <p>RotorFS connects only to your other Macs, and it has no analytics, crash reporting or update check. To let your Macs find each other, each Mac announces itself over Bonjour: by name on the Thunderbolt cable, and on Ethernet and Wi-Fi only with a random tag, while it is paired with another Mac. The <a href="privacy/">privacy policy</a> lists everything RotorFS announces, sends and stores.</p>
       </div>
       <div>
         <h3>Confined</h3>

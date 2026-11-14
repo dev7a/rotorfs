@@ -95,6 +95,7 @@ private enum RotorFSAppLifecycleTests {
         checkRegistrationChanges()
         checkNotificationPreference()
         checkAppPresence()
+        checkQuitNotice()
         // What this suite can say about Settings' General pane is that it
         // builds with no store in the binary at all, which is the whole
         // worth of its being store-free; the binary compiling is that
@@ -103,34 +104,69 @@ private enum RotorFSAppLifecycleTests {
         print("RotorFSAppLifecycleTests passed")
     }
 
+    /// The first Quit with something still shared or open says that it
+    /// stays so, and no Quit after it does; a logout or a restart is never
+    /// held up, and a Quit with nothing running has nothing to say.
+    private static func checkQuitNotice() {
+        let suite = "rotorfs-quit-notice-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            check(false, "a scratch defaults suite opens")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        check(
+            RotorFSQuitNotice.isDue(
+                hasSharingToContinue: true, isQuitFromRotorFS: true,
+                in: defaults) &&
+                !RotorFSQuitNotice.isDue(
+                    hasSharingToContinue: false, isQuitFromRotorFS: true,
+                    in: defaults) &&
+                !RotorFSQuitNotice.isDue(
+                    hasSharingToContinue: true, isQuitFromRotorFS: false,
+                    in: defaults),
+            "the Quit notice is due for RotorFS's own Quit with something still shared or open, and never for a quit another process asks for")
+        RotorFSQuitNotice.markShown(in: defaults)
+        check(
+            !RotorFSQuitNotice.isDue(
+                hasSharingToContinue: true, isQuitFromRotorFS: true,
+                in: defaults) &&
+                RotorFSQuitNotice.title ==
+                    "Shared folders stay on after you quit RotorFS." &&
+                RotorFSQuitNotice.message.contains("eject it in Finder"),
+            "the Quit notice is said once, and says how a folder is really stopped")
+    }
+
     /// The policy is a function of two facts, so a recompute that reads
-    /// the same windows sets the same policy.
+    /// the same windows sets the same policy. Minimize and Hide are undone
+    /// from the Dock and the app switcher, so neither takes RotorFS out of
+    /// them; only closing the last window does.
     private static func checkAppPresence() {
         check(
-            RotorFSAppPresence.resolve(
-                hasVisibleAppWindow: true, isAppHidden: false) == .regular,
-            "a visible app window makes RotorFS a regular app")
+            RotorFSAppPresence.resolve(hasOpenAppWindow: true) == .regular,
+            "an open app window makes RotorFS a regular app")
+        check(
+            RotorFSAppPresence.resolve(hasOpenAppWindow: false) == .accessory,
+            "no open app window leaves RotorFS in the menu bar alone")
         check(
             RotorFSAppPresence.resolve(
-                hasVisibleAppWindow: false, isAppHidden: false) ==
-                .accessory,
-            "no visible app window leaves RotorFS in the menu bar alone")
-        check(
-            RotorFSAppPresence.resolve(
-                hasVisibleAppWindow: true, isAppHidden: true) == .accessory,
-            "hiding the app takes the Dock icon with its windows")
-        check(
-            RotorFSAppPresence.resolve(
-                hasVisibleAppWindow: false, isAppHidden: true) == .accessory,
-            "a hidden app with nothing on screen stays in the menu bar")
-        check(
-            RotorFSAppPresence.resolve(
-                hasVisibleAppWindow: false, isAppHidden: false,
-                showsMenuBarExtra: false) == .regular &&
-                RotorFSAppPresence.resolve(
-                    hasVisibleAppWindow: false, isAppHidden: true,
-                    showsMenuBarExtra: false) == .regular,
+                hasOpenAppWindow: false, showsMenuBarExtra: false) == .regular,
             "with the menu bar item off the Dock icon stays, the one way back")
+        check(
+            RotorFSAppPresence.hasOpenWindow(
+                previous: false, onScreenOrMiniaturized: true,
+                isAppHidden: false) &&
+                !RotorFSAppPresence.hasOpenWindow(
+                    previous: true, onScreenOrMiniaturized: false,
+                    isAppHidden: false),
+            "while the app is not hidden a window is open exactly while it is on screen or in the Dock")
+        check(
+            RotorFSAppPresence.hasOpenWindow(
+                previous: true, onScreenOrMiniaturized: false,
+                isAppHidden: true) &&
+                !RotorFSAppPresence.hasOpenWindow(
+                    previous: false, onScreenOrMiniaturized: false,
+                    isAppHidden: true),
+            "hiding the app closes nothing: what was open before the hide is open through it, so the Dock icon stays")
         check(
             RotorFSMenuBarPreference.isShown(in: UserDefaults(suiteName: "RotorFSMenuBarPreferenceTest-\(UUID())")!),
             "the menu bar item is shown until the user turns it off")
