@@ -12823,8 +12823,7 @@ private enum RotorFSUIViewTests {
     /// A card's fill on a captured Map, 6 pt under its top edge, where
     /// its padding leaves nothing but the fill. The Map sits in the middle
     /// of its window, so where a card begins depends on what it holds:
-    /// the edge is the first point down column `x` that is not the
-    /// ground's colour.
+    /// the edge is found down column `x`, as `cardTop` describes.
     private static func cardFill(
         in rep: NSBitmapImageRep, x: CGFloat, ground: NSColor,
         width: CGFloat
@@ -12835,7 +12834,11 @@ private enum RotorFSUIViewTests {
     }
 
     /// How far down a captured Map the card in column `x` begins: the
-    /// first point that is not the ground's colour.
+    /// first point from which the column stays off the ground's colour for
+    /// 8 pt. A line across the Map is thinner than that and is passed
+    /// over: with Reduce Transparency on, a 2 pt hairline runs across the
+    /// window above the cards, and the first point off the ground would
+    /// be on it.
     private static func cardTop(
         in rep: NSBitmapImageRep, x: CGFloat, ground: NSColor,
         width: CGFloat
@@ -12843,7 +12846,11 @@ private enum RotorFSUIViewTests {
         let height = CGFloat(rep.pixelsHigh) * width / CGFloat(rep.pixelsWide)
         var y: CGFloat = 2
         while y < height - 8 {
-            if color(of: rep, x: x, y: y, width: width) != ground { return y }
+            if (0..<8).allSatisfy({
+                color(of: rep, x: x, y: y + CGFloat($0), width: width) != ground
+            }) {
+                return y
+            }
             y += 1
         }
         return nil
