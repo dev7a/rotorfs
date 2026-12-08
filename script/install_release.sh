@@ -65,8 +65,8 @@ INSTALL_COMPLETE=0
 # The processes of an installed RotorFS, as their command lines read.
 # launchd starts the Agent by a path relative to the app bundle, so its
 # command line is the relative path and the name is what identifies it;
-# the extension's carries arguments after the path.
-APP_PROCESS='^/Applications/RotorFS[.]app/Contents/MacOS/RotorFS$'
+# the app's and the extension's can carry arguments after the path.
+APP_PROCESS='^/Applications/RotorFS[.]app/Contents/MacOS/RotorFS( |$)'
 AGENT_PROCESS='(^|/)RotorFSAgent[.]app/Contents/MacOS/RotorFSAgent$'
 EXTENSION_PROCESS='^/Applications/RotorFS[.]app/Contents/Helpers/RotorFSAgent[.]app/Contents/Extensions/RotorFSFileSystem[.]appex/Contents/MacOS/RotorFSFileSystem( |$)'
 

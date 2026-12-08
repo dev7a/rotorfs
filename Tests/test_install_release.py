@@ -1,5 +1,6 @@
 """Run the installer against temporary bundles and fake macOS services."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -46,7 +48,7 @@ class InstallReleaseTests(unittest.TestCase):
             FIXTURE_IMAGE_APP=str(self.image_app),
             ROTORFS_DISTRIBUTION_TEAM="ABCDEFGHIJ",
         )
-        self.fake = "#!" + FAKE_PYTHON + " -S\n" + '''import json, os, pathlib, shutil, sys
+        self.fake = "#!" + FAKE_PYTHON + " -S\n" + '''import json, os, pathlib, re, shutil, sys
 name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 root = pathlib.Path(os.environ['FIXTURE_ROOT'])
@@ -101,7 +103,10 @@ elif name == 'PlistBuddy':
 elif name == 'ditto':
     shutil.copytree(*args)
 elif name == 'pgrep':
-    if (root / 'agent-running').exists() and 'RotorFSAgent' in args[-1]:
+    app_cmdline = root / 'app-cmdline'
+    if app_cmdline.exists() and re.search(args[-1], app_cmdline.read_text().strip()):
+        print('6200')
+    elif (root / 'agent-running').exists() and 'RotorFSAgent' in args[-1]:
         print('6100')
     else:
         sys.exit(1)
@@ -179,7 +184,13 @@ elif name == 'rm':
     shutil.rmtree(target)
 elif name == 'spctl':
     print('accepted')
-elif name in ('pkill', 'osascript'):
+elif name == 'osascript':
+    app_cmdline = root / 'app-cmdline'
+    if app_cmdline.exists() and 'quit' in ' '.join(args):
+        app_cmdline.unlink()
+    else:
+        sys.exit(99)
+elif name == 'pkill':
     sys.exit(99)
 elif name not in ('codesign', 'diskutil', 'lsregister', 'install_hygiene',
                   'open', 'netstat', 'lsof', 'sleep'):
@@ -587,6 +598,85 @@ elif name not in ('codesign', 'diskutil', 'lsregister', 'install_hygiene',
                 self.assertEqual(self.calls("install_hygiene"), [])
                 self.assertEqual(self.calls("open"), [])
 
+    def test_running_app_with_arguments_is_matched_and_quit(self):
+        # macOS launches or restores RotorFS with trailing Cocoa/window flags
+        # (such as -NSWindow Frame ... -RotorFSWindowPage macs). APP_PROCESS
+        # must match both bare and argument-bearing command lines without
+        # matching another executable name that merely shares the prefix.
+        for cmdline, expected_quit in (
+            ("/Applications/RotorFS.app/Contents/MacOS/RotorFS -NSWindow Frame Main -RotorFSWindowPage macs", True),
+            ("/Applications/RotorFS.app/Contents/MacOS/RotorFS", True),
+            ("/Applications/RotorFS.app/Contents/MacOS/RotorFSExtra -flag", False),
+        ):
+            with self.subTest(cmdline=cmdline):
+                self.set_record()
+                (self.app / "fixture-build").write_text("old")
+                self.calls_path.unlink(missing_ok=True)
+                (self.root / "app-cmdline").write_text(cmdline)
+                result = self.run_install()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((self.app / "fixture-build").read_text(), "new")
+                self.assertEqual(len(self.calls("osascript")), int(expected_quit))
+                self.assertEqual(self.calls("pkill"), [])
+                self.assertEqual((self.root / "app-cmdline").exists(), not expected_quit)
+                (self.root / "app-cmdline").unlink(missing_ok=True)
+
+        # Another user running RotorFS with trailing arguments is also refused
+        # before any bundle replacement occurs.
+        self.set_record()
+        (self.app / "fixture-build").write_text("old")
+        self.calls_path.unlink(missing_ok=True)
+        (self.root / "app-cmdline").write_text(
+            "/Applications/RotorFS.app/Contents/MacOS/RotorFS -RotorFSWindowPage macs"
+        )
+        self.env["FIXTURE_AGENT_UID"] = "502"
+        result = self.run_install()
+        del self.env["FIXTURE_AGENT_UID"]
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("another user", result.stderr)
+        self.assertEqual((self.app / "fixture-build").read_text(), "old")
+        self.assertEqual(self.calls("osascript"), [])
+        self.assertEqual(self.calls("mv"), [])
+
+
+def run_installer_shard(names):
+    return subprocess.run(
+        [sys.executable, __file__, "-v", *names],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+
+
+def run_parallel_installer_tests(workers):
+    # Use unittest's usual case discovery. Each case has its own installer
+    # fixture, and each shard runs in a separate Python process.
+    suites = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    names = [case.id().removeprefix("__main__.") for suite in suites for case in suite]
+    if not names:
+        sys.exit("No installer tests discovered")
+    workers = min(workers, len(names))
+    shards = [names[index::workers] for index in range(workers)]
+
+    start = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(run_installer_shard, shards))
+    elapsed = time.perf_counter() - start
+    for result in results:
+        print(result.stdout, end="")
+    if any(result.returncode != 0 for result in results):
+        return 1
+    print(f"Ran {len(names)} installer tests in {elapsed:.3f}s with {workers} workers")
+    return 0
+
 
 if __name__ == "__main__":
+    # Explicit unittest arguments still select and run tests the usual way.
+    if len(sys.argv) == 1:
+        try:
+            workers = int(os.environ.get("ROTORFS_INSTALLER_TEST_WORKERS", "1"))
+        except ValueError:
+            sys.exit("ROTORFS_INSTALLER_TEST_WORKERS must be a positive integer")
+        if workers < 1:
+            sys.exit("ROTORFS_INSTALLER_TEST_WORKERS must be a positive integer")
+        if workers > 1:
+            sys.exit(run_parallel_installer_tests(workers))
     unittest.main()

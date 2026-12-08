@@ -52,6 +52,41 @@ rotorfs_profile_authorizes_identity_group() {
   return 1
 }
 
+# Return success only when signed entitlements carry exactly the two App
+# Groups the Agent and the FSKit extension hold, in this order: the IPC
+# group, and then the group that names their shared memory. The order is
+# checked because the scripts that name the Agent's Mach service and find
+# the group container read the first group.
+rotorfs_signed_entitlements_carry_agent_groups() {
+  if [[ $# -ne 2 ]]; then
+    return 2
+  fi
+
+  local entitlements_plist="$1"
+  local team_id="$2"
+  local groups_key='com.apple.security.application-groups'
+  local groups_key_path='com\.apple\.security\.application-groups'
+
+  [[ "$team_id" =~ ^[A-Z0-9]{10}$ ]] || return 1
+  [[ -f "$entitlements_plist" && ! -L "$entitlements_plist" ]] || return 1
+  /usr/bin/plutil -lint "$entitlements_plist" >/dev/null 2>&1 || return 1
+  # PlistBuddy reads :0 from a dictionary with a key named 0 as it does
+  # from an array, so the value's type is checked first.
+  [[ "$(/usr/bin/plutil -type "$groups_key_path" \
+      "$entitlements_plist" 2>/dev/null || true)" == array ]] || return 1
+  [[ "$(/usr/libexec/PlistBuddy -c "Print :$groups_key:0" \
+      "$entitlements_plist" 2>/dev/null || true)" == \
+      "$team_id.com.dev7a.RotorFS.ipc" ]] || return 1
+  [[ "$(/usr/libexec/PlistBuddy -c "Print :$groups_key:1" \
+      "$entitlements_plist" 2>/dev/null || true)" == \
+      "$team_id.rotorfs" ]] || return 1
+  if /usr/libexec/PlistBuddy -c "Print :$groups_key:2" \
+      "$entitlements_plist" >/dev/null 2>&1; then
+    return 1
+  fi
+  return 0
+}
+
 # Signed macOS code uses the prefixed spelling. Reject both spellings so a
 # packaging-tool change cannot make a debuggable component pass this gate.
 rotorfs_signed_entitlements_are_non_debuggable() {
