@@ -16,8 +16,8 @@ Everything in src is copied as it is, except dotfiles and src/_partials. On the 
 - a page with <!-- build:toc --> gets a list of links to its <h2 id> headings;
 - index.html gets the home-lab drawing from docs/images/lab-dark.svg where it says <!-- build:lab -->,
   without its backdrop, frame and caption, which the page draws itself, and without the light sweep
-  across its floor, which styles.css draws (.lab-sweep); styles.css also recolors the drawing for light
-  mode;
+  across its floor, which styles.css draws (.lab-sweep); styles.css also repaints the drawing as a
+  blueprint;
 - the screenshots in IMAGES, which the guide shows, are copied from docs/images into dist/assets/shots;
 - dist/sitemap.xml lists every page but 404.html.
 SITE_URL is the one place the site's address is written; moving the site to its own domain means
@@ -35,7 +35,7 @@ SRC = SITE / "src"
 DIST = SITE / "dist"
 PARTIALS = SRC / "_partials"
 LAB = REPO / "docs/images/lab-dark.svg"
-IMAGES = ["map-dark.png", "map-light.png"]
+IMAGES = ["macs-dark.png", "macs-light.png"]
 
 PLACEHOLDER = re.compile(r"<!-- build:([a-z-]+) -->")
 TITLE = re.compile(r"<title>([^<]+)</title>")

@@ -20,13 +20,13 @@ Exits 1 with one line per problem unless all of these hold:
   <!-- build: placeholder.
 - The text uses only characters in the fonts' latin subsets, plus → and ⌘, which the system font draws.
 - sitemap.xml lists every page but 404.html, and og:image is a 1200 × 630 PNG.
-- Every fill and stroke color in the home page's drawing has a light-mode rule in styles.css, every
-  such rule names a color the drawing uses, and the gradients the light-mode rules recolor exist.
+- Every fill and stroke color in the home page's drawing has a repaint rule in styles.css, every such
+  rule names a color the drawing uses, and the gradients the repaint rules recolor exist.
 - Every class that the drawing's own <style> animates is one that styles.css holds still for the Pause
   button and the dive, and the drawing animates nothing but classes.
 - The pulses on the drawing follow paths it draws, their clip leaves out exactly its label boxes, and
-  the MacBook Pro screen that site.js maps the Map screenshot onto (SCREEN and LIFT) is the one the
-  drawing draws.
+  the MacBook Pro screen that site.js maps the screenshot of the Macs view onto (SCREEN and LIFT) is
+  the one the drawing draws.
 Standard library only.
 """
 import html.parser
@@ -56,8 +56,8 @@ SYSTEM_GLYPHS = {"→", "⌘"}
 URL_ATTRS = {"src", "href", "srcset", "poster", "data", "xlink:href", "action", "formaction"}
 LOADING_TAGS = {"link", "script", "img", "source", "style", "svg", "video", "audio", "iframe", "object"}
 LAB_COLOR = re.compile(r'\b(fill|stroke)="(#[0-9a-fA-F]{3,6})"')
-LIGHT_RULE = re.compile(r'\.lab-art \[(fill|stroke)="(#[0-9a-fA-F]{3,6})"\]')
-LIGHT_GRADIENT = re.compile(r"\.lab-art #(b-[a-z]+) stop")
+REPAINT_RULE = re.compile(r'\.lab-art \[(fill|stroke)="(#[0-9a-fA-F]{3,6})"\]')
+REPAINT_GRADIENT = re.compile(r"\.lab-art #(b-[a-z]+) stop")
 
 problems = []
 
@@ -260,7 +260,7 @@ def check_css(name):
 
 
 def check_lab():
-    """The light-mode rules in styles.css cover the drawing's colors, and only those."""
+    """The repaint rules in styles.css cover the drawing's colors, and only those."""
     page = (DIST / "index.html").read_text(encoding="utf-8")
     drawing = re.search(r'<svg class="lab-art".*?</svg>', page, re.S)
     if not drawing:
@@ -268,12 +268,12 @@ def check_lab():
         return
     css = (DIST / "styles.css").read_text(encoding="utf-8")
     used = {(kind, color.lower()) for kind, color in LAB_COLOR.findall(drawing.group(0))}
-    ruled = {(kind, color.lower()) for kind, color in LIGHT_RULE.findall(css)}
+    ruled = {(kind, color.lower()) for kind, color in REPAINT_RULE.findall(css)}
     for kind, color in sorted(used - ruled):
-        problem(f"styles.css has no light-mode rule for the drawing's {kind} {color}")
+        problem(f"styles.css has no repaint rule for the drawing's {kind} {color}")
     for kind, color in sorted(ruled - used):
-        problem(f"styles.css has a light-mode rule for {kind} {color}, which the drawing doesn't use")
-    for gradient in sorted(set(LIGHT_GRADIENT.findall(css))):
+        problem(f"styles.css has a repaint rule for {kind} {color}, which the drawing doesn't use")
+    for gradient in sorted(set(REPAINT_GRADIENT.findall(css))):
         if f'id="{gradient}"' not in drawing.group(0):
             problem(f"styles.css recolors #{gradient}, which the drawing doesn't define")
 

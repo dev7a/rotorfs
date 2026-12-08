@@ -20,9 +20,10 @@ Then open <http://localhost:8000/>.
 - `build.py` deletes `site/dist` and copies `site/src` into it. On the way it
   gives every page the shared head, header and footer from `src/_partials`,
   adds a table of contents to the docs pages, puts the home-lab drawing from
-  `docs/images/lab-dark.svg` into the home page, copies the guide's Map
-  screenshots from `docs/images`, and writes `sitemap.xml`. Its docstring has
-  the details. The same input always gives byte-identical output.
+  `docs/images/lab-dark.svg` into the home page, copies the guide's
+  screenshots of the Macs view from `docs/images`, and writes `sitemap.xml`.
+  Its docstring has the details. The same input always gives byte-identical
+  output.
 - `check.py` fails with one line per problem unless every page has its title,
   description and headings in order, every URL resolves to a file in `dist`,
   nothing loads from another origin, every page carries the expected
@@ -56,33 +57,35 @@ site/
     privacy/            the privacy policy
     404.html            the page GitHub Pages serves for a missing path
     styles.css          every style; dark by default, light under prefers-color-scheme
-    site.js             the home page's motion: the dive into the Map, the race,
-                        the routes and the pairing codes, and the Pause button
+    site.js             the home page's motion: the dive into the Macs view, the
+                        race, the routes and the pairing codes, and the Pause
+                        button
     assets/
       fonts/            Geist, Geist Mono and Instrument Serif (latin), with their licences
       icon-*.png        the app icon, from App/AppIcon.icon
       og.png            the 1200 × 630 link preview image
-      shots/tour-*.png  the Map and Monitoring screenshots for the home page's tour
+      shots/tour-*.png  the screenshots of the Macs view and Monitoring for the
+                        home page's tour
   dist/                 the built site (not committed)
 ```
 
 The drawing and the guide's screenshots come from `docs/images`, where the
 README uses them too, so the two stay the same. The home page's tour has
-screenshots of its own, `assets/shots/tour-*.png`, taken on the MacBook Pro
-that the drawing's screen shows. `styles.css` repaints the drawing for
-light mode, from the same colors as `docs/images/lab-light.svg`.
+screenshots of its own, `assets/shots/tour-*.png`, taken on the Mac Studio
+with M3 Ultra. `styles.css` repaints the drawing for light mode, from the same
+colors as `docs/images/lab-light.svg`.
 
 The home page's motion is fitted to those images. The pulses in `index.html`
 retrace the drawing's cables and are clipped out of its label boxes, and
-`site.js` maps the Map screenshot onto the drawing's MacBook Pro screen;
-`check.py` fails if the drawing stops matching any of them, or animates a
-class that `styles.css` doesn't hold still for the Pause button and the dive.
-The light sweep across the drawing's floor is drawn by `styles.css`
+`site.js` maps the screenshot of the Macs view onto the drawing's MacBook Pro
+screen; `check.py` fails if the drawing stops matching any of them, or
+animates a class that `styles.css` doesn't hold still for the Pause button and
+the dive. The light sweep across the drawing's floor is drawn by `styles.css`
 (`.lab-sweep`) from the drawing's numbers, so that Safari can move it without
 drawing the floor again; `build.py` takes it out of the drawing and stops if
 those numbers change, so that `styles.css` can be updated to match. In
 `site.js`, `WIN` is the app's window in the screenshots' pixels, which gives
-the tour's frame its shape and crops the screenshots to it, and the Map tour's
+the tour's frame its shape and crops the screenshots to it, and the tour's
 stops are boxes measured in the same pixels. Several texts repeat what the
 screenshots show, such as the rates and the pairing code: the tour's labels
 (`STOPS` in `site.js`), and in `index.html` the tour's steps, the screenshots'

@@ -27,7 +27,7 @@ on:
     paths:
       - 'site/**'
       - 'docs/images/lab-dark.svg'
-      - 'docs/images/map-*.png'
+      - 'docs/images/macs-*.png'
       - 'docs/images/monitoring-*.png'
       - '.github/workflows/pages.yml'
   push:
@@ -35,7 +35,7 @@ on:
     paths:
       - 'site/**'
       - 'docs/images/lab-dark.svg'
-      - 'docs/images/map-*.png'
+      - 'docs/images/macs-*.png'
       - 'docs/images/monitoring-*.png'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
