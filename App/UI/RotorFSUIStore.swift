@@ -130,7 +130,9 @@ private struct RotorFSPhysicalPeerRetentionRecord {
             hardwareModel: peer.hardwareModel,
             lastSeenAt: disappearedDate,
             portLabel: peer.portLabel, linkCount: peer.linkCount,
-            standaloneLinkCount: peer.standaloneLinkCount)
+            standaloneLinkCount: peer.standaloneLinkCount,
+            folderLinkCount: peer.folderLinkCount,
+            links: peer.links)
     }
 }
 
@@ -160,11 +162,11 @@ final class RotorFSUIStore {
     /// `windowIsModal`, so nothing else asks over it.
     private(set) var configurationReset: RotorFSConfigurationResetState?
 
-    /// Per-folder Connect state on the Map, keyed by row ID — the trust and
-    /// the remote share, the one identity a folder keeps from catalog-only
-    /// row to saved connection. A press marks its row pending at once; the
-    /// folders connect one at a time behind `connectTurn`, and the other
-    /// rows stay interactive meanwhile.
+    /// Per-folder Connect state in the Macs view, keyed by row ID — the
+    /// trust and the remote share, the one identity a folder keeps from
+    /// catalog-only row to saved connection. A press marks its row pending
+    /// at once; the folders connect one at a time behind `connectTurn`, and
+    /// the other rows stay interactive meanwhile.
     private(set) var pendingFolders: Set<RotorFSMacFolderRow.ID> = []
     /// The rows of `pendingFolders` whose press is a Use Faster Link, so
     /// the row can say RotorFS is upgrading the connection rather than
@@ -211,14 +213,14 @@ final class RotorFSUIStore {
     /// shows it until the extension is allowed.
     private(set) var fileSystemExtensionSettingsInstruction: String?
     private(set) var isRefreshing = false
-    /// The row or card a click chose on the Map: what the Folder and Mac
-    /// menus act on. Nil until something is clicked, and again when the
-    /// thing it named leaves the Map.
+    /// The row or card a click chose in the Macs view: what the Folder and
+    /// Mac menus act on. Nil until something is clicked, and again when
+    /// the thing it named leaves the Macs view.
     var selection: RotorFSMapSelection?
     /// Appearance › Folder color as last read, so the folder tiles follow
     /// it (`RotorFSPalette.folderColor(named:)`). macOS posts nothing an
     /// app can observe for it, so it is read with every poll, which is
-    /// how a change reaches the Map within one interval.
+    /// how a change reaches the Macs view within one interval.
     private(set) var folderColorName: String? =
         RotorFSPalette.currentFolderColorName()
     private(set) var isPerformingServiceAction = false
@@ -485,7 +487,7 @@ final class RotorFSUIStore {
             guard call.register(client) else { throw CancellationError() }
             return try client.requestTrustNotificationAuthorization()
         }
-    /// The Agent's start verb for a saved connection the Map's Connect
+    /// The Agent's start verb for a saved connection the Macs view's Connect
     /// takes, as a property so a test can drive the whole per-row Connect
     /// without an Agent. Like the browse and the trust call it registers
     /// its client on the handle a cancellation reaches, so terminating the
@@ -552,11 +554,11 @@ final class RotorFSUIStore {
     private static let physicalPeerRetentionDuration = Duration.seconds(15)
     /// An online trusted Mac's catalog is browsed again no more than this
     /// often; the Agent persists what it fetched and status carries it. A
-    /// minute was long enough that a folder the other Mac had just shared
-    /// or stopped sharing sat wrong on the card while the user watched it,
-    /// which reads as the Map being broken rather than behind. It is
-    /// declared beside the snapshot because the wired sentence a row can
-    /// carry is only as current as this browse makes its evidence.
+    /// minute is long enough that a folder the other Mac has just shared
+    /// or stopped sharing sits wrong on the card while the user watches
+    /// it, which reads as the Macs view being broken rather than behind.
+    /// It is declared beside the snapshot because the wired sentence a row
+    /// can carry is only as current as this browse makes its evidence.
     private static let catalogRefreshInterval =
         RotorFSUISnapshot.catalogRefreshInterval
     /// How many Macs one background batch walks. Each browse can hold the
@@ -581,7 +583,7 @@ final class RotorFSUIStore {
         snapshot.fileSystemExtension.allowsConnections
     }
 
-    /// The Map's Mac column with the store's per-row Connect state.
+    /// The Macs view's cards, with the store's per-row Connect state.
     var macCards: [RotorFSMacCardPresentation] {
         snapshot.macCards(
             pending: pendingFolders, upgrading: upgradingFolders,
@@ -650,6 +652,29 @@ final class RotorFSUIStore {
     var windowModalActionReason: String? {
         if isPerformingWindowAlertAction { return Self.windowAlertActionReason }
         return windowIsModal ? Self.windowModalConnectReason : nil
+    }
+
+    /// Why nothing that opens a folder in Finder can start: Finder
+    /// integration is not on. Nil while the state is still being checked:
+    /// it answers a moment after launch and there is nothing true to say
+    /// until it does. The menu bar's notice says this sentence, since the
+    /// menu draws no checklist to say it.
+    var finderIntegrationReason: String? {
+        switch snapshot.fileSystemExtension {
+        case .enabled, .checking: return nil
+        case .requiresApproval: return RotorFSReportCode.rfs122.message
+        case .unavailable(let detail): return detail
+        }
+    }
+
+    /// Why Connect, Connect All, Reconnect and Reconnect Now are
+    /// unavailable right now: the window is asking something, or Finder
+    /// integration is not on. Each of those buttons disables on it and
+    /// says it as its tooltip and its VoiceOver hint; the verbs keep
+    /// their own guards for a press that waited its turn. Use Faster Link
+    /// is not held by Finder integration: its folder is already in Finder.
+    var folderConnectDisabledReason: String? {
+        windowModalActionReason ?? finderIntegrationReason
     }
 
     /// Why Connect… on a discovered card is disabled right now: the open
@@ -810,8 +835,14 @@ final class RotorFSUIStore {
         }
 
         let registrationState = RotorFSServiceRegistration.state
-        snapshot.registrationNeedsApproval =
-            registrationState == .requiresApproval
+        // Raised here, lowered only with the answer that replaces the
+        // approval-era snapshot: a registration just allowed still has
+        // the scan and the reload to wait for, and until they return the
+        // snapshot holds nothing but what approval left in it. Lowering
+        // the flag first would show that as an outage for a moment.
+        if registrationState == .requiresApproval {
+            snapshot.registrationNeedsApproval = true
+        }
 
         // Readiness, the identity, and discovery come from the Agent,
         // which performs these verbs in-process.
@@ -845,6 +876,7 @@ final class RotorFSUIStore {
                 snapshot.physicalPeerInventoryStale =
                     snapshot.physicalPeerInventoryAvailable
                 snapshot.physicalPeerDiscoveryDetail = error.localizedDescription
+                notePhysicalPeerScanFailure(error)
                 if !snapshot.physicalPeerInventoryAvailable {
                     snapshot.physicalPeers = []
                 }
@@ -856,8 +888,8 @@ final class RotorFSUIStore {
             // registration guidance below is the one thing to show.
             snapshot.physicalPeerInventoryStale =
                 snapshot.physicalPeerInventoryAvailable
-            snapshot.physicalPeerDiscoveryDetail =
-                "Enable RotorFS background sharing to scan for Thunderbolt peers."
+            snapshot.physicalPeerDiscoveryDetail = nil
+            snapshot.physicalPeerScanDeniedLocalNetwork = false
             invalidateIneligiblePairingPeer()
         }
 
@@ -865,24 +897,27 @@ final class RotorFSUIStore {
         case .requiresApproval:
             unavailableService(
                 .actionRequired(
-                    "Allow RotorFS in Login Items to enable background sharing."))
+                    "Turn on RotorFS under Background App Activity in System Settings to enable background sharing."))
             return
         case .notRegistered:
+            snapshot.registrationNeedsApproval = false
             unavailableService(.unavailable(
                 "RotorFS background sharing is not registered."))
             return
         case .notFound:
+            snapshot.registrationNeedsApproval = false
             unavailableService(.unavailable(
                 "RotorFS background sharing is missing from the app."))
             return
         case .enabled:
-            snapshot.registrationNeedsApproval = false
+            break
         }
 
         do {
             let reply = try await Task.detached(priority: .userInitiated) {
                 try RotorFSServiceClient().reload()
             }.value
+            snapshot.registrationNeedsApproval = false
             apply(reply)
             record(
                 reply.success ? .information : .warning,
@@ -890,9 +925,22 @@ final class RotorFSUIStore {
             ensureIdentity()
             refreshCatalogsIfNeeded()
         } catch {
+            snapshot.registrationNeedsApproval = false
             applyServiceFailure(error)
             record(.failure, snapshot.serviceHealth.detail
                 ?? error.localizedDescription)
+        }
+    }
+
+    /// A scan that Local Network permission refused is the one scan
+    /// failure that is a setup step: the cable cannot be browsed without
+    /// the permission, and no listener need have met the refusal for
+    /// status to report it. A failure of any other kind says nothing
+    /// about the permission, so it leaves the last answer standing.
+    func notePhysicalPeerScanFailure(_ error: Error) {
+        if (error as? RotorFSCommandError)?.code
+            == "local_network_access_denied" {
+            snapshot.physicalPeerScanDeniedLocalNetwork = true
         }
     }
 
@@ -918,7 +966,8 @@ final class RotorFSUIStore {
         pruneObsoleteFolderErrors()
     }
 
-    /// The Map row a saved connection sits on: its trust and remote share.
+    /// The row a saved connection sits on in the Macs view: its trust and
+    /// remote share.
     private static func rowID(
         of mount: RotorFSMountPresentation
     ) -> RotorFSMacFolderRow.ID {
@@ -947,7 +996,7 @@ final class RotorFSUIStore {
     private func pruneObsoleteFolderErrors() {
         let extensionAllowsConnections =
             snapshot.fileSystemExtension.allowsConnections
-        // One pass over the rows the Map shows, so the prune binds a
+        // One pass over the rows the Macs view shows, so the prune binds a
         // folder to the same mount the row does.
         let rows = snapshot.macCards().flatMap(\.folders)
         let rowsByID = Dictionary(
@@ -1100,6 +1149,11 @@ final class RotorFSUIStore {
         snapshot.physicalPeerInventoryAvailable = true
         snapshot.physicalPeerInventoryStale = false
         snapshot.physicalPeerDiscoveryDetail = discovery.detail
+        // Any result lowers it, one that found no cable to browse
+        // included: with no listener there is then nothing that could
+        // say the permission was given, and a step that stays after the
+        // person took it is worse than one that returns with the cable.
+        snapshot.physicalPeerScanDeniedLocalNetwork = false
         snapshot.physicalPeers = currentPeers + unavailablePeers
         // Retained rows carry no trust association of their own, and a
         // present row's was derived a moment ago; one pass gives both the
@@ -1215,7 +1269,9 @@ final class RotorFSUIStore {
             disabledReason: peer.disabledReason, trustedPeerID: trustID,
             hardwareModel: peer.hardwareModel,
             portLabel: peer.portLabel, linkCount: peer.linkCount,
-            standaloneLinkCount: peer.standaloneLinkCount)
+            standaloneLinkCount: peer.standaloneLinkCount,
+            folderLinkCount: peer.folderLinkCount,
+            links: peer.links ?? [])
     }
 
     private func reassociatePhysicalPeers() {
@@ -1235,7 +1291,9 @@ final class RotorFSUIStore {
                 hardwareModel: peer.hardwareModel,
                 lastSeenAt: peer.lastSeenAt,
                 portLabel: peer.portLabel, linkCount: peer.linkCount,
-            standaloneLinkCount: peer.standaloneLinkCount)
+            standaloneLinkCount: peer.standaloneLinkCount,
+            folderLinkCount: peer.folderLinkCount,
+            links: peer.links)
         }
     }
 
@@ -1407,7 +1465,7 @@ final class RotorFSUIStore {
         mountEventRefreshTask?.cancel()
     }
 
-    // MARK: - The Map: per-folder Connect
+    // MARK: - The Macs view: per-folder Connect
 
     /// Connect on one folder row. A saved connection is started; a
     /// catalog-only folder is connected through its Mac's trust, and the
@@ -2056,7 +2114,7 @@ final class RotorFSUIStore {
         await clearConnectionFailure(mount)
     }
 
-    // MARK: - The Map: background catalogs
+    // MARK: - The Macs view: background catalogs
 
     /// Browses the shared folders of every trusted Mac that is active and
     /// online (on the cable, or with a folder in Finder over a live route)
@@ -2068,10 +2126,20 @@ final class RotorFSUIStore {
     /// persists what it fetched and status carries it from then on; the
     /// row is updated here too so the folders appear before the next poll.
     ///
-    /// Online is `RotorFSUISnapshot.isOnline(_ mac:)`, which has three
+    /// An active Mac that is not online is browsed as well, once every
+    /// `presenceProbeInterval` and after the Macs that are online. Before
+    /// each such look, every Mac that is online by a network answer alone
+    /// is browsed, due or not, so the look cannot outlast its answer. The
+    /// browse that reaches it writes a route hint, and a recent hint for a
+    /// network link is what puts a Mac on Ethernet or Wi-Fi online with
+    /// no folder open (`RotorFSUISnapshot.networkProof(_:)`). One that
+    /// finds no Mac is not a failure and is not recorded.
+    ///
+    /// Online is `RotorFSUISnapshot.isOnline(_ mac:)`, which has four
     /// arms: the Mac is on the cable by a current scan, this Mac has a
-    /// folder of its mounted over a live route, or the Mac holds a live
-    /// session on a folder this Mac shares. The third arm is deliberate
+    /// folder of its mounted over a live route, the Mac holds a live
+    /// session on a folder this Mac shares, or a route to it over the
+    /// network answered a moment ago. The third arm is deliberate
     /// and is kept: a peer reading here has proved its identity over a
     /// live authenticated route, which is the same route the browse asks
     /// on, and it is the only evidence there is while the scan is stale.
@@ -2112,6 +2180,7 @@ final class RotorFSUIStore {
             // coordinator can start a browse beside the one the Agent's
             // serial peer-verb queue is still carrying.
             defer { self.catalogRefreshTask = nil }
+            var browsed: Set<UUID> = []
             for trustID in batch {
                 if Task.isCancelled { return }
                 // The batch was chosen before the first request; by this
@@ -2124,39 +2193,92 @@ final class RotorFSUIStore {
                       }),
                       self.isDueForCatalogRefresh(
                         mac, now: self.catalogClock()) else { continue }
-                let started = self.catalogClock()
-                // The interval is measured from the request that
-                // actually starts, not from when the batch was scheduled,
-                // and so is this Mac's place in the next batch's order.
-                self.catalogRefreshAttempts[trustID] = started
-                self.catalogRefreshStarts[trustID] = started
-                let browse = self.browseCatalog
-                do {
-                    let shares = try await self.cancellableClientCall {
-                        try browse(trustID, $0)
+                let isProbe = self.isPresenceProbe(mac)
+                if isProbe {
+                    // A look for a Mac that is away can hold the Agent's
+                    // peer queue for a whole failed walk, which is most of
+                    // the life of a network answer. Each Mac that is online
+                    // by that answer alone is browsed first, due or not, so
+                    // its answer is new when the look starts and outlives
+                    // it.
+                    for held in self.snapshot.trustedMacs
+                    where !browsed.contains(held.id) &&
+                        self.isOnlineByNetworkAlone(held) {
+                        guard self.allowsBackgroundCatalogRefresh else { return }
+                        guard await self.browseInBackground(
+                            held, isProbe: false) else { return }
+                        browsed.insert(held.id)
                     }
-                    try Task.checkCancellation()
-                    self.applyCatalog(
-                        shares, trustID: trustID,
-                        observedAt: self.catalogClock())
-                } catch is CancellationError {
-                    // A user verb cancelled this browse and owns the link;
-                    // nothing was learned, so the attempt does not count
-                    // against the interval, and the rest of the batch is not
-                    // started behind the verb.
-                    if self.catalogRefreshAttempts[trustID] == started {
-                        self.catalogRefreshAttempts[trustID] = nil
-                    }
-                    return
-                } catch {
-                    // An ordinary failure is this Mac's alone; the batch
-                    // goes on to the next one.
-                    self.record(
-                        .warning,
-                        "Could not read the shared folders of \(mac.displayName): \(error.localizedDescription)")
+                    // Those browses took time, in which the switch for
+                    // the look may have been turned off or the Mac may
+                    // have come online: the look starts only if it is
+                    // still one that is due.
+                    guard self.allowsBackgroundCatalogRefresh,
+                          let now = self.snapshot.trustedMacs.first(where: {
+                              $0.id == trustID
+                          }),
+                          self.isPresenceProbe(now),
+                          self.isDueForCatalogRefresh(
+                            now, now: self.catalogClock()) else { continue }
                 }
+                guard await self.browseInBackground(mac, isProbe: isProbe)
+                else { return }
+                browsed.insert(trustID)
+                // The look may have taken that long: before the next one
+                // those Macs are browsed again.
+                if isProbe { browsed.removeAll() }
             }
         }
+    }
+
+    /// One background browse of `mac`, a step of the coordinator's batch.
+    /// False when the browse was cancelled, which ends the batch.
+    private func browseInBackground(
+        _ mac: RotorFSTrustedMacPresentation, isProbe: Bool
+    ) async -> Bool {
+        let trustID = mac.id
+        let started = catalogClock()
+        // The interval is measured from the request that actually starts,
+        // not from when the batch was scheduled, and so is this Mac's place
+        // in the next batch's order.
+        catalogRefreshAttempts[trustID] = started
+        catalogRefreshStarts[trustID] = started
+        let browse = browseCatalog
+        do {
+            let shares = try await cancellableClientCall {
+                try browse(trustID, $0)
+            }
+            try Task.checkCancellation()
+            applyCatalog(shares, trustID: trustID, observedAt: catalogClock())
+        } catch is CancellationError {
+            // A user verb cancelled this browse and owns the link; nothing
+            // was learned, so the attempt does not count against the
+            // interval, and the rest of the batch is not started behind the
+            // verb.
+            if catalogRefreshAttempts[trustID] == started {
+                catalogRefreshAttempts[trustID] = nil
+            }
+            return false
+        } catch {
+            // An ordinary failure is this Mac's alone; the batch goes on to
+            // the next one. A Mac that was only being looked for and is not
+            // there is no failure at all.
+            if !isProbe {
+                record(
+                    .warning,
+                    "Could not read the shared folders of \(mac.displayName): \(error.localizedDescription)")
+            }
+        }
+        return true
+    }
+
+    /// Whether `mac` is online only because a route to it over the network
+    /// answered a moment ago: no cable, no folder open either way.
+    private func isOnlineByNetworkAlone(
+        _ mac: RotorFSTrustedMacPresentation
+    ) -> Bool {
+        mac.state == .active && snapshot.isOnline(mac) &&
+            !snapshot.isOnline(mac, countingNetworkProof: false)
     }
 
     /// Background browsing at all: the service is there, this Mac's trust
@@ -2172,14 +2294,17 @@ final class RotorFSUIStore {
         _ mac: RotorFSTrustedMacPresentation, now: Date
     ) -> Bool {
         guard mac.state == .active else { return false }
-        // An interrupted mounted volume still needs availability updates even
-        // when its lost session was our only evidence that the peer was online.
-        let awaitingReconnect = snapshot.mountInventoryState.hasCurrentTruth &&
-            snapshot.mounts.contains {
-                $0.peerTrustID == mac.id && $0.state == .failed &&
-                    $0.isMounted && $0.interruptionIsResumable
-            }
-        guard snapshot.isOnline(mac) || awaitingReconnect else { return false }
+        guard !isPresenceProbe(mac) else {
+            // A Mac that is not online is asked all the same, but seldom:
+            // nothing else can find it on Ethernet or Wi-Fi while no
+            // folder is open. A Mac never asked is asked now. With the
+            // switch off it is not asked at all.
+            guard looksForNetworkMacs else { return false }
+            guard let attempted = catalogRefreshAttempts[mac.id] else { return true }
+            let elapsed = now.timeIntervalSince(attempted)
+            return !(elapsed >= 0 &&
+                elapsed < RotorFSUISnapshot.presenceProbeInterval)
+        }
         // A clock correction can put either stamp in the future. A negative
         // age is not freshness, it is an unusable measurement, so it reads
         // as due rather than suppressing every browse for the length of the
@@ -2191,6 +2316,32 @@ final class RotorFSUIStore {
            Self.isWithinRefreshInterval(
             since: attempted, now: now) { return false }
         return true
+    }
+
+    /// Whether a browse of `mac` would only learn whether the Mac is
+    /// there: it is not online, and no interrupted volume is waiting for
+    /// it. An interrupted mounted volume still needs availability updates
+    /// even when its lost session was the only evidence that the Mac was
+    /// online, so its Mac is browsed as an online Mac is.
+    ///
+    /// With **Look for paired Macs on the network** off, a Mac that is
+    /// online only because a route to it answered a moment ago is one of
+    /// these too: a browse of it would renew that answer, and the Mac
+    /// would be browsed every 15 seconds for as long as it was there,
+    /// which is the look the switch turns off. Its answer ages instead.
+    private func isPresenceProbe(_ mac: RotorFSTrustedMacPresentation) -> Bool {
+        let awaitingReconnect = snapshot.mountInventoryState.hasCurrentTruth &&
+            snapshot.mounts.contains {
+                $0.peerTrustID == mac.id && $0.state == .failed &&
+                    $0.isMounted && $0.interruptionIsResumable
+            }
+        return !(snapshot.isOnline(
+            mac, countingNetworkProof: looksForNetworkMacs) || awaitingReconnect)
+    }
+
+    /// **Look for paired Macs on the network**, read at each look.
+    private var looksForNetworkMacs: Bool {
+        RotorFSNetworkPresencePreference.isEnabled(in: appGroupDefaults)
     }
 
     /// The due Macs a batch will walk, longest since its last started
@@ -2208,6 +2359,12 @@ final class RotorFSUIStore {
             isDueForCatalogRefresh($0.element, now: now)
         }
         let ordered = due.sorted { left, right in
+            // The Macs that are online come first: a Mac that is away can
+            // hold the Agent's peer queue for a whole failed walk, and the
+            // folders of a Mac that is there must not wait behind it.
+            let leftProbe = isPresenceProbe(left.element)
+            let rightProbe = isPresenceProbe(right.element)
+            if leftProbe != rightProbe { return rightProbe }
             let leftStart = catalogRefreshStarts[left.element.id]
             let rightStart = catalogRefreshStarts[right.element.id]
             switch (leftStart, rightStart) {
@@ -2278,7 +2435,7 @@ final class RotorFSUIStore {
             pendingApproval: mac.pendingApproval)
     }
 
-    // MARK: - The Map: Trust sheet
+    // MARK: - The Macs view: Trust sheet
 
     /// The Trust sheet for a Mac on the link that no finished trust record
     /// claims. Both Macs know both fingerprints already, so the code is on
@@ -2897,19 +3054,39 @@ final class RotorFSUIStore {
         presentTrustRequest()
     }
 
-    // MARK: - The Map: Share a Folder sheet
+    // MARK: - The Macs view: Share a Folder sheet
 
     /// Share Folder… may begin: the Agent is reachable for its folder
     /// dialog and the share, this Mac has the identity a saved share is
     /// published under, and the window presents nothing modal — no sheet,
-    /// no folder dialog of an earlier press, none of its alerts. Finder
-    /// integration gates connecting, not creating a share, and the Login
-    /// Items approval counts only as the service's availability, so the
-    /// button stays live through the checklist once the identity exists,
-    /// as on first run. The toolbar's button, the Cmd-N command
-    /// and `beginShareFolder()` read this one predicate.
+    /// no folder dialog of an earlier press, none of its alerts — and
+    /// setup is not held up. While the checklist waits on an item, This
+    /// Mac's card does not draw the shared folders, so a folder shared
+    /// then would start sharing and appear nowhere in the window. The
+    /// toolbar's button, the Cmd-N command, the menu bar's item, a folder
+    /// dropped on the window and `beginShareFolder()` read this one
+    /// predicate.
     var canBeginShareFolder: Bool {
-        snapshot.serviceAvailable && hasShareFolderIdentity && !windowIsModal
+        snapshot.serviceAvailable && hasShareFolderIdentity &&
+            !windowIsModal && shareFolderSetupReason == nil
+    }
+
+    /// Why sharing a folder waits on setup: the sentence of the first
+    /// item that holds the checklist up. Finder integration that is not
+    /// allowed yet says the sentence Connect says for it. Nil while setup
+    /// is finished or RotorFS is only checking.
+    private var shareFolderSetupReason: String? {
+        guard let item = setupChecklist.blockingItem else { return nil }
+        if item.kind == .finderIntegration, let reason = finderIntegrationReason {
+            return reason
+        }
+        // The item's detail also says what to click when macOS asks,
+        // which is no reason for a button to be dimmed.
+        if item.kind == .backgroundSharing,
+           snapshot.awaitsLocalNetworkPermission {
+            return RotorFSLocalNetworkPermission.pendingDiagnosis
+        }
+        return item.detail
     }
 
     /// Why Share Folder… is disabled while the service is there: the
@@ -2919,13 +3096,17 @@ final class RotorFSUIStore {
     /// clickable while the window is modal and carries no other
     /// explanation, so it reads the modal sentence the way Connect… does;
     /// the toolbar's button is behind that modal but says the same thing.
-    /// Nil while the button is live, and nil while the service itself is
-    /// away, which the checklist says on its own.
+    /// With the identity in place, an unfinished setup item is the
+    /// reason, in that item's own sentence. Nil while the button is live,
+    /// and nil while the service itself is away, which the checklist says
+    /// on its own.
     var shareFolderDisabledReason: String? {
         guard snapshot.serviceAvailable else { return nil }
         if let reason = windowModalActionReason { return reason }
-        guard !hasShareFolderIdentity else { return nil }
-        return RotorFSReportCode.rfs102.message
+        guard hasShareFolderIdentity else {
+            return RotorFSReportCode.rfs102.message
+        }
+        return shareFolderSetupReason
     }
 
     private var hasShareFolderIdentity: Bool {
@@ -2945,6 +3126,11 @@ final class RotorFSUIStore {
     /// arrived, and keep its selection alive until the Agent owns a grant.
     /// An accepted request owns and releases Finder's implicit URL access.
     /// Only Share commits the configuration; Cancel discards this request.
+    ///
+    /// Setup is checked once the status has arrived, not before: a cold
+    /// launch from Finder's Services menu reserves the sheet before
+    /// anything is known. A folder sent while a setup item holds the
+    /// checklist up is refused on the sheet in that item's sentence.
     @discardableResult
     func beginShareFolder(from url: URL) -> Bool {
         guard !windowIsModal, selectedShareFolderTask == nil else {
@@ -2981,13 +3167,8 @@ final class RotorFSUIStore {
                 await self.identityTask?.value
                 guard !Task.isCancelled,
                       self.shareFolderSheet?.id == sheet.id else { return }
-                guard self.snapshot.serviceAvailable,
-                      self.hasShareFolderIdentity else {
-                    throw RotorFSCommandError(
-                        code: "share_not_ready", step: "share_creation",
-                        message: self.identityError?.message ??
-                            "RotorFS background sharing and this Mac's identity must be ready before sharing a folder.",
-                        recovery: "Finish setting up RotorFS, then choose Share with RotorFS again in Finder.")
+                if let refusal = self.selectedShareFolderRefusal {
+                    throw refusal
                 }
                 self.applyShareFolderChoice(folder, sheetID: sheet.id)
             } catch {
@@ -2997,6 +3178,26 @@ final class RotorFSUIStore {
             }
         }
         return true
+    }
+
+    /// Why a folder Finder sent, or one dropped on the Dock icon, cannot
+    /// be shared now that the status is known: the service or this Mac's
+    /// identity is not ready, or a setup item holds the checklist up, said
+    /// in that item's own sentence. The sheet shows it as its failure.
+    var selectedShareFolderRefusal: RotorFSCommandError? {
+        let message: String
+        if !snapshot.serviceAvailable || !hasShareFolderIdentity {
+            message = identityError?.message ??
+                "RotorFS background sharing and this Mac's identity must be ready before sharing a folder."
+        } else if let reason = shareFolderSetupReason {
+            message = reason
+        } else {
+            return nil
+        }
+        return RotorFSCommandError(
+            code: "share_not_ready", step: "share_creation",
+            message: message,
+            recovery: "Finish setting up RotorFS, then choose Share with RotorFS again in Finder.")
     }
 
     /// A completed status refresh supersedes the selection's reply. A
@@ -3104,6 +3305,20 @@ final class RotorFSUIStore {
         guard var sheet = shareFolderSheet, sheet.canCreate,
               !isPreparingSelectedShareFolder,
               sheet.phase == .editing, let folder = sheet.folder else { return }
+        // Setup is read again here. A sheet can open while RotorFS is
+        // still checking, or while setup is finished, and an item can
+        // need attention before Share is pressed.
+        // A service that went away is left to the call below, which
+        // fails with the service's own words.
+        if let reason = shareFolderSetupReason {
+            sheet.phase = .failed(RotorFSActionErrorPresentation(
+                code: "share_not_ready", step: "share_creation",
+                message: reason,
+                recovery: "Finish setting up RotorFS, then click Try Again."))
+            shareFolderSheet = sheet
+            record(.failure, "share_creation refused: setup is not finished")
+            return
+        }
         sheet.phase = .creating
         shareFolderSheet = sheet
         let grant = folder.grant
@@ -3818,6 +4033,17 @@ final class RotorFSUIStore {
         SMAppService.openSystemSettingsLoginItems()
     }
 
+    /// Privacy & Security > Local Network. macOS lists RotorFS there,
+    /// as `RotorFSLocalNetworkPermission.listedName`, once it has asked;
+    /// the pane is opened without naming an app.
+    static let localNetworkSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork")
+
+    func openLocalNetworkSettings() {
+        guard let url = Self.localNetworkSettingsURL else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     func openFileSystemExtensionsSettings() {
         fileSystemExtensionSettingsInstruction = nil
         if RotorFSFileSystemExtensionSettingsRoute.current
@@ -4126,8 +4352,7 @@ final class RotorFSUIStore {
             code: command?.code ?? "operation_failed",
             step: command?.step ?? step,
             // The Agent's configuration failures arrive with its own
-            // taxonomy in front of the sentence; a row and a banner show
-            // the sentence.
+            // taxonomy in front of the sentence; a row shows the sentence.
             message: RotorFSActionErrorPresentation.readableMessage(
                 command?.message ?? error.localizedDescription),
             recovery: command?.recovery ?? recovery)
@@ -4315,21 +4540,27 @@ final class RotorFSUIStore {
             $0.state == .failed
         })?.detail
         // A live listener denial keeps peer control running with a
-        // detail; any detail is action-worthy, not just failures.
+        // detail; any detail is action-worthy, not just failures. A scan
+        // that Local Network refused is the same trouble met first: the
+        // server reports a refusal only for a listener whose record is
+        // not out, a few seconds after it finds that, so until then, or
+        // with no listener at all, status is silent while this Mac can
+        // find and reach nobody.
         let peerControlFailure = status.peerControl.detail ??
+            (snapshot.physicalPeerScanDeniedLocalNetwork
+                ? RotorFSLocalNetworkPermission.guidance : nil) ??
             (status.peerControl.state == .failed
                 ? "Peer control needs attention." : nil)
         let replyFailure = reply.success
             ? nil
             : reply.message ?? "The RotorFS service needs attention."
         // What the service says is wrong with itself, apart from the rows'.
-        // The setup checklist asks only this, so a share that failed to
-        // start, a connection that dropped, and a row verb the Agent
-        // refused no longer mark background sharing failed and raise a
-        // This Mac banner carrying another card's own sentence. What the
-        // reply says about the whole service still counts: an inventory it
-        // could not read comes through `inventoryError` however the reply
-        // was addressed.
+        // The setup checklist asks only this, so a share that failed to start,
+        // a connection that dropped, and a row verb the Agent refused do not
+        // mark background sharing failed or put another card's own sentence on
+        // This Mac's checklist. What the reply says about the whole service
+        // still counts: an inventory it could not read comes through
+        // `inventoryError` however the reply was addressed.
         let rowRefusal = attribution == .row
         snapshot.serviceTrouble = snapshot.inventoryError ??
             peerControlFailure ?? (rowRefusal ? nil : replyFailure)
@@ -4615,8 +4846,8 @@ final class RotorFSUITurn {
 
 // MARK: - The Folder and Mac menus
 
-/// What a click on the Map selects: a folder this Mac shares, a folder on
-/// another Mac, or a Mac.
+/// What a click in the Macs view selects: a folder this Mac shares, a
+/// folder on another Mac, or a Mac.
 enum RotorFSMapSelection: Hashable, Sendable {
     case share(UUID)
     case folder(trustID: UUID, shareID: UUID)
@@ -4645,9 +4876,14 @@ enum RotorFSMapCommand: String, CaseIterable, Identifiable, Sendable {
 }
 
 extension RotorFSUIStore {
-    /// The share the selection names, while it is still one of this Mac's.
+    /// The share the selection names, while it is still one of this Mac's
+    /// and the checklist is not up. The checklist takes the place of the
+    /// shared folders, and a menu command must not act on a row it
+    /// replaced. The commands stay live for the moment the card is still
+    /// checking, when the list is about to be drawn.
     var selectedShare: RotorFSSharePresentation? {
-        guard case .share(let id) = selection else { return nil }
+        guard case .share(let id) = selection,
+              setupChecklist.mode != .checklist else { return nil }
         return snapshot.shares.first { $0.id == id }
     }
 
@@ -4718,7 +4954,9 @@ extension RotorFSUIStore {
         let share = selectedShare
         switch command {
         case .connect:
-            guard let folder, windowModalActionReason == nil else { return false }
+            guard let folder, folderConnectDisabledReason == nil else {
+                return false
+            }
             return folder.offersConnect || folder.offersReconnect
         case .useFasterLink:
             return folder?.offersUpgrade == true &&
@@ -4753,7 +4991,7 @@ extension RotorFSUIStore {
         case .connectAll:
             guard let mac = selectedMac else { return false }
             return RotorFSMacCard.offersConnectAll(mac) &&
-                windowModalActionReason == nil
+                folderConnectDisabledReason == nil
         case .copyPairingCode:
             return selectedMac?.pairingCode != nil
         case .unpair:

@@ -2,7 +2,7 @@ import SwiftUI
 
 /// The link's telemetry as the window draws it: the display state's dot
 /// and name, the history geometry the Monitoring chart plots from, and the
-/// sparkline the Map's link and the Monitoring rows draw.
+/// sparkline the Monitoring rows draw.
 extension RotorFSPerformanceDisplayState {
     /// The status-dot color every performance surface shares.
     var tint: Color {
@@ -333,17 +333,16 @@ struct RotorFSPerformanceHistorySample: Identifiable {
 
 // MARK: - The link's colours
 
-// Here rather than with the rest of the Map's chrome: the history below
+// Here rather than with the views that use them: the sparkline below
 // draws the two series, and this file is everything it is built with.
 
 /// The link's own colours, as one appearance draws them.
 ///
-/// The cable, its node and the two series are the app's, taken from the
-/// ring in its icon: cyan at This Mac, violet at the other. They are the
-/// one place RotorFS does not follow the system accent — under Graphite a
-/// grey cable beside grey tiles left the window with no colour at all,
-/// and the link is what the window is about. Switches, selection and
-/// folder tiles still follow the system.
+/// The pairing sheet's cable, its node and the two series are the app's,
+/// taken from the ring in its icon: cyan at This Mac, violet at the other.
+/// They are the one place RotorFS does not follow the system accent —
+/// under Graphite the rates would lose the colour that tells read from
+/// write. Switches, selection and folder tiles still follow the system.
 ///
 /// Each colour has four values, for light and dark and for Increase
 /// Contrast in both, and a view takes the set for its own appearance from
@@ -355,19 +354,9 @@ struct RotorFSLinkColors: Equatable, Sendable {
     let cableStart: Color
     let cableMiddle: Color
     let cableEnd: Color
-    /// The streak that travels a cable while bytes move, and how much of
-    /// the line it covers at its middle. On a dark window nearly all of
-    /// it, which reads as light on the cable; on a light one that would
-    /// read as a gap in it, so the streak stops at half and the line
-    /// stays whole.
-    let cableHighlight: Color
-    let cableHighlightStrength: Double
     /// The glyph on the node's disc: dark on the bright disc of a dark
     /// window, white on the deeper one of a light window.
     let nodeGlyph: Color
-    /// The spine that joins several Macs' cables: structure, so quieter
-    /// than a cable.
-    let spine: Color
     /// The two series, wherever a rate or its history is drawn.
     let read: Color
     let write: Color
@@ -389,10 +378,7 @@ struct RotorFSLinkColors: Equatable, Sendable {
         cableStart = pick([0x0C9CC0, 0x4DE3FF, 0x007F9E, 0x8AEEFF])
         cableMiddle = pick([0x5B8DF0, 0x6FA8FF, 0x2F62D0, 0x9CC3FF])
         cableEnd = pick([0x7A64E8, 0x9B84FF, 0x5540C8, 0xBDADFF])
-        cableHighlight = pick([0xFFFFFF, 0xEBF6FF, 0xFFFFFF, 0xFFFFFF])
-        cableHighlightStrength = isDark ? 0.9 : 0.5
         nodeGlyph = pick([0xFFFFFF, 0x0F1633, 0xFFFFFF, 0x000A26])
-        spine = pick([0x6C8FD8, 0x4F71A5, 0x4A6FC0, 0x86A8DC])
         read = pick([0x0A93B8, 0x4DE3FF, 0x006F8F, 0x8AEEFF])
         write = pick([0x6B52E0, 0xA995FF, 0x4F36C8, 0xC9BCFF])
     }
@@ -405,11 +391,12 @@ extension EnvironmentValues {
     }
 }
 
-/// The link's 60-second history as a shape rather than two strokes: a band
-/// with a floor, each series a line over its own tint fading to nothing at
-/// that floor, and a dot on the newest sample so a line ends at now instead
-/// of somewhere in the middle. The runs are the Monitoring chart's — split at
-/// a gap or an epoch boundary — and an isolated sample still draws as a dot.
+/// One Mac's history over the selected range, as its Monitoring row draws
+/// it: a shape rather than two strokes, a band with a floor, each series a
+/// line over its own tint fading to nothing at that floor, and a dot on the
+/// newest sample so a line ends at now instead of somewhere in the middle.
+/// The runs are the Monitoring chart's — split at a gap or an epoch
+/// boundary — and an isolated sample still draws as a dot.
 struct RotorFSSparkline: View {
     /// Write's dash in a band this thin: short enough to read as dashed
     /// over a few points of line.
@@ -440,8 +427,8 @@ struct RotorFSSparkline: View {
     static let endDotRadius: CGFloat = 2.5
     /// The area under a run: the series' colour at the height that run
     /// reached, gone by the baseline. The gradient spans the run and not
-    /// the band, as the design does, so a quiet minute is still a
-    /// legible wash and not a stain too faint to read.
+    /// the band, so a quiet run is still a legible wash and not a stain
+    /// too faint to read.
     static let areaOpacity: Double = 0.28
 
     /// Zero, in canvas coordinates: the line the area closes on, and where
@@ -455,10 +442,9 @@ struct RotorFSSparkline: View {
     let windowEndNanoseconds: UInt64
     let scale: Double
     let size: CGSize
-    /// What names this line to VoiceOver and to the view tests. The Map
-    /// draws one sparkline per Mac card once more than one Mac is on the
-    /// cable, and two elements cannot answer to one identifier, so each
-    /// segment passes its own card's.
+    /// What names this line to VoiceOver and to the view tests. Monitoring
+    /// draws one sparkline per Mac row, and two elements cannot answer to
+    /// one identifier, so each row passes its own Mac's.
     let identifier: String
     @Environment(\.rotorFSLinkColors) private var colors
 
@@ -481,14 +467,6 @@ struct RotorFSSparkline: View {
         })
         self.size = size
         self.identifier = identifier
-    }
-
-    init(model: RotorFSPerformanceModel, size: CGSize = defaultSize) {
-        self.init(
-            history: model.history,
-            windowEndNanoseconds: model.historyWindowEndNanoseconds,
-            scale: max(1, model.peakBytesPerSecond),
-            size: size)
     }
 
     /// The chart geometry for one series, in the band's own coordinates:

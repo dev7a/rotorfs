@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 /// value is the identifier's own suffix, so a view cannot be given a name
 /// in one place and an identifier in another.
 enum RotorFSWindowPage: String, CaseIterable, Identifiable, Sendable {
-    case map
+    case macs
     case monitoring
 
     var id: Self { self }
@@ -15,7 +15,7 @@ enum RotorFSWindowPage: String, CaseIterable, Identifiable, Sendable {
     /// the Window menu, the window's own title while it is selected.
     var title: String {
         switch self {
-        case .map: return "Map"
+        case .macs: return "Macs"
         case .monitoring: return "Monitoring"
         }
     }
@@ -26,7 +26,7 @@ enum RotorFSWindowPage: String, CaseIterable, Identifiable, Sendable {
     /// as Finder numbers its views.
     var shortcut: KeyEquivalent {
         switch self {
-        case .map: return "1"
+        case .macs: return "1"
         case .monitoring: return "2"
         }
     }
@@ -49,7 +49,9 @@ extension FocusedValues {
 /// the one preference the toolbar's menu sets, read from the same place.
 struct RotorFSPageCommands: View {
     @FocusedBinding(\.windowPage) private var page
+    @FocusedValue(\.portsStage) private var stage
     @AppStorage(RotorFSMonitoringView.rangeKey) private var seconds = 60
+    @AppStorage(PortsStageMetrics.stacksDesktopsKey) private var stacksDesktops = false
 
     var body: some View {
         ForEach(RotorFSWindowPage.allCases) { item in
@@ -60,38 +62,45 @@ struct RotorFSPageCommands: View {
                 .disabled(page == nil)
         }
         Divider()
+        // The Macs view's two stage buttons, which every toolbar-like
+        // control of the window is as a command too.
+        Button(stage?.focus == nil ? "Fit All Macs" : "Fit the Open Mac") { stage?.fit() }
+            .disabled(page != .macs || stage == nil)
+        Toggle("Stack Desktop Macs", isOn: $stacksDesktops)
+            .disabled(page != .macs || stage?.topology.canStackDesktops != true)
+        Divider()
         Picker("Time Range", selection: $seconds) {
             ForEach(RotorFSMonitoringView.ranges, id: \.self) { range in
                 Text(RotorFSMonitoringView.rangeTitle(range)).tag(range)
             }
         }
-        // The range is Monitoring's: on the Map it would change nothing a
-        // reader can see.
+        // The range is Monitoring's: in the Macs view it would change
+        // nothing a reader can see.
         .disabled(page != .monitoring)
         Divider()
     }
 }
 
-/// The RotorFS window: the Map, and Monitoring one click away in the
-/// toolbar. There is no sidebar. Two views do not need a source list, and
-/// the 200 pt it took is why the window could not sit beside another on a
-/// laptop's screen. The Map is the view every first launch opens on.
+/// The RotorFS window: the Macs view, and Monitoring one click away in
+/// the toolbar. The sidebar of the Macs view is this Mac's, not a source
+/// list: two views do not need one. The Macs view is the one every first
+/// launch opens on.
 ///
 /// The window is not titled with the app's name, and the switcher already
 /// says which view is in front, so the title area is empty. The window
 /// still has a title, the selected view's, for VoiceOver and the Window
 /// menu.
 ///
-/// Every sheet and alert the app raises is presented here rather than on
-/// the Map. They are the window's — one window, one flow — and on the Map
-/// they would exist only while the Map was the page in front: a trust
-/// request arriving while the reader sat on Monitoring would be raised
-/// into a sheet that is not in the hierarchy.
+/// Every sheet and alert the app raises is presented here rather than in
+/// the Macs view. They are the window's — one window, one flow — and in
+/// the Macs view they would exist only while it was the page in front: a
+/// trust request arriving while the reader sat on Monitoring would be
+/// raised into a sheet that is not in the hierarchy.
 ///
 /// The performance model is observed for the window's life for the same
-/// reason. As one page of two the Map would stop the one-second poller
-/// exactly while Monitoring draws its minute, and the minute would split
-/// wherever the reader changed view.
+/// reason. As one page of two the Macs view would stop the one-second
+/// poller exactly while Monitoring draws its minute, and the minute would
+/// split wherever the reader changed view.
 struct RotorFSWindowView: View {
     @Bindable var store: RotorFSUIStore
     /// The app-lifetime performance model; the window is one of its
@@ -99,19 +108,15 @@ struct RotorFSWindowView: View {
     let performance: RotorFSPerformanceModel
     /// Which of the two is in front. The window reopens on the page it was
     /// left on, as Settings reopens on its pane; a first launch opens on
-    /// the Map.
+    /// the Macs view.
     @State private var page: RotorFSWindowPage
     static let pageKey = "RotorFSWindowPage"
     /// A folder is being dragged over the window: the window draws a frame
     /// to say it will take it.
     @State private var isDropTargeted = false
-    /// Whether any of the window can be seen: false while it is minimized,
-    /// on another Space or behind every other window. The Map stops its
-    /// motion then, since there is nobody to show it to.
-    @State private var isOnScreen = true
 
-    /// The least width a page is drawn at: the Map's three columns, This
-    /// Mac, the link and the other Macs, and the margin beside them.
+    /// The least width a page is drawn at: the Macs view's 280 pt sidebar
+    /// and a stage with room for a docked panel and the Mac it opens.
     static let pageWidth: CGFloat = 920
     /// The least height: 600 pt of page under the toolbar.
     static let pageHeight: CGFloat = 600
@@ -129,14 +134,14 @@ struct RotorFSWindowView: View {
         self.performance = performance
         _page = State(initialValue: page ?? UserDefaults.standard
             .string(forKey: Self.pageKey)
-            .flatMap(RotorFSWindowPage.init(rawValue:)) ?? .map)
+            .flatMap(RotorFSWindowPage.init(rawValue:)) ?? .macs)
     }
 
     var body: some View {
         Group {
             switch page {
-            case .map:
-                RotorFSMapView(store: store, performance: performance)
+            case .macs:
+                RotorFSPortsView(store: store, performance: performance)
             case .monitoring:
                 RotorFSMonitoringView(
                     model: performance, store: store,
@@ -160,15 +165,6 @@ struct RotorFSWindowView: View {
                     .accessibilityHidden(true)
             }
         }
-        .environment(\.rotorFSWindowIsOnScreen, isOnScreen)
-        .onReceive(NotificationCenter.default.publisher(
-            for: NSWindow.didChangeOcclusionStateNotification)
-        ) { notification in
-            guard let window = notification.object as? NSWindow,
-                  RotorFSAppWindows.kind(of: window) == .management
-            else { return }
-            isOnScreen = window.occlusionState.contains(.visible)
-        }
         // The switcher is the shell's and sits in the middle of the bar;
         // each page declares its own trailing items after it.
         .toolbar {
@@ -179,7 +175,7 @@ struct RotorFSWindowView: View {
         .focusedSceneValue(\.windowPage, $page)
         .onChange(of: page) { _, page in
             UserDefaults.standard.set(page.rawValue, forKey: Self.pageKey)
-            // The selection is the Map's. With Monitoring in front the
+            // The selection is the Macs view's. With Monitoring in front the
             // Folder and Mac menus would act on a row nobody can see.
             store.selection = nil
         }
@@ -275,9 +271,9 @@ struct RotorFSWindowView: View {
         .modifier(RotorFSCardConfirmationAlert(store: store))
     }
 
-    /// Map and Monitoring as a segmented control in the toolbar, where the
-    /// guidelines allow one to switch views; in the window's body they ask
-    /// for a tab view. Its width is two equal segments.
+    /// The Macs view and Monitoring as a segmented control in the toolbar,
+    /// where the guidelines allow one to switch views; in the window's body
+    /// they ask for a tab view. Its width is two equal segments.
     private var pageSwitcher: some View {
         Picker("View", selection: $page) {
             ForEach(RotorFSWindowPage.allCases) { item in
@@ -288,8 +284,8 @@ struct RotorFSWindowView: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
-        .frame(width: 2 * Self.segmentWidth)
-        .help("Switch between the Map and Monitoring")
+        .frame(width: CGFloat(RotorFSWindowPage.allCases.count) * Self.segmentWidth)
+        .help("Switch between Macs and Monitoring")
         .accessibilityIdentifier("page-switcher")
     }
 }
@@ -490,14 +486,14 @@ enum RotorFSAppWindows {
 
     /// Puts the RotorFS window back where it was left, at the size it was
     /// left, and keeps saving both. The scene restores nothing by itself,
-    /// so an app that teaches people to close its window reopened it at
-    /// the default size and place every time.
+    /// so an app that teaches people to close its window would reopen it
+    /// at the default size and place every time.
     ///
     /// The saved frame is read at once and applied on the next turn of the
     /// main queue: SwiftUI gives a window its default size after the view
-    /// moves into it, which undid a frame restored any earlier, and saved
-    /// that default over the one being restored. Measured in a scratch app:
-    /// restored at once, the place came back and the size did not.
+    /// moves into it, which undoes a frame restored any earlier and saves
+    /// that default over the one being restored. Restored at once, the
+    /// place comes back and the size does not.
     static func rememberFrame(of window: NSWindow) {
         guard window.frameAutosaveName != frameAutosaveName else { return }
         let restored = window.setFrameUsingName(frameAutosaveName)

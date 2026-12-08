@@ -67,11 +67,12 @@ struct RotorFSMenuBarIcon: View {
     }
 }
 
-/// The menu bar extra: the Map's Macs in a 340 pt column. Each trusted Mac
-/// leads with its name and live rate, then the folders it serves; a Mac
-/// found on the cable is one row with Connect…; this Mac's shares follow;
-/// Share Folder… and Open RotorFS bring up the window. Nothing here is
-/// capped or summarized — the column scrolls once it outgrows the screen.
+/// The menu bar extra: every Mac the window lists, in a 340 pt column.
+/// Each trusted Mac leads with its name and live rate, then the folders
+/// it serves; a Mac found on the cable is one row with Connect…; this
+/// Mac's shares follow; Share Folder… and Open RotorFS bring up the
+/// window. Nothing here is capped or summarized — the column scrolls once
+/// it outgrows the screen.
 struct RotorFSMenuBarView: View {
     static let width: CGFloat = 340
 
@@ -100,11 +101,34 @@ struct RotorFSMenuBarView: View {
                     NoticeView(
                         text: notice,
                         isProblem: store.snapshot.serviceHealth.isProblem,
-                        resetStore: store.snapshot.offersConfigurationReset
-                            ? store : nil,
-                        openWindow: { openRotorFS() })
+                        remedy: store.snapshot.noticeRemedy,
+                        store: store, openWindow: { openRotorFS() })
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
+                    menuDivider
+                }
+                .measuringMenuChrome()
+            } else if store.snapshot.serviceHealth != .checking,
+                      let reason = store.finderIntegrationReason {
+                // Connect, Reconnect and Reconnect Now are unavailable
+                // while Finder integration is off, and Share Folder… with
+                // them. Not before the service has answered: the window
+                // holds its checklist back until then, and the menu says
+                // nothing the window does not. The window says why on This Mac's checklist; the
+                // menu draws no checklist, so the reason is said here
+                // once, over the rows it dims, with the item's own
+                // remedy.
+                VStack(spacing: 0) {
+                    NoticeView(
+                        text: reason, isProblem: true,
+                        remedy: store.setupChecklist.items.first {
+                            $0.kind == .finderIntegration
+                        }?.remedy,
+                        store: store, openWindow: { openRotorFS() })
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .accessibilityIdentifier(
+                            "menu-notice-finder-integration")
                     menuDivider
                 }
                 .measuringMenuChrome()
@@ -204,8 +228,8 @@ struct RotorFSMenuBarView: View {
                 macSection(card, isFirst: index == 0 && requests.isEmpty)
             }
             // With no Mac at all the menu would open on this Mac's shares
-            // alone and say nothing about the other half of the Map, which
-            // the window covers with its placeholder card.
+            // alone and say nothing about the other half of the Macs view,
+            // which the window covers with its placeholder card.
             if store.macCards.isEmpty {
                 // Trust records this Mac could not read are not trusts it
                 // does not have, so the placeholder says which it is.
@@ -228,7 +252,7 @@ struct RotorFSMenuBarView: View {
     // MARK: Trust requests
 
     /// A Mac asking to trust this one: what it wants, the code to compare
-    /// it by, and Trust…, which opens the Map onto the decision sheet. It
+    /// it by, and Trust…, which opens the window onto the decision sheet. It
     /// carries the badge's own shield rather than the Mac's glyph, since
     /// this line is what the badge in the menu bar means, and it stands in
     /// for the Mac's own row while the question is open.
@@ -291,7 +315,7 @@ struct RotorFSMenuBarView: View {
             .controlSize(.small)
             // The menu is reachable while the window is modal, so this
             // button carries the store's reason the way Connect… does —
-            // except over its own sheet, where the press brings the Map
+            // except over its own sheet, where the press brings the window
             // forward onto the question it is already asking.
             .disabled(reason != nil)
             .rotorFSHelp(reason)
@@ -313,7 +337,7 @@ struct RotorFSMenuBarView: View {
     /// found on the cable and a trust in progress are one row each — but
     /// either can still carry folder rows, since a revoked trust's saved
     /// connections attach to the card that names the same Mac, and this
-    /// menu caps and summarizes nothing the Map's card shows.
+    /// menu caps and summarizes nothing the card in the Macs view shows.
     @ViewBuilder
     private func macSection(
         _ card: RotorFSMacCardPresentation, isFirst: Bool
@@ -348,7 +372,7 @@ struct RotorFSMenuBarView: View {
         _ card: RotorFSMacCardPresentation
     ) -> some View {
         ForEach(card.folders) { row in
-            // Forget Connection… is asked in the Map's alert, so the row is
+            // Forget Connection… is asked in the window's alert, so the row is
             // given the window the way Change Access… and Connect… open it.
             RotorFSFolderRowView(
                 row: row, style: .menu, store: store,
@@ -399,7 +423,7 @@ struct RotorFSMenuBarView: View {
     /// any delta is known, so a rate of nothing is no rate: the header of
     /// an idle mounted folder reads "Thunderbolt", not "Thunderbolt ·
     /// ↓ 0 B/s · ↑ 0 B/s". Spoken, the arrows and dots are words, as the
-    /// Map says the rates.
+    /// Macs view says the rates.
     private func trustedMacLine(
         _ card: RotorFSMacCardPresentation, spoken: Bool = false
     ) -> String {
@@ -548,11 +572,12 @@ struct RotorFSMenuBarView: View {
         // read, holds no rows either; saying no folder is shared there
         // contradicts the notice above and makes saved shares look gone.
         if let placeholder = store.snapshot.sharesPlaceholder(
-            empty: "No folders shared yet.") {
+            empty: "No folders shared yet.",
+            awaitingSetup: RotorFSUISnapshot.sharesAwaitingSetupLine) {
             MenuPlaceholder(placeholder)
         }
         ForEach(store.snapshot.shares) { share in
-            // Change Access… is asked in the Map's alert, so the row is
+            // Change Access… is asked in the window's alert, so the row is
             // given the window the way Share Folder… and Connect… open it.
             RotorFSShareRowView(
                 share: share, style: .menu, store: store,
@@ -591,9 +616,9 @@ struct RotorFSMenuBarView: View {
         }
     }
 
-    /// Every interactive element in the Map carries an identifier, and the
-    /// menu's own verbs are no exception: without one the whole extra is
-    /// addressable only by its root.
+    /// Every interactive element in the window carries an identifier, and
+    /// the menu's own verbs are no exception: without one the whole extra
+    /// is addressable only by its root.
     private func menuAction(
         _ title: String, systemImage: String, identifier: String,
         action: @escaping () -> Void
@@ -741,9 +766,12 @@ private struct MenuPlaceholder: View {
 private struct NoticeView: View {
     let text: String
     let isProblem: Bool
-    /// Set while the notice is the configuration-problem sentence and the
-    /// reset is offered.
-    var resetStore: RotorFSUIStore?
+    /// The button under the sentence, pressed here the way a folder
+    /// row's is, with the window opened first: Reset RotorFS… while the
+    /// notice is the configuration-problem sentence and the reset is
+    /// offered, or the remedy of the setup item whose sentence it says.
+    var remedy: RotorFSSetupRemedy?
+    let store: RotorFSUIStore
     var openWindow: () -> Void
 
     var body: some View {
@@ -757,11 +785,13 @@ private struct NoticeView: View {
                     .font(.subheadline)
                     .foregroundStyle(.primary)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if let resetStore {
+                if let remedy {
                     RotorFSSetupRemedyButton(
-                        remedy: .resetConfiguration, store: resetStore,
-                        openWindow: openWindow)
-                        .accessibilityIdentifier("menu-notice-reset")
+                        remedy: remedy, store: store, openWindow: openWindow)
+                        .accessibilityIdentifier(
+                            remedy == .resetConfiguration
+                                ? "menu-notice-reset"
+                                : "menu-notice-setup-remedy")
                 }
             }
         }

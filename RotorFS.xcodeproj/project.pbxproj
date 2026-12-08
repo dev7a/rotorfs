@@ -51,6 +51,8 @@
 		100000000000000000000026 /* RotorFSAgentMain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000034 /* RotorFSAgentMain.swift */; };
 		100000000000000000000027 /* RotorFSShareSupervisor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000035 /* RotorFSShareSupervisor.swift */; };
 		100000000000000000000028 /* RotorFSServiceProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000037 /* RotorFSServiceProtocol.swift */; };
+		1D0000000000000000000A01 /* RotorFSThunderboltPorts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D0000000000000000000A01 /* RotorFSThunderboltPorts.swift */; };
+		1D0000000000000000000A02 /* RotorFSThunderboltPorts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D0000000000000000000A01 /* RotorFSThunderboltPorts.swift */; };
 		100000000000000000000029 /* RotorFSCodeSigning.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000038 /* RotorFSCodeSigning.swift */; };
 		10000000000000000000002A /* RotorFSAgent.app in Embed Service Agent */ = {isa = PBXBuildFile; fileRef = 200000000000000000000033 /* RotorFSAgent.app */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		2B0000000000000000000001 /* RotorFSTrustNotificationPublisher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B0000000000000000000004 /* RotorFSTrustNotificationPublisher.swift */; };
@@ -116,10 +118,23 @@
 		1F0000000000000000000001 /* RotorFSRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F0000000000000000000001 /* RotorFSRows.swift */; };
 		1F0000000000000000000002 /* RotorFSThisMacCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F0000000000000000000002 /* RotorFSThisMacCard.swift */; };
 		1F0000000000000000000003 /* RotorFSMacCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F0000000000000000000003 /* RotorFSMacCard.swift */; };
-		1F0000000000000000000004 /* RotorFSLinkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F0000000000000000000004 /* RotorFSLinkView.swift */; };
-		1F0000000000000000000005 /* RotorFSMapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F0000000000000000000005 /* RotorFSMapView.swift */; };
 		1F000000000000000000000A /* RotorFSWindowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F000000000000000000000A /* RotorFSWindowView.swift */; };
 		1F000000000000000000000C /* RotorFSMonitoringView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F000000000000000000000C /* RotorFSMonitoringView.swift */; };
+		5E0000000000000000000001 /* Chassis.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E0000000000000000000001 /* Chassis.swift */; };
+		5E0000000000000000000006 /* MacModelCatalogue.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E0000000000000000000006 /* MacModelCatalogue.swift */; };
+		5E0000000000000000000008 /* ReceptacleCatalogue.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E0000000000000000000008 /* ReceptacleCatalogue.swift */; };
+		5E0000000000000000000009 /* PortsPageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E0000000000000000000009 /* PortsPageView.swift */; };
+		5E000000000000000000000A /* PortsStageModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E000000000000000000000A /* PortsStageModel.swift */; };
+		5E000000000000000000000B /* PortsStageScene.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E000000000000000000000B /* PortsStageScene.swift */; };
+		5E000000000000000000000C /* PortsStageSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E000000000000000000000C /* PortsStageSurface.swift */; };
+		5E000000000000000000000D /* PortsStageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E000000000000000000000D /* PortsStageView.swift */; };
+		5E000000000000000000000E /* PortsTopology.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E000000000000000000000E /* PortsTopology.swift */; };
+		5E000000000000000000000F /* StageChassisGeometry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E000000000000000000000F /* StageChassisGeometry.swift */; };
+		5E0000000000000000000010 /* StageMath.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E0000000000000000000010 /* StageMath.swift */; };
+		5E0000000000000000000011 /* StageMesh.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E0000000000000000000011 /* StageMesh.swift */; };
+		5E0000000000000000000012 /* StagePalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E0000000000000000000012 /* StagePalette.swift */; };
+		5E0000000000000000000013 /* StageSceneBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E0000000000000000000013 /* StageSceneBuilder.swift */; };
+		5E0000000000000000000014 /* RotorFSPortsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E0000000000000000000014 /* RotorFSPortsView.swift */; };
 		1F0000000000000000000006 /* RotorFSFingerprintText.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F0000000000000000000006 /* RotorFSFingerprintText.swift */; };
 		1F0000000000000000000007 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2F0000000000000000000007 /* Assets.xcassets */; };
 		1F0000000000000000000008 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 2F0000000000000000000008 /* AppIcon.icon */; };
@@ -238,6 +253,7 @@
 		200000000000000000000035 /* RotorFSShareSupervisor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSShareSupervisor.swift; sourceTree = "<group>"; };
 		200000000000000000000036 /* com.dev7a.RotorFS.agent.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = com.dev7a.RotorFS.agent.plist; sourceTree = "<group>"; };
 		200000000000000000000037 /* RotorFSServiceProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSServiceProtocol.swift; sourceTree = "<group>"; };
+		2D0000000000000000000A01 /* RotorFSThunderboltPorts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSThunderboltPorts.swift; sourceTree = "<group>"; };
 		200000000000000000000038 /* RotorFSCodeSigning.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSCodeSigning.swift; sourceTree = "<group>"; };
 		200000000000000000000039 /* RotorFSServiceClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSServiceClient.swift; sourceTree = "<group>"; };
 		20000000000000000000003A /* RotorFSServiceRegistration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSServiceRegistration.swift; sourceTree = "<group>"; };
@@ -285,10 +301,23 @@
 		2F0000000000000000000001 /* RotorFSRows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSRows.swift; sourceTree = "<group>"; };
 		2F0000000000000000000002 /* RotorFSThisMacCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSThisMacCard.swift; sourceTree = "<group>"; };
 		2F0000000000000000000003 /* RotorFSMacCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSMacCard.swift; sourceTree = "<group>"; };
-		2F0000000000000000000004 /* RotorFSLinkView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSLinkView.swift; sourceTree = "<group>"; };
-		2F0000000000000000000005 /* RotorFSMapView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSMapView.swift; sourceTree = "<group>"; };
 		2F000000000000000000000A /* RotorFSWindowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSWindowView.swift; sourceTree = "<group>"; };
 		2F000000000000000000000C /* RotorFSMonitoringView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSMonitoringView.swift; sourceTree = "<group>"; };
+		6E0000000000000000000001 /* Chassis.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Chassis.swift; path = ../Ports/Catalogue/Chassis.swift; sourceTree = "<group>"; };
+		6E0000000000000000000006 /* MacModelCatalogue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = MacModelCatalogue.swift; path = ../Ports/Catalogue/MacModelCatalogue.swift; sourceTree = "<group>"; };
+		6E0000000000000000000008 /* ReceptacleCatalogue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ReceptacleCatalogue.swift; path = ../Ports/Catalogue/ReceptacleCatalogue.swift; sourceTree = "<group>"; };
+		6E0000000000000000000009 /* PortsPageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PortsPageView.swift; path = ../Ports/PortsPageView.swift; sourceTree = "<group>"; };
+		6E000000000000000000000A /* PortsStageModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PortsStageModel.swift; path = ../Ports/PortsStageModel.swift; sourceTree = "<group>"; };
+		6E000000000000000000000B /* PortsStageScene.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PortsStageScene.swift; path = ../Ports/PortsStageScene.swift; sourceTree = "<group>"; };
+		6E000000000000000000000C /* PortsStageSurface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PortsStageSurface.swift; path = ../Ports/PortsStageSurface.swift; sourceTree = "<group>"; };
+		6E000000000000000000000D /* PortsStageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PortsStageView.swift; path = ../Ports/PortsStageView.swift; sourceTree = "<group>"; };
+		6E000000000000000000000E /* PortsTopology.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PortsTopology.swift; path = ../Ports/PortsTopology.swift; sourceTree = "<group>"; };
+		6E000000000000000000000F /* StageChassisGeometry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = StageChassisGeometry.swift; path = ../Ports/Stage/StageChassisGeometry.swift; sourceTree = "<group>"; };
+		6E0000000000000000000010 /* StageMath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = StageMath.swift; path = ../Ports/Stage/StageMath.swift; sourceTree = "<group>"; };
+		6E0000000000000000000011 /* StageMesh.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = StageMesh.swift; path = ../Ports/Stage/StageMesh.swift; sourceTree = "<group>"; };
+		6E0000000000000000000012 /* StagePalette.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = StagePalette.swift; path = ../Ports/Stage/StagePalette.swift; sourceTree = "<group>"; };
+		6E0000000000000000000013 /* StageSceneBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = StageSceneBuilder.swift; path = ../Ports/Stage/StageSceneBuilder.swift; sourceTree = "<group>"; };
+		6E0000000000000000000014 /* RotorFSPortsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSPortsView.swift; sourceTree = "<group>"; };
 		2F0000000000000000000006 /* RotorFSFingerprintText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSFingerprintText.swift; sourceTree = "<group>"; };
 		2F0000000000000000000007 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		2F0000000000000000000008 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIcon.icon; sourceTree = "<group>"; };
@@ -515,6 +544,7 @@
 			isa = PBXGroup;
 			children = (
 				200000000000000000000037 /* RotorFSServiceProtocol.swift */,
+				2D0000000000000000000A01 /* RotorFSThunderboltPorts.swift */,
 				200000000000000000000038 /* RotorFSCodeSigning.swift */,
 				200000000000000000000039 /* RotorFSServiceClient.swift */,
 				20000000000000000000003A /* RotorFSServiceRegistration.swift */,
@@ -537,10 +567,23 @@
 				2F0000000000000000000001 /* RotorFSRows.swift */,
 				2F0000000000000000000002 /* RotorFSThisMacCard.swift */,
 				2F0000000000000000000003 /* RotorFSMacCard.swift */,
-				2F0000000000000000000004 /* RotorFSLinkView.swift */,
-				2F0000000000000000000005 /* RotorFSMapView.swift */,
 				2F000000000000000000000A /* RotorFSWindowView.swift */,
 				2F000000000000000000000C /* RotorFSMonitoringView.swift */,
+				6E0000000000000000000001 /* Chassis.swift */,
+				6E0000000000000000000006 /* MacModelCatalogue.swift */,
+				6E0000000000000000000008 /* ReceptacleCatalogue.swift */,
+				6E0000000000000000000009 /* PortsPageView.swift */,
+				6E000000000000000000000A /* PortsStageModel.swift */,
+				6E000000000000000000000B /* PortsStageScene.swift */,
+				6E000000000000000000000C /* PortsStageSurface.swift */,
+				6E000000000000000000000D /* PortsStageView.swift */,
+				6E000000000000000000000E /* PortsTopology.swift */,
+				6E000000000000000000000F /* StageChassisGeometry.swift */,
+				6E0000000000000000000010 /* StageMath.swift */,
+				6E0000000000000000000011 /* StageMesh.swift */,
+				6E0000000000000000000012 /* StagePalette.swift */,
+				6E0000000000000000000013 /* StageSceneBuilder.swift */,
+				6E0000000000000000000014 /* RotorFSPortsView.swift */,
 				2F0000000000000000000006 /* RotorFSFingerprintText.swift */,
 				3A0000000000000000000001 /* RotorFSPairingSheet.swift */,
 				3A0000000000000000000002 /* RotorFSShareFolderSheet.swift */,
@@ -721,6 +764,7 @@
 				100000000000000000000001 /* RotorFSApp.swift in Sources */,
 				100000000000000000000040 /* RotorFSLaunchLifecycle.swift in Sources */,
 				10000000000000000000002C /* RotorFSServiceProtocol.swift in Sources */,
+				1D0000000000000000000A02 /* RotorFSThunderboltPorts.swift in Sources */,
 				10000000000000000000002D /* RotorFSCodeSigning.swift in Sources */,
 				10000000000000000000002E /* RotorFSServiceClient.swift in Sources */,
 				10000000000000000000002F /* RotorFSServiceRegistration.swift in Sources */,
@@ -736,10 +780,23 @@
 				1F0000000000000000000001 /* RotorFSRows.swift in Sources */,
 				1F0000000000000000000002 /* RotorFSThisMacCard.swift in Sources */,
 				1F0000000000000000000003 /* RotorFSMacCard.swift in Sources */,
-				1F0000000000000000000004 /* RotorFSLinkView.swift in Sources */,
-				1F0000000000000000000005 /* RotorFSMapView.swift in Sources */,
 				1F000000000000000000000A /* RotorFSWindowView.swift in Sources */,
 				1F000000000000000000000C /* RotorFSMonitoringView.swift in Sources */,
+				5E0000000000000000000001 /* Chassis.swift in Sources */,
+				5E0000000000000000000006 /* MacModelCatalogue.swift in Sources */,
+				5E0000000000000000000008 /* ReceptacleCatalogue.swift in Sources */,
+				5E0000000000000000000009 /* PortsPageView.swift in Sources */,
+				5E000000000000000000000A /* PortsStageModel.swift in Sources */,
+				5E000000000000000000000B /* PortsStageScene.swift in Sources */,
+				5E000000000000000000000C /* PortsStageSurface.swift in Sources */,
+				5E000000000000000000000D /* PortsStageView.swift in Sources */,
+				5E000000000000000000000E /* PortsTopology.swift in Sources */,
+				5E000000000000000000000F /* StageChassisGeometry.swift in Sources */,
+				5E0000000000000000000010 /* StageMath.swift in Sources */,
+				5E0000000000000000000011 /* StageMesh.swift in Sources */,
+				5E0000000000000000000012 /* StagePalette.swift in Sources */,
+				5E0000000000000000000013 /* StageSceneBuilder.swift in Sources */,
+				5E0000000000000000000014 /* RotorFSPortsView.swift in Sources */,
 				1F0000000000000000000006 /* RotorFSFingerprintText.swift in Sources */,
 				1B0000000000000000000001 /* RotorFSPairingSheet.swift in Sources */,
 				1B0000000000000000000002 /* RotorFSShareFolderSheet.swift in Sources */,
@@ -809,6 +866,7 @@
 				1E0000000000000000000013 /* RotorFSPeerControlProofCoordinator.swift in Sources */,
 				1E0000000000000000000014 /* RotorFSPeerControlServer.swift in Sources */,
 				100000000000000000000028 /* RotorFSServiceProtocol.swift in Sources */,
+				1D0000000000000000000A01 /* RotorFSThunderboltPorts.swift in Sources */,
 				530000000000000000000005 /* RotorFSServiceUpdateMarker.swift in Sources */,
 				190000000000000000000001 /* RotorFSPerformanceTelemetry.swift in Sources */,
 				190000000000000000000005 /* RotorFSPerformanceModel.swift in Sources */,

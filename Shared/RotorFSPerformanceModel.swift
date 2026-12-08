@@ -28,28 +28,21 @@ enum RotorFSPerformanceUnits {
     }
 
     static func rate(_ bytesPerSecond: Double) -> String {
-        let parts = rateParts(bytesPerSecond)
-        return "\(parts.value) \(parts.unit)"
-    }
-
-    /// `rate` as its number and its unit, for the Monitoring dial, which
-    /// sets the unit under the number: ("7.19", "GB/s").
-    static func rateParts(_ bytesPerSecond: Double) -> (value: String, unit: String) {
         let (scaled, unit) = scaledRate(bytesPerSecond)
-        return (decimal(scaled, digits: unit == "B/s" ? 0 : 2), unit)
+        return "\(decimal(scaled, digits: unit == "B/s" ? 0 : 2)) \(unit)"
     }
 
     /// The same units at three significant digits, so a rate fits one
     /// short line beside its arrow: "5.63 GB/s", "118 MB/s", "12.4 kB/s".
-    /// The link and the menu use this; the Monitoring dials and readout keep
-    /// `rate`'s two decimals.
+    /// The menu and Monitoring's dials and By Mac rows use this; the Macs
+    /// view and the Monitoring chart keep `rate`'s two decimals.
     static func compactRate(_ bytesPerSecond: Double) -> String {
         let parts = compactRateParts(bytesPerSecond)
         return "\(parts.value) \(parts.unit)"
     }
 
-    /// `compactRate` as its number and its unit, for the Map's figures,
-    /// which set the unit small beside the number: ("5.63", "GB/s").
+    /// `compactRate` as its number and its unit, for the Monitoring dials,
+    /// which set the unit small under the number: ("5.63", "GB/s").
     static func compactRateParts(
         _ bytesPerSecond: Double
     ) -> (value: String, unit: String) {
@@ -170,7 +163,6 @@ final class RotorFSPerformanceModel {
     /// How often the poller looks again while no surface observes it.
     static let unobservedCheckSeconds: UInt64 = 5
     static let historySeconds = rotorFSPerformanceHistorySeconds
-    static let maximumHistoryPoints = Int(historySeconds)
     static let maximumBaselines = 256
     private var maximumHistoryContributions: Int { Int(retentionSeconds) * 256 }
     private let retentionSeconds: UInt64
@@ -304,11 +296,11 @@ final class RotorFSPerformanceModel {
         var writtenBytes: UInt64 = 0
     }
 
-    /// One 60-second history under construction: the seconds, their
+    /// One stretch of history under construction: the seconds, their
     /// sources and their epoch flags. The link keeps one of these and each
-    /// Mac with attributed bytes another, so a segment's line and the
-    /// link's are the same arithmetic over different contributions rather
-    /// than two rules that could drift apart.
+    /// Mac with attributed bytes another, so a Mac's line and the link's
+    /// are the same arithmetic over different contributions rather than
+    /// two rules that could drift apart.
     @MainActor
     private struct HistoryAccumulator {
         var buckets: [UInt64: HistoryBucket] = [:]
@@ -405,13 +397,9 @@ final class RotorFSPerformanceModel {
     /// counter has no rate yet (a fresh baseline) is present at zero.
     private(set) var ratesByTrust: [UUID: RotorFSPerformanceRate] = [:]
     /// The current rate of live counters no single Mac owns — a share
-    /// with two or more sessions — which the link aggregate alone shows.
+    /// with two or more sessions. The link aggregate includes it and no
+    /// Mac's rate does; Monitoring shows it on its own row.
     private(set) var unattributedRate = RotorFSPerformanceRate.zero
-    private(set) var history: [RotorFSPerformancePoint] = []
-    /// The same 60-second window, kept per Mac from the contributions its
-    /// own counters made: what a Map segment draws under its own cable.
-    /// A Mac with no attributed bytes in the window is absent, not empty.
-    private(set) var historyByTrust: [UUID: [RotorFSPerformancePoint]] = [:]
     private(set) var historyWindowEndNanoseconds: UInt64 = 0
     private(set) var transports: [String] = []
     /// Surfaces currently showing this model. The poller samples at
@@ -476,87 +464,18 @@ final class RotorFSPerformanceModel {
     /// observer does not wait out an unobserved check interval.
     @ObservationIgnored private var monitorPause: Task<Void, Never>?
 
-    private var agentMinute: RotorFSMonitoringHistory?
-
-    var recentReadBytes: UInt64 {
-        if let agentMinute { return agentMinute.link.readBytes }
-        return windowContributions(seconds: 60).reduce(0) {
-            Self.saturatingAdd($0, $1.readBytes)
-        }
-    }
-
-    var recentWrittenBytes: UInt64 {
-        if let agentMinute { return agentMinute.link.writtenBytes }
-        return windowContributions(seconds: 60).reduce(0) {
-            Self.saturatingAdd($0, $1.writtenBytes)
-        }
-    }
-
-    /// What one Mac moved in the window, from that Mac's own 60 seconds —
-    /// the same points its sparkline is drawn from, so the row's bytes and
-    /// its line can never describe different minutes. A Mac with no
-    /// attributed bytes in the window reads zero, which is what its
-    /// absent history says.
-    ///
-    /// These do not sum to `recentReadBytes`, and the page says so: the
-    /// aggregate also carries what no single Mac owns — a share serving
-    /// two or more Macs, and the bytes every recorded checkpoint closes.
-    func recentBytes(for trustID: UUID) -> (read: UInt64, written: UInt64) {
-        history(for: trustID).reduce((read: UInt64(0), written: UInt64(0))) {
-            (
-                read: Self.saturatingAdd($0.read, $1.readBytes),
-                written: Self.saturatingAdd($0.written, $1.writtenBytes)
-            )
-        }
-    }
-
-    /// The highest read or write rate seen in the 60-second window,
-    /// including the current rates: the scale the Map's single link draws
-    /// its sparkline against.
-    var peakBytesPerSecond: Double {
-        history.reduce(max(readBytesPerSecond, writeBytesPerSecond)) {
-            max($0, $1.readBytesPerSecond, $1.writeBytesPerSecond)
-        }
-    }
-
-    /// One Mac's own 60 seconds, empty until a counter of its has moved
-    /// bytes.
-    func history(for trustID: UUID) -> [RotorFSPerformancePoint] {
-        historyByTrust[trustID] ?? []
-    }
-
-    /// The scale one Mac's sparkline is drawn against: that Mac's own
-    /// peak, including its current gauge. A segment is read against
-    /// itself — the artboard scales each one to its own Mac — so a busy
-    /// Mac beside a quiet one does not flatten the quiet one's line.
-    func peakBytesPerSecond(for trustID: UUID) -> Double {
-        let rate = ratesByTrust[trustID] ?? .zero
-        return history(for: trustID).reduce(
-            max(rate.readBytesPerSecond, rate.writeBytesPerSecond)
-        ) {
-            max($0, $1.readBytesPerSecond, $1.writeBytesPerSecond)
-        }
-    }
-
-    /// The transport as a link label: what the cable carries, without the
-    /// protocol names the Activity page spells out.
-    var transportShortTitle: String { transportLabel(short: true) }
-
-    /// The transport with its protocol, as the Activity page spells it.
-    var transportTitle: String { transportLabel(short: false) }
-
-    private func transportLabel(short: Bool) -> String {
+    /// The transport as the Activity card's state line names it:
+    /// "Thunderbolt", "Network" or both.
+    var transportShortTitle: String {
         let values = Set(transports)
-        // The same words as RotorFSTransport.title and .shortTitle, spelled
-        // out here because this file compiles on its own in the tests.
+        // The same words as RotorFSTransport.shortTitle, spelled out here
+        // because this file compiles on its own in the tests.
         if values.contains("mixed") || values.count > 1 {
-            return short
-                ? "Thunderbolt + Network"
-                : "Thunderbolt RDMA + Authenticated TCP"
+            return "Thunderbolt + Network"
         }
         switch values.first {
-        case "rdma": return short ? "Thunderbolt" : "Thunderbolt RDMA"
-        case "authenticated_tcp": return short ? "Network" : "Authenticated TCP"
+        case "rdma": return "Thunderbolt"
+        case "authenticated_tcp": return "Network"
         default: return "Not connected"
         }
     }
@@ -571,7 +490,6 @@ final class RotorFSPerformanceModel {
             // Agent projections are fixed windows, not retained samples that
             // pruneHistory can age. Refresh them before showing a new surface.
             monitoring = nil
-            agentMinute = nil
             pruneHistory(at: Self.monotonicNanoseconds())
             monitorPause?.cancel()
         }
@@ -651,10 +569,7 @@ final class RotorFSPerformanceModel {
     func consume(_ sample: RotorFSServicePerformanceSnapshot) {
         defer {
             if let minute = sample.minute {
-                history = minute.link.points
-                historyByTrust = minute.byTrust.mapValues(\.points)
                 historyWindowEndNanoseconds = minute.endNanoseconds
-                agentMinute = minute
             }
         }
         monitoring = sample.monitoring
@@ -759,7 +674,6 @@ final class RotorFSPerformanceModel {
         _ detail: String, sampledAtNanoseconds: UInt64
     ) {
         monitoring = nil
-        agentMinute = nil
         pruneHistory(at: sampledAtNanoseconds)
         baselines = Self.prunedBaselines(
             baselines, at: sampledAtNanoseconds, retaining: [])
@@ -1122,8 +1036,20 @@ final class RotorFSPerformanceModel {
                 retainedSeconds[second] = nil
             }
         }
-        rebuildHistory()
-        if history.isEmpty {
+        // The current rates stand for the last minute: once it holds no
+        // sample, as after an idle stretch or in an App whose samples all
+        // come from the Agent, they clear.
+        let minute = Self.historySeconds * 1_000_000_000
+        let minuteStart = historyWindowEndNanoseconds > minute
+            ? historyWindowEndNanoseconds - minute : 0
+        let minuteHoldsSample = retainedSeconds.contains { second, bucket in
+            (second + 1) * 1_000_000_000 > minuteStart &&
+                bucket.contributions.contains {
+                    $0.startedAtNanoseconds >= minuteStart &&
+                        $0.sampledAtNanoseconds <= historyWindowEndNanoseconds
+                }
+        }
+        if !minuteHoldsSample {
             clearCurrentRates()
         }
     }
@@ -1160,35 +1086,6 @@ final class RotorFSPerformanceModel {
             result[key] = baseline
         }
         return result
-    }
-
-    /// The 60 seconds the surfaces draw, rebuilt from the contributions
-    /// still inside the window: the link's own line, and one line for
-    /// each Mac whose counters carried a trust. Both are folded in the
-    /// same pass, so the cost stays linear in the contributions however
-    /// many Macs are on the cable, and a Mac's line is the link's
-    /// arithmetic over its own bytes rather than a second rule.
-    private func rebuildHistory() {
-        var link = HistoryAccumulator()
-        var byTrust: [UUID: HistoryAccumulator] = [:]
-        for contribution in windowContributions(seconds: 60) {
-            link.add(contribution)
-            guard let trustID = contribution.trustID else { continue }
-            byTrust[trustID, default: HistoryAccumulator()].add(contribution)
-        }
-        history = link.points
-        historyByTrust = byTrust.mapValues(\.points)
-    }
-
-    private func windowContributions(seconds: UInt64) -> [HistoryContribution] {
-        let duration = seconds * 1_000_000_000
-        let start = historyWindowEndNanoseconds > duration
-            ? historyWindowEndNanoseconds - duration : 0
-        return retainedSeconds.filter { ($0.key + 1) * 1_000_000_000 > start }
-            .sorted { $0.key < $1.key }.flatMap { $0.value.contributions }.filter {
-                $0.startedAtNanoseconds >= start &&
-                    $0.sampledAtNanoseconds <= historyWindowEndNanoseconds
-            }
     }
 
     func projection(seconds requested: UInt64) -> RotorFSMonitoringHistory {

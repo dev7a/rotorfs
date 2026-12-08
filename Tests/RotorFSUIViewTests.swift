@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Security
+import RealityKit
 import SwiftUI
 import Vision
 
@@ -20,6 +21,15 @@ private enum RotorFSUIViewTests {
         UserDefaults.standard.removeObject(
             forKey: RotorFSPalette.folderColorKey)
         try testPublicReportCodes()
+        testPortsTopology()
+        testPortsCableRoute()
+        testPortsEveryMac()
+        testPortsFocus()
+        testPortsNamesInOnePlace()
+        try testMacsViewLinesAndColors()
+        testPortsCameraFocus()
+        testPortsCameraKeepsNeighboursClear()
+        testPortsStageFloor()
         testFileSystemExtensionSettingsRoutes()
         try testServiceV5Mapping()
         try await testInboundLinkMapping()
@@ -49,6 +59,7 @@ private enum RotorFSUIViewTests {
         try await testTrustRequiresCurrentEligibility()
         try await testCancelPairingWhileTrusting()
         try testShareFolderRequiresIdentity()
+        try testSetupHoldsSharingAndConnecting()
         try await testFinderFolderAdmission()
         try await testFinderFolderSelectionValidation()
         try await testFinderFolderCancellationAndReplacement()
@@ -60,26 +71,24 @@ private enum RotorFSUIViewTests {
         try await testInterruptedShareAvailability()
         try await testCatalogRefreshKeepsRouteEvidence()
         try await testCatalogRefreshIsFair()
+        try await testLooksRenewNetworkAnswers()
         try await testShareSheetRetryAsksForTheSameShare()
+        try await testShareSheetIsRefusedOnceSetupIsOwed()
         try await testIdentityRetry()
         try testPeerEpochIsTrustAuthority()
-        try testLinkRemembersARemovedTrust()
         try testRuntimeSessionsRequireExactActiveTrust()
         try testFinderOpenRequiresCurrentExactMount()
         try testPhysicalPeerPresentationRetention()
         testFingerprintGrid()
         testLastSeenNamesTheDay()
         testFolderTilesFollowFinder()
-        try testMapViewsRender()
-        try testMapSurfacesFollowTheAppearance()
+        try testMacsViewRenders()
+        try testMacsViewSurfacesFollowTheAppearance()
         try testDiscoveredCardShowsTheCodeLarge()
-        try testMacCardHeaderKeepsTheSubtitleOnOneLine()
-        try testMapColumnsScroll()
-        try testMapDrawsALinkPerMacCard()
-        try testTheLinkIsTheMapsCentre()
+        try testOtherMacsRowKeepsItsLineOnOneLine()
         try testFirstFiveMinutes()
         try testMenusActOnTheSelection()
-        try testMapSheetsRender()
+        try testMacsViewSheetsRender()
         try testMoreThunderboltLinksHint()
         try testWindowAndPagesRender()
         testWindowKeepsThePagesFloor()
@@ -102,7 +111,7 @@ private enum RotorFSUIViewTests {
     private static func testPublicReportCodes() throws {
         check(RotorFSReportCode.Route(transport: "rdma", routeClass: "thunderbolt") == .thunderbolt &&
               RotorFSReportCode.Route(transport: "authenticated_tcp", routeClass: "wifi") == .wifi,
-              "real transports retain their verified link labels")
+              "a report's route names the verified link a real transport runs over")
 
         for apostrophe in ["'", "’"] {
             let sentence = "Other Mac isn\(apostrophe)t reachable on the cable or the network."
@@ -639,7 +648,7 @@ private enum RotorFSUIViewTests {
               "allowing the File System Extension clears the gate from every row")
 
         // The menu bar draws this row too and stays clickable while the
-        // Map asks, so a Connect pressed there must not start a mount
+        // window asks, so a Connect pressed there must not start a mount
         // ahead of the trust change the user is being asked about.
         store.beginTrustRevocation(store.snapshot.trustedMacs[0])
         check(store.trustRevocation != nil &&
@@ -845,7 +854,7 @@ private enum RotorFSUIViewTests {
                 "mounted at /Volumes/Renders, Thunderbolt") &&
                 !mounted.accessibilitySummary.contains("RDMA") &&
                 !renders.accessibilitySummary.contains("mounted at"),
-              "a mounted row's label speaks the volume's raw path and its route by the name the Map gives it, which the location line draws for the eye alone; a row with no volume speaks neither")
+              "a mounted row's label speaks the volume's raw path and its route by the name the Macs view gives it, which the location line draws for the eye alone; a row with no volume speaks neither")
     }
 
     /// The Trust sheet opens only for a selectable Mac on the link that no
@@ -993,8 +1002,7 @@ private enum RotorFSUIViewTests {
                 saved.folderErrors[engineering.id]?.message ==
                     "The service refused the connection." &&
                 saved.snapshot.serviceTrouble == nil &&
-                saved.setupChecklist.items[0].state == .done &&
-                saved.setupChecklist.banner == nil,
+                saved.setupChecklist.items[0].state == .done,
               "a saved connection's Connect starts that connection, and a refused start lands on its row, not on background sharing")
 
         let mountFailed = store(catalogReply)
@@ -1574,7 +1582,7 @@ private enum RotorFSUIViewTests {
                 refused.macCards[0].folders[0].attentionLine == refusal &&
                 refused.macCards[0].folders[0].attentionRemedy == nil &&
                 refused.snapshot.serviceTrouble == nil &&
-                refused.setupChecklist.banner == nil,
+                refused.setupChecklist.items[0].state == .done,
               "a refused Reconnect lands on the row it was pressed on, naming the resume as its step")
 
         // The refusal answers a press about a volume in Finder. While the
@@ -3081,14 +3089,14 @@ private enum RotorFSUIViewTests {
         }
         check(closing.trustRequestActionReason(for: waiting) == nil,
               "the menu bar's Pair… is live while the window asks nothing else")
-        // The menu opens the Map first and the visibility signal follows a
+        // The menu opens the window first and the visibility signal follows a
         // moment later, so the press presents the question rather than
         // waiting for the window to report itself.
         closing.showTrustRequest(waiting)
         check(closing.trustRequest?.trustID == trustID,
               "Pair… presents the question on the window the menu has just opened")
         check(closing.trustRequestActionReason(for: waiting) == nil,
-              "and stays live over its own sheet, where the press only brings the Map forward")
+              "and stays live over its own sheet, where the press only brings the window forward")
         closing.dismissTrustRequest()
         closing.windowVisibilityChanged(to: true)
         check(closing.trustRequest?.trustID == trustID,
@@ -3114,10 +3122,10 @@ private enum RotorFSUIViewTests {
               "and presents nothing over it")
     }
 
-    /// The sheet that answers a request is the Map's, so a request that
+    /// The sheet that answers a request is the window's, so a request that
     /// arrives with no window asks for one, the way macOS puts a sign-in
     /// code or a pairing request on screen. It asks once per epoch per
-    /// launch: a Map the user closed over the question must not be pulled
+    /// launch: a window the user closed over the question must not be pulled
     /// back up under them five seconds later, and the badge and the menu
     /// bar's request line carry it from there.
     private static func testTrustRequestAsksForTheWindow() async throws {
@@ -3154,7 +3162,7 @@ private enum RotorFSUIViewTests {
               "the status that repeats the same request does not ask again")
         asking.windowVisibilityChanged(to: true)
         check(asking.trustRequest?.trustID == trustID && requests.count == 1,
-              "the Map that opens is handed the question it was opened for")
+              "the window that opens is handed the question it was opened for")
         // Closed with Cmd-W over the sheet, without answering: the request
         // is still pending and still badged, and the window is not pulled
         // back up under the user at the next poll.
@@ -3166,7 +3174,7 @@ private enum RotorFSUIViewTests {
                 asking.pendingTrustRequests.count == 1 &&
                 asking.menuBarBadgeSystemImage ==
                     RotorFSUIStore.pendingTrustRequestBadgeSystemImage,
-              "a Map closed over the decision sheet is not opened again for the same request")
+              "a window closed over the decision sheet is not opened again for the same request")
         // A later epoch is a different question and asks for its own
         // window: the bound is per epoch, not per Mac.
         requests.count = 0
@@ -3177,7 +3185,7 @@ private enum RotorFSUIViewTests {
                 asking.pendingTrustRequests.first?.trustID == uuid(77),
               "a later request from the same Mac asks for a window of its own")
 
-        // With the Map already on screen there is nothing to ask for: the
+        // With a window already on screen there is nothing to ask for: the
         // sheet is raised on the window that is there.
         requests.count = 0
         let watching = RotorFSUIStore()
@@ -3190,9 +3198,9 @@ private enum RotorFSUIViewTests {
             createdAt: now.addingTimeInterval(-5)))
         check(requests.count == 0 &&
                 watching.trustRequest?.trustID == trustID,
-              "a Map already on screen presents the question rather than asking for a window")
+              "a window already on screen presents the question rather than asking for a window")
         // And the sheet having been on screen once is what the window is
-        // asked for at most once by: a Map the user opened and then closed
+        // asked for at most once by: a window the user opened and then closed
         // over the sheet is no more pulled back up under them than one
         // opened for the request.
         watching.windowVisibilityChanged(to: false)
@@ -3201,7 +3209,7 @@ private enum RotorFSUIViewTests {
             createdAt: now.addingTimeInterval(-5)))
         check(requests.count == 0 && watching.trustRequest == nil &&
                 watching.pendingTrustRequests.count == 1,
-              "a Map opened by hand and closed over the decision sheet is not opened again for that request")
+              "a window opened by hand and closed over the decision sheet is not opened again for that request")
 
         // A trust inventory the last status could not vouch for says
         // nothing about now, so it neither raises a sheet nor opens a
@@ -3211,7 +3219,7 @@ private enum RotorFSUIViewTests {
         requests.count = 0
         stale.applyServiceFailure("The service went away.")
         check(requests.count == 0 && stale.trustRequest == nil,
-              "a status the Agent could not vouch for asks for no Map")
+              "a status the Agent could not vouch for asks for no window")
 
         // A window that is already asking something else — here its own
         // Trust sheet, over a different Mac — is not fronted onto a
@@ -3236,7 +3244,7 @@ private enum RotorFSUIViewTests {
               "a window already asking something else is not opened onto a request")
         asked.cancelPairing()
         check(requests.count == 1,
-              "the window freed asks for the Map then, rather than at the next status")
+              "the window freed is asked for then, rather than at the next status")
         asked.apply(trustPending(
             untrusted, approval: .awaitingLocalApproval,
             createdAt: now.addingTimeInterval(-5)))
@@ -3245,15 +3253,15 @@ private enum RotorFSUIViewTests {
     }
 
     /// One window presents one thing, and no alert appears over a sheet, so
-    /// a request that arrives while the Map is asking something else raises
-    /// no sheet then. Every path that gives the window back asks the
+    /// a request that arrives while the window is asking something else
+    /// raises no sheet then. Every path that gives the window back asks the
     /// deferred question again, and the sheet appears the moment the
     /// window is free rather than at the next five-second status.
     private static func testDeferredTrustRequestIsAskedAgainWhenTheWindowIsFree() async throws {
         let now = Date(timeIntervalSinceReferenceDate: 200_000)
         let untrusted = try catalogServiceReply()
 
-        /// A Map that is on screen, with a Mac on the cable to open the
+        /// A window that is on screen, with a Mac on the cable to open the
         /// Trust sheet over. That Mac is not the one the request comes
         /// from, so the status that carries the request neither closes the
         /// Trust sheet nor is answered by this Mac's own press: the
@@ -4353,7 +4361,7 @@ private enum RotorFSUIViewTests {
         // on, so this failed phase is what the user sees: Retry, no Trust.
         check(store.pairing?.canTrust == false &&
                 store.pairing?.phase != .ready,
-              "the failed sheet the Map draws from the store offers no Pair")
+              "the failed sheet the window draws from the store offers no Pair")
         store.trust()
         check(counter.calls == 0 && store.pairing?.error != nil &&
                 store.pairingTask == nil,
@@ -4391,16 +4399,16 @@ private enum RotorFSUIViewTests {
     /// Share Folder… needs the service and this Mac's identity, the thing a
     /// saved share is published under: while the identity is still being
     /// created, failed, or unreadable the button is disabled with its
-    /// reason and `beginShareFolder()` opens nothing. Finder integration
-    /// does not gate it; the service's absence disables it without the
-    /// identity reason, since the checklist already says so.
+    /// reason and `beginShareFolder()` opens nothing. The service's
+    /// absence disables it without the identity reason, since the
+    /// checklist already says so. What the rest of setup does to it is
+    /// `testSetupHoldsSharingAndConnecting`'s.
     private static func testShareFolderRequiresIdentity() throws {
         let store = readyStore()
-        store.snapshot.fileSystemExtension = .requiresApproval
         check(store.canBeginShareFolder &&
                 store.shareFolderDisabledReason == nil &&
-                store.setupChecklist.mode == .checklist,
-              "a configured identity lets Share Folder begin while the checklist still shows, Finder integration pending or not")
+                store.setupChecklist.mode == .ready,
+              "a configured identity on a Mac that is set up lets Share Folder begin")
 
         for state in [RotorFSIdentityState.notConfigured, .inaccessible,
                       .unavailable] {
@@ -4435,6 +4443,433 @@ private enum RotorFSUIViewTests {
                 store.shareFolderDisabledReason ==
                     RotorFSUIStore.windowModalConnectReason,
               "an open sheet holds Share Folder with the modal sentence, not an identity reason")
+    }
+
+    /// This Mac's card shows the checklist until every setup item is done,
+    /// and the window waits with it. A folder shared then would start
+    /// sharing and appear nowhere, so every way to share one is
+    /// unavailable or answers in the unfinished item's sentence. Connect,
+    /// Connect All and Reconnect need Finder integration, so they are
+    /// unavailable with that reason until it is on. Before the service
+    /// has answered at all the card says nothing: no welcome, and no
+    /// invitation to pair on a Mac whose pairings have not been read.
+    private static func testSetupHoldsSharingAndConnecting() throws {
+        // A launch, before anything has answered.
+        let cold = RotorFSUIStore()
+        let coldChecklist = cold.setupChecklist
+        check(cold.snapshot.serviceHealth == .checking &&
+                coldChecklist.mode == .checking &&
+                coldChecklist.headline == "Checking…" &&
+                !coldChecklist.headlineNeedsUser &&
+                !RotorFSThisMacCard.showsWelcome(
+                    coldChecklist, isInUse: false) &&
+                cold.macCards.isEmpty,
+              "a window that opens before the service has answered shows no welcome and no orange dot")
+        // Finder integration can answer first. Its approval is not shown
+        // as a first run before the pairings have been read.
+        cold.setFileSystemExtensionState(.requiresApproval)
+        check(cold.setupChecklist.mode == .checking &&
+                !RotorFSThisMacCard.showsWelcome(
+                    cold.setupChecklist, isInUse: false),
+              "Finder integration answering before the service does not bring the welcome up early")
+        // A service that never answers ends the wait: the failure is an
+        // answer, and its item carries the way out.
+        cold.applyServiceFailure("The RotorFS service is not answering.")
+        check(cold.snapshot.serviceHealth != .checking &&
+                cold.setupChecklist.mode == .checklist &&
+                cold.setupChecklist.items[0].state == .failed &&
+                cold.setupChecklist.items[0].remedy == .refresh,
+              "a service that fails to answer brings the checklist up with Try Again")
+
+        // A Mac in use for months, after an update turned Finder
+        // integration off: its folders and its paired Mac are known, and
+        // the card is the checklist all the same.
+        let store = RotorFSUIStore()
+        store.apply(try catalogServiceReply(
+            connectionIsLive: false, sharesHaveSessions: false))
+        check(store.setupChecklist.mode == .checking &&
+                store.canBeginShareFolder &&
+                store.folderConnectDisabledReason == nil,
+              "while Finder integration is still being checked on a Mac in use the card waits quietly and nothing is refused yet")
+        store.setFileSystemExtensionState(.requiresApproval)
+        store.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        let finderOff = RotorFSReportCode.rfs122.message
+        guard let card = store.macCards.first, card.kind == .trusted,
+              let share = store.snapshot.shares.first,
+              let open = card.folders.first(where: \.offersConnect) else {
+            fail("the idle fixture is one paired Mac with a folder to connect, and a share")
+        }
+        check(store.setupChecklist.mode == .checklist &&
+                store.setupChecklist.blockingItem?.kind ==
+                    .finderIntegration &&
+                !RotorFSThisMacCard.showsWelcome(
+                    store.setupChecklist,
+                    isInUse: store.snapshot.hasEverTrustedAMac),
+              "with folders shared and a Mac paired, an item that is not done still shows the checklist, and no welcome")
+
+        // The paired Mac's card keeps its folders and Connect All; what
+        // would open one in Finder is unavailable, with the reason.
+        check(RotorFSMacCard.offersConnectAll(card) &&
+                store.finderIntegrationReason == finderOff &&
+                store.folderConnectDisabledReason == finderOff,
+              "Connect and Connect All are unavailable while Finder integration is off, with the reason to show")
+        store.selection = .folder(
+            trustID: open.trustID, shareID: open.shareID)
+        check(store.selectedFolder?.row == open &&
+                !store.isEnabled(.connect) && !store.isEnabled(.connectAll),
+              "the Folder and Mac menus hold Connect and Connect All by the same rule")
+        store.perform(.connect)
+        check(store.pendingFolders.isEmpty && store.folderErrors.isEmpty,
+              "a held Connect starts nothing")
+
+        // Sharing a folder, by each way in. The toolbar's button, the
+        // File menu's command, the menu bar's item and a folder dropped
+        // on the window all read the one predicate and the one reason.
+        check(!store.canBeginShareFolder &&
+                store.shareFolderDisabledReason == finderOff,
+              "Share Folder… is unavailable during setup and says the unfinished item's sentence")
+        store.beginShareFolder()
+        check(store.shareFolderSheet == nil && !store.isChoosingShareFolder,
+              "Share Folder… opens nothing during setup")
+        let dropTarget = unspaced(try source("App/UI/RotorFSWindowView.swift"))
+        let app = unspaced(try source("App/RotorFSApp.swift"))
+        let menu = unspaced(try source("App/UI/RotorFSMenuBarView.swift"))
+        check(dropTarget.contains(
+                "info.itemProviders(for:[.fileURL]).count==1&&store.canBeginShareFolder") &&
+                dropTarget.contains(
+                    ".disabled(!store.canBeginShareFolder).rotorFSHelp(store.shareFolderDisabledReason)") &&
+                app.contains(".disabled(!store.canBeginShareFolder)") &&
+                menu.contains(
+                    ".disabled(!store.canBeginShareFolder).rotorFSHelp(store.shareFolderDisabledReason)"),
+              "the toolbar's button, the File menu's command, the menu bar's item and a drop on the window all wait on the one predicate")
+        // A folder from Finder's Services menu or dropped on the Dock
+        // icon arrives before any status on a cold launch, so it is
+        // answered once the status is in, on the sheet it reserved.
+        let refusal = store.selectedShareFolderRefusal
+        check(refusal?.code == "share_not_ready" &&
+                refusal?.message == finderOff &&
+                refusal?.recovery ==
+                    "Finish setting up RotorFS, then choose Share with RotorFS again in Finder.",
+              "a folder sent from Finder or dropped on the Dock during setup is refused in the unfinished item's sentence")
+        let storeSource = unspaced(try source("App/UI/RotorFSUIStore.swift"))
+        let selected = storeSource.components(
+            separatedBy: "funcbeginShareFolder(fromurl:URL)->Bool{")
+        let selectedBody = selected.count == 2
+            ? selected[1].components(separatedBy: "funcapplySelectedShareFolderStatus(")[0]
+            : ""
+        let statusApplied = selectedBody.range(
+            of: "self.applySelectedShareFolderStatus(")
+        let refused = selectedBody.range(
+            of: "ifletrefusal=self.selectedShareFolderRefusal{throwrefusal}")
+        let chosen = selectedBody.range(
+            of: "self.applyShareFolderChoice(folder,sheetID:sheet.id)")
+        check(app.components(separatedBy: "store.beginShareFolder(from:url)")
+                .count == 3 &&
+                statusApplied != nil && refused != nil && chosen != nil &&
+                statusApplied!.upperBound <= refused!.lowerBound &&
+                refused!.upperBound <= chosen!.lowerBound,
+              "Finder's service and the Dock both go through the one verb, which refuses after the status is known and before the folder reaches the sheet")
+
+        // The shares keep running, and the menu bar still lists them. In
+        // the window their rows are not drawn, so a selection made before
+        // the checklist came up names nothing a menu command may act on.
+        store.selection = .share(share.id)
+        check(store.snapshot.shares.contains(share) &&
+                store.selectedShare == nil &&
+                !store.isEnabled(.toggleSharing) &&
+                !store.isEnabled(.changeAccess) &&
+                !store.isEnabled(.removeShare),
+              "a share selected before the checklist came up is not acted on from the Folder menu while its row is not drawn")
+
+        // Service trouble that keeps the checklist up while the service
+        // runs says its own sentence, since the identity and Finder
+        // integration are fine. A denied Local Network permission is the
+        // one Try Again cannot clear, so the sentence says where to
+        // allow it and the item opens the pane.
+        let denied = RotorFSUIStore()
+        denied.apply(try catalogServiceReply())
+        denied.setFileSystemExtensionState(.enabled)
+        denied.snapshot.serviceTrouble = RotorFSLocalNetworkPermission.guidance
+        check(denied.snapshot.serviceAvailable &&
+                denied.setupChecklist.mode == .checklist &&
+                denied.setupChecklist.items[0].detail ==
+                    RotorFSLocalNetworkPermission.setupDetail &&
+                denied.setupChecklist.items[0].remedy ==
+                    .openLocalNetworkSettings &&
+                !denied.canBeginShareFolder &&
+                denied.shareFolderDisabledReason ==
+                    "RotorFS is waiting for Local Network permission." &&
+                denied.selectedShareFolderRefusal?.message ==
+                    RotorFSLocalNetworkPermission.pendingDiagnosis &&
+                denied.folderConnectDisabledReason == nil &&
+                RotorFSUIStore.localNetworkSettingsURL?.absoluteString ==
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork",
+              "service trouble that holds the checklist up holds Share Folder… with the step's reason, without the instruction for a prompt that a tooltip cannot use, and leaves Connect alone")
+
+        // Finder integration that is unavailable for its own reason says
+        // that reason, not the approval sentence.
+        store.setFileSystemExtensionState(.unavailable(
+            "macOS registered RotorFS from another location."))
+        check(store.folderConnectDisabledReason ==
+                "macOS registered RotorFS from another location." &&
+                store.shareFolderDisabledReason ==
+                    "macOS registered RotorFS from another location.",
+              "an unavailable Finder integration gives its own detail as the reason")
+        // The window's own asking comes first, as on every other button.
+        store.setFileSystemExtensionState(.requiresApproval)
+        store.shareFolderSheet = RotorFSShareFolderSheetState()
+        check(store.folderConnectDisabledReason ==
+                RotorFSUIStore.windowModalConnectReason,
+              "a window that is asking something gives that as the reason first")
+        store.shareFolderSheet = nil
+
+        // Setup finished: everything is live again, selection included.
+        store.setFileSystemExtensionState(.enabled)
+        check(store.setupChecklist.mode == .ready &&
+                store.canBeginShareFolder &&
+                store.shareFolderDisabledReason == nil &&
+                store.selectedShareFolderRefusal == nil &&
+                store.folderConnectDisabledReason == nil &&
+                store.finderIntegrationReason == nil &&
+                store.selectedShare == share &&
+                store.isEnabled(.toggleSharing),
+              "once every item is done the shared folders and every verb come back")
+        store.selection = .folder(
+            trustID: open.trustID, shareID: open.shareID)
+        check(store.isEnabled(.connect) && store.isEnabled(.connectAll),
+              "and Connect and Connect All with them")
+
+        // The buttons say the reason twice: as a tooltip, and as the
+        // VoiceOver hint in place of what the press would do. The menu
+        // bar draws no checklist, so it says the reason in a notice with
+        // the item's remedy, which opens the window first.
+        let rows = unspaced(try source("App/UI/RotorFSRows.swift"))
+        let macCard = unspaced(try source("App/UI/RotorFSMacCard.swift"))
+        let portsView = unspaced(try source("App/UI/RotorFSPortsView.swift"))
+        check(rows.contains(
+                #"Button("Connect",action:connect).controlSize(.small).disabled(connectDisabledReason!=nil).rotorFSHelp(connectDisabledReason).accessibilityLabel("Connect\(row.name)").accessibilityHint(connectHint("Opensthefolder"#) &&
+                rows.contains(
+                    #"Button("Reconnect",action:reconnect).controlSize(.small).disabled(connectDisabledReason!=nil).rotorFSHelp(connectDisabledReason).accessibilityLabel("Reconnect\(row.name)").accessibilityHint(connectHint("#) &&
+                rows.contains(
+                    #"Button("ReconnectNow",action:reconnect).disabled(connectDisabledReason!=nil).rotorFSHelp(connectDisabledReason).accessibilityHint(connectHint("#) &&
+                rows.contains(
+                    "privatevarconnectDisabledReason:String?{store.folderConnectDisabledReason}") &&
+                rows.contains(
+                    "connectDisabledReason.map(RotorFSReportCode.display)??enabledHint") &&
+                rows.contains(
+                    #"Button("UseFasterLink",action:upgrade).controlSize(.small).disabled(store.windowModalActionReason!=nil)"#),
+              "Connect, Reconnect and Reconnect Now are disabled by the one reason and say it as tooltip and hint; Use Faster Link is not held by Finder integration")
+        check(macCard.contains(
+                ".disabled(store.folderConnectDisabledReason!=nil).rotorFSHelp(store.folderConnectDisabledReason)") &&
+                macCard.contains(
+                    ".accessibilityHint(store.folderConnectDisabledReason.map(RotorFSReportCode.display)??"),
+              "Connect All is disabled by the same reason and says it as tooltip and hint")
+        check(menu.contains(
+                "}elseifstore.snapshot.serviceHealth!=.checking,letreason=store.finderIntegrationReason{") &&
+                menu.contains(
+                    "NoticeView(text:reason,isProblem:true,remedy:store.setupChecklist.items.first{$0.kind==.finderIntegration}?.remedy,store:store,openWindow:{openRotorFS()})") &&
+                menu.contains(
+                    "RotorFSSetupRemedyButton(remedy:remedy,store:store,openWindow:openWindow)"),
+              "the menu bar says why Connect is unavailable in a notice, once the service has answered, with the remedy that opens the window first")
+        // The waiting card and This Mac's checklist wait on the same fact.
+        check(portsView.contains(
+                "privatevarplaceholder:someView{ifstore.snapshot.serviceHealth!=.checking{RotorFSOtherMacsPlaceholder("),
+              "Other Macs holds back its invitation to pair until the service has answered, as This Mac's card holds back its checklist")
+        // What This Mac's card and Other Macs draw before the first
+        // answer, in the source, since the captures that show it need a
+        // graphic session.
+        let thisMac = unspaced(try source("App/UI/RotorFSThisMacCard.swift"))
+        let sidebar = unspaced(try source("App/UI/RotorFSPortsView.swift"))
+        let checkingCase = thisMac.range(of: "case.checking:")
+        let checklistCase = thisMac.range(of: "case.checklist:")
+        check(checkingCase != nil && checklistCase != nil &&
+                checkingCase!.upperBound <= checklistCase!.lowerBound &&
+                thisMac[checkingCase!.upperBound..<checklistCase!.lowerBound]
+                    .hasSuffix("EmptyView()") &&
+                thisMac.contains(
+                    "ifchecklist.mode!=.checking,store.snapshot.offersNotificationAuthorization{") &&
+                sidebar.contains(
+                    "privatevarplaceholder:someView{ifstore.snapshot.serviceHealth!=.checking{RotorFSOtherMacsPlaceholder("),
+              "a card that is still checking draws its header alone, with no notifications offer, and Other Macs draws no invitation until the service has answered")
+
+        // A Mac that shares folders and has never paired is in use too:
+        // an item that is not done brings its checklist up, without the
+        // first-run welcome, and with a line that says the folders are
+        // still shared.
+        let base = try catalogServiceReply()
+        let sharingOnly = RotorFSUIStore()
+        sharingOnly.apply(RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: base.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: base.status.identity,
+                discoveryAvailable: base.status.discoveryAvailable,
+                trustedPeers: [],
+                peerControl: base.status.peerControl,
+                shares: base.status.shares, connections: [])))
+        sharingOnly.setFileSystemExtensionState(.requiresApproval)
+        check(!sharingOnly.snapshot.shares.isEmpty &&
+                !sharingOnly.snapshot.hasEverTrustedAMac &&
+                sharingOnly.macCards.isEmpty &&
+                sharingOnly.setupChecklist.mode == .checklist &&
+                !RotorFSThisMacCard.showsWelcome(
+                    sharingOnly.setupChecklist,
+                    isInUse: !sharingOnly.snapshot.shares.isEmpty) &&
+                thisMac.contains(
+                    "checklist,isInUse:store.snapshot.hasEverTrustedAMac||!store.snapshot.shares.isEmpty||store.macCards.contains{$0.kind!=.discovered})") &&
+                thisMac.contains(
+                    "RotorFSSetupChecklistView(checklist:checklist,store:store)if!store.snapshot.shares.isEmpty{Text(Self.sharingContinuesLine)") &&
+                thisMac.contains(
+                    "}elseifchecklist.mode==.checklist,!store.snapshot.shares.isEmpty{parts.append(Self.sharingContinuesLine)}") &&
+                RotorFSThisMacCard.sharingContinuesLine ==
+                    "Your folders stay shared during setup.",
+              "a Mac that shares folders and never paired gets the checklist with no welcome, and the card says its folders stay shared")
+
+        // The service reporting a Local Network denial, and then that it
+        // is over, through the status the store applies: the checklist
+        // comes up and goes again without a restart.
+        func reply(peerControlDetail: String?) -> RotorFSServiceReply {
+            RotorFSServiceReply(
+                success: true, message: nil,
+                status: RotorFSServiceStatus(
+                    agentProcessIdentifier: base.status.agentProcessIdentifier,
+                    inventoryError: nil, presentationError: nil,
+                    identity: base.status.identity,
+                    discoveryAvailable: base.status.discoveryAvailable,
+                    trustedPeers: base.status.trustedPeers,
+                    peerControl: RotorFSServicePeerControlStatus(
+                        state: .running,
+                        processIdentifier:
+                            base.status.peerControl.processIdentifier,
+                        detail: peerControlDetail),
+                    shares: base.status.shares,
+                    connections: base.status.connections))
+        }
+        let network = RotorFSUIStore()
+        network.setFileSystemExtensionState(.enabled)
+        network.apply(reply(
+            peerControlDetail: RotorFSLocalNetworkPermission.guidance))
+        check(network.setupChecklist.mode == .checklist &&
+                network.setupChecklist.blockingItem?.kind ==
+                    .backgroundSharing &&
+                network.setupChecklist.blockingItem?.detail ==
+                    RotorFSLocalNetworkPermission.setupDetail,
+              "a status that carries the Local Network guidance brings the checklist up with it on Background sharing")
+        network.apply(reply(peerControlDetail: nil))
+        check(network.setupChecklist.mode == .ready &&
+                network.canBeginShareFolder,
+              "a status without the guidance, once macOS allows RotorFS, brings the shared folders back")
+
+        // A scan the permission refused is the same step when no listener
+        // has reported it: status is silent, and the card must not read
+        // Ready on a Mac that can find nobody.
+        network.notePhysicalPeerScanFailure(RotorFSCommandError(
+            code: "discovery_timeout", step: "peer_discovery",
+            message: "The scan timed out.", recovery: "Retry."))
+        check(!network.snapshot.physicalPeerScanDeniedLocalNetwork,
+              "a scan that failed for another reason raises no Local Network step")
+        // The error the Agent's scan sends for the refusal; the trust
+        // workflow tests pin that the Product mapping gives this code.
+        network.notePhysicalPeerScanFailure(RotorFSCommandError(
+            code: "local_network_access_denied", step: "peer_discovery",
+            message: RotorFSLocalNetworkPermission.pendingDiagnosis,
+            recovery: RotorFSLocalNetworkPermission.pendingAction))
+        network.apply(reply(peerControlDetail: nil))
+        check(network.snapshot.physicalPeerScanDeniedLocalNetwork &&
+                network.snapshot.awaitsLocalNetworkPermission &&
+                network.setupChecklist.mode == .checklist &&
+                network.setupChecklist.headline == "One step left" &&
+                network.setupChecklist.items.count == 3 &&
+                network.setupChecklist.blockingItem?.state ==
+                    .needsApproval &&
+                network.setupChecklist.blockingItem?.detail ==
+                    RotorFSLocalNetworkPermission.setupDetail &&
+                network.setupChecklist.blockingItem?.remedy ==
+                    .openLocalNetworkSettings &&
+                network.snapshot.notice ==
+                    RotorFSLocalNetworkPermission.setupDetail &&
+                network.snapshot.noticeRemedy == .openLocalNetworkSettings,
+              "a scan refused for Local Network permission brings the same step up with no listener's word for it")
+        // A failure that says nothing of the permission leaves the last
+        // answer standing, so the step does not blink for one poll.
+        network.notePhysicalPeerScanFailure(RotorFSCommandError(
+            code: "discovery_timeout", step: "peer_discovery",
+            message: "The scan timed out.", recovery: "Retry."))
+        network.apply(reply(peerControlDetail: nil))
+        check(network.snapshot.awaitsLocalNetworkPermission,
+              "a scan that then fails for another reason keeps the Local Network step")
+        network.applyPhysicalPeerDiscovery(physicalDiscovery(peers: []))
+        network.apply(reply(peerControlDetail: nil))
+        check(!network.snapshot.physicalPeerScanDeniedLocalNetwork &&
+                network.setupChecklist.mode == .ready,
+              "a scan that runs again clears the step")
+        // What refresh() does with the registration and the scan cannot
+        // be driven from here, so its statements are pinned as written.
+        check(storeSource.contains(
+                "case.failure(leterror):snapshot.physicalPeerInventoryStale=snapshot.physicalPeerInventoryAvailablesnapshot.physicalPeerDiscoveryDetail=error.localizedDescriptionnotePhysicalPeerScanFailure(error)") &&
+                storeSource.contains(
+                    "snapshot.physicalPeerDiscoveryDetail=nilsnapshot.physicalPeerScanDeniedLocalNetwork=falseinvalidateIneligiblePairingPeer()}switchregistrationState{case.requiresApproval:unavailableService(.actionRequired(\"TurnonRotorFSunderBackgroundAppActivityinSystemSettingstoenablebackgroundsharing.\"))return") &&
+                !storeSource.contains("scanforThunderboltpeers"),
+              "refresh maps the scan's failure through the one rule, writes no scan sentence while the service is not enabled, and names Background App Activity in the approval notice")
+        // The approval flag is raised before refresh()'s awaits and
+        // lowered only beside the answer that replaces the approval-era
+        // snapshot: lowered first, the scan's second or two would show
+        // that snapshot as an outage right after the switch was turned on.
+        check(storeSource.contains(
+                "letregistrationState=RotorFSServiceRegistration.state") &&
+                storeSource.contains(
+                    "ifregistrationState==.requiresApproval{snapshot.registrationNeedsApproval=true}") &&
+                storeSource.contains(
+                    "case.enabled:break}do{letreply=tryawaitTask.detached(priority:.userInitiated){tryRotorFSServiceClient().reload()}.valuesnapshot.registrationNeedsApproval=falseapply(reply)") &&
+                storeSource.contains(
+                    "}catch{snapshot.registrationNeedsApproval=falseapplyServiceFailure(error)") &&
+                storeSource.components(
+                    separatedBy: "snapshot.registrationNeedsApproval=false")
+                    .count == 5,
+              "a registration just allowed keeps the approval-era snapshot whole until the service's first answer")
+        check(menu.contains("remedy:store.snapshot.noticeRemedy,") &&
+                macCard.contains(
+                    "ifscanFailure!=nil,letlocalNetworkStore{RotorFSSetupRemedyButton(remedy:.openLocalNetworkSettings,store:localNetworkStore)") &&
+                portsView.contains(
+                    "localNetworkStore:store.snapshot.awaitsLocalNetworkPermission?store:nil)"),
+              "the menu's notice and the waiting card's scan line carry the step's own button")
+    }
+
+    /// A sheet can be open when the checklist comes up: it opened while
+    /// RotorFS was still checking Finder integration, or setup was done
+    /// and an item was turned off since. Share reads setup again, so the
+    /// folder is not shared into a window that would not show it, and Try
+    /// Again shares it once setup is finished.
+    private static func testShareSheetIsRefusedOnceSetupIsOwed() async throws {
+        let store = RotorFSUIStore()
+        let probe = ShareCreationProbe()
+        store.addShareCall = { id, bookmark, readOnly in
+            try probe.add(id, bookmark, readOnly)
+        }
+        store.apply(try catalogServiceReply())
+        check(store.setupChecklist.mode == .checking &&
+                store.canBeginShareFolder,
+              "the sheet may open while Finder integration is still being checked on a Mac in use")
+        store.shareFolderSheet = RotorFSShareFolderSheetState(
+            folder: RotorFSShareFolderSelection(
+                path: "/Users/tester/Projects", name: "Projects",
+                grant: Data([0x0b])))
+        store.setFileSystemExtensionState(.requiresApproval)
+        await store.createShareFromSheet()
+        check(store.shareFolderSheet?.error?.code == "share_not_ready" &&
+                store.shareFolderSheet?.error?.message ==
+                    RotorFSReportCode.rfs122.message &&
+                store.shareFolderSheet?.error?.recovery ==
+                    "Finish setting up RotorFS, then click Try Again." &&
+                probe.calls.isEmpty,
+              "Share on a sheet that was open when the checklist came up is refused in the unfinished item's sentence, and nothing is asked of the service")
+        store.setFileSystemExtensionState(.enabled)
+        store.shareFolderSheet?.retry()
+        await store.createShareFromSheet()
+        check(probe.calls.count == 1,
+              "Try Again shares the folder once setup is finished")
     }
 
     /// A Finder request can arrive before the initial service snapshot.
@@ -4734,8 +5169,8 @@ private enum RotorFSUIViewTests {
 
         // The two destructive confirmations are alerts of this window too,
         // so they are held by it and hold it in turn. Held on the row they
-        // came from, they were invisible here and the menu bar could raise
-        // a sheet over one.
+        // came from, they would be invisible here and the menu bar could
+        // raise a sheet over one.
         store.beginRemoveShare(localShare)
         check(store.destructiveConfirmation?.id ==
                 "remove-share-\(localShare.id.uuidString)",
@@ -4833,9 +5268,9 @@ private enum RotorFSUIViewTests {
     /// A verb confirmed in one of the window's alerts and refused because
     /// another change already holds the one service-action lock says so.
     /// The alert is dismissed by the press itself, so returning in silence
-    /// left the user with no change, no error and nothing to read — and the
-    /// lock is reachable from the menu bar, whose row verbs stay clickable
-    /// while the window asks.
+    /// would leave the user with no change, no error and nothing to read —
+    /// and the lock is reachable from the menu bar, whose row verbs stay
+    /// clickable while the window asks.
     private static func testConfirmedAlertVerbsReportABusyRotorFS() async throws {
         let store = RotorFSUIStore()
         store.apply(try catalogServiceReply())
@@ -4896,7 +5331,7 @@ private enum RotorFSUIViewTests {
     /// The removal transaction stops the share first, and the refusal it
     /// gets back is the row's error — so the This Mac card's Background
     /// sharing item stays done rather than failing over a service that
-    /// answered and repeating the row's sentence in a banner.
+    /// answered and replacing the shared folders with the checklist.
     private static func testRefusedRowVerbStaysOnItsRow() async throws {
         let store = RotorFSUIStore()
         let coherent = try catalogServiceReply()
@@ -4921,8 +5356,7 @@ private enum RotorFSUIViewTests {
                 store.snapshot.serviceAvailable &&
                 store.snapshot.serviceTrouble == nil &&
                 checklist.items[0].state == .done &&
-                checklist.mode == .ready &&
-                checklist.banner == nil,
+                checklist.mode == .ready,
               "a refused stop is the row's error and leaves background sharing done")
     }
 
@@ -5198,9 +5632,51 @@ private enum RotorFSUIViewTests {
                     state: .stopped, processIdentifier: nil, detail: nil)]))
         store.apply(offline)
 
+        // With "Look for paired Macs on the network" off, a Mac that is
+        // not online is never asked: the look is what the switch turns off.
+        let suiteName = "com.dev7a.RotorFS.tests.\(UUID().uuidString)"
+        guard let suite = UserDefaults(suiteName: suiteName) else {
+            fail("a temporary preference suite opens")
+        }
+        defer { suite.removePersistentDomain(forName: suiteName) }
+        RotorFSNetworkPresencePreference.setEnabled(false, in: suite)
+        let quiet = RotorFSUIStore(appGroupDefaults: suite)
+        quiet.catalogClock = { probe.now }
+        quiet.browseCatalog = { _, call in try probe.browse(call) }
+        quiet.apply(offline)
+        quiet.refreshCatalogsIfNeeded()
+        check(quiet.catalogRefreshTask == nil && probe.browses == 0,
+              "with the network look off, a Mac that is not online is not asked")
+        RotorFSNetworkPresencePreference.setEnabled(true, in: suite)
+        check(RotorFSNetworkPresencePreference.isEnabled(in: suite) &&
+                RotorFSNetworkPresencePreference.isEnabled(in: nil),
+              "the network look is on unless it was turned off")
+
+        // A Mac that is not online is asked all the same, so that one on
+        // Ethernet or Wi-Fi with no folder open is found, but only once in
+        // a while, and a Mac that is not there is no failure to record.
+        probe.fails = true
+        let activityBefore = store.activity.count
         store.refreshCatalogsIfNeeded()
-        check(store.catalogRefreshTask == nil && probe.browses == 0,
-              "a trusted Mac that is not on the cable and has nothing in Finder is not browsed")
+        check(store.catalogRefreshTask != nil,
+              "a trusted Mac that is not on the cable and has nothing in Finder is asked whether it is there")
+        await settleCatalogRefreshes(store)
+        check(probe.browses == 1 && !store.macCards[0].isOnline &&
+                store.activity.count == activityBefore,
+              "a Mac that did not answer stays offline, and looking for it records nothing")
+        probe.advance(by: RotorFSUISnapshot.presenceProbeInterval - 1)
+        store.refreshCatalogsIfNeeded()
+        check(store.catalogRefreshTask == nil && probe.browses == 1,
+              "a Mac that is not online is not asked again inside the probe interval")
+        probe.advance(by: 2)
+        store.refreshCatalogsIfNeeded()
+        check(store.catalogRefreshTask != nil,
+              "a Mac that is not online is asked again once the probe interval has passed")
+        await settleCatalogRefreshes(store)
+        check(probe.browses == 2, "the second look ran")
+        probe.fails = false
+        probe.advance(by: RotorFSUISnapshot.catalogRefreshInterval + 1)
+        let probed = probe.browses
 
         store.apply(current)
         store.refreshCatalogsIfNeeded()
@@ -5208,7 +5684,7 @@ private enum RotorFSUIViewTests {
                 store.macCards[0].isOnline,
               "a trusted Mac with a folder in Finder over the network is online and browsed without the cable")
         await settleCatalogRefreshes(store)
-        check(probe.browses == 1 &&
+        check(probe.browses == probed + 1 &&
                 store.snapshot.trustedMacs[0].catalog?.observedAt == probe.now &&
                 store.snapshot.trustedMacs[0].catalog?.shares.map(\.id) ==
                     [shareID, uuid(4)] &&
@@ -5227,7 +5703,7 @@ private enum RotorFSUIViewTests {
         store.refreshCatalogsIfNeeded()
         probe.advance(by: 7)
         store.refreshCatalogsIfNeeded()
-        check(store.catalogRefreshTask == nil && probe.browses == 1,
+        check(store.catalogRefreshTask == nil && probe.browses == probed + 1,
               "a catalog inside the refresh interval is not browsed again, not even when the cable appears")
 
         probe.advance(by: 9)
@@ -5235,7 +5711,7 @@ private enum RotorFSUIViewTests {
         check(store.catalogRefreshTask != nil,
               "a Mac seen on the cable with a catalog past the interval is browsed again")
         await settleCatalogRefreshes(store)
-        check(probe.browses == 2 &&
+        check(probe.browses == probed + 2 &&
                 store.snapshot.trustedMacs[0].catalog?.observedAt == probe.now,
               "the second browse refreshes the catalog's observation time")
 
@@ -5245,7 +5721,7 @@ private enum RotorFSUIViewTests {
         store.refreshCatalogsIfNeeded()
         await settleCatalogRefreshes(store)
         store.refreshCatalogsIfNeeded()
-        check(probe.browses == 3 && store.catalogRefreshTask == nil &&
+        check(probe.browses == probed + 3 && store.catalogRefreshTask == nil &&
                 store.snapshot.trustedMacs[0].catalog == before,
               "a failed browse keeps the last catalog and is not retried within the interval")
 
@@ -5280,7 +5756,7 @@ private enum RotorFSUIViewTests {
         check(store.catalogRefreshTask != nil,
               "a cancelled browse does not count as the interval's attempt")
         await settleCatalogRefreshes(store)
-        check(probe.browses == 5 &&
+        check(probe.browses == probed + 5 &&
                 store.snapshot.trustedMacs[0].catalog?.observedAt == probe.now,
               "the browse after a cancelled one lands")
 
@@ -5314,7 +5790,7 @@ private enum RotorFSUIViewTests {
               "a Mac off the cable with nothing in Finder is not browsed again")
         // The Agent's status carries its own cached peer list, which the
         // browse did not touch; it must not take the folders it found back
-        // off the Map.
+        // out of the Macs view.
         check(browsed != nil && store.snapshot.trustedMacs[0].catalog == browsed,
               "a status reply that carries no catalog leaves the browsed one alone")
     }
@@ -5342,19 +5818,34 @@ private enum RotorFSUIViewTests {
         }
         store.apply(try fairTrustedMacsReply())
         check(store.catalogRefreshTask == nil && probe.browses == 0,
-              "trusted Macs with neither a cable nor a folder in Finder are not browsed")
+              "a status reply alone starts no browse")
+        // Macs that are not online are asked whether they are there, in
+        // the trust records' order, once: none answers, which is no
+        // warning, and none is asked again until the probe interval has
+        // passed, which this test never reaches.
+        probe.fails = [studioMacID, labMacID, deskMacID]
+        store.refreshCatalogsIfNeeded()
+        await settleCatalogRefreshes(store)
+        let deskLookedFor = store.catalogRefreshAttempts[deskMacID]
+        check(probe.browsedIDs == [studioMacID, labMacID, deskMacID] &&
+                catalogWarnings(store) == 0 && deskLookedFor != nil &&
+                store.snapshot.trustedMacs.allSatisfy { $0.catalog == nil },
+              "trusted Macs with neither a cable nor a folder in Finder are each looked for once, and a Mac that is not there is no warning")
+        probe.fails = []
+        probe.advance(by: 20)
 
         // Studio and Lab come up on the cable; Desk stays away.
         let start = probe.now
         store.applyPhysicalPeerDiscovery(physicalDiscovery(
             peers: [fairPeer(studioMacID, "c"), fairPeer(labMacID, "d")]))
-        check(store.catalogRefreshTask != nil && probe.browses == 0,
+        check(store.catalogRefreshTask != nil && probe.browses == 3,
               "one coordinator is scheduled for the two Macs that came online, and no browse has started yet")
         // Studio does not answer. Every browse spends time on the wire,
         // whichever way it ends.
         probe.fails = [studioMacID]
         await settleCatalogRefreshes(store)
-        check(probe.browsedIDs == [studioMacID, labMacID] &&
+        check(Array(probe.browsedIDs.dropFirst(3)) ==
+                [studioMacID, labMacID] &&
                 catalogWarnings(store) == 1,
               "the batch browses one Mac at a time and only the Mac that failed is reported")
         check(store.snapshot.trustedMacs[0].catalog == nil &&
@@ -5372,7 +5863,7 @@ private enum RotorFSUIViewTests {
         // fetched, and neither is browsed again inside its own interval.
         probe.fails = []
         store.refreshCatalogsIfNeeded()
-        check(store.catalogRefreshTask == nil && probe.browses == 2,
+        check(store.catalogRefreshTask == nil && probe.browses == 5,
               "neither Mac is browsed again within the interval its own browse started")
 
         // Both are due again. Studio, whose browse started first, waited
@@ -5394,7 +5885,7 @@ private enum RotorFSUIViewTests {
             fairPeer(studioMacID, "c"), fairPeer(labMacID, "d"),
             fairPeer(deskMacID, "e"),
         ]))
-        check(probe.browsedIDs.count == 3 &&
+        check(probe.browsedIDs.count == 6 &&
                 store.macCards.count == 3,
               "a Mac that becomes due while a batch runs starts no second batch")
 
@@ -5402,13 +5893,14 @@ private enum RotorFSUIViewTests {
         store.cancelBackgroundCatalogRefreshes()
         await inFlight.value
         check(probe.cancelledHandles == 1 &&
-                probe.browsedIDs.count == 3 &&
+                probe.browsedIDs.count == 6 &&
                 store.catalogRefreshAttempts[studioMacID] == nil &&
                 store.catalogRefreshAttempts[labMacID] == labAttempt &&
-                store.catalogRefreshAttempts[deskMacID] == nil,
+                store.catalogRefreshAttempts[deskMacID] == deskLookedFor,
               "a user verb stops the batch at the browse in flight: the Macs behind it are never started and keep their own stamps")
 
-        // The next batch takes the Mac never attempted first — Desk — then
+        // The next batch takes the Mac not browsed since it was looked for
+        // first — Desk — then
         // Lab, and Studio last: the cancelled browse gave Studio its stamp
         // back, so it is due again at once, but it did take its turn, and
         // the order is measured from the browses that started. Ranking on
@@ -5416,7 +5908,7 @@ private enum RotorFSUIViewTests {
         // verb interrupted, batch after batch.
         store.refreshCatalogsIfNeeded()
         await settleCatalogRefreshes(store)
-        check(Array(probe.browsedIDs.dropFirst(3)) ==
+        check(Array(probe.browsedIDs.dropFirst(6)) ==
                 [deskMacID, labMacID, studioMacID],
               "the next batch rotates: the Macs waiting longest since their own browse first, the cancelled leader last")
         check(store.snapshot.trustedMacs.allSatisfy {
@@ -5461,11 +5953,66 @@ private enum RotorFSUIViewTests {
         // and reaches every Mac.
         store.refreshCatalogsIfNeeded()
         await settleCatalogRefreshes(store)
-        check(Array(probe.browsedIDs.dropFirst(6)) ==
+        check(Array(probe.browsedIDs.dropFirst(9)) ==
                 [deskMacID, labMacID,
                  studioMacID, deskMacID, labMacID] &&
                 probe.cancelledHandles == 3,
               "two cancellations in a row still leave the Macs behind the leader browsed")
+    }
+
+    /// A look for a Mac that is away can hold the Agent's peer queue for
+    /// most of the life of a network answer, and a batch may hold several
+    /// looks. A Mac that is online by that answer alone is browsed before
+    /// each of them, due or not, so no run of looks outlasts its answer.
+    private static func testLooksRenewNetworkAnswers() async throws {
+        let store = RotorFSUIStore()
+        let probe = FairCatalogProbe(
+            now: Date(timeIntervalSinceReferenceDate: 7_000),
+            shares: [RotorFSRemoteShare(
+                id: shareID, name: "Engineering", port: 19_821,
+                access: .readOnly, desiredState: .running,
+                available: true, unavailableReason: nil)])
+        store.catalogClock = { probe.now }
+        store.browseCatalog = { trustID, call in
+            try probe.browse(trustID, call)
+        }
+        store.apply(try fairTrustedMacsReply(answeredOnEthernet: studioMacID))
+        check(store.macCards.first { $0.trustID == studioMacID }?.isOnline == true &&
+                store.macCards.filter(\.isOnline).count == 1,
+              "the fixture has one Mac online by a network answer and two away")
+        probe.fails = [labMacID, deskMacID]
+        store.refreshCatalogsIfNeeded()
+        await settleCatalogRefreshes(store)
+        check(probe.browsedIDs ==
+                [studioMacID, labMacID, studioMacID, deskMacID] &&
+                catalogWarnings(store) == 0,
+              "a Mac online by a network answer alone is browsed before each look for a Mac that is away")
+
+        // The switch for the look is turned off while the online Mac is
+        // browsed ahead of a look: that look does not start.
+        let suiteName = "com.dev7a.RotorFS.tests.\(UUID().uuidString)"
+        guard let suite = UserDefaults(suiteName: suiteName) else {
+            fail("a temporary preference suite opens")
+        }
+        defer { suite.removePersistentDomain(forName: suiteName) }
+        let switched = RotorFSUIStore(appGroupDefaults: suite)
+        let second = FairCatalogProbe(
+            now: Date(timeIntervalSinceReferenceDate: 8_000), shares: [])
+        switched.catalogClock = { second.now }
+        let afterFirstLook = [studioMacID, labMacID]
+        switched.browseCatalog = { trustID, call in
+            if second.browsedIDs == afterFirstLook {
+                RotorFSNetworkPresencePreference.setEnabled(
+                    false, in: UserDefaults(suiteName: suiteName))
+            }
+            return try second.browse(trustID, call)
+        }
+        switched.apply(try fairTrustedMacsReply(answeredOnEthernet: studioMacID))
+        second.fails = [labMacID, deskMacID]
+        switched.refreshCatalogsIfNeeded()
+        await settleCatalogRefreshes(switched)
+        check(second.browsedIDs == [studioMacID, labMacID, studioMacID],
+              "a look does not start once its switch is off, though the batch chose it while the switch was on")
     }
 
     /// The Share a Folder sheet asks for one share, by ID. A create whose
@@ -5571,7 +6118,9 @@ private enum RotorFSUIViewTests {
 
     /// Three active trusted Macs, none with a catalog and none with a
     /// saved connection, so each is online exactly while the cable has it.
-    private static func fairTrustedMacsReply() throws -> RotorFSServiceReply {
+    private static func fairTrustedMacsReply(
+        answeredOnEthernet: UUID? = nil
+    ) throws -> RotorFSServiceReply {
         let current = try serviceReply(peerState: "active")
         guard let peer = current.status.trustedPeers?.first else {
             fail("the service fixture carries one trusted peer")
@@ -5585,7 +6134,14 @@ private enum RotorFSUIViewTests {
                 id: id, displayName: displayName, fingerprint: print,
                 state: peer.state, createdAt: peer.createdAt,
                 activatedAt: peer.activatedAt, revokedAt: nil,
-                remoteRevocationAcknowledgedAt: nil, routeHints: [],
+                remoteRevocationAcknowledgedAt: nil,
+                routeHints: id == answeredOnEthernet
+                    ? [RotorFSPeerRouteHint(
+                        host: "mac.lan", controlPort: 19_819,
+                        directAddress: nil, rdmaDevice: nil,
+                        authenticatedAt: Date().addingTimeInterval(-5),
+                        linkClass: .ethernet)]
+                    : [],
                 hardwareModel: nil, catalog: nil)
         }
         return RotorFSServiceReply(
@@ -6012,7 +6568,7 @@ private enum RotorFSUIViewTests {
 
     /// Status carries each Mac's hardware model, its persisted catalog and
     /// its route hints; `apply()` lifts them onto the trusted-Mac row, and
-    /// the Map projection lists the catalog as the card's folders.
+    /// the Macs view's projection lists the catalog as the card's folders.
     private static func testCatalogMapping() throws {
         let store = RotorFSUIStore()
         store.apply(try catalogServiceReply())
@@ -6058,7 +6614,7 @@ private enum RotorFSUIViewTests {
         // reloads its presentation, so a status reply in the seconds after
         // a browse still carries the catalog from before it. Newest wins:
         // an older catalog, or none at all, does not take the Mac's
-        // folders off the Map.
+        // folders out of the Macs view.
         store.apply(current)
         check(store.snapshot.trustedMacs[0].catalog?.shares.map(\.id) ==
                 [shareID, uuid(4)] &&
@@ -6390,57 +6946,6 @@ private enum RotorFSUIViewTests {
             "an acknowledged revoked tombstone does not report pending remote acknowledgment")
     }
 
-    /// A removed trust leaves no card — a revoked record with no saved
-    /// connection draws none — but the Agent keeps the record, and the
-    /// link reads that rather than the cards. A Mac that has trusted one
-    /// before is not waiting for its first any more.
-    private static func testLinkRemembersARemovedTrust() throws {
-        let base = try serviceReply(peerState: "revoked")
-        let removed = RotorFSUIStore()
-        removed.apply(RotorFSServiceReply(
-            success: true, message: nil,
-            status: RotorFSServiceStatus(
-                agentProcessIdentifier: base.status.agentProcessIdentifier,
-                inventoryError: nil, presentationError: nil,
-                identity: base.status.identity,
-                discoveryAvailable: base.status.discoveryAvailable,
-                trustedPeers: base.status.trustedPeers,
-                peerControl: base.status.peerControl,
-                shares: [], connections: [])))
-        check(removed.macCards.isEmpty &&
-                removed.snapshot.trustedMacs.count == 1 &&
-                removed.snapshot.trustedMacs[0].state == .revoked &&
-                removed.snapshot.hasEverTrustedAMac &&
-                linkState(of: removed).subtitle == "No Mac on the cable",
-              "a removed trust keeps its record, and the empty cable drops the \"yet\"")
-
-        let virgin = readyStore()
-        check(virgin.macCards.isEmpty &&
-                !virgin.snapshot.hasEverTrustedAMac &&
-                linkState(of: virgin).subtitle == "No Mac on the cable yet",
-              "a Mac with no trust record of any kind is still waiting for its first")
-
-        // The Agent going quiet un-trusts nothing. The records it last
-        // described are still what this Mac has had, so the link must not
-        // take the promise back for the length of an outage.
-        removed.applyServiceFailure("The service went away.")
-        check(removed.macCards.isEmpty &&
-                removed.snapshot.trustInventoryStale &&
-                removed.snapshot.hasEverTrustedAMac &&
-                linkState(of: removed).subtitle == "No Mac on the cable",
-              "a trust inventory that goes stale keeps the record, and the \"yet\" stays gone")
-    }
-
-    /// The link as `RotorFSMapView.linkState` asks for it.
-    private static func linkState(
-        of store: RotorFSUIStore
-    ) -> RotorFSMapLinkState {
-        RotorFSMapLinkState.current(
-            cards: store.macCards,
-            hasLiveConnection: store.snapshot.hasLiveConnection,
-            hasTrustRecord: store.snapshot.hasEverTrustedAMac)
-    }
-
     private static func testRuntimeSessionsRequireExactActiveTrust() throws {
         let wrongFingerprint = RotorFSUIStore()
         wrongFingerprint.apply(try serviceReply(
@@ -6656,12 +7161,10 @@ private enum RotorFSUIViewTests {
     }
 
     /// A Mac seen today is named by the time alone: the time already says
-    /// today, so the word spent header width on nothing.
-    /// `Not connected \u{00B7} Last seen 1:49 AM` is then one line, because
-    /// the header gives the subtitle the card's own column rather than the
-    /// room left beside the shield. Yesterday and older keep the day that
-    /// makes them readable, and those two forms are past that column and
-    /// take the header's second line.
+    /// today, so the word would spend width on nothing.
+    /// `Not connected \u{00B7} Last seen 1:49 AM` is then one line in its
+    /// Other Macs row, as `testOtherMacsRowKeepsItsLineOnOneLine` measures.
+    /// Yesterday and older keep the day that makes them readable.
     private static func testLastSeenNamesTheDay() {
         let calendar = Calendar(identifier: .gregorian)
         guard let today = calendar.date(
@@ -6681,16 +7184,17 @@ private enum RotorFSUIViewTests {
               "anything older is the full date")
     }
 
-    /// The Map and its cards lay out in every state the design draws:
+    /// The Macs view and its cards lay out in each of these states:
     /// first run, an online trusted Mac with the link live, that Mac
-    /// offline, a folder it no longer shares, an approval banner over the
-    /// SHARING list, a Mac found on the cable, and a trust in progress.
-    /// What the Map draws is compared where its captures are; the folder
-    /// row is then compared pixel for pixel across the one value each pair
-    /// changes.
-    private static func testMapViewsRender() throws {
+    /// offline, a folder it no longer shares, the checklist on a Mac that
+    /// already shares folders, a Mac found on the cable, and a trust in
+    /// progress.
+    /// What the Macs view draws is compared where its captures are; the
+    /// folder row is then compared pixel for pixel across the one value
+    /// each pair changes.
+    private static func testMacsViewRenders() throws {
         guard sessionHasGraphicAccess else {
-            print("SKIP: Map rendering needs a session with graphic access")
+            print("SKIP: rendering the Macs view needs a session with graphic access")
             return
         }
         let performance = RotorFSPerformanceModel()
@@ -6709,9 +7213,9 @@ private enum RotorFSUIViewTests {
                 firstRun.snapshot.offersNotificationAuthorization &&
                 firstRun.macCards.isEmpty,
               "a Mac with no share and Finder integration pending is one step from ready, and is offered notifications")
-        checkLaysOut(RotorFSMapView(store: firstRun, performance: performance),
-                     width: 920,
-                     "the first-run Map lays out the checklist and the waiting column")
+        checkMacsViewLaysOut(
+            firstRun, performance: performance,
+            "the first-run Macs view lays out the checklist and the waiting card under Other Macs")
 
         let online = RotorFSUIStore()
         online.apply(try catalogServiceReply())
@@ -6721,16 +7225,11 @@ private enum RotorFSUIViewTests {
         check(online.macCards.count == 1 && online.macCards[0].isTrusted &&
                 online.macCards[0].isOnline &&
                 online.snapshot.hasLiveConnection &&
-                online.setupChecklist.mode == .ready &&
-                RotorFSMapLinkState.current(
-                    cards: online.macCards,
-                    hasLiveConnection: online.snapshot.hasLiveConnection,
-                    hasTrustRecord: online.snapshot.hasEverTrustedAMac)
-                    == .live,
+                online.setupChecklist.mode == .ready,
               "the catalog fixture on the cable is one online trusted Mac with a live link")
-        checkLaysOut(RotorFSMapView(store: online, performance: performance),
-                     width: 920,
-                     "the online trusted Map lays out with the live link")
+        checkMacsViewLaysOut(
+            online, performance: performance,
+            "the Macs view with a trusted Mac online lays out with the live link")
 
         let offline = RotorFSUIStore()
         offline.apply(try catalogServiceReply(connectionIsLive: false))
@@ -6741,13 +7240,8 @@ private enum RotorFSUIViewTests {
         // picture.
         check(offline.macCards[0].isOnline &&
                 offline.macCards[0].stateLine == nil &&
-                offline.macCards[0].route?.title == "Thunderbolt" &&
-                RotorFSMapLinkState.current(
-                    cards: offline.macCards,
-                    hasLiveConnection: offline.snapshot.hasLiveConnection,
-                    hasTrustRecord: offline.snapshot.hasEverTrustedAMac)
-                    == .live,
-              "a Mac reading a share of this one is online by its own session, and keeps the link live without a cable")
+                offline.macCards[0].route?.title == "Thunderbolt",
+              "a Mac reading a share of this one is online by its own session, without a cable")
         offline.apply(try catalogServiceReply(
             connectionIsLive: false, sharesHaveSessions: false))
         let offlineCard = offline.macCards[0]
@@ -6756,27 +7250,11 @@ private enum RotorFSUIViewTests {
                 offlineCard.folders.allSatisfy(\.isFaded) &&
                 offlineCard.stateLine == "Not connected" &&
                 offlineCard.route == nil &&
-                RotorFSMapLinkState.current(
-                    cards: offline.macCards,
-                    hasLiveConnection: offline.snapshot.hasLiveConnection,
-                    hasTrustRecord: offline.snapshot.hasEverTrustedAMac)
-                    == .noCable(everTrusted: true),
-              "a trusted Mac off the cable with nothing in Finder is offline with its folders last known")
-        // "yet" belongs to a Map that has never trusted a Mac. This one
-        // has, so its empty cable is a plain fact.
-        check(RotorFSMapLinkState.noCable(everTrusted: true).subtitle ==
-                "No Mac on the cable" &&
-                RotorFSMapLinkState.noCable(everTrusted: false).subtitle ==
-                    "No Mac on the cable yet" &&
-                RotorFSMapLinkState.current(
-                    cards: [], hasLiveConnection: false,
-                    hasTrustRecord: false)
-                    == .noCable(everTrusted: false) &&
-                !RotorFSMapLinkState.everTrusted(cards: []),
-              "the link says \"yet\" only before the first trust")
-        checkLaysOut(RotorFSMapView(store: offline, performance: performance),
-                     width: 920,
-                     "the offline Map lays out the faded card")
+                PortsMacState.of(card: offlineCard) == .away(lastSeen: offlineCard.lastSeen),
+              "a trusted Mac off the cable with nothing in Finder is away with its folders last known")
+        checkMacsViewLaysOut(
+            offline, performance: performance,
+            "the Macs view with the Mac offline lays out the faded card")
 
         let dropped = RotorFSUIStore()
         dropped.apply(try catalogServiceReply(
@@ -6799,16 +7277,16 @@ private enum RotorFSUIViewTests {
                 droppedRows[1].occupiesSessionOrVolume &&
                 droppedRows[1].mustEjectToDisconnect,
               "a dropped row whose volume is still in Finder offers no Connect and keeps Show in Finder")
-        checkLaysOut(RotorFSMapView(store: dropped, performance: performance),
-                     width: 920,
-                     "the dropped-folder Map lays out the attention line")
+        checkMacsViewLaysOut(
+            dropped, performance: performance,
+            "the Macs view with a dropped folder lays out the attention line")
 
-        // The same folder with nothing left in Finder: the row that used
-        // to offer Connect now offers Forget, which is all there is to do
-        // with a connection the other Mac no longer serves. The button
-        // sits under the sentence that says the folder is gone, where its
-        // whole title fits; at the trailing edge of the 300 pt card it
-        // was cut to "Forget Connec…".
+        // The same folder with nothing left in Finder: the row offers
+        // Forget rather than Connect, which is all there is to do with a
+        // connection the other Mac has stopped serving. The button sits
+        // under the sentence that says the folder is gone, where its
+        // whole title fits; at the trailing edge of a Mac's panel it
+        // would be cut to "Forget Connec…".
         let droppedIdle = RotorFSUIStore()
         droppedIdle.apply(try catalogServiceReply(
             catalogShares: [rendersShare],
@@ -6823,30 +7301,38 @@ private enum RotorFSUIViewTests {
                 idleRow.mount != nil,
               "a dropped row with nothing in Finder offers no Connect and can be forgotten")
         captureForReview(
-            RotorFSMapView(store: droppedIdle, performance: performance),
+            RotorFSPortsView(store: droppedIdle, performance: performance),
             width: 920, height: 420,
-            as: "map-dropped-folder-forget",
-            "the dropped-folder Map renders Forget Connection… under the row's own sentence")
+            as: "macs-dropped-folder-forget",
+            "the Macs view with a dropped folder renders Forget Connection… under the row's own sentence")
 
         let approval = RotorFSUIStore()
         approval.apply(try catalogServiceReply())
         approval.setFileSystemExtensionState(.requiresApproval)
         let approvalChecklist = approval.setupChecklist
-        check(approvalChecklist.mode == .sharing &&
-                approvalChecklist.banner?.item.kind == .finderIntegration &&
-                approvalChecklist.banner?.title ==
-                    "Finder integration needs your approval",
-              "a share with Finder integration pending puts a banner over the SHARING list")
-        checkLaysOut(RotorFSMapView(store: approval, performance: performance),
-                     width: 920,
-                     "the approval-banner Map lays out")
+        check(!approval.snapshot.shares.isEmpty &&
+                approvalChecklist.mode == .checklist &&
+                approvalChecklist.headline == "One step left" &&
+                approvalChecklist.items[1].state == .needsApproval &&
+                approvalChecklist.items[1].remedy ==
+                    .openFileSystemExtensionsSettings &&
+                !approval.macCards.isEmpty &&
+                !RotorFSThisMacCard.showsWelcome(
+                    approvalChecklist,
+                    isInUse: approval.snapshot.hasEverTrustedAMac),
+              "a Mac that shares folders shows the checklist, without the welcome, while Finder integration is not allowed, beside the Macs it is paired with")
+        captureForReview(
+            RotorFSPortsView(store: approval, performance: performance),
+            width: 920, height: 640,
+            as: "macs-setup-with-shares",
+            "the Macs view renders the checklist on a Mac that already shares folders, beside its paired Mac")
 
         // The Agent answers and reports an inventory it could not read:
         // the service stays available, its health turns action-required,
         // the shares carried forward go stale and their actions with them.
-        // The Map has no notice of its own, so the This Mac card is where
-        // that text has to reach the window — the banner over the SHARING
-        // list, with the Retry the trouble implies.
+        // The Macs view has no notice of its own, so the This Mac card is
+        // where that text has to reach the window — the checklist's
+        // Background sharing item, with the Retry the trouble implies.
         let unreadableError =
             "RotorFS could not read the share inventory."
         let unreadable = RotorFSUIStore()
@@ -6861,16 +7347,14 @@ private enum RotorFSUIViewTests {
                 unreadable.snapshot.notice == unreadableError &&
                 unreadable.snapshot.shareInventoryState == .stale &&
                 !unreadableChecklist.allDone &&
-                unreadableChecklist.mode == .sharing &&
+                unreadableChecklist.mode == .checklist &&
                 unreadableChecklist.items[0].state == .failed &&
                 unreadableChecklist.items[0].detail == unreadableError &&
-                unreadableChecklist.banner?.item.kind == .backgroundSharing &&
-                unreadableChecklist.banner?.message == unreadableError &&
-                unreadableChecklist.banner?.remedy == .refresh,
+                unreadableChecklist.items[0].remedy == .refresh,
               "an inventory the Agent could not read reaches the window through the This Mac card, not a Ready headline over disabled actions")
-        checkLaysOut(RotorFSMapView(store: unreadable, performance: performance),
-                     width: 920,
-                     "the Map lays out the service notice the This Mac card carries")
+        checkMacsViewLaysOut(
+            unreadable, performance: performance,
+            "the Macs view lays out the service notice the This Mac card carries")
 
         // The same trouble before any inventory ever arrived: nothing is
         // left to list, so the card is the checklist and its headline is
@@ -6888,16 +7372,15 @@ private enum RotorFSUIViewTests {
                 firstChecklist.items[0].detail == unreadableError &&
                 firstChecklist.items[0].remedy == .refresh,
               "with no inventory ever read the same trouble is the checklist's own item, Retry and all")
-        checkLaysOut(
-            RotorFSMapView(store: unreadableFirst, performance: performance),
-            width: 920,
-            "the Map lays out the checklist that carries the service notice")
+        checkMacsViewLaysOut(
+            unreadableFirst, performance: performance,
+            "the Macs view lays out the checklist that carries the service notice")
 
         // A folder that failed to start is the row's own trouble, not the
         // service's: the Agent answered, its inventories are current, and
         // background sharing — which is working — stays done. Sweeping it
-        // into the checklist put the row's own sentence in a banner over
-        // the row that already says it.
+        // into the checklist would take the list away from the row that
+        // already says it.
         let shareFailure = "The folder could not be shared."
         let failedShare = RotorFSUIStore()
         failedShare.apply(try catalogServiceReply(
@@ -6913,12 +7396,11 @@ private enum RotorFSUIViewTests {
                 } &&
                 failedShareChecklist.items[0].state == .done &&
                 failedShareChecklist.mode == .ready &&
-                failedShareChecklist.headline == "Ready" &&
-                failedShareChecklist.banner == nil,
-              "a share that failed to start is the row's trouble: background sharing stays done and no banner repeats the row's sentence")
-        checkLaysOut(RotorFSMapView(store: failedShare, performance: performance),
-                     width: 920,
-                     "the Map lays out a failed share on its row, under a Ready headline")
+                failedShareChecklist.headline == "Ready",
+              "a share that failed to start is the row's trouble: background sharing stays done and the list stays on screen")
+        checkMacsViewLaysOut(
+            failedShare, performance: performance,
+            "the Macs view lays out a failed share on its row, under a Ready headline")
 
         // A Start the Agent refused is the row's trouble too. The status
         // that came with the refusal is coherent, so the service has
@@ -6943,13 +7425,11 @@ private enum RotorFSUIViewTests {
                     .actionRequired("RotorFS could not share Engineering.") &&
                 refusedChecklist.items[0].state == .done &&
                 refusedChecklist.mode == .ready &&
-                refusedChecklist.headline == "Ready" &&
-                refusedChecklist.banner == nil,
+                refusedChecklist.headline == "Ready",
               "a refused Start leaves background sharing done: the row carries the refusal, not the checklist")
-        checkLaysOut(
-            RotorFSMapView(store: refusedStart, performance: performance),
-            width: 920,
-            "the Map lays out a refused row verb under a Ready headline")
+        checkMacsViewLaysOut(
+            refusedStart, performance: performance,
+            "the Macs view lays out a refused row verb under a Ready headline")
 
         // The same for a connection to another Mac that dropped: it is the
         // other Mac's card that says so, and this Mac's background sharing
@@ -6965,13 +7445,11 @@ private enum RotorFSUIViewTests {
                 droppedConnection.snapshot.serviceHealth ==
                     .actionRequired(connectionFailure) &&
                 droppedChecklist.items[0].state == .done &&
-                droppedChecklist.mode == .ready &&
-                droppedChecklist.banner == nil,
+                droppedChecklist.mode == .ready,
               "a connection that dropped belongs to the other Mac's card, not to this Mac's setup")
-        checkLaysOut(
-            RotorFSMapView(store: droppedConnection, performance: performance),
-            width: 920,
-            "the Map lays out a dropped connection without a This Mac banner")
+        checkMacsViewLaysOut(
+            droppedConnection, performance: performance,
+            "the Macs view lays out a dropped connection under a Ready This Mac card")
 
         // The Agent stops answering after reporting an inventory it could
         // not read. A service that is gone has no current inventory
@@ -6991,9 +7469,9 @@ private enum RotorFSUIViewTests {
               "a service that stopped answering after an inventory error leaves one sentence on both surfaces")
 
         // The trust records the Mac cards come from could not be
-        // described. The menu says "Other Macs unavailable."; the Map's
-        // dashed card may not go on inviting the user to connect a Mac it
-        // cannot know is absent, nor claim it is still looking.
+        // described. The menu says "Other Macs unavailable."; the dashed
+        // card in the Macs view may not go on inviting the user to connect
+        // a Mac it cannot know is absent, nor claim it is still looking.
         let macsUnavailable = RotorFSUIStore()
         macsUnavailable.apply(try catalogServiceReply(
             inventoryError: unreadableError))
@@ -7005,16 +7483,54 @@ private enum RotorFSUIViewTests {
                 macsUnavailable.snapshot.macsOutage ==
                     macsUnavailable.snapshot.macsPlaceholder(
                         empty: "No other Mac yet."),
-              "with the trust inventory unreadable the Map's column has the sentence the menu draws")
-        checkLaysOut(
-            RotorFSMacColumn(store: macsUnavailable),
-            width: 340,
-            "the Mac column lays out the outage in place of the invitation")
+              "with the trust inventory unreadable the Macs view's Other Macs has the sentence the menu draws")
+        checkMacsViewLaysOut(
+            macsUnavailable, performance: performance,
+            "the Macs view lays out the outage under Other Macs in place of the invitation")
         // The invitation itself is what a list confirmed empty draws, and
         // a cold launch has nothing to report either way.
         check(readyStore().snapshot.macsOutage == nil &&
                 RotorFSUIStore().snapshot.macsOutage == nil,
               "a Macs list that is current, or not described yet, is no outage")
+        // Background sharing macOS has not been told to allow: the same
+        // unread list, and no outage. The card says what the step brings.
+        let macsAwaitSetup = RotorFSUIStore()
+        macsAwaitSetup.applyServiceFailure("Not allowed yet.")
+        check(macsAwaitSetup.snapshot.macsOutage ==
+                RotorFSUISnapshot.macsUnavailablePlaceholder,
+              "a service that fails for any other reason is still an outage")
+        macsAwaitSetup.snapshot.registrationNeedsApproval = true
+        check(macsAwaitSetup.macCards.isEmpty &&
+                macsAwaitSetup.snapshot.trustInventoryState == .unavailable &&
+                macsAwaitSetup.snapshot.macsOutage == nil &&
+                macsAwaitSetup.snapshot.macsPlaceholder(
+                    empty: "No other Mac yet.") ==
+                    "Turn on Background sharing to find other Macs.",
+              "while background sharing waits on approval Other Macs reports no outage, and the menu says the card's line")
+        checkMacsViewLaysOut(
+            macsAwaitSetup, performance: performance,
+            "the Macs view lays out the setup card under Other Macs in place of the outage")
+        // The card's arguments default to off, so dropping one compiles
+        // and lays out: its wiring and its words are pinned as written.
+        let setupCard = unspaced(try source("App/UI/RotorFSMacCard.swift"))
+        let sidebar = unspaced(try source("App/UI/RotorFSPortsView.swift"))
+        check(sidebar.contains(
+                "scanFailure:store.snapshot.physicalPeerScanFailure,awaitsSetup:store.snapshot.registrationNeedsApproval,") &&
+                setupCard.contains(
+                    "privatevarisKnownEmpty:Bool{outage==nil&&!awaitsSetup}") &&
+                setupCard.contains(
+                    "ifawaitsSetup{Text(\"OtherMacs\")}else{RotorFSReportText(sentence:outage??\"PairanotherMac\")}") &&
+                setupCard.contains(
+                    "Text(awaitsSetup?RotorFSUISnapshot.macsAwaitingSetupLine:isKnownEmpty?") &&
+                setupCard.contains("ifletscanFailure,!awaitsSetup{"),
+              "while approval is owed the card is titled Other Macs, says the setup line, and draws no invitation, outage, spinner or scan warning")
+        checkLaysOut(
+            RotorFSOtherMacsPlaceholder(
+                outage: nil, isLooking: false,
+                scanFailure: RotorFSLocalNetworkPermission.pendingDiagnosis,
+                localNetworkStore: macsAwaitSetup),
+            width: 340,
+            "the waiting card lays out the Local Network line with its button")
 
         let discovered = readyStore()
         discovered.applyPhysicalPeerDiscovery(
@@ -7023,14 +7539,11 @@ private enum RotorFSUIViewTests {
         check(discoveredCard?.kind == .discovered &&
                 discoveredCard?.canTrust == true &&
                 discoveredCard?.pairingCode != nil &&
-                RotorFSMapLinkState.current(
-                    cards: discovered.macCards, hasLiveConnection: false,
-                    hasTrustRecord: discovered.snapshot.hasEverTrustedAMac)
-                    == .discovered,
+                discoveredCard.map(PortsMacState.of(card:)) == .notPaired(onCable: true),
               "a Mac on the cable that no trust claims is a discovered card with its code")
-        checkLaysOut(RotorFSMapView(store: discovered, performance: performance),
-                     width: 920,
-                     "the discovered Map lays out the dashed card and link")
+        checkMacsViewLaysOut(
+            discovered, performance: performance,
+            "the Macs view with a discovered Mac lays out")
 
         let pending = RotorFSUIStore()
         pending.apply(try serviceReply(
@@ -7039,22 +7552,21 @@ private enum RotorFSUIViewTests {
         check(pending.macCards.first?.kind == .pending &&
                 pending.macCards.first?.pendingStateLine == "Confirming pairing…",
               "a trust awaiting confirmation is a pending card")
-        checkLaysOut(RotorFSMapView(store: pending, performance: performance),
-                     width: 920,
-                     "the pending-trust Map lays out")
-        // The same Mac found on the cable: the link says so rather than
-        // "no Mac on the cable" because the card is pending, not discovered.
+        checkMacsViewLaysOut(
+            pending, performance: performance,
+            "the Macs view with a trust pending lays out")
+        // The same Mac found on the cable: it is online and not drawn
+        // paired, and its line is its pairing words rather than "On the
+        // cable, not paired", because the card is pending, not discovered.
         pending.applyPhysicalPeerDiscovery(
             physicalDiscovery(peers: [cabledStudioMac()]))
-        // (The fixture's share is being read, so the live link wins; the
-        // cable rule is asked without it.)
+        // (The fixture's share is being read, but a pending card's state
+        // comes from its pairing alone, so the live connection does not
+        // make it paired.)
         check(pending.macCards.first?.kind == .pending &&
                 pending.macCards.first?.isOnline == true &&
-                RotorFSMapLinkState.current(
-                    cards: pending.macCards, hasLiveConnection: false,
-                    hasTrustRecord: pending.snapshot.hasEverTrustedAMac)
-                    == .discovered,
-              "an online pending Mac is on the cable for the link")
+                pending.macCards.first.map(PortsMacState.of(card:))?.isPaired == false,
+              "an online pending Mac is not drawn paired, so its cables are dashed")
 
         // A prepared epoch is the one pending state the user can finish:
         // its card offers Connect… while the Mac is on the cable.
@@ -7067,9 +7579,9 @@ private enum RotorFSUIViewTests {
                 prepared.macCards.first?.trustState == .prepared &&
                 prepared.macCards.first?.canTrust == true,
               "a prepared trust on the cable is a pending card that can be resumed")
-        checkLaysOut(RotorFSMapView(store: prepared, performance: performance),
-                     width: 920,
-                     "the prepared-trust Map lays out its card with Pair…")
+        checkMacsViewLaysOut(
+            prepared, performance: performance,
+            "the Macs view with a prepared trust lays out its card with Pair…")
 
         // The folder row, one value at a time.
         let revealRow = folderRow(
@@ -7169,8 +7681,8 @@ private enum RotorFSUIViewTests {
         // The refused rows are captured as tall as the others here: an
         // orange sentence with a button under it does not fit a plain row's
         // 60 pt of height, and a clipped capture would let the comparison
-        // pass on a button that was never drawn. The width stays the
-        // card's own 264 pt of content, which is what the button has to say
+        // pass on a button that was never drawn. The width is the narrow
+        // panel's 244 pt of content, which is what the button has to say
         // "Open System Settings…" in.
         let refusal = RotorFSActionErrorPresentation(
             code: "fskit_not_enabled", step: "connection",
@@ -7221,784 +7733,6 @@ private enum RotorFSUIViewTests {
               "the row label renders with and without a location")
         check(located?.tiffRepresentation != unlocated?.tiffRepresentation,
               "the location line is what a row label draws for its path")
-    }
-
-    /// This Mac's card grows with its list of shared folders, so at the
-    /// window's 920x600 minimum a Mac sharing fourteen folders would push
-    /// its lower rows below the window, out of reach. The Map scrolls
-    /// instead, as one page: it still renders, and though its card is
-    /// taller than the window it takes less height than the window has,
-    /// which only a scroller can. The card alone does not scroll, so the
-    /// link beside it can never part from it. A capture cannot show the
-    /// scroll: off screen a card the window cuts looks the same as one
-    /// spilling past it.
-    private static func testMapColumnsScroll() throws {
-        guard sessionHasGraphicAccess else {
-            print("SKIP: Map rendering needs a session with graphic access")
-            return
-        }
-        let performance = RotorFSPerformanceModel()
-        let crowded = crowdedStore()
-        check(crowded.setupChecklist.mode == .ready &&
-                crowded.macCards.isEmpty,
-              "a ready Mac sharing fourteen folders is the SHARING list alone")
-        check(scrollsPastTheWindow(
-            RotorFSMapView(store: crowded, performance: performance),
-            width: 920),
-              "the Map scrolls a card taller than the window")
-        check(!scrollsPastTheWindow(
-            RotorFSThisMacColumn(store: crowded),
-            width: RotorFSMapLinkColumn.cardWidth),
-              "This Mac's column is its card and no scroller of its own")
-        for (appearance, name) in appearances {
-            let crowdedMap = capture(
-                RotorFSMapView(store: crowded, performance: performance),
-                width: 920, height: 600, appearance: appearance)
-            saveCapture(
-                crowdedMap, as: "map-crowded-\(name)",
-                "the \(name) Map with fourteen shares captures at its minimum size")
-        }
-    }
-
-    /// One Mac keeps the single link. More than one and the Map draws a
-    /// segment per card: each aligned to its own card, on its own Mac's
-    /// state, rate and history, with a drop from the first cable elbowing
-    /// into every further one. The segments share the cards' scroller,
-    /// since a segment aligned to a card has to move with it, and the
-    /// column is still the 520 pt the link and the Mac column took apart.
-    private static func testMapDrawsALinkPerMacCard() throws {
-        // The rules first, outside the graphic-access guard, so a session
-        // that cannot host a window still proves which segment each card
-        // earns.
-        let two = RotorFSUIStore()
-        two.apply(try catalogServiceReply())
-        two.setFileSystemExtensionState(.enabled)
-        two.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
-            cabledStudioMac(), cabledPeer(id: uuid(19), name: "MacBook",
-                                          fingerprint: fingerprint("f")),
-        ]))
-        let twoCards = two.macCards
-        guard twoCards.count == 2, let liveTrust = twoCards[0].trustID else {
-            fail("the catalog fixture beside a Mac on the cable is two cards")
-        }
-        check(twoCards[0].isTrusted && twoCards[0].isOnline &&
-                twoCards[1].kind == .discovered && twoCards[1].isOnline &&
-                two.snapshot.hasLiveConnection(with: liveTrust) &&
-                RotorFSMapLinkState.segment(
-                    card: twoCards[0],
-                    hasLiveConnection:
-                        two.snapshot.hasLiveConnection(with: liveTrust))
-                    == .live &&
-                RotorFSMapLinkState.segment(
-                    card: twoCards[1], hasLiveConnection: false)
-                    == .discovered,
-              "each card gets the segment its own Mac earns: the busy one live, the one found on the cable dashed")
-
-        // The trusted Mac off the cable with nothing of its in Finder. The
-        // single link would say no Mac is on the cable; a segment cannot,
-        // because the Mac it belongs to is drawn right beside it — so it
-        // says what that card says.
-        let parted = RotorFSUIStore()
-        parted.apply(try catalogServiceReply(
-            connectionIsLive: false, sharesHaveSessions: false))
-        parted.setFileSystemExtensionState(.enabled)
-        parted.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
-            cabledPeer(id: uuid(19), name: "MacBook",
-                       fingerprint: fingerprint("f")),
-        ]))
-        let partedCards = parted.macCards
-        guard partedCards.count == 2, let partedTrust = partedCards[0].trustID
-        else {
-            fail("a trusted Mac off the cable still has a card beside the discovered one")
-        }
-        check(!partedCards[0].isOnline &&
-                !parted.snapshot.hasLiveConnection(with: partedTrust) &&
-                RotorFSMapLinkState.segment(
-                    card: partedCards[0], hasLiveConnection: false)
-                    == .offline &&
-                RotorFSMapLinkState.offline.subtitle == "Not connected" &&
-                RotorFSMapLinkState.noCable(everTrusted: true).subtitle ==
-                    "No Mac on the cable" &&
-                !RotorFSMapLinkState.offline.isSolid,
-              "a segment says Not connected where the single link says no Mac is on the cable, and stays dashed")
-
-        // The same Mac off a current scan while an RDMA volume still
-        // reports running: the cable is what that volume runs over and the
-        // scan settles the cable, so the card reads Not connected and the
-        // segment beside it has to say the same rather than draw rates
-        // over a cable the scan denies.
-        let cabled = try catalogServiceReply(sharesHaveSessions: false)
-        let unreapedReply = RotorFSServiceReply(
-            success: true, message: nil,
-            status: RotorFSServiceStatus(
-                agentProcessIdentifier: cabled.status.agentProcessIdentifier,
-                inventoryError: nil, presentationError: nil,
-                identity: cabled.status.identity,
-                discoveryAvailable: cabled.status.discoveryAvailable,
-                trustedPeers: cabled.status.trustedPeers,
-                peerControl: cabled.status.peerControl,
-                shares: cabled.status.shares,
-                connections: cabled.status.connections.map {
-                    RotorFSServiceConnectionStatus(
-                        connection: $0.connection.withLiveState(
-                            mounted: true, trustState: "verified",
-                            runtimeTransport: "rdma", routeClass: nil),
-                        state: .running,
-                        processIdentifier: $0.processIdentifier,
-                        detail: nil)
-                }))
-        let unreaped = RotorFSUIStore()
-        unreaped.apply(unreapedReply)
-        unreaped.setFileSystemExtensionState(.enabled)
-        unreaped.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
-            cabledPeer(id: uuid(19), name: "MacBook",
-                       fingerprint: fingerprint("f")),
-        ]))
-        let unreapedCards = unreaped.macCards
-        guard let unreapedTrust = unreapedCards.first?.trustID else {
-            fail("the unreaped-volume fixture keeps its trusted card")
-        }
-        check(!unreapedCards[0].isOnline &&
-                unreapedCards[0].stateLine == "Not connected" &&
-                !unreaped.snapshot.hasLiveConnection(with: unreapedTrust) &&
-                RotorFSMapLinkState.segment(
-                    card: unreapedCards[0],
-                    hasLiveConnection: unreaped.snapshot
-                        .hasLiveConnection(with: unreapedTrust))
-                    == .offline,
-              "an RDMA volume the Agent has not reaped draws no live segment beside a card that reads Not connected")
-        // The same volume with nothing else on the cable: one card, and
-        // the single link the aggregate draws. It has to leave: a dashed
-        // link over a card reading Not connected, rather than a live cable
-        // and a minute of zeros.
-        let alone = RotorFSUIStore()
-        alone.apply(unreapedReply)
-        alone.setFileSystemExtensionState(.enabled)
-        alone.applyPhysicalPeerDiscovery(physicalDiscovery(peers: []))
-        let aloneCards = alone.macCards
-        check(aloneCards.count == 1 && !aloneCards[0].isOnline &&
-                aloneCards[0].stateLine == "Not connected" &&
-                !alone.snapshot.hasLiveConnection &&
-                RotorFSMapLinkState.current(
-                    cards: aloneCards,
-                    hasLiveConnection: alone.snapshot.hasLiveConnection,
-                    hasTrustRecord: alone.snapshot.hasEverTrustedAMac)
-                    == .noCable(everTrusted: true),
-              "the same volume draws no live single link")
-
-        // The same Mac back on the cable with nothing open: the segment is
-        // solid and counts its own card's folders, not the column's.
-        let quiet = RotorFSUIStore()
-        quiet.apply(try catalogServiceReply(
-            connectionIsLive: false, sharesHaveSessions: false))
-        quiet.setFileSystemExtensionState(.enabled)
-        quiet.applyPhysicalPeerDiscovery(
-            physicalDiscovery(peers: [cabledStudioMac()]))
-        guard let quietCard = quiet.macCards.first else {
-            fail("the quiet fixture has a card")
-        }
-        check(quietCard.isOnline && quietCard.mountedVolumeCount == 0 &&
-                RotorFSMapLinkState.segment(
-                    card: quietCard, hasLiveConnection: false)
-                    == .trusted(openFolders: 0, toEject: 0) &&
-                RotorFSMapLinkState.trusted(openFolders: 0, toEject: 0).subtitle ==
-                    "No folders open" &&
-                RotorFSMapLinkState.trusted(openFolders: 0, toEject: 0).isSolid,
-              "a trusted Mac on the cable with nothing open draws a solid segment over its own count")
-
-        // The same Mac with a volume a restart found still mounted: no
-        // folder is open, and the one waiting on its eject is what the
-        // segment and the single link both count, from the one sentence
-        // the route writes.
-        let quietReply = try catalogServiceReply(
-            connectionIsLive: false, sharesHaveSessions: false)
-        let adopted = RotorFSUIStore()
-        adopted.apply(RotorFSServiceReply(
-            success: true, message: nil,
-            status: RotorFSServiceStatus(
-                agentProcessIdentifier: quietReply.status.agentProcessIdentifier,
-                inventoryError: nil, presentationError: nil,
-                identity: quietReply.status.identity,
-                discoveryAvailable: quietReply.status.discoveryAvailable,
-                trustedPeers: quietReply.status.trustedPeers,
-                peerControl: quietReply.status.peerControl,
-                shares: quietReply.status.shares,
-                connections: quietReply.status.connections.map {
-                    RotorFSServiceConnectionStatus(
-                        connection: $0.connection.withLiveState(
-                            mounted: true, trustState: "pinned_unverified",
-                            runtimeTransport: "rdma", routeClass: nil),
-                        state: .failed, processIdentifier: nil,
-                        detail: "RotorFS Connection Needs Attention. RotorFS restarted and the volume is still mounted.",
-                        interruption: RotorFSConnectionInterruption(
-                            eventID: uuid(95),
-                            connectionID: $0.connection.id,
-                            occurredAt: Date(timeIntervalSinceReferenceDate: 60),
-                            previousTransport: "rdma",
-                            cause: .agentRestarted,
-                            mountOutcome: .exactPresent,
-                            detail: "RotorFS restarted and the volume is still mounted.",
-                            resumable: false,
-                            diagnosticReason: .mountAdoptedAtAgentStart))
-                })))
-        adopted.setFileSystemExtensionState(.enabled)
-        adopted.applyPhysicalPeerDiscovery(
-            physicalDiscovery(peers: [cabledStudioMac()]))
-        guard let adoptedCard = adopted.macCards.first else {
-            fail("the restart-adopted fixture has a card")
-        }
-        check(adoptedCard.isOnline && adoptedCard.mountedVolumeCount == 1 &&
-                adoptedCard.foldersToEject == 1 &&
-                adoptedCard.route?.openFolders == 0 &&
-                RotorFSMapLinkState.segment(
-                    card: adoptedCard, hasLiveConnection: false)
-                    == .trusted(openFolders: 0, toEject: 1) &&
-                RotorFSMapLinkState.current(
-                    cards: adopted.macCards,
-                    hasLiveConnection: adopted.snapshot.hasLiveConnection,
-                    hasTrustRecord: adopted.snapshot.hasEverTrustedAMac)
-                    == .trusted(openFolders: 0, toEject: 1) &&
-                RotorFSMapLinkState.trusted(openFolders: 0, toEject: 1)
-                    .isSolid,
-              "a volume a restart left mounted is a folder to eject on the segment and the link, not a folder open")
-        // The route writes the sentence that counts them, and the link
-        // reads it from there; its forms are the route's own, in
-        // RotorFSUITests.
-        check([(0, 1), (0, 3), (2, 1)].allSatisfy { open, eject in
-                RotorFSMapLinkState.trusted(
-                    openFolders: open, toEject: eject).subtitle ==
-                    RotorFSMacRoute.openFoldersLine(open, toEject: eject)
-            },
-              "the segment and the single link count folders in the route's own sentence")
-
-        // A Mac reached only over the network, with a folder open. Its
-        // route is the one that keeps it online, and that is the word its
-        // segment has to carry: a segment falls back to `.trusted`
-        // whenever the rate cannot be attributed to this Mac — a share
-        // two Macs are reading — and that state is never labelled by a
-        // cable this Mac is not on.
-        let idleNetwork = RotorFSUIStore()
-        let tcp = try catalogServiceReply(sharesHaveSessions: false)
-        idleNetwork.apply(RotorFSServiceReply(
-            success: true, message: nil,
-            status: RotorFSServiceStatus(
-                agentProcessIdentifier: tcp.status.agentProcessIdentifier,
-                inventoryError: nil, presentationError: nil,
-                identity: tcp.status.identity,
-                discoveryAvailable: tcp.status.discoveryAvailable,
-                trustedPeers: tcp.status.trustedPeers,
-                peerControl: tcp.status.peerControl,
-                shares: tcp.status.shares,
-                connections: tcp.status.connections.map {
-                    RotorFSServiceConnectionStatus(
-                        connection: $0.connection.withLiveState(
-                            mounted: true, trustState: "verified",
-                            runtimeTransport: "authenticated_tcp",
-                            routeClass: nil),
-                        state: .running,
-                        processIdentifier: $0.processIdentifier,
-                        detail: nil)
-                })))
-        idleNetwork.setFileSystemExtensionState(.enabled)
-        guard let idleCard = idleNetwork.macCards.first,
-              let idleTrust = idleCard.trustID else {
-            fail("the idle network fixture keeps its trusted card")
-        }
-        check(idleCard.isOnline && idleCard.route?.title == "Network" &&
-                idleCard.mountedVolumeCount == 1 &&
-                RotorFSMapLinkState.segment(
-                    card: idleCard, hasLiveConnection: false)
-                    == .trusted(openFolders: 1, toEject: 0),
-              "a Mac reached only over the network reports the network as its route, on a solid segment over its own folder count")
-
-        // The same Mac where the session proved which network it ran
-        // over: the card names the link rather than the network with no
-        // name, all the way through the store.
-        let idleEthernet = RotorFSUIStore()
-        idleEthernet.apply(RotorFSServiceReply(
-            success: true, message: nil,
-            status: RotorFSServiceStatus(
-                agentProcessIdentifier: tcp.status.agentProcessIdentifier,
-                inventoryError: nil, presentationError: nil,
-                identity: tcp.status.identity,
-                discoveryAvailable: tcp.status.discoveryAvailable,
-                trustedPeers: tcp.status.trustedPeers,
-                peerControl: tcp.status.peerControl,
-                shares: tcp.status.shares,
-                connections: tcp.status.connections.map {
-                    RotorFSServiceConnectionStatus(
-                        connection: $0.connection.withLiveState(
-                            mounted: true, trustState: "verified",
-                            runtimeTransport: "authenticated_tcp",
-                            routeClass: "ethernet"),
-                        state: .running,
-                        processIdentifier: $0.processIdentifier,
-                        detail: nil)
-                })))
-        idleEthernet.setFileSystemExtensionState(.enabled)
-        guard let idleEthernetCard = idleEthernet.macCards.first else {
-            fail("the idle Ethernet fixture keeps its trusted card")
-        }
-        check(idleEthernetCard.isOnline &&
-                idleEthernetCard.route?.title == "Ethernet" &&
-                idleEthernet.snapshot.mounts.first?.routeClass == .ethernet,
-              "a Mac reached over wired Ethernet is named by that link rather than by the network with no name")
-
-        // Both Macs trusted, on their own cables and moving bytes: the
-        // MultiMacLive artboard.
-        let live = RotorFSUIStore()
-        live.apply(try twoTrustedMacsReply())
-        live.setFileSystemExtensionState(.enabled)
-        live.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
-            cabledStudioMac(),
-            cabledPeer(id: uuid(20), name: "Lab Mac mini",
-                       fingerprint: fingerprint("e")),
-        ]))
-        let liveCards = live.macCards
-        guard liveCards.count == 2, let firstTrust = liveCards[0].trustID,
-              let secondTrust = liveCards[1].trustID else {
-            fail("the two-trust fixture is two trusted cards")
-        }
-        check(liveCards.allSatisfy(\.isTrusted) &&
-                liveCards.allSatisfy(\.isOnline) &&
-                live.snapshot.hasLiveConnection(with: firstTrust) &&
-                live.snapshot.hasLiveConnection(with: secondTrust) &&
-                liveCards.map(\.displayName) ==
-                    ["Studio Mac", "Lab Mac mini"] &&
-                RotorFSMapLinkState.segment(
-                    card: liveCards[1],
-                    hasLiveConnection:
-                        live.snapshot.hasLiveConnection(with: secondTrust))
-                    == .live,
-              "two Macs each moving bytes are two live segments, one per card")
-        let liveModel = performanceModel(trusts: [firstTrust, secondTrust])
-        check(liveModel.ratesByTrust[firstTrust]?.readBytesPerSecond ==
-                1_000_000_000 &&
-                liveModel.ratesByTrust[secondTrust]?.readBytesPerSecond ==
-                    2_000_000_000 &&
-                !liveModel.history(for: firstTrust).isEmpty &&
-                !liveModel.history(for: secondTrust).isEmpty &&
-                liveModel.peakBytesPerSecond(for: firstTrust) <
-                    liveModel.peakBytesPerSecond(for: secondTrust),
-              "each segment draws its own Mac's rate and its own Mac's minute")
-
-        // Three cards: the two trusted Macs and a third found on the cable.
-        let three = RotorFSUIStore()
-        three.apply(try twoTrustedMacsReply())
-        three.setFileSystemExtensionState(.enabled)
-        three.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
-            cabledStudioMac(),
-            cabledPeer(id: uuid(20), name: "Lab Mac mini",
-                       fingerprint: fingerprint("e")),
-            cabledPeer(id: uuid(21), name: "MacBook",
-                       fingerprint: fingerprint("f")),
-        ]))
-        check(three.macCards.count == 3 &&
-                three.macCards[2].kind == .discovered,
-              "a third Mac on the cable is a third card, and so a third segment")
-
-        // One Mac is unchanged: the single link over the aggregate.
-        let one = RotorFSUIStore()
-        one.apply(try catalogServiceReply())
-        one.setFileSystemExtensionState(.enabled)
-        one.applyPhysicalPeerDiscovery(
-            physicalDiscovery(peers: [cabledStudioMac()]))
-        check(one.macCards.count == 1 &&
-                RotorFSMapLinkState.current(
-                    cards: one.macCards,
-                    hasLiveConnection: one.snapshot.hasLiveConnection,
-                    hasTrustRecord: one.snapshot.hasEverTrustedAMac)
-                    == .live,
-              "one Mac keeps the single link and the aggregate under it")
-
-        guard sessionHasGraphicAccess else {
-            print("SKIP: Map rendering needs a session with graphic access")
-            return
-        }
-        // The link and the cards together are the 520 pt the single link
-        // and the Mac column take apart, so the window's content is the
-        // width it always was. Measured, not assumed.
-        let column = NSHostingView(
-            rootView: RotorFSMapLinkColumn(
-                store: two, performance: liveModel))
-        check(column.fittingSize.width ==
-                RotorFSLinkView.width + RotorFSMapLinkColumn.cardWidth,
-              "a segment and its card take the 520 pt the link and the Mac column took between them")
-
-        // A further segment's cable begins at its elbow, and it is hidden
-        // up to there rather than laid out short: a cable given 22 pt less
-        // width centres its bolt 11 pt right of the first one's, so the
-        // bolts would step across the column and sit off-centre under
-        // their own labels, where the MultiMac artboards draw them on one
-        // vertical line. Measured: past the elbow the two segments are the
-        // same drawing.
-        let elbowEnd =
-            RotorFSMapLinkColumn.dropX + RotorFSMapLinkColumn.elbowRadius
-        func segmentCable(inset: CGFloat) -> NSBitmapImageRep? {
-            capture(
-                RotorFSLinkView(
-                    link: .trusted(openFolders: 1, toEject: 0),
-                    performance: RotorFSPerformanceModel(),
-                    cableInset: inset)
-                    .background(.background),
-                width: RotorFSLinkView.width, height: 140,
-                appearance: .darkAqua)
-        }
-        let firstCable = segmentCable(inset: 0)
-        let furtherCable = segmentCable(inset: elbowEnd)
-        check(firstCable != nil && furtherCable != nil &&
-                capturesMatch(
-                    firstCable, furtherCable, fromX: elbowEnd + 2,
-                    width: RotorFSLinkView.width),
-              "a further segment hides its cable up to the elbow and draws everything past it where the first one does, so every bolt sits on one line")
-
-        // The label under an idle segment: the card's own route, and the
-        // cable's name only where the card has none. A folder open over
-        // authenticated TCP draws a different word from one over the
-        // cable.
-        // A route carrying the one thing a cable's label reads, its name.
-        // How many folders are open is the link state's here.
-        func labelRoute(_ title: String) -> RotorFSMacRoute {
-            RotorFSMacRoute(
-                link: RotorFSLinkClass.allCases.first {
-                    $0.routeTitle == title
-                } ?? .unknown,
-                title: title, folderLinks: [])
-        }
-        func idleLabel(
-            trustID: UUID?, routeTitle: String?
-        ) -> NSBitmapImageRep? {
-            capture(
-                RotorFSLinkView(
-                    link: .trusted(openFolders: 1, toEject: 0),
-                    performance: RotorFSPerformanceModel(),
-                    trustID: trustID,
-                    macName: trustID == nil ? nil : "Studio Mac",
-                    route: routeTitle.map(labelRoute))
-                    .background(.background),
-                width: RotorFSLinkView.width, height: 140,
-                appearance: .darkAqua)
-        }
-        let network = idleLabel(trustID: idleTrust, routeTitle: "Network")
-        let thunderbolt =
-            idleLabel(trustID: idleTrust, routeTitle: "Thunderbolt")
-        let routeless = idleLabel(trustID: idleTrust, routeTitle: nil)
-        // Each named link draws its own word, so a folder open over the
-        // office Ethernet and one over the same Mac's Wi-Fi are told
-        // apart on the label and not only in the popover.
-        let ethernet = idleLabel(trustID: idleTrust, routeTitle: "Ethernet")
-        let wifi = idleLabel(trustID: idleTrust, routeTitle: "Wi-Fi")
-        // The single link takes the one card's route the same way: with
-        // two Macs this is a segment, and with one it is the whole cable,
-        // and neither may call the network Thunderbolt.
-        let singleNetwork = idleLabel(trustID: nil, routeTitle: "Network")
-        let singleRouteless = idleLabel(trustID: nil, routeTitle: nil)
-        let namedLabels = [network, thunderbolt, ethernet, wifi]
-        check(network != nil && thunderbolt != nil && routeless != nil &&
-                ethernet != nil && wifi != nil &&
-                singleNetwork != nil && singleRouteless != nil &&
-                Set(namedLabels.compactMap(\.?.tiffRepresentation)).count ==
-                    namedLabels.count &&
-                thunderbolt?.tiffRepresentation ==
-                    routeless?.tiffRepresentation &&
-                singleNetwork?.tiffRepresentation !=
-                    singleRouteless?.tiffRepresentation,
-              "an idle cable is labelled by its Mac's own route, one word per named link, segment or single link, and falls back to the cable's name only where the card carries none")
-
-        // The live single link, drawn rather than read from the source.
-        // It takes the one card's route the same way the idle link does,
-        // and reaches for the samples' own title only where they carry
-        // more than one transport, which one route cannot say, or where
-        // the card names no route at all. Every pair below is captured
-        // over one model, so the only thing that can differ is the word.
-        func liveLabel(
-            routeTitle: String?, performance: RotorFSPerformanceModel
-        ) -> NSBitmapImageRep? {
-            capture(
-                RotorFSLinkView(
-                    link: .live, performance: performance,
-                    route: routeTitle.map(labelRoute))
-                    .background(.background),
-                width: RotorFSLinkView.width, height: 240,
-                appearance: .darkAqua)
-        }
-        // Both models sit idle: these captures are compared for the word
-        // under the cable, and a link moving bytes breathes under it.
-        let overNetwork = performanceModel(
-            trusts: [idleTrust], transports: ["authenticated_tcp"],
-            moving: false)
-        let overBoth = performanceModel(
-            trusts: [idleTrust], transports: ["rdma", "authenticated_tcp"],
-            moving: false)
-        let unsampled = RotorFSPerformanceModel()
-        let liveWired = liveLabel(
-            routeTitle: "Ethernet", performance: overNetwork)
-        let liveRouteless = liveLabel(
-            routeTitle: nil, performance: overNetwork)
-        let liveSampled = liveLabel(
-            routeTitle: "Network", performance: overNetwork)
-        let liveMixedRouted = liveLabel(
-            routeTitle: "Ethernet", performance: overBoth)
-        let liveMixed = liveLabel(routeTitle: nil, performance: overBoth)
-        let liveQuiet = liveLabel(
-            routeTitle: nil, performance: unsampled)
-        let liveCable = liveLabel(
-            routeTitle: "Thunderbolt", performance: unsampled)
-        check(
-            liveWired != nil && liveRouteless != nil && liveMixed != nil &&
-                liveQuiet != nil &&
-                liveWired?.tiffRepresentation !=
-                    liveRouteless?.tiffRepresentation &&
-                liveRouteless?.tiffRepresentation ==
-                    liveSampled?.tiffRepresentation &&
-                liveMixedRouted?.tiffRepresentation ==
-                    liveMixed?.tiffRepresentation &&
-                liveQuiet?.tiffRepresentation ==
-                    liveCable?.tiffRepresentation,
-            "a live single link is labelled by its Mac's own route, by the samples' own title where it carries more than one transport or where the route has no name, and by the cable's name where it has neither")
-
-        // Two Macs and three are captured below, for review; the Mac off
-        // the cable is laid out here.
-        checkLaysOut(
-            RotorFSMapView(store: parted, performance: liveModel),
-            width: 920,
-            "the Map lays out a Not connected segment beside the Mac it belongs to")
-        // The segments alone, over a model of their own: a Map that is on
-        // screen begins observing, and a poller that cannot reach the
-        // Agent clears the rates it was given, so the window's captures
-        // show a live link at zero. This is the drawing to compare with
-        // the MultiMacLive artboard, rates and sparklines and all — and
-        // the same column over a model that has sampled nothing draws
-        // neither, which is what proves the numbers under a cable are the
-        // Mac's own.
-        // On the Map's own ground, which the column alone does not paint:
-        // a segment's label and its spine are drawn against it.
-        func segmentColumn(_ model: RotorFSPerformanceModel) -> some View {
-            RotorFSMapLinkColumn(store: live, performance: model)
-                .padding(.top, 26)
-                .frame(maxWidth: .infinity, maxHeight: .infinity,
-                       alignment: .topLeading)
-                .background(.background)
-        }
-        let segmentWidth =
-            RotorFSLinkView.width + RotorFSMapLinkColumn.cardWidth
-        let segments = capture(
-            segmentColumn(
-                performanceModel(trusts: [firstTrust, secondTrust])),
-            width: segmentWidth, height: 640, appearance: .darkAqua)
-        let idleSegments = capture(
-            segmentColumn(RotorFSPerformanceModel()),
-            width: segmentWidth, height: 640, appearance: .darkAqua)
-        saveCapture(
-            segments, as: "map-multi-mac-live-segments",
-            "the two live segments capture with their own rates and lines")
-        check(segments != nil && idleSegments != nil &&
-                segments?.tiffRepresentation !=
-                    idleSegments?.tiffRepresentation,
-              "each segment draws the rate and the minute its own Mac's counters carry")
-        // The cable breathes while the Mac under it is moving bytes, and
-        // which Mac that is, is that Mac's own rate. One model carries a
-        // Mac that is moving bytes and a Mac that is not: the busy Mac's
-        // segment breathes, the still Mac's segment beside it does not,
-        // and the single link — which has no Mac to attribute anything to
-        // — takes the aggregate, which is active while either of them
-        // moves. Nothing but a live cable breathes at all.
-        let mixed = oneBusyMacModel(busy: firstTrust, still: secondTrust)
-        let stilled = performanceModel(trusts: [firstTrust], moving: false)
-        check(mixed.state == .active &&
-                mixed.ratesByTrust[secondTrust] == .zero &&
-                stilled.state == .idle,
-              "one Mac moving bytes beside a Mac that is not leaves the link active and that Mac's own rate at zero")
-        func segmentMoves(
-            _ link: RotorFSMapLinkState, _ model: RotorFSPerformanceModel,
-            trustID: UUID?
-        ) -> Bool {
-            RotorFSLinkView(
-                link: link, performance: model, trustID: trustID)
-                .isMovingBytes
-        }
-        check(segmentMoves(.live, mixed, trustID: firstTrust) &&
-                !segmentMoves(.live, mixed, trustID: secondTrust) &&
-                segmentMoves(.live, mixed, trustID: nil) &&
-                !segmentMoves(.live, stilled, trustID: nil) &&
-                !segmentMoves(.trusted(openFolders: 1, toEject: 0), mixed,
-                              trustID: firstTrust) &&
-                !segmentMoves(.discovered, mixed, trustID: firstTrust) &&
-                !segmentMoves(.offline, mixed, trustID: firstTrust) &&
-                !segmentMoves(.noCable(everTrusted: true), mixed,
-                              trustID: nil),
-              "the ring breathes for the Mac whose own rate is moving, for the single link while the aggregate is, and for no other state of the cable")
-
-        // What the breath draws. Reduce Motion asks for the state without
-        // the movement, and gets the breath's wide end standing still:
-        // one step wider and one step stronger than rest, with the glyph
-        // exactly where it was. SwiftUI's own `accessibilityReduceMotion`
-        // is not writable into a test's environment, so the two ends are
-        // captured through the node the cable hands its motion to — the
-        // same drawing a segment makes.
-        func ringCapture(_ motion: RotorFSLinkNodeMotion) -> NSBitmapImageRep? {
-            capture(
-                RotorFSMapLinkNode(
-                    isSolid: true,
-                    linkClass: .thunderbolt, motion: motion),
-                width: ringBox, height: ringBox, appearance: .darkAqua,
-                colorFloor: 4)
-        }
-        guard let resting = ringCapture(.rest),
-              let held = ringCapture(.held) else {
-            fail("the node captures at rest and held at the wide end")
-        }
-        saveCapture(
-            held, as: "map-link-node-held",
-            "the held ring captures for comparison with the resting one")
-        // Two points down the middle of the node, in points from its
-        // top: one past the resting ring, one inside both rings. The ring
-        // is drawn over nothing, so what is measured at each is the
-        // ring's own alpha.
-        func ringAlpha(_ rep: NSBitmapImageRep, y: CGFloat) -> CGFloat {
-            color(of: rep, x: ringBox / 2, y: y, width: ringBox)
-                .alphaComponent
-        }
-        let beyond = ringBox / 2 -
-            (RotorFSMapLinkNode.ringDiameter / 2 + 1.5)
-        let within = ringBox / 2 - (RotorFSMapLinkNode.ringDiameter / 2 - 3)
-        check(ringAlpha(resting, y: beyond) == 0 &&
-                ringAlpha(held, y: beyond) > 0 &&
-                ringAlpha(held, y: within) > ringAlpha(resting, y: within) &&
-                ringAlpha(resting, y: within) > 0,
-              "a held ring reaches past the resting one and is stronger where both of them draw")
-        // Each end is drawn at its own declared weight, to the byte the
-        // capture can carry, so a ring that breathed to some other
-        // strength would be caught rather than merely be "different".
-        func drawn(_ alpha: CGFloat, at weight: Double) -> Bool {
-            abs(alpha - CGFloat(weight)) < 0.01
-        }
-        check(drawn(ringAlpha(resting, y: within),
-                    at: RotorFSMapLinkNode.ringOpacity) &&
-                drawn(ringAlpha(held, y: within),
-                      at: RotorFSMapLinkNode.pulseRingOpacity) &&
-                drawn(ringAlpha(held, y: beyond),
-                      at: RotorFSMapLinkNode.pulseRingOpacity),
-              "the ring is drawn at its resting weight and the held one at the breath's, and at nothing in between")
-        // The glyph never moves: the disc and the bolt on it are the same
-        // drawing whichever end of the breath the ring is at.
-        check(color(of: resting, x: ringBox / 2, y: ringBox / 2,
-                    width: ringBox) ==
-                color(of: held, x: ringBox / 2, y: ringBox / 2,
-                      width: ringBox) &&
-                color(of: resting, x: ringBox / 2, y: ringBox / 2 - 10,
-                      width: ringBox) ==
-                color(of: held, x: ringBox / 2, y: ringBox / 2 - 10,
-                      width: ringBox),
-              "the glyph and the disc it sits on stand still while the ring breathes")
-        // The breath starts when the ring appears, which is the one thing
-        // a pair of captures cannot show: each capture hosts the node
-        // afresh and reads its own first moment, so two of them agree
-        // however still the ring is. One node, held on screen and read
-        // again and again, tells a ring that breathes from a ring drawn
-        // at the wide end and left there — which is what a node built
-        // while its Mac is already moving bytes would be, and both ways
-        // back to the Map build one. A held ring and a resting one are
-        // the same number every time they are read.
-        let breathing = ringAlphas(.pulsing, y: within, samples: 6)
-        let heldOverTime = ringAlphas(.held, y: within, samples: 4)
-        let restingOverTime = ringAlphas(.rest, y: within, samples: 4)
-        check(breathing.count == 6 && heldOverTime.count == 4 &&
-                restingOverTime.count == 4 &&
-                (breathing.max() ?? 0) - (breathing.min() ?? 1) > 0.05 &&
-                Set(heldOverTime.map(channel)).count == 1 &&
-                Set(restingOverTime.map(channel)).count == 1 &&
-                drawn(heldOverTime[0],
-                      at: RotorFSMapLinkNode.pulseRingOpacity) &&
-                drawn(restingOverTime[0],
-                      at: RotorFSMapLinkNode.ringOpacity),
-              "a node that arrives while the bytes are moving breathes from its first frame, and a held ring and a resting one stand at their own weight and never move")
-        // And a breath already in flight ends when the motion under it
-        // changes: a user who turns Reduce Motion on because the movement
-        // bothers them is the one who most needs it to stop, and the
-        // bytes are still moving, so nothing else would stop it. Sampled
-        // over a node that starts pulsing and is handed the held motion
-        // while it breathes, every reading past the change is the one
-        // number a held ring stands at.
-        let interrupted = ringAlphas(
-            .pulsing, y: within, samples: 6, becoming: .held, after: 2)
-        check(interrupted.count == 6 && interrupted[1] > interrupted[0] &&
-                Set(interrupted.suffix(3).map(channel)).count == 1 &&
-                drawn(interrupted.suffix(3).first ?? 0,
-                      at: RotorFSMapLinkNode.pulseRingOpacity),
-              "a ring handed the held motion while it is breathing stops at the wide end, rather than breathing on under a drawing that says it is still")
-
-        // The four pictures a node has for a link, and the one it falls
-        // back to. The Ethernet glyph is whichever name this system's
-        // symbol set holds, since a name it does not hold would draw a
-        // blank circle on the cable.
-        check(RotorFSMapLinkNode.glyph(for: .thunderbolt) == "bolt.fill" &&
-                RotorFSMapLinkNode.glyph(for: .ethernet) ==
-                RotorFSMapLinkNode.ethernetSymbolName &&
-                RotorFSMapLinkNode.glyph(for: .wifi) == "wifi" &&
-                RotorFSMapLinkNode.glyph(for: .unknown) == "bolt.fill" &&
-                RotorFSMapLinkNode.glyph(for: nil) == "bolt.fill" &&
-                ["cable.connector.horizontal", "cable.connector", "network"]
-                .contains(RotorFSMapLinkNode.ethernetSymbolName),
-              "the node draws the bolt for the cable, a connector for Ethernet, the waves for Wi-Fi and the bolt for a link with no name")
-        // Drawn, not only named: a node told it is Ethernet and one told
-        // it is Wi-Fi are three different pictures with the bolt, and a
-        // link with no name is the bolt itself, to the pixel.
-        func glyphCapture(_ linkClass: RotorFSLinkClass?) -> NSBitmapImageRep? {
-            capture(
-                RotorFSMapLinkNode(
-                    isSolid: true,
-                    linkClass: linkClass, motion: .rest),
-                width: ringBox, height: ringBox, appearance: .darkAqua,
-                colorFloor: 4)
-        }
-        let cableNode = glyphCapture(.thunderbolt)
-        let namedNodes = [
-            cableNode, glyphCapture(.ethernet), glyphCapture(.wifi),
-        ]
-        check(namedNodes.allSatisfy { $0 != nil } &&
-                Set(namedNodes.compactMap(\.?.tiffRepresentation)).count ==
-                    namedNodes.count &&
-                glyphCapture(.unknown)?.tiffRepresentation ==
-                    cableNode?.tiffRepresentation &&
-                glyphCapture(nil)?.tiffRepresentation ==
-                    cableNode?.tiffRepresentation,
-              "an Ethernet cable and a Wi-Fi cable draw their own glyph, and a link with no name draws the cable's own bolt")
-
-        // The Map most people have: one Mac, and the link in the middle
-        // of the window with its two large figures and its minute.
-        let minute = minuteModel(trust: firstTrust)
-        for (appearance, name) in appearances {
-            captureForReview(
-                RotorFSMapView(store: one, performance: minute),
-                width: 920, height: 640, appearance: appearance,
-                as: "map-single-live-\(name)",
-                "the \(name) Map with one Mac moving bytes captures for comparison against the Map artboard")
-        }
-        captureForReview(
-            RotorFSMapView(store: two, performance: liveModel),
-            width: 920, height: 640, appearance: .darkAqua,
-            as: "map-multi-mac",
-            "the two-Mac Map captures for comparison against the MultiMac artboard")
-        captureForReview(
-            RotorFSMapView(store: live, performance: liveModel),
-            width: 920, height: 640, appearance: .darkAqua,
-            as: "map-multi-mac-live",
-            "the two-connected-Macs Map captures for comparison against the MultiMacLive artboard")
-
-        // The segments scroll with their cards, as part of the one page.
-        check(scrollsPastTheWindow(
-            RotorFSMapView(store: three, performance: liveModel),
-            width: 920),
-              "the Map scrolls three cards taller than the window, segments and all")
-        for (appearance, name) in appearances {
-            let crowded = capture(
-                RotorFSMapView(store: three, performance: liveModel),
-                width: 920, height: 600, appearance: appearance)
-            saveCapture(
-                crowded, as: "map-multi-mac-crowded-\(name)",
-                "the \(name) Map with three Macs captures at its minimum size")
-        }
     }
 
     /// The Folder and Mac menus are the rows' and the cards' own verbs for
@@ -8114,17 +7848,17 @@ private enum RotorFSUIViewTests {
               "Remove Share… from the menu asks, naming who is using the folder")
         busy.cancelDestructiveConfirmation()
 
-        // A selection whose row has left the Map selects nothing.
+        // A selection whose row has left the Macs view selects nothing.
         store.selection = .share(uuid(250))
         check(store.selectedShare == nil &&
                 !store.isEnabled(.toggleSharing),
-              "a selection that names nothing on the Map enables nothing")
+              "a selection that names nothing in the Macs view enables nothing")
     }
 
     /// What a new user meets, in order: a welcome over a checklist whose
     /// items say what they are for, a found Mac whose one button is the
     /// card's width, and — once the two Macs are paired — a card that says
-    /// so on the Map and offers every folder at once.
+    /// so in the Macs view and offers every folder at once.
     private static func testFirstFiveMinutes() throws {
         // Monitoring's gauges read against the most their own direction
         // reached in the range, and say so; before the range has loaded
@@ -8150,15 +7884,15 @@ private enum RotorFSUIViewTests {
                     read: 283_580_000_000, written: 5_940_000_000) ==
                     (read: "Read 284 GB", written: "Written 5.94 GB"),
               "totals are written at three significant digits, as the rates are")
-        // A session's link is said in the Map's words, and the table's
-        // header says what it lists.
+        // A session's link is said in the Macs view's words, and the
+        // table's header says what it lists.
         check(RotorFSTransport.rdma.linkTitle == "Thunderbolt" &&
                 RotorFSTransport.authenticatedTCP.linkTitle == "Network" &&
                 RotorFSMonitoringView.sessionColumns.map(\.title) ==
                     ["Folder", "Mac", "Access", "Link"] &&
                 RotorFSMonitoringView.sessionsCaption ==
                     "Using this Mac\u{2019}s folders now",
-              "the sessions table is headed by what it lists and names each session's link as the Map does")
+              "the sessions table is headed by what it lists and names each session's link as the Macs view does")
 
         // A drop on the window or the Dock icon takes a folder, and not a
         // file or a package, which Finder shows as one thing.
@@ -8188,30 +7922,14 @@ private enum RotorFSUIViewTests {
                 RotorFSThisMacCard.welcomeDetail.contains("Thunderbolt"),
               "every setup item says what it is for, and the welcome names the cable and the menu bar")
 
-        // A Mac paired within the minute says so; after it, the day.
         let fresh = RotorFSUIStore()
         fresh.apply(try catalogServiceReply())
         fresh.setFileSystemExtensionState(.enabled)
         fresh.applyPhysicalPeerDiscovery(
             physicalDiscovery(peers: [cabledStudioMac()]))
-        guard let paired = fresh.macCards.first,
-              let since = paired.trustedSince else {
+        guard let paired = fresh.macCards.first, paired.trustedSince != nil else {
             fail("the catalog fixture is one paired Mac with the day it was paired")
         }
-        check(RotorFSMacCard.subtitle(
-                for: paired, now: since.addingTimeInterval(5)) ==
-                "Paired just now" &&
-                RotorFSMacCard.subtitle(
-                    for: paired,
-                    now: since.addingTimeInterval(
-                        RotorFSMacCard.pairedJustNowSeconds + 1)) ==
-                "Paired since \(RotorFSDateText.shortDate(since))" &&
-                RotorFSMacCard.subtitle(
-                    for: paired, now: since.addingTimeInterval(-5)) ==
-                "Paired since \(RotorFSDateText.shortDate(since))" &&
-                RotorFSMacCard.pairedRingSeconds <
-                    RotorFSMacCard.pairedJustNowSeconds,
-              "a Mac says it was paired just now for its first minute and names the day after it, and the ring is gone before the words are")
 
         // Connect All has something to say only where a row's Connect
         // does not: two folders or more to open, and none open or coming.
@@ -8259,361 +7977,55 @@ private enum RotorFSUIViewTests {
         // Mac is known. A Mac that has paired before, and a Mac whose
         // setup is done, get none.
         check(RotorFSThisMacCard.showsWelcome(
-                unset.setupChecklist, hasPairedBefore: false) &&
+                unset.setupChecklist, isInUse: false) &&
                 !RotorFSThisMacCard.showsWelcome(
-                    unset.setupChecklist, hasPairedBefore: true) &&
+                    unset.setupChecklist, isInUse: true) &&
                 !RotorFSThisMacCard.showsWelcome(
-                    readyStore().setupChecklist, hasPairedBefore: false),
+                    readyStore().setupChecklist, isInUse: false),
               "the welcome is drawn over the checklist of a Mac that has never paired, and nowhere else")
+        // A window that opens before the service has answered. This Mac's
+        // card is its header with Checking…, and Other Macs is empty:
+        // neither the welcome, the checklist, Looking on Thunderbolt… nor
+        // the invitation to pair is drawn for a Mac whose setup and
+        // pairings are not known yet.
+        let launching = RotorFSUIStore()
+        for (appearance, name) in appearances {
+            let launch = capture(
+                RotorFSPortsView(
+                    store: launching, performance: RotorFSPerformanceModel()),
+                width: 920, height: 640, appearance: appearance)
+            if let image = launch?.cgImage,
+               let text = try recognizedText(image, appearance: appearance) {
+                check(text.contains("Checking") &&
+                        !text.contains("Welcome") &&
+                        !text.contains("Pair another Mac") &&
+                        !text.contains("Background sharing") &&
+                        !text.contains("Thunderbolt"),
+                      "the \(name) Macs view before the first answer draws Checking… and neither the welcome, the checklist, Looking on Thunderbolt… nor the invitation to pair: \(text)")
+            }
+            saveCapture(
+                launch, as: "macs-launch-checking-\(name)",
+                "the \(name) Macs view before the service has answered captures")
+        }
         for (appearance, name) in appearances {
             captureForReview(
-                RotorFSMapView(
+                RotorFSPortsView(
                     store: unset, performance: RotorFSPerformanceModel()),
                 width: 920, height: 640, appearance: appearance,
-                as: "map-welcome-\(name)",
-                "the \(name) Map on a Mac being set up captures for review")
+                as: "macs-welcome-\(name)",
+                "the \(name) Macs view on a Mac being set up captures for review")
             captureForReview(
-                RotorFSMapView(
+                RotorFSPortsView(
                     store: offline, performance: RotorFSPerformanceModel()),
                 width: 920, height: 640, appearance: appearance,
-                as: "map-connect-all-\(name)",
-                "the \(name) Map with a paired Mac and nothing open captures for review")
-        }
-    }
-
-    /// The link is what the window is about: it wears the app's own
-    /// colours whatever the user's accent, the single link's two rates are
-    /// the largest figures on the Map with the minute under them, and the
-    /// highlight on a cable travels the way most of its bytes are going.
-    /// The Map sits in the middle of the window while it fits there.
-    private static func testTheLinkIsTheMapsCentre() throws {
-        // Which way, and how fast. The rates the app is given are sums
-        // over the folders this Mac shares and the folders it has open, so
-        // the direction is known only while a Mac is one of the two to
-        // this one: serving, a read leaves this Mac; opening, a read
-        // reaches it. Nothing moving, or a Mac that is both, is no
-        // highlight at all, and as much read as written goes the way the
-        // reads go.
-        let giga = RotorFSPerformanceUnits.bytesPerGigabyte
-        let mega = RotorFSPerformanceUnits.bytesPerMegabyte
-        let served = RotorFSLinkFlow(
-            basis: .serving, read: 3 * giga, write: 40 * mega)
-        let opened = RotorFSLinkFlow(
-            basis: .opening, read: 3 * mega, write: mega)
-        let uploading = RotorFSLinkFlow(
-            basis: .opening, read: mega, write: 500 * mega)
-        let takingWrites = RotorFSLinkFlow(
-            basis: .serving, read: mega, write: 500 * mega)
-        check(RotorFSLinkFlow(basis: .serving, read: 0, write: 0) == nil &&
-                RotorFSLinkFlow(basis: nil, read: giga, write: giga) == nil &&
-                served?.direction == .outward && served?.pace == .quick &&
-                opened?.direction == .inward && opened?.pace == .slow &&
-                uploading?.direction == .outward &&
-                uploading?.pace == .steady &&
-                takingWrites?.direction == .inward &&
-                RotorFSLinkFlow(basis: .serving, read: giga, write: giga)?
-                    .direction == .outward &&
-                RotorFSLinkFlow(basis: .opening, read: giga, write: giga)?
-                    .direction == .inward,
-              "a cable's highlight travels the way the bytes go for a Mac that only serves or only opens, in three paces, and there is none while nothing moves or the way cannot be told")
-        check(RotorFSLinkFlow.Pace.slow.seconds >
-                RotorFSLinkFlow.Pace.steady.seconds &&
-                RotorFSLinkFlow.Pace.steady.seconds >
-                RotorFSLinkFlow.Pace.quick.seconds &&
-                RotorFSLinkFlow.Pace.quick.seconds >= 1 &&
-                RotorFSLinkView.flowSettleSeconds >= 2,
-              "the highlight is slow at every pace, and a change of pace or direction waits to be sure of itself")
-
-        // What this Mac is to another, from what is open between them:
-        // the live fixture's Mac has this Mac's share open and this Mac
-        // has one of its folders open, which is both, so no direction;
-        // with only the share in use it is serving, with only a folder
-        // open it is opening, and with neither it is nothing.
-        let peer = uuid(31)
-        func basis(
-            live: Bool, sessions: Bool
-        ) throws -> RotorFSLinkFlow.Basis? {
-            let store = RotorFSUIStore()
-            store.apply(try catalogServiceReply(
-                connectionIsLive: live, sharesHaveSessions: sessions))
-            store.setFileSystemExtensionState(.enabled)
-            store.applyPhysicalPeerDiscovery(
-                physicalDiscovery(peers: [cabledStudioMac()]))
-            return RotorFSLinkFlow.basis(
-                for: store.macCards.first, shares: store.snapshot.shares)
-        }
-        let both = try basis(live: true, sessions: true)
-        let onlyServing = try basis(live: false, sessions: true)
-        let onlyOpening = try basis(live: true, sessions: false)
-        let neither = try basis(live: false, sessions: false)
-        check(both == nil && onlyServing == .serving &&
-                onlyOpening == .opening && neither == nil &&
-                RotorFSLinkFlow.basis(for: nil, shares: []) == nil,
-              "a Mac that only has this Mac's folders open is served, one whose folders are only open here is opened, and one that is both or neither gives the highlight no direction")
-
-        // The figure's number and unit are the compact rate's own, split.
-        check(RotorFSPerformanceUnits.compactRate(999.5 * mega) == "1.00 GB/s" &&
-                RotorFSPerformanceUnits.compactRate(99.95 * mega) == "100 MB/s" &&
-                RotorFSPerformanceUnits.compactRate(9.995 * mega) == "10.0 MB/s" &&
-                RotorFSPerformanceUnits.compactRate(999.6) == "1.00 kB/s" &&
-                RotorFSPerformanceUnits.compactRate(118 * mega) == "118 MB/s" &&
-                RotorFSPerformanceUnits.compactRate(5.63 * giga) == "5.63 GB/s" &&
-                RotorFSPerformanceUnits.compactRate(12) == "12 B/s" &&
-                RotorFSPerformanceUnits.compactBytes(999_500_000_000) ==
-                    "1.00 TB",
-              "a figure is three significant digits on both sides of a unit's edge")
-        for rate in [0, 12, 12_400, 118 * mega, 5.63 * giga, 17.2 * giga] {
-            let parts = RotorFSPerformanceUnits.compactRateParts(rate)
-            check("\(parts.value) \(parts.unit)" ==
-                    RotorFSPerformanceUnits.compactRate(rate),
-                  "a figure's number and unit are the compact rate's own")
-        }
-
-        // The link's colours are the app's, with a value for each
-        // appearance macOS can ask for, and each stands off the page it
-        // is drawn on by the 3 to 1 a graphic needs. Computed from the
-        // palette's own values, in the sRGB they are written in, against
-        // the ground a page paints: the one a text view has.
-        let appearanceNames: [NSAppearance.Name] = [
-            .aqua, .darkAqua, .accessibilityHighContrastAqua,
-            .accessibilityHighContrastDarkAqua,
-        ]
-        let palettes: [RotorFSLinkColors] = [
-            .init(scheme: .light, contrast: .standard),
-            .init(scheme: .dark, contrast: .standard),
-            .init(scheme: .light, contrast: .increased),
-            .init(scheme: .dark, contrast: .increased),
-        ]
-        func luminance(red: Double, green: Double, blue: Double) -> Double {
-            func linear(_ value: Double) -> Double {
-                value <= 0.03928
-                    ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
-            }
-            return 0.2126 * linear(red) + 0.7152 * linear(green) +
-                0.0722 * linear(blue)
-        }
-        func pageLuminance(_ name: NSAppearance.Name) -> Double {
-            var value = 0.0
-            NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
-                guard let ground = NSColor.textBackgroundColor
-                    .usingColorSpace(.sRGB) else { return }
-                value = luminance(
-                    red: ground.redComponent, green: ground.greenComponent,
-                    blue: ground.blueComponent)
-            }
-            return value
-        }
-        let linkColors: [(String, KeyPath<RotorFSLinkColors, Color>)] = [
-            ("read", \.read), ("write", \.write),
-            ("the cable's near end", \.cableStart),
-            ("the cable's middle", \.cableMiddle),
-            ("the cable's far end", \.cableEnd),
-            ("the spine", \.spine),
-        ]
-        for (name, keyPath) in linkColors {
-            let values = palettes.map {
-                $0[keyPath: keyPath].resolve(in: EnvironmentValues())
-            }
-            check(Set(values.map { [$0.red, $0.green, $0.blue] }).count ==
-                    palettes.count,
-                  "\(name) has its own value in light, in dark and under Increase Contrast in both")
-            for (appearance, value) in zip(appearanceNames, values) {
-                let ground = pageLuminance(appearance)
-                let own = luminance(
-                    red: Double(value.red), green: Double(value.green),
-                    blue: Double(value.blue))
-                check((max(own, ground) + 0.05) /
-                        (min(own, ground) + 0.05) >= 3,
-                      "\(name) stands 3 to 1 off the page under \(appearance.rawValue)")
-            }
-        }
-        check(palettes.allSatisfy { $0.read != $0.write },
-              "read and write are two colours under every appearance")
-        check(RotorFSLinkColors(scheme: .light, contrast: .standard)
-                .cableHighlightStrength <
-                RotorFSLinkColors(scheme: .dark, contrast: .standard)
-                .cableHighlightStrength,
-              "the highlight is weaker on a light window, where at full strength it would read as a gap in the cable")
-
-        guard sessionHasGraphicAccess else {
-            print("SKIP: link rendering needs a session with graphic access")
-            return
-        }
-        // A view takes the link's colours from its environment, so a
-        // window under each appearance draws its own. Drawn and read
-        // back: the scheme is the window's, and Increase Contrast is the
-        // system's to set, so the test sets it the one way a test can.
-        // Only that the four differ is read from the pixels — a capture
-        // is in its screen's colour space, and a screen that cannot show
-        // a cyan this saturated moves it.
-        struct Swatch: View {
-            @Environment(\.rotorFSLinkColors) private var colors
-
-            var body: some View { Rectangle().fill(colors.read) }
-        }
-        let drawn = appearanceNames.compactMap { name in
-            capture(
-                Swatch().environment(
-                    \._colorSchemeContrast,
-                    name == .accessibilityHighContrastAqua ||
-                        name == .accessibilityHighContrastDarkAqua
-                        ? .increased : .standard),
-                width: 8, height: 8, appearance: name, colorFloor: 1
-            ).map { color(of: $0, x: 4, y: 4, width: 8) }
-        }
-        check(drawn.count == appearanceNames.count &&
-                Set(drawn.map {
-                    [channel($0.redComponent), channel($0.greenComponent),
-                     channel($0.blueComponent)]
-                }).count == appearanceNames.count,
-              "a view draws read in its own value under light, under dark and under Increase Contrast in both")
-
-        // The single link draws the minute under its figures; a Mac's
-        // segment leaves it to Monitoring, so three Macs fit one column.
-        let live = performanceModel(trusts: [peer])
-        let single = NSHostingView(
-            rootView: RotorFSLinkView(link: .live, performance: live))
-        let segment = NSHostingView(
-            rootView: RotorFSLinkView(
-                link: .live, performance: live, trustID: peer))
-        single.layoutSubtreeIfNeeded()
-        segment.layoutSubtreeIfNeeded()
-        check(single.fittingSize.width == RotorFSLinkView.width &&
-                segment.fittingSize.width == RotorFSLinkView.width &&
-                single.fittingSize.height >= segment.fittingSize.height +
-                    RotorFSLinkView.historySize.height,
-              "the single link draws its minute under two large figures, and a segment draws its two rates alone")
-
-        // The cable is the icon's colours, cyan at This Mac and violet at
-        // the other, and not the accent: read 20 pt from each end of a
-        // trusted link that is sitting still, so no highlight is on it.
-        guard let cable = capture(
-            RotorFSLinkView(
-                link: .trusted(openFolders: 1, toEject: 0),
-                performance: RotorFSPerformanceModel())
-                .frame(height: 120, alignment: .top)
-                .background(.background),
-            width: RotorFSLinkView.width, height: 120,
-            appearance: .darkAqua) else {
-            fail("an idle trusted link captures")
-        }
-        let near = color(
-            of: cable, x: 20, y: RotorFSLinkView.cableCenter,
-            width: RotorFSLinkView.width)
-        let far = color(
-            of: cable, x: RotorFSLinkView.width - 20,
-            y: RotorFSLinkView.cableCenter, width: RotorFSLinkView.width)
-        // Compared with each other, and loosely: a capture is in its
-        // screen's colour space. Cyan and violet are both strong in blue,
-        // and green is what the cable loses on its way across.
-        check(near.blueComponent > 0.8 && far.blueComponent > 0.8 &&
-                near.blueComponent > near.redComponent + 0.15 &&
-                far.blueComponent > far.greenComponent + 0.15 &&
-                near.greenComponent > far.greenComponent + 0.15,
-              "a trusted cable runs from the icon's cyan at This Mac to its violet at the other Mac")
-
-        // The highlight, watched: one cable kept on screen and read again
-        // and again, as the ring's breath is. Where the line is brightest
-        // travels away from This Mac while another Mac reads a folder
-        // this one shares, and towards it while this Mac reads a folder
-        // it has open. A Mac that has asked for less motion draws none,
-        // so there is nothing to watch there.
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            print("SKIP: the cable's highlight is not drawn under Reduce Motion")
-        } else {
-            let outwardSteps = highlightSteps(
-                over: live, trustID: peer, basis: .serving)
-            let inwardSteps = highlightSteps(
-                over: live, trustID: peer, basis: .opening)
-            check(outwardSteps.count >= 4 && inwardSteps.count >= 4 &&
-                    outwardSteps.filter { $0 > 0 }.count >
-                        outwardSteps.count * 2 / 3 &&
-                    inwardSteps.filter { $0 < 0 }.count >
-                        inwardSteps.count * 2 / 3,
-                  "the highlight travels away from This Mac while it serves a read and towards it while it reads")
-        }
-
-        // In the middle of the window while it fits, and from the top once
-        // it does not: where This Mac's card starts says which.
-        func cardTopEdge(_ store: RotorFSUIStore) -> CGFloat? {
-            guard let map = capture(
-                RotorFSMapView(
-                    store: store, performance: RotorFSPerformanceModel()),
-                width: 920, height: 640, appearance: .darkAqua)
-            else { return nil }
-            return cardTop(
-                in: map, x: 200,
-                ground: color(of: map, x: 20, y: 320, width: 920),
-                width: 920)
-        }
-        guard let fitting = cardTopEdge(readyStore()),
-              let crowded = cardTopEdge(crowdedStore()) else {
-            fail("This Mac's card is found on a Map that fits and on one that does not")
-        }
-        check(fitting > 120 && crowded < 60,
-              "the Map sits in the middle of the window while it fits, and starts at the top once it is taller")
-    }
-
-    /// How far the brightest point of a live cable moved between one
-    /// reading and the next, in points, positive away from This Mac. The
-    /// highlight is a streak every 56 pt, so a step is taken the short
-    /// way round that length. The cable is hosted once and kept on
-    /// screen, because the highlight starts moving when it appears.
-    private static func highlightSteps(
-        over model: RotorFSPerformanceModel, trustID: UUID,
-        basis: RotorFSLinkFlow.Basis,
-        samples: Int = 8, every interval: TimeInterval = 0.15
-    ) -> [CGFloat] {
-        _ = applicationConfigured
-        let width = RotorFSLinkView.width
-        let bounds = NSRect(x: 0, y: 0, width: width, height: 120)
-        let hosting = NSHostingView(
-            rootView: RotorFSLinkView(
-                link: .live, performance: model, trustID: trustID,
-                flowBasis: basis)
-                .frame(width: width, height: 120, alignment: .top)
-                .background(.background))
-        hosting.frame = bounds
-        let window = NSWindow(
-            contentRect: bounds, styleMask: [.titled],
-            backing: .buffered, defer: false)
-        window.appearance = NSAppearance(named: .darkAqua)
-        window.contentView = hosting
-        window.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
-        window.orderFront(nil)
-        defer { window.orderOut(nil) }
-        // The stretch of cable between This Mac and the node's ring.
-        let stretch = stride(from: CGFloat(4), to: 92, by: 1)
-        var peaks: [CGFloat] = []
-        for _ in 0..<samples {
-            RunLoop.main.run(until: Date().addingTimeInterval(interval))
-            hosting.layoutSubtreeIfNeeded()
-            guard let bitmap = hosting.bitmapImageRepForCachingDisplay(
-                in: bounds) else { return [] }
-            hosting.cacheDisplay(in: bounds, to: bitmap)
-            // The streak is near white on a cable that is strong in blue
-            // and weak in red, so red is what it adds most of.
-            let peak = stretch.max { lhs, rhs in
-                color(of: bitmap, x: lhs, y: RotorFSLinkView.cableCenter,
-                      width: width).redComponent <
-                    color(of: bitmap, x: rhs, y: RotorFSLinkView.cableCenter,
-                          width: width).redComponent
-            }
-            if let peak { peaks.append(peak) }
-        }
-        let length: CGFloat = 56
-        return zip(peaks, peaks.dropFirst()).map { before, after in
-            var step = (after - before).truncatingRemainder(
-                dividingBy: length)
-            if step > length / 2 { step -= length }
-            if step < -length / 2 { step += length }
-            return step
+                as: "macs-connect-all-\(name)",
+                "the \(name) Macs view with a paired Mac and nothing open captures for review")
         }
     }
 
     /// A second trusted Mac beside the catalog fixture's, with its own
     /// folder and its own running connection: two Macs on two cables, both
-    /// moving bytes, which is what a segment per card exists for.
+    /// moving bytes.
     private static func twoTrustedMacsReply() throws -> RotorFSServiceReply {
         let base = try catalogServiceReply()
         guard let first = base.status.trustedPeers?.first else {
@@ -8672,159 +8084,6 @@ private enum RotorFSUIViewTests {
             mappingState: .ready, disabledReason: nil)
     }
 
-    /// The box a node is captured in: wide enough for the ring at the top
-    /// of a breath and for the points measured just past it.
-    private static let ringBox: CGFloat = 64
-
-    /// One node's ring alpha, read `samples` times over the second it
-    /// takes the breath to ease out. The node is hosted once and kept on
-    /// screen, because the breath begins when the ring appears: two
-    /// separate captures would each read their own first moment of it.
-    /// `y` is a point down the middle of the node, in points from its
-    /// top, where the ring draws over nothing. `becoming` is a motion the
-    /// node on screen is handed after `after` readings, which is how a
-    /// breath already in flight can be watched as the motion under it
-    /// changes.
-    private static func ringAlphas(
-        _ motion: RotorFSLinkNodeMotion, y: CGFloat, samples: Int,
-        every interval: TimeInterval = 0.18,
-        becoming: RotorFSLinkNodeMotion? = nil, after change: Int = 0
-    ) -> [CGFloat] {
-        _ = applicationConfigured
-        let bounds = NSRect(x: 0, y: 0, width: ringBox, height: ringBox)
-        func node(_ motion: RotorFSLinkNodeMotion) -> some View {
-            RotorFSMapLinkNode(
-                isSolid: true,
-                linkClass: .thunderbolt, motion: motion)
-                .frame(width: ringBox, height: ringBox)
-        }
-        let hosting = NSHostingView(rootView: node(motion))
-        hosting.frame = bounds
-        let window = NSWindow(
-            contentRect: bounds, styleMask: [.titled],
-            backing: .buffered, defer: false)
-        window.appearance = NSAppearance(named: .darkAqua)
-        window.contentView = hosting
-        window.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
-        window.orderFront(nil)
-        defer { window.orderOut(nil) }
-        var alphas: [CGFloat] = []
-        for index in 0..<samples {
-            // The node on screen is handed the new motion where the Map
-            // would hand it one, rather than being built again: what the
-            // ring does with a breath already in flight is the whole
-            // question.
-            if let becoming, index == change {
-                hosting.rootView = node(becoming)
-            }
-            RunLoop.main.run(until: Date().addingTimeInterval(interval))
-            hosting.layoutSubtreeIfNeeded()
-            guard let bitmap = hosting.bitmapImageRepForCachingDisplay(
-                in: bounds) else { return alphas }
-            hosting.cacheDisplay(in: bounds, to: bitmap)
-            alphas.append(
-                color(of: bitmap, x: ringBox / 2, y: y, width: ringBox)
-                    .alphaComponent)
-        }
-        return alphas
-    }
-
-    /// A model where one Mac is moving bytes and another is not: the
-    /// first Mac's counter climbs, the second's stands still. The
-    /// aggregate is active throughout, which is what makes the still
-    /// Mac's own zero the only thing that can keep its segment at rest.
-    private static func oneBusyMacModel(
-        busy: UUID, still: UUID
-    ) -> RotorFSPerformanceModel {
-        let model = RotorFSPerformanceModel()
-        for second in 1...12 {
-            model.consume(RotorFSServicePerformanceSnapshot(
-                sampledAtNanoseconds: UInt64(second) * 1_000_000_000,
-                state: .available,
-                counters: [
-                    RotorFSServicePerformanceCounter(
-                        sourceID: uuid(200), sessionID: uuid(210),
-                        kind: .connection,
-                        readBytes: UInt64(second) * 1_000_000_000,
-                        writtenBytes: UInt64(second) * 40_000_000,
-                        completedAtNanoseconds: nil, isFinal: false,
-                        trustID: busy),
-                    RotorFSServicePerformanceCounter(
-                        sourceID: uuid(201), sessionID: uuid(211),
-                        kind: .connection,
-                        readBytes: 1_000_000_000, writtenBytes: 40_000_000,
-                        completedAtNanoseconds: nil, isFinal: false,
-                        trustID: still),
-                ],
-                transports: ["rdma"], detail: nil))
-        }
-        return model
-    }
-
-    /// A performance model carrying a rate and a minute for each Mac, so a
-    /// live segment captures with the numbers and the line the artboard
-    /// draws rather than a fresh baseline's zeros. The second Mac moves
-    /// twice the first's bytes, which is what proves a segment is scaled
-    /// against its own Mac rather than the link.
-    ///
-    /// `moving` is what the model's own state is decided by: counters that
-    /// climb are a link moving bytes, counters that stand still are a link
-    /// sitting idle with its folders open. A capture compared to another
-    /// capture is taken over a still link, because the node's ring
-    /// breathes while the bytes move and two captures of a breath are two
-    /// moments of it.
-    private static func performanceModel(
-        trusts: [UUID], transports: [String] = ["rdma"], moving: Bool = true
-    ) -> RotorFSPerformanceModel {
-        let model = RotorFSPerformanceModel()
-        for second in 1...12 {
-            let elapsed = moving ? second : 1
-            model.consume(RotorFSServicePerformanceSnapshot(
-                sampledAtNanoseconds: UInt64(second) * 1_000_000_000,
-                state: .available,
-                counters: trusts.enumerated().map { index, trust in
-                    RotorFSServicePerformanceCounter(
-                        sourceID: uuid(200 + index),
-                        sessionID: uuid(210 + index),
-                        kind: .connection,
-                        readBytes: UInt64(elapsed * (index + 1)) *
-                            1_000_000_000,
-                        writtenBytes: UInt64(elapsed * (index + 1)) *
-                            40_000_000,
-                        completedAtNanoseconds: nil, isFinal: false,
-                        trustID: trust)
-                },
-                transports: transports, detail: nil))
-        }
-        return model
-    }
-
-    /// A performance model with a whole minute behind it: one Mac reading
-    /// near 17 GB/s and writing near 7, a little uneven from second to
-    /// second, which is what the Map's history looks like in use. For the
-    /// captures a person reviews; nothing is compared against it.
-    private static func minuteModel(trust: UUID) -> RotorFSPerformanceModel {
-        let model = RotorFSPerformanceModel()
-        var read: UInt64 = 0
-        var written: UInt64 = 0
-        for second in 1...75 {
-            // A fixed wobble, so two runs draw the same line.
-            let wobble = UInt64((second * 37) % 11)
-            read += 16_600_000_000 + wobble * 120_000_000
-            written += 6_500_000_000 + wobble * 50_000_000
-            model.consume(RotorFSServicePerformanceSnapshot(
-                sampledAtNanoseconds: UInt64(second) * 1_000_000_000,
-                state: .available,
-                counters: [RotorFSServicePerformanceCounter(
-                    sourceID: uuid(240), sessionID: uuid(241),
-                    kind: .connection, readBytes: read, writtenBytes: written,
-                    completedAtNanoseconds: nil, isFinal: false,
-                    trustID: trust)],
-                transports: ["rdma"], detail: nil))
-        }
-        return model
-    }
-
     /// The pairing code on a Mac this one has not trusted yet, drawn the
     /// size the Trust sheet draws it. Both Macs derive the code from the
     /// two fingerprints alone, so it is on both cards the moment the cable
@@ -8834,8 +8093,8 @@ private enum RotorFSUIViewTests {
     private static func testDiscoveredCardShowsTheCodeLarge() throws {
         // 34 pt is the sheet's size and the card takes it unscaled, so the
         // fit is measured rather than assumed: the widest code the
-        // alphabet can spell has to stay inside the card's content width,
-        // which is the 300 pt card less its 18 pt sides. Measured here, a
+        // alphabet can spell has to stay inside the panel's content width
+        // in the least window. Measured here, a
         // change to the size, the weight or the tracking is caught by a
         // failing test rather than by a clipped code on someone's screen.
         let system = NSFont.systemFont(ofSize: 34, weight: .semibold)
@@ -8851,8 +8110,9 @@ private enum RotorFSUIViewTests {
         }) else { fail("the pairing alphabet has a widest symbol") }
         let worstCase = RotorFSPairingCode.display(
             String(repeating: widest, count: RotorFSPairingCode.length))
-        check(codeWidth(worstCase) <= 300 - 36,
-              "the widest code the alphabet can spell fits the card at the pairing sheet's own size")
+        // The narrow panel, in the least window, less its 14 pt sides.
+        check(codeWidth(worstCase) <= PortsStageMetrics.panelWidth(stageWidth: 0) - 28,
+              "the widest code the alphabet can spell fits the narrow panel at the pairing sheet's own size")
 
         let discovered = readyStore()
         discovered.applyPhysicalPeerDiscovery(
@@ -8939,40 +8199,35 @@ private enum RotorFSUIViewTests {
                     withCode?.tiffRepresentation
                         != withoutCode?.tiffRepresentation,
                   "the \(name) discovered card draws its code plate, and drops it with no code to draw")
-            // The whole Map in the two states a first run passes
+            // The whole Macs view in the two states a first run passes
             // through: nothing on the cable, then a Mac found on it.
             captureForReview(
-                RotorFSMapView(
+                RotorFSPortsView(
                     store: readyStore(),
                     performance: RotorFSPerformanceModel()),
                 width: 920, height: 640, appearance: appearance,
-                as: "map-first-run-\(name)",
-                "the \(name) Map with no Mac on the cable captures for review")
+                as: "macs-first-run-\(name)",
+                "the \(name) Macs view with no Mac on the cable captures for review")
             captureForReview(
-                RotorFSMapView(
+                RotorFSPortsView(
                     store: discovered,
                     performance: RotorFSPerformanceModel()),
                 width: 920, height: 640, appearance: appearance,
-                as: "map-new-mac-\(name)",
-                "the \(name) Map with a Mac found on the cable captures for comparison against the new-Mac artboard")
+                as: "macs-new-mac-\(name)",
+                "the \(name) Macs view with a Mac found on the cable captures for review")
         }
     }
 
-    /// The header a reader sees most — a trusted Mac off the cable, whose
-    /// state line carries the time it left — is one line. The subtitle used
-    /// to share its row with the shield and the "…" button, which left it
-    /// about 130 pt of the card's 264 pt of content while the line itself
-    /// measures about 185, so it wrapped and the header grew past the
-    /// glyph's own height. The name shares that row instead, and the
-    /// subtitle spans the text column.
+    /// The line a reader sees most under another Mac's name — a trusted
+    /// Mac off the cable, whose line carries the time it left — is one line
+    /// in its Other Macs row.
     ///
-    /// Both halves measure rather than assume: the width against the
-    /// column the header gives it, then the card's own laid-out height
-    /// against the same card whose subtitle is the state word alone. The
-    /// string is the one the view will draw, so a locale whose time format
-    /// is far longer than `8:29 PM` fails this honestly rather than being
-    /// waved through by a literal.
-    private static func testMacCardHeaderKeepsTheSubtitleOnOneLine() throws {
+    /// Both halves measure rather than assume: the width against the row,
+    /// then the row's laid-out height against the same row whose line is
+    /// the state word alone. The string is the one the row will draw, so a
+    /// locale whose time format is far longer than `8:29 PM` fails this
+    /// honestly rather than being waved through by a literal.
+    private static func testOtherMacsRowKeepsItsLineOnOneLine() throws {
         let offline = RotorFSUIStore()
         offline.apply(try catalogServiceReply(
             connectionIsLive: false, sharesHaveSessions: false))
@@ -8992,82 +8247,49 @@ private enum RotorFSUIViewTests {
         check(card.kind == .trusted && !card.isOnline && card.lastSeen != nil,
               "the fixture is one trusted Mac off the cable, dated by when it left")
 
-        let line = RotorFSMacCard.subtitle(for: card)
+        let line = PortsMacState.of(card: card).line(link: nil)
         let width = NSAttributedString(string: line, attributes: [
-            .font: NSFont.preferredFont(forTextStyle: .subheadline),
+            .font: NSFont.preferredFont(forTextStyle: .caption1),
         ]).size().width
-        // The column the header gives the subtitle: the 300 pt card less
-        // its 18 pt sides, less the glyph and the gap after it.
-        check(width <= 300 - 36 - 44 - 12,
-              "a trusted Mac's state line with its last-seen time fits the header's own column")
+        // The row the sidebar gives Other Macs: the sidebar less its 16 pt
+        // sides.
+        check(line.hasPrefix(RotorFSMacCardPresentation.notConnectedLine + " \u{00B7} Last seen") &&
+                width <= PortsStageMetrics.sidebarWidth - 32,
+              "a trusted Mac's state line with its last-seen time fits its Other Macs row")
 
         guard sessionHasGraphicAccess else {
             print("SKIP: card layout needs a session with graphic access")
             return
         }
-        // Two cards differing in one value: the time. A card whose Mac has
-        // no last-seen date says the state word alone, which is one line
-        // at any width, so a card no taller than that one is a card whose
-        // time laid out on the state line rather than under it.
-        let dated = NSHostingView(
-            rootView: RotorFSMacCard(card: card, store: offline))
-        dated.layoutSubtreeIfNeeded()
-        let undated = NSHostingView(
-            rootView: RotorFSMacCard(
-                card: withoutLastSeen(card), store: offline))
-        undated.layoutSubtreeIfNeeded()
-        check(abs(dated.fittingSize.height - undated.fittingSize.height) < 1,
-              "the card off the cable is no taller than the same card whose subtitle is the state word alone")
+        // Two rows differing in one value: the time. The state word alone
+        // is one line at any width, so a row no taller than that one is a
+        // row whose time laid out on the line rather than under it.
+        func row(_ status: String) -> NSHostingView<some View> {
+            let mac = PortsStageMac(
+                id: card.id, name: card.displayName, isThisMac: false, chassis: nil,
+                ports: [], status: status)
+            let view = NSHostingView(rootView: PortsOtherMacRow(
+                mac: mac, rate: nil, readColor: .cyan, writeColor: .purple)
+                .frame(width: PortsStageMetrics.sidebarWidth - 32))
+            view.layoutSubtreeIfNeeded()
+            return view
+        }
+        check(abs(row(line).fittingSize.height -
+                    row(RotorFSMacCardPresentation.notConnectedLine).fittingSize.height) < 1,
+              "the row of a Mac off the cable is no taller than the same row whose line is the state word alone")
     }
 
-    /// The same card with nothing to say about when its Mac was last seen:
-    /// its subtitle is then the state line alone, which is one line at any
-    /// width, so two cards that differ in that one value differ in nothing
-    /// but the line being measured.
-    private static func withoutLastSeen(
-        _ card: RotorFSMacCardPresentation
-    ) -> RotorFSMacCardPresentation {
-        RotorFSMacCardPresentation(
-            id: card.id, kind: card.kind, displayName: card.displayName,
-            fingerprint: card.fingerprint, hardwareModel: card.hardwareModel,
-            trustID: card.trustID, trustState: card.trustState,
-            trustedSince: card.trustedSince, discoveryID: card.discoveryID,
-            isOnline: card.isOnline, lastSeen: nil,
-            pairingCode: card.pairingCode, route: card.route,
-            canTrust: card.canTrust,
-            trustDisabledReason: card.trustDisabledReason,
-            allowsFolderActions: card.allowsFolderActions,
-            hasCatalog: card.hasCatalog, folders: card.folders)
-    }
-
-    /// The two appearances every Map capture is taken in. Dark is the
-    /// approved look and has to stay it; light is the one the Map owed.
+    /// The two appearances every capture of the Macs view is taken in.
+    /// Dark is the reference look and must stay as it is; light is held to
+    /// the same checks.
     private static let appearances: [(NSAppearance.Name, String)] = [
         (.aqua, "light"), (.darkAqua, "dark"),
     ]
 
-    /// A ready Mac sharing fourteen folders: the SHARING list that outgrows
-    /// the window at its minimum height.
-    private static func crowdedStore() -> RotorFSUIStore {
-        let crowded = readyStore()
-        crowded.snapshot.shares = (0..<14).map { index in
-            RotorFSSharePresentation(
-                id: uuid(60 + index), name: "Folder \(index + 1)",
-                path: "/Users/tester/Folder \(index + 1)",
-                port: UInt16(19_900 + index), access: .readOnly,
-                desiredState: .running, state: .running, trustedMacs: 1,
-                detail: nil)
-        }
-        return crowded
-    }
-
-    /// The Map in both appearances, measured rather than merely rendered.
-    /// A card stands off the ground it sits on by its fill alone, the
-    /// pair a grouped form's sections take: the window's background under
-    /// the level above it, which is lighter in dark and darker in light.
-    /// An offline card fades its picture alone, never its words, and its
-    /// fill stays at full strength.
-    private static func testMapSurfacesFollowTheAppearance() throws {
+    /// The Macs view in both appearances, measured rather than merely
+    /// rendered: it paints its own ground, which a Mac going away does not
+    /// change, and each capture is the appearance it is named for.
+    private static func testMacsViewSurfacesFollowTheAppearance() throws {
         guard sessionHasGraphicAccess else {
             print("SKIP: appearance rendering needs a session with graphic access")
             return
@@ -9112,54 +8334,46 @@ private enum RotorFSUIViewTests {
 
         var grounds: [String: CGFloat] = [:]
         for (appearance, name) in appearances {
-            let onlineMap = capture(
-                RotorFSMapView(store: online, performance: performance),
+            let onlineMacs = capture(
+                RotorFSPortsView(store: online, performance: performance),
                 width: 920, height: 640, appearance: appearance)
-            saveCapture(onlineMap, as: "map-online-\(name)",
-                        "the \(name) Map captures with a trusted Mac online")
-            let offlineMap = capture(
-                RotorFSMapView(store: offline, performance: performance),
+            saveCapture(onlineMacs, as: "macs-online-\(name)",
+                        "the \(name) Macs view captures with a trusted Mac online")
+            let offlineMacs = capture(
+                RotorFSPortsView(store: offline, performance: performance),
                 width: 920, height: 640, appearance: appearance)
-            saveCapture(offlineMap, as: "map-offline-\(name)",
-                        "the \(name) Map captures with the faded card")
-            guard let onlineMap, let offlineMap else {
-                fail("the \(name) Map captures online and offline")
+            saveCapture(offlineMacs, as: "macs-offline-\(name)",
+                        "the \(name) Macs view captures with the Mac away")
+            guard let onlineMacs, let offlineMacs else {
+                fail("the \(name) Macs view captures online and offline")
             }
-
-            // The window beside This Mac's card, and the card's own fill
-            // 6 pt below its top edge, where its 18 pt of padding leaves
-            // nothing but the fill. The columns start 40 pt in, and the
-            // Map sits in the middle of the window, so the edge is found
-            // down the column rather than assumed.
-            let ground = color(of: onlineMap, x: 20, y: 32, width: 920)
-            guard let card = cardFill(
-                in: onlineMap, x: 200, ground: ground, width: 920) else {
-                fail("This Mac's card is found on the \(name) Map")
-            }
+            // The sidebar's foot, under everything it lists: the page's
+            // own ground, the same with the Mac online and away.
+            let ground = color(of: onlineMacs, x: 900, y: 630, width: 920)
             grounds[name] = luminance(ground)
             check(ground.alphaComponent == 1,
-                  "the \(name) Map paints its own ground rather than leaving the window to it")
-            check(standsOff(card, ground, appearance: appearance),
-                  "a card stands off the \(name) Map it sits on the way a grouped form's section does")
-
-            // The same two points on the offline Map, plus the faded Mac
-            // card in the right column, which starts 580 pt in. Its fill
-            // is the online card's: only its picture fades.
-            let offlineGround =
-                color(of: offlineMap, x: 20, y: 32, width: 920)
-            guard let fadedCard = cardFill(
-                    in: offlineMap, x: 700, ground: offlineGround,
-                    width: 920),
-                  let unfadedCard = cardFill(
-                    in: offlineMap, x: 200, ground: offlineGround,
-                    width: 920) else {
-                fail("both cards are found on the \(name) offline Map")
+                  "the \(name) Macs view paints its own ground rather than leaving the window to it")
+            check(color(of: offlineMacs, x: 900, y: 630, width: 920) == ground,
+                  "the \(name) Macs view keeps its ground with the Mac away")
+            // The panel a click on the Mac docks, on the window's ground:
+            // its folders with their verbs, and Details at its foot.
+            for (store, state) in [(online, "online"), (offline, "away")] {
+                guard let card = store.macCards.first else { continue }
+                captureForReview(
+                    PortsPanel(
+                        title: card.displayName,
+                        subtitle: PortsMacState.of(card: card).line(link: nil),
+                        close: {}
+                    ) {
+                        RotorFSMacCard(card: card, store: store)
+                    }
+                    .frame(width: 320)
+                    .padding(12)
+                    .background(.background),
+                    width: 344, height: 420, appearance: appearance,
+                    as: "macs-panel-\(state)-\(name)",
+                    "the \(name) panel of a Mac \(state) captures for review")
             }
-            check(standsOff(
-                unfadedCard, offlineGround, appearance: appearance),
-                  "the \(name) offline Map keeps its cards off its ground")
-            check(abs(luminance(fadedCard) - luminance(unfadedCard)) < 0.004,
-                  "an offline card keeps its \(name) fill")
         }
 
         // Every check above compares a capture with itself, so all of them
@@ -9169,13 +8383,13 @@ private enum RotorFSUIViewTests {
         // comparison across the pair proves each capture is the appearance
         // it is named for.
         guard let darkGround = grounds["dark"], let lightGround = grounds["light"] else {
-            fail("the Map captures in both appearances")
+            fail("the Macs view captures in both appearances")
         }
         check(darkGround + 0.3 < lightGround,
-              "the dark Map is darker than the light one, so each capture took the appearance it asked for")
+              "the dark Macs view is darker than the light one, so each capture took the appearance it asked for")
     }
 
-    /// The Trust sheet on the store's current pairing state, as the Map
+    /// The Trust sheet on the store's current pairing state, as the window
     /// presents it.
     private static func pairingSheet(
         _ store: RotorFSUIStore, showsFingerprints: Bool = false
@@ -9196,14 +8410,14 @@ private enum RotorFSUIViewTests {
         return RotorFSShareFolderSheet(sheet: sheet, store: store)
     }
 
-    /// The Map's sheets and popover lay out in each phase the store puts
-    /// them in: the Trust sheet ready, trusting, with its Mac gone and
-    /// failed; the decision sheet, and its refusal; Share a Folder with a
-    /// folder, without one, and failed; the Mac details popover for an
-    /// online trusted Mac and for one off the cable. Each draws where two
-    /// captures differ by one line, or, for the two sheets nothing else
+    /// The window's sheets and the Mac card's popover lay out in each phase
+    /// the store puts them in: the Trust sheet ready, trusting, with its Mac
+    /// gone and failed; the decision sheet, and its refusal; Share a Folder
+    /// with a folder, without one, and failed; the Mac details popover for
+    /// an online trusted Mac and for one off the cable. Each draws where
+    /// two captures differ by one line, or, for the two sheets nothing else
     /// compares, in one capture of its fullest phase.
-    private static func testMapSheetsRender() throws {
+    private static func testMacsViewSheetsRender() throws {
         guard sessionHasGraphicAccess else {
             print("SKIP: sheet rendering needs a session with graphic access")
             return
@@ -9238,8 +8452,8 @@ private enum RotorFSUIViewTests {
         twoLinks.beginPairing(with: twoLinkPeer)
         check(twoLinks.pairing?.linkLine == "Pairing over Thunderbolt 4.",
               "a Mac found on two ports did not carry the port its sheet pairs over")
-        // The same count reaches the Map: the card carries the links the
-        // scan has the Mac on now, and the cable's label says how many
+        // The same count reaches the Macs view: the card carries the links
+        // the scan has the Mac on now, and the cable's label says how many
         // once there is more than one — in words to VoiceOver, which would
         // read the sign as "times". A label that names another transport
         // takes no count, since the count is of Thunderbolt links.
@@ -9267,18 +8481,21 @@ private enum RotorFSUIViewTests {
                 trustedLinks.values.filter { $0 == 1 }.count == 1 &&
                 staleScan.macCards().allSatisfy { $0.thunderboltLinks == 1 },
               "a trusted card counts its Mac's links while the scan is current, and one when it is not")
-        check(RotorFSLinkView.title(transport: "Thunderbolt", thunderboltLinks: 2) ==
+        let labMac = PortsStageMac(
+            id: "lab", name: "Lab Mac mini", isThisMac: false, chassis: nil, ports: [],
+            status: PortsMacState.routeTitle(transport: "Thunderbolt", thunderboltLinks: 3))
+        check(PortsMacState.routeTitle(transport: "Thunderbolt", thunderboltLinks: 2) ==
                 "Thunderbolt · 2 links" &&
-                RotorFSLinkView.title(transport: "Thunderbolt", thunderboltLinks: 1) ==
+                PortsMacState.routeTitle(transport: "Thunderbolt", thunderboltLinks: 1) ==
                     "Thunderbolt" &&
-                RotorFSLinkView.title(transport: "Ethernet", thunderboltLinks: 2) ==
+                PortsMacState.routeTitle(transport: "Ethernet", thunderboltLinks: 2) ==
                     "Ethernet" &&
-                RotorFSLinkView.title(
+                PortsMacState.routeTitle(
                     transport: "Thunderbolt + Network", thunderboltLinks: 3) ==
                     "Thunderbolt + Network" &&
-                RotorFSLinkView.spokenTitle(transport: "Thunderbolt", thunderboltLinks: 3) ==
-                    "Thunderbolt, 3 links",
-              "the cable's label counts its Thunderbolt links, and says the count in words")
+                PortsStageMetrics.spokenLabel(for: labMac, rate: nil) ==
+                    "Lab Mac mini, Thunderbolt, 3 links",
+              "a Mac's route counts its Thunderbolt links, and says the count in words")
         if sessionHasGraphicAccess {
             let oneLink = capture(pairingSheet(pairing), width: 560, height: 430)
             let bothLinks = capture(
@@ -9339,7 +8556,7 @@ private enum RotorFSUIViewTests {
               "the ready sheet has both fingerprints to show")
         // The sheet's own laid-out height, not merely that something draws
         // at the bottom: stacked, the two grids measure 622 pt, which the
-        // cap then clamps to exactly 560 — the clamp that cut the title
+        // cap then clamps to exactly 560 — a clamp that cuts the title
         // and the buttons off both ends. Two columns lay out at 517, so
         // the strict comparison is what tells the two apart.
         let expandedSheet = NSHostingView(
@@ -9833,8 +9050,8 @@ private enum RotorFSUIViewTests {
             RotorFSFolderRowView(
                 row: row, style: .card, store: RotorFSUIStore(),
                 connect: {}, reconnect: {})
-                .padding(18),
-            width: 300, height: height)
+                .padding(14),
+            width: PortsStageMetrics.panelWidth(stageWidth: 0), height: height)
     }
 
     /// The menu bar extra lays out in each state it shows: the service not
@@ -9861,6 +9078,34 @@ private enum RotorFSUIViewTests {
             width: width, height: 360,
             as: "menu-service-not-ready",
             "the menu bar extra renders while the service is not ready")
+
+        // Finder integration off on a Mac in use: Connect is dimmed on
+        // every row, and the menu has no checklist beside them to say
+        // why, so its notice does, with the button that opens the window
+        // and System Settings.
+        let finderOff = RotorFSUIStore()
+        finderOff.apply(try catalogServiceReply(
+            connectionIsLive: false, sharesHaveSessions: false))
+        finderOff.setFileSystemExtensionState(.requiresApproval)
+        finderOff.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        check(finderOff.snapshot.serviceHealth == .ready &&
+                finderOff.snapshot.notice == nil &&
+                finderOff.finderIntegrationReason ==
+                    RotorFSReportCode.rfs122.message,
+              "a ready service with Finder integration off has no service notice, so the menu's notice is the Finder integration reason")
+        let finderOffMenu = capture(
+            RotorFSMenuBarView(store: finderOff, performance: idle),
+            width: width, height: 520)
+        if let image = finderOffMenu?.cgImage,
+           let text = try recognizedText(image, appearance: nil) {
+            check(text.contains(RotorFSReportCode.rfs122.message) &&
+                    text.contains("Open System Settings"),
+                  "the menu says why Connect is unavailable and offers the way to System Settings: \(text)")
+        }
+        saveCapture(
+            finderOffMenu, as: "menu-finder-integration-off",
+            "the menu bar extra renders its Finder integration notice over dimmed Connect buttons")
 
         let online = RotorFSUIStore()
         online.apply(try catalogServiceReply())
@@ -9994,10 +9239,10 @@ private enum RotorFSUIViewTests {
         // the same request row, pixel for pixel, while a short name draws
         // a different one — so the band compared is the band the name is
         // drawn in. Said as one sentence beside the button, the words
-        // that say what the row is for were what the width took, and two
-        // long names would draw them cut at different places. The panel
-        // is captured at its own height, so the band is the top of the
-        // menu rather than wherever a taller frame centred it, and the
+        // that say what the row is for would be what the width takes, and
+        // two long names would draw them cut at different places. The
+        // panel is captured at its own height, so the band is the top of
+        // the menu rather than wherever a taller frame centred it, and the
         // three heights being equal is the name never taking a second
         // line for itself.
         let request = try catalogServiceReply()
@@ -10135,8 +9380,9 @@ private enum RotorFSUIViewTests {
               "with that Mac away the row's Pair… is disabled and says why")
 
         // A revoked trust whose connection is still saved: a pending card
-        // carrying a folder row. The menu drew the header and dropped the
-        // row, leaving the one place it can be forgotten out of reach.
+        // carrying a folder row. The menu draws the row under the header:
+        // dropped, it would leave the one place it can be forgotten out
+        // of reach.
         let orphan = RotorFSUIStore()
         orphan.apply(try serviceReply(peerState: "revoked"))
         orphan.setFileSystemExtensionState(.enabled)
@@ -10229,7 +9475,7 @@ private enum RotorFSUIViewTests {
               "a notice taller than the screen leaves the menu bar content at the screen cap, not past it")
     }
 
-    // MARK: - The window shell, Network and Monitoring
+    // MARK: - The window shell and Monitoring
 
     private static let macbookTrust = uuid(101)
     private static let miniTrust = uuid(102)
@@ -10238,17 +9484,17 @@ private enum RotorFSUIViewTests {
     private static let notesShare = uuid(111)
     private static let testShare = uuid(112)
 
-    /// The fixture the Network and Monitoring artboards are drawn from:
-    /// four trusted Macs over three links — two on the cable, one whose
-    /// two folders run over Ethernet and Wi-Fi while the cable is in and
-    /// unused, and one nothing reaches — and two folders this Mac shares,
-    /// one of them serving two Macs at once.
+    /// The fixture Monitoring's captures are drawn from: four trusted
+    /// Macs over three links — two on the cable, one whose two folders
+    /// run over Ethernet and Wi-Fi while the cable is in and unused, and
+    /// one nothing reaches — and two folders this Mac shares, one of them
+    /// serving two Macs at once.
     ///
-    /// The Map's own fixtures are built from a service reply; this one is
-    /// built on the snapshot, because four Macs over three links is four
-    /// trust records, four route classes and three scan rows, and a reply
-    /// carrying them would say nothing the presentation does not.
-    private static func networkStore(
+    /// The Macs view's own fixtures are built from a service reply; this
+    /// one is built on the snapshot, because four Macs over three links is
+    /// four trust records, four route classes and three scan rows, and a
+    /// reply carrying them would say nothing the presentation does not.
+    private static func monitoringStore(
         macs: Bool = true,
         shares: Bool = true,
         sessionsAvailable: Bool = true,
@@ -10273,25 +9519,25 @@ private enum RotorFSUIViewTests {
         store.snapshot.trustInventoryStale = macsStale
         if macs {
             store.snapshot.trustedMacs = [
-                networkTrustedMac(
+                monitoringTrustedMac(
                     macbookTrust, "mac-laptop", "m",
                     hardwareModel: "Mac17,2",
                     trustedSince: fixtureDate(2026, 9, 5),
                     lastAuthenticatedAt: authenticated,
                     lastAuthenticatedLinkClass: .thunderbolt),
-                networkTrustedMac(
+                monitoringTrustedMac(
                     miniTrust, "Lab Mac mini", "n",
                     hardwareModel: "Mac16,10",
                     trustedSince: fixtureDate(2026, 9, 7),
                     lastAuthenticatedAt: authenticated,
                     lastAuthenticatedLinkClass: .thunderbolt),
-                networkTrustedMac(
+                monitoringTrustedMac(
                     boothTrust, "Sound Booth", "o",
                     hardwareModel: "Mac16,10",
                     trustedSince: fixtureDate(2026, 9, 9),
                     lastAuthenticatedAt: authenticated,
                     lastAuthenticatedLinkClass: .ethernet),
-                networkTrustedMac(
+                monitoringTrustedMac(
                     editBayTrust, "Edit Bay", "p",
                     hardwareModel: "Mac15,14",
                     trustedSince: fixtureDate(2026, 8, 30),
@@ -10299,19 +9545,19 @@ private enum RotorFSUIViewTests {
                     lastAuthenticatedLinkClass: .ethernet),
             ]
             store.snapshot.mounts = [
-                networkMount(
+                monitoringMount(
                     uuid(201), trust: macbookTrust, share: uuid(211),
                     name: "Projects", peer: "mac-laptop",
                     transport: .rdma, routeClass: nil),
-                networkMount(
+                monitoringMount(
                     uuid(202), trust: miniTrust, share: uuid(212),
                     name: "Captures", peer: "Lab Mac mini",
                     transport: .rdma, routeClass: nil),
-                networkMount(
+                monitoringMount(
                     uuid(203), trust: boothTrust, share: uuid(213),
                     name: "Takes", peer: "Sound Booth",
                     transport: .authenticatedTCP, routeClass: .ethernet),
-                networkMount(
+                monitoringMount(
                     uuid(204), trust: boothTrust, share: uuid(214),
                     name: "Stems", peer: "Sound Booth",
                     transport: .authenticatedTCP, routeClass: .wifi),
@@ -10319,15 +9565,15 @@ private enum RotorFSUIViewTests {
             // The three Macs whose folders are open are on the cable and
             // the fourth is not: that is what lets the Sound Booth's rows
             // say Thunderbolt is available while its folders run over the
-            // network, and what leaves Edit Bay under NOT CONNECTED.
+            // network, and what leaves Edit Bay not connected.
             store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
-                networkPeer(uuid(301), "mac-laptop", fingerprint("m")),
-                networkPeer(uuid(302), "Lab Mac mini", fingerprint("n")),
-                networkPeer(uuid(303), "Sound Booth", fingerprint("o")),
+                monitoringPeer(uuid(301), "mac-laptop", fingerprint("m")),
+                monitoringPeer(uuid(302), "Lab Mac mini", fingerprint("n")),
+                monitoringPeer(uuid(303), "Sound Booth", fingerprint("o")),
             ]))
         }
         store.snapshot.shares = shares ? [
-            networkShare(
+            monitoringShare(
                 notesShare, "notes",
                 sessions: [
                     runtimeSession(
@@ -10338,7 +9584,7 @@ private enum RotorFSUIViewTests {
                 ],
                 available: sessionsAvailable, stale: sessionsStale,
                 error: sessionError),
-            networkShare(
+            monitoringShare(
                 testShare, "Project-Data",
                 sessions: [
                     runtimeSession(
@@ -10350,7 +9596,7 @@ private enum RotorFSUIViewTests {
         return store
     }
 
-    private static func networkTrustedMac(
+    private static func monitoringTrustedMac(
         _ id: UUID, _ name: String, _ character: Character,
         hardwareModel: String, trustedSince: Date,
         lastAuthenticatedAt: Date?,
@@ -10367,7 +9613,7 @@ private enum RotorFSUIViewTests {
             lastAuthenticatedLinkClass: lastAuthenticatedLinkClass)
     }
 
-    private static func networkMount(
+    private static func monitoringMount(
         _ id: UUID, trust: UUID, share: UUID, name: String, peer: String,
         transport: RotorFSTransport, routeClass: RotorFSLinkClass?
     ) -> RotorFSMountPresentation {
@@ -10381,7 +9627,7 @@ private enum RotorFSUIViewTests {
             trust: .active, detail: nil)
     }
 
-    private static func networkShare(
+    private static func monitoringShare(
         _ id: UUID, _ name: String,
         sessions: [RotorFSRuntimeSessionPresentation],
         available: Bool, stale: Bool, error: String?
@@ -10404,7 +9650,7 @@ private enum RotorFSUIViewTests {
             access: access, transport: transport)
     }
 
-    private static func networkPeer(
+    private static func monitoringPeer(
         _ id: UUID, _ name: String, _ identity: String
     ) -> RotorFSPhysicalPeer {
         RotorFSPhysicalPeer(
@@ -10425,10 +9671,10 @@ private enum RotorFSUIViewTests {
         return date
     }
 
-    /// The rates the artboards print, so a capture can be read against
-    /// the drawing it was made from: each Mac's own, and one counter no
-    /// Mac owns, which is the shared row's.
-    private static let artboardRates:
+    /// The rates the window's captures carry, so a capture can be read
+    /// against them: each Mac's own, and one counter no Mac owns, which
+    /// is the shared row's.
+    private static let captureRates:
         [(trust: UUID?, read: UInt64, write: UInt64)] = [
         (macbookTrust, 5_630_000_000, 118_000_000),
         (miniTrust, 1_210_000_000, 64_000_000),
@@ -10439,18 +9685,18 @@ private enum RotorFSUIViewTests {
     /// A performance model whose minute ends now, carrying a rate and a
     /// 60-second history for each source.
     ///
-    /// The Map's own helper stamps its samples from the epoch, which the
-    /// window prunes away the moment the shell appears: the window
-    /// observes the model for its whole life, and `beginObserving` drops
-    /// a history older than its window — which a minute that ended at the
-    /// epoch entirely is. So these are stamped against the same clock the
-    /// pruning reads. That clock counts from boot, so on a Mac awake for
-    /// less than a minute the history is as many seconds as it has been
-    /// awake, rather than samples stamped before boot.
+    /// A model whose samples are stamped from the epoch is pruned away
+    /// the moment the shell appears: the window observes the model for its
+    /// whole life, and `beginObserving` drops a history older than its
+    /// window — which a minute that ended at the epoch entirely is. So
+    /// these are stamped against the same clock the pruning reads. That
+    /// clock counts from boot, so on a Mac awake for less than a minute
+    /// the history is as many seconds as it has been awake, rather than
+    /// samples stamped before boot.
     ///
     /// Each second's bytes wobble around the Mac's rate and the last
     /// second lands on it exactly, so the gauges and the rows print the
-    /// artboards' own numbers over a line that moves.
+    /// series' own numbers over a line that moves.
     private static func livePerformance(
         _ series: [(trust: UUID?, read: UInt64, write: UInt64)]
     ) -> RotorFSPerformanceModel {
@@ -10500,7 +9746,7 @@ private enum RotorFSUIViewTests {
     /// orange, no code, no verb moved. It needs the setting on, the folder
     /// on RDMA with a lane count its session reported, and more standalone
     /// ports in the current scan than that count; the bridge is a link for
-    /// the Map's label but never a lane, so it does not count here.
+    /// the Macs view's label but never a lane, so it does not count here.
     private static func withReadLanes(
         _ lanes: Int?, _ reply: RotorFSServiceReply,
         multiLinkVolume: Bool
@@ -10655,9 +9901,9 @@ private enum RotorFSUIViewTests {
     }
 
     /// The window has no sidebar, so its floor is a page's own: the 920 pt
-    /// the Map's three columns take and 600 pt of page. The window is on
-    /// screen, as the floor is a real window's, and transparent, so nothing
-    /// shows.
+    /// the Macs view's sidebar and stage take and 600 pt of page. The
+    /// window is on screen, as the floor is a real window's, and
+    /// transparent, so nothing shows.
     private static func testWindowKeepsThePagesFloor() {
         guard sessionHasGraphicAccess else {
             print("SKIP: the window's floor needs a session with graphic access")
@@ -10670,7 +9916,7 @@ private enum RotorFSUIViewTests {
         }
         let controller = NSHostingController(rootView: RotorFSWindowView(
             store: readyStore(), performance: RotorFSPerformanceModel(),
-            page: .map))
+            page: .macs))
         let window = NSWindow(contentViewController: controller)
         window.styleMask = [.titled, .resizable, .fullSizeContentView]
         window.isReleasedWhenClosed = false
@@ -10714,8 +9960,7 @@ private enum RotorFSUIViewTests {
         // break inside a name becomes a space rather than a new column or
         // row.
         check(RotorFSWindowPage.allCases.map(\.shortcut) == ["1", "2"] &&
-                RotorFSWindowPage.allCases.map(\.title) ==
-                    ["Map", "Monitoring"],
+                RotorFSWindowPage.allCases.map(\.title) == ["Macs", "Monitoring"],
               "the View menu lists the two pages with ⌘1 and ⌘2, in the switcher's order")
         check(RotorFSMonitoringView.tsvCell("Tab\there") == "Tab here" &&
                 RotorFSMonitoringView.tsvCell("Line\nbreak\r\nend") ==
@@ -10726,40 +9971,40 @@ private enum RotorFSUIViewTests {
             print("SKIP: window rendering needs a session with graphic access")
             return
         }
-        let store = networkStore()
-        let model = livePerformance(artboardRates)
-        // The Map in the window is two trusted Macs on their own cables,
-        // each moving its own bytes.
-        let mapStore = RotorFSUIStore()
-        mapStore.apply(try twoTrustedMacsReply())
-        mapStore.setFileSystemExtensionState(.enabled)
-        mapStore.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
+        let store = monitoringStore()
+        let model = livePerformance(captureRates)
+        // The Macs view in the window draws two trusted Macs on their own
+        // cables, each moving its own bytes.
+        let macsStore = RotorFSUIStore()
+        macsStore.apply(try twoTrustedMacsReply())
+        macsStore.setFileSystemExtensionState(.enabled)
+        macsStore.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
             cabledStudioMac(),
             cabledPeer(
                 id: uuid(20), name: "Lab Mac mini",
                 fingerprint: fingerprint("e")),
         ]))
-        let mapCards = mapStore.macCards
-        guard mapCards.count == 2, let firstTrust = mapCards[0].trustID,
-              let secondTrust = mapCards[1].trustID else {
-            fail("the window's Map fixture is two trusted cards")
+        let macsCards = macsStore.macCards
+        guard macsCards.count == 2, let firstTrust = macsCards[0].trustID,
+              let secondTrust = macsCards[1].trustID else {
+            fail("the window's Macs view fixture is two trusted cards")
         }
-        let mapModel = livePerformance([
-            (firstTrust, artboardRates[0].read, artboardRates[0].write),
-            (secondTrust, artboardRates[1].read, artboardRates[1].write),
+        let macsModel = livePerformance([
+            (firstTrust, captureRates[0].read, captureRates[0].write),
+            (secondTrust, captureRates[1].read, captureRates[1].write),
         ])
 
         var windows: [String: CGFloat] = [:]
         for (appearance, name) in appearances {
             for page in RotorFSWindowPage.allCases {
                 let shell = RotorFSWindowView(
-                    store: page == .map ? mapStore : store,
-                    performance: page == .map ? mapModel : model,
+                    store: page == .macs ? macsStore : store,
+                    performance: page == .macs ? macsModel : model,
                     page: page)
-                // The window over the Map is measured; over Monitoring it
-                // is for review, as the page's own capture below is what
-                // is measured.
-                guard page == .map else {
+                // The window over the Macs view is measured; over
+                // Monitoring it is for review, as the page's own capture
+                // below is what is measured.
+                guard page == .macs else {
                     captureForReview(
                         shell, width: 920, height: 640,
                         appearance: appearance,
@@ -10775,8 +10020,8 @@ private enum RotorFSUIViewTests {
                 guard let window else {
                     fail("the \(name) window captures on \(page.title)")
                 }
-                // Under This Mac's card, where the Map draws nothing but
-                // its ground.
+                // A point on the stage, well clear of the sidebar that
+                // holds This Mac's card.
                 windows[name] = luminance(
                     color(of: window, x: 200, y: 500, width: 920))
             }
@@ -10787,7 +10032,7 @@ private enum RotorFSUIViewTests {
         check(darkWindow + 0.3 < lightWindow,
               "the dark window is darker than the light one, so each capture took the appearance it asked for")
 
-        // Monitoring alone, at the width the Map is measured at.
+        // Monitoring alone, at the width the Macs view is measured at.
         var grounds: [String: CGFloat] = [:]
         for (appearance, name) in appearances {
             // A model of its own: the window captured above on Monitoring
@@ -10796,7 +10041,7 @@ private enum RotorFSUIViewTests {
             // empty chart.
             let monitoring = capture(
                 RotorFSMonitoringView(
-                    model: livePerformance(artboardRates), store: store,
+                    model: livePerformance(captureRates), store: store,
                     title: RotorFSActivityTitle.of(cards: store.macCards)),
                 width: 920, height: 640, appearance: appearance)
             saveCapture(monitoring, as: "monitoring-\(name)",
@@ -10829,9 +10074,9 @@ private enum RotorFSUIViewTests {
         // shares nothing are for review.
         let scrolledHeight: CGFloat = 1_000
         for (name, sessions, message) in [
-            ("monitoring-sessions", networkStore(),
+            ("monitoring-sessions", monitoringStore(),
              "Monitoring captures the table of sessions"),
-            ("monitoring-no-shares", networkStore(shares: false),
+            ("monitoring-no-shares", monitoringStore(shares: false),
              "Monitoring captures a Mac that shares nothing"),
         ] {
             captureForReview(
@@ -10842,7 +10087,7 @@ private enum RotorFSUIViewTests {
         }
         let stale = capture(
             RotorFSMonitoringView(
-                model: model, store: networkStore(sessionsStale: true),
+                model: model, store: monitoringStore(sessionsStale: true),
                 title: "3 Macs"),
             width: 920, height: scrolledHeight, appearance: .darkAqua)
         try checkVisibleReport(stale, code: "RFS-142",
@@ -10852,14 +10097,15 @@ private enum RotorFSUIViewTests {
                     "Monitoring captures the line that stands in for its rows")
     }
 
-    /// What the move of the seven presentations onto the shell is for. A
-    /// trust request that arrives while Monitoring is selected
+    /// Why the shell, not a page, carries the window's sheets and alerts.
+    /// A trust request that arrives while Monitoring is selected
     /// still reaches the store, and the window puts up its decision sheet
-    /// with that page in front. Left on the Map the sheet would not be in
-    /// the hierarchy at all, and `windowRequestedTrustIDs` — which the
-    /// sheet having been on screen spends — would suppress the ask for the
-    /// rest of the launch. Share a Folder reaches the same window from the
-    /// menu bar and from ⌘N, neither of which knows the page.
+    /// with that page in front. Presented by the Macs view, the sheet
+    /// would not be in the hierarchy at all, and `windowRequestedTrustIDs`
+    /// — which the sheet having been on screen spends — would suppress the
+    /// ask for the rest of the launch. Share a Folder reaches the same
+    /// window from the menu bar and from ⌘N, neither of which knows the
+    /// page.
     private static func testWindowPresentsAFlowRaisedOnAnyPage() throws {
         let now = Date(timeIntervalSinceReferenceDate: 100_000)
         let untrusted = try catalogServiceReply()
@@ -10876,7 +10122,7 @@ private enum RotorFSUIViewTests {
         }
         check(requested().trustRequest?.trustID == trustID,
               "a request that arrives with another page selected still reaches the window")
-        let asking = networkStore()
+        let asking = monitoringStore()
         asking.beginShareFolder()
         check(asking.shareFolderSheet != nil,
               "the store raises Share a Folder from the menu bar")
@@ -11029,6 +10275,10 @@ private enum RotorFSUIViewTests {
               "Use Faster Link"]),
             (RotorFSAppSettingsView.multiLinkFooter,
              ["up to four", "eject and connect again"]),
+            (RotorFSAppSettingsView.networkPresenceFooter,
+             ["Ethernet or Wi-Fi", "once a minute", "wake"]),
+            (RotorFSAppSettingsView.portsFooter,
+             ["both Macs", "other apps", "pairs"]),
             (RotorFSAppSettingsView.fastReadsFooter,
              ["two more processor cores"]),
             (RotorFSAppSettingsView.smallReadsFooter,
@@ -11054,22 +10304,67 @@ private enum RotorFSUIViewTests {
         checkLaysOut(
             RotorFSAppSettingsView(), width: 480,
             "Settings lays out with the notification switch alone")
-        // Three panes of switches where there was one, and each lays out
-        // far shorter than the screen it has to fit on.
+        // Three panes of switches, and each lays out far shorter than the
+        // screen it has to fit on.
         for pane in [RotorFSAppSettingsView.Pane.general, .connections,
                      .advanced] {
+            // No ports: the section they add is measured below, with a
+            // Mac Studio's six, whichever Mac runs this.
             let hosting = NSHostingView(
-                rootView: RotorFSAppSettingsView(pane: pane))
+                rootView: RotorFSAppSettingsView(
+                    pane: pane, readThunderboltPorts: { [] }))
             hosting.layoutSubtreeIfNeeded()
             check(hosting.fittingSize.height > 0 &&
                     hosting.fittingSize.height < 560,
                   "Settings’ \(pane.rawValue) pane fits a small MacBook’s screen without scrolling")
         }
+        // One switch a Thunderbolt port, named by where the port is. A
+        // notebook has three at most, and with them the pane still fits a
+        // small MacBook's screen. A Mac Studio's six make it taller, on a
+        // Mac that has no small screen of its own; and a Mac whose ports
+        // cannot be read shows no empty section.
+        let sixPorts = (1...6).map {
+            RotorFSThunderboltPort(
+                receptacle: $0, interfaceName: "en\($0 + 4)", isLinked: $0 < 3)
+        }
+        func connectionsHeight(_ ports: [RotorFSThunderboltPort]) -> CGFloat {
+            let hosting = NSHostingView(rootView: RotorFSAppSettingsView(
+                pane: .connections, readThunderboltPorts: { ports }))
+            hosting.layoutSubtreeIfNeeded()
+            return hosting.fittingSize.height
+        }
+        let portless = connectionsHeight([])
+        let notebook = connectionsHeight(Array(sixPorts.prefix(3)))
+        let studio = connectionsHeight(sixPorts)
+        check(notebook > portless + 100 && notebook < 560,
+              "a notebook’s three Thunderbolt ports each get a switch and Connections still fits a small MacBook’s screen")
+        check(studio > notebook + 100 && studio < 720,
+              "a Mac Studio’s six Thunderbolt ports each get a switch")
+        captureForReview(
+            RotorFSAppSettingsView(
+                pane: .connections, readThunderboltPorts: { sixPorts }),
+            width: 480, height: 700, appearance: appearances[0].0,
+            as: "settings-connections-ports",
+            "the Connections pane with six Thunderbolt ports captures for review")
+        check(RotorFSThunderboltPorts.name(
+                of: RotorFSThunderboltPort(
+                    receptacle: 3, interfaceName: "en7", isLinked: false,
+                    position: PortPosition(face: .back, slot: .left)),
+                modelCode: "Mac15,14") == "Back, far left" &&
+                RotorFSThunderboltPorts.name(
+                    of: sixPorts[2], modelCode: "Mac15,14") == "Port 3" &&
+                RotorFSThunderboltPorts.name(
+                    of: RotorFSThunderboltPort(
+                        receptacle: 2, interfaceName: "en6", isLinked: false,
+                        position: PortPosition(face: .back, slot: .left)),
+                    modelCode: "Mac99,1") == "Port 2",
+              "a port is named by where it is on a Mac the catalogue knows, and by its number anywhere else")
         for (appearance, name) in appearances {
             for pane in [RotorFSAppSettingsView.Pane.general, .connections,
                          .advanced] {
                 captureForReview(
-                    RotorFSAppSettingsView(pane: pane), width: 480,
+                    RotorFSAppSettingsView(
+                        pane: pane, readThunderboltPorts: { [] }), width: 480,
                     height: 520, appearance: appearance,
                     as: "settings-\(pane.rawValue)-\(name)",
                     "the \(name) \(pane.rawValue) pane of Settings captures for review")
@@ -11088,11 +10383,1036 @@ private enum RotorFSUIViewTests {
               "the authorized, unasked and denied systems each draw their own Notifications footer")
     }
 
-    /// The Status pane draws This Mac's checklist in each state an item
-    /// can be in, and the tabbed content it is one half of lays out with
-    /// it. The card draws the same list only until setup finishes, so the
-    /// capture of the pane's other three states is the one that proves the
-    /// items are readable after it.
+    /// A cable is drawn over the floor between its two plugs. Two Macs
+    /// cabled back to back and front to front stand back to back, and the
+    /// front cable's plugs each face away from the other Mac: drawn straight
+    /// across, that cable would pass under both Macs, so it goes round the
+    /// side of each Mac.
+    private static func testPortsCableRoute() {
+        let half = 9.85
+        let near = PortsStageScene.Footprint(
+            centre: SIMD3(0, 0, 0), radius: half * 2.0.squareRoot())
+        let far = PortsStageScene.Footprint(
+            centre: SIMD3(0, 0, -60), radius: half * 2.0.squareRoot())
+        func isUnder(_ point: SIMD3<Double>, _ mac: PortsStageScene.Footprint) -> Bool {
+            abs(point.x - mac.centre.x) < half && abs(point.z - mac.centre.z) < half
+        }
+        // Front to front: each plug faces away from the other Mac.
+        let start = SIMD3(-6.0, 2, half + 4.2), end = SIMD3(-6.0, 2, -60 - half - 4.2)
+        let round = PortsStageScene.floorRoute(
+            from: start, out: SIMD3(0, 0, 1), mac: near,
+            to: end, out: SIMD3(0, 0, -1), mac: far)
+        check(round.first == start && round.last == end &&
+                !round.contains { isUnder($0, near) || isUnder($0, far) } &&
+                round.contains { abs($0.x) > half && abs($0.z) < half } &&
+                round.contains { abs($0.x) > half && abs($0.z + 60) < half },
+              "a cable between two plugs that face away from each other goes round the side of each Mac and under neither")
+        // Back to back: the plugs face each other, and the cable goes
+        // straight across.
+        let direct = PortsStageScene.floorRoute(
+            from: SIMD3(6, 2, -half - 4.2), out: SIMD3(0, 0, -1), mac: near,
+            to: SIMD3(6, 2, -60 + half + 4.2), out: SIMD3(0, 0, 1), mac: far)
+        check(direct.count == 41 && direct.allSatisfy { abs($0.x - 6) < 0.001 },
+              "a cable between two plugs that face each other goes straight across")
+        // One plug faces away and the other is beside it: only that Mac is
+        // gone round, on the side the other plug is.
+        let beside = PortsStageScene.floorRoute(
+            from: start, out: SIMD3(0, 0, 1), mac: near,
+            to: SIMD3(50, 2, -30), out: SIMD3(-1, 0, 0), mac: nil)
+        check(!beside.contains { isUnder($0, near) } &&
+                beside.contains { $0.x > half && abs($0.z) < half } &&
+                !beside.contains { $0.x < -half },
+              "a cable goes round its Mac on the side the other end is")
+
+        // As many cables on the back of the other Mac as on its front: it
+        // is turned the way its cables usually go, the same every time.
+        func local(_ receptacle: Int, _ interface: String, _ face: PortFace, _ slot: PortSlot)
+            -> RotorFSThunderboltPort
+        {
+            RotorFSThunderboltPort(
+                receptacle: receptacle, interfaceName: interface, isLinked: true,
+                position: PortPosition(face: face, slot: slot))
+        }
+        func named(_ receptacle: Int, _ face: String, _ slot: String) -> RotorFSPeerPort {
+            RotorFSPeerPort(
+                receptacle: receptacle, face: face, slot: slot,
+                linkLayerAddress: nil, isOff: false)
+        }
+        let topology = PortsTopology.build(
+            localName: "Studio", localModelCode: "Mac15,14",
+            localPorts: [local(1, "en5", .back, .left), local(5, "en9", .front, .left)],
+            receptaclesOff: [],
+            peers: [PortsPeer(
+                id: "other", name: "Studio 2", modelCode: "Mac17,15",
+                links: [
+                    RotorFSPeerLink(
+                        localPort: "en5", remotePort: named(1, "back", "left"),
+                        isOffHere: false),
+                    RotorFSPeerLink(
+                        localPort: "en9", remotePort: named(5, "front", "left"),
+                        isOffHere: false),
+                ])])
+        let placed = PortsStageScene.layout(topology)["other"]
+        check(topology.cables.count == 2 && placed != nil &&
+                (placed?.centre.z ?? 0) < 0 && cos(placed?.yaw ?? 0) < -0.99,
+              "a Mac cabled as much at its front as at its back stands behind this Mac with its back turned in")
+    }
+
+    /// Every Mac listed in the Macs view stands on the stage, and the line
+    /// under its name says what the list says of it. One nothing reaches
+    /// stands faint; one on the cable that is not paired has its cable
+    /// dashed; one with a folder reconnecting has its cable dashed in
+    /// orange; and one only the network reaches is joined to this Mac by a
+    /// dotted line.
+    private static func testPortsEveryMac() {
+        func local(_ receptacle: Int, _ interface: String, _ slot: PortSlot)
+            -> RotorFSThunderboltPort
+        {
+            RotorFSThunderboltPort(
+                receptacle: receptacle, interfaceName: interface, isLinked: true,
+                position: PortPosition(face: .back, slot: slot))
+        }
+        func link(_ interface: String) -> RotorFSPeerLink {
+            RotorFSPeerLink(localPort: interface, remotePort: nil, isOffHere: false)
+        }
+        let reconnecting = RotorFSMacFolderRow.reconnectingTitle
+        let topology = PortsTopology.build(
+            localName: "Studio", localModelCode: "Mac15,14",
+            localPorts: [
+                local(1, "en5", .left), local(2, "en6", .leftMiddle),
+                local(3, "en7", .rightMiddle), local(4, "en8", .right),
+            ],
+            receptaclesOff: [],
+            peers: [
+                PortsPeer(
+                    id: "m3", name: "studio-a", modelCode: "Mac17,15", links: [link("en5")],
+                    state: .online(open: 1, of: 2, attention: 0, hasCatalog: true, route: "Thunderbolt")),
+                PortsPeer(
+                    id: "m5", name: "studio-b", modelCode: "Mac17,15", links: [link("en6")],
+                    state: .notPaired(onCable: true)),
+                PortsPeer(
+                    id: "back", name: "studio-back", modelCode: "Mac17,15", links: [link("en7")],
+                    state: .resuming(reconnecting)),
+                PortsPeer(
+                    id: "up", name: "studio-up", modelCode: "Mac17,15", links: [link("en8")],
+                    state: .resuming(RotorFSMacFolderRow.upgradingTitle)),
+                PortsPeer(
+                    id: "away", name: "studio-away", modelCode: "Mac17,15", links: [],
+                    isOnline: false, state: .away(lastSeen: nil)),
+                PortsPeer(
+                    id: "wifi", name: "mini", modelCode: nil, links: [], network: .wifi,
+                    state: .online(open: 0, of: 2, attention: 0, hasCatalog: true, route: nil)),
+                PortsPeer(
+                    id: "gone", name: "studio-gone", modelCode: "Mac17,15", links: [],
+                    network: .ethernet, isOnline: false, state: .away(lastSeen: nil)),
+            ])
+        func mac(_ id: String) -> PortsStageMac? { topology.macs.first { $0.id == id } }
+        func cable(to id: String) -> PortsStageCable? {
+            topology.cables.first { $0.far.hasPrefix("\(id)/") }
+        }
+        let toM5 = topology.thisMac?.ports.first { $0.peerName == "studio-b" }
+        check(
+            topology.macs.count == 8 &&
+                cable(to: "m3")?.style == .carrying && mac("m3")?.isPaired == true &&
+                mac("m3")?.isAway == false &&
+                mac("m3")?.status == "Thunderbolt · 1 of 2 folders open" &&
+                cable(to: "m5")?.style == .notPaired && mac("m5")?.isPaired == false &&
+                mac("m5")?.status == "On the cable, not paired" &&
+                toM5?.state == .notPaired &&
+                PortsCopy.status(port: toM5!, mac: topology.thisMac!) ==
+                    "To studio-b · not paired" &&
+                cable(to: "back")?.style == .reconnecting &&
+                mac("back")?.status == reconnecting &&
+                cable(to: "up")?.style == .carrying,
+            "a paired Mac's cable carries, a Mac that is not paired has its cable dashed, and a folder reconnecting dashes its cable in orange")
+        check(
+            mac("away")?.isAway == true && mac("away")?.status == "Not connected" &&
+                cable(to: "away") == nil &&
+                mac("gone")?.isAway == true && mac("gone")?.network == nil &&
+                mac("wifi")?.network == .wifi && mac("wifi")?.isAway == false &&
+                mac("wifi")?.status == "Wi-Fi · No folders open" &&
+                topology.networkMacs == ["wifi"] &&
+                topology.shape.contains("network|wifi") && topology.ethernetMacs.isEmpty,
+            "a Mac nothing reaches stands faint with no network line, and one the network reaches is joined by one")
+
+        let lastSeen = Date(timeIntervalSince1970: 1_800_000_000)
+        check(
+            PortsMacState.online(open: 2, of: 2, attention: 0, hasCatalog: true, route: "Thunderbolt")
+                .line(link: nil) == "Thunderbolt · 2 folders open" &&
+                PortsMacState.online(open: 1, of: 1, attention: 1, hasCatalog: true, route: nil)
+                .line(link: "Ethernet") == "Ethernet · 1 folder needs attention" &&
+                PortsMacState.online(open: 0, of: 0, attention: 0, hasCatalog: true, route: nil)
+                .line(link: "Thunderbolt") == "Thunderbolt · No folders shared" &&
+                PortsMacState.online(open: 0, of: 0, attention: 0, hasCatalog: false, route: nil)
+                .line(link: nil) == "Paired" &&
+                PortsMacState.away(lastSeen: lastSeen).line(link: nil) ==
+                    "Not connected · Last seen \(RotorFSDateText.lastSeenText(lastSeen))" &&
+                PortsMacState.notPaired(onCable: false).line(link: nil) ==
+                    "No longer on the cable" &&
+                PortsMacState.pairing("Confirming pairing…").line(link: nil) ==
+                    "Confirming pairing…",
+            "the line under a Mac's name says how it is reached and what of it is open, or why nothing is")
+
+        func card(
+            _ kind: RotorFSMacCardKind, online: Bool, trustState: RotorFSTrustState? = nil,
+            approval: RotorFSTrustPendingApproval? = nil, route: RotorFSMacRoute? = nil,
+            lastSeen: Date? = nil
+        ) -> RotorFSMacCardPresentation {
+            RotorFSMacCardPresentation(
+                id: "card", kind: kind, displayName: "studio-b", fingerprint: nil,
+                hardwareModel: nil, trustID: kind == .discovered ? nil : UUID(),
+                trustState: trustState, pendingApproval: approval, trustedSince: nil,
+                discoveryID: nil, isOnline: online, lastSeen: lastSeen, pairingCode: nil,
+                route: route, canTrust: false, trustDisabledReason: nil,
+                allowsFolderActions: true, hasCatalog: true, folders: [])
+        }
+        let thunderbolt = RotorFSMacRoute(
+            link: .thunderbolt, title: "Thunderbolt", folderLinks: [.thunderbolt])
+        check(
+            PortsMacState.of(card: card(.discovered, online: true)) == .notPaired(onCable: true) &&
+                PortsMacState.of(card: card(
+                    .pending, online: true, trustState: .prepared,
+                    approval: .awaitingLocalApproval)) ==
+                    .pairing(RotorFSTrustRequestState.stateLine) &&
+                PortsMacState.of(card: card(.trusted, online: false, lastSeen: lastSeen)) ==
+                    .away(lastSeen: lastSeen) &&
+                PortsMacState.of(card: card(.trusted, online: true, route: thunderbolt)) ==
+                    .online(open: 1, of: 0, attention: 0, hasCatalog: true, route: "Thunderbolt") &&
+                !PortsMacState.notPaired(onCable: true).isPaired &&
+                !PortsMacState.pairing("").isPaired && PortsMacState.away(lastSeen: nil).isPaired,
+            "each card in the Macs view is the stage's Mac it describes")
+
+        // A Mac no cable goes to takes the widest gap the cabled ones leave,
+        // and no two Macs stand in each other.
+        let placements = PortsStageScene.layout(topology)
+        let others = topology.otherMacs
+        var apart = true
+        for (index, left) in others.enumerated() {
+            for right in others.dropFirst(index + 1) {
+                guard let a = placements[left.id], let b = placements[right.id] else {
+                    apart = false
+                    continue
+                }
+                let across = ((left.chassis?.footprintAcross ?? 25) +
+                    (right.chassis?.footprintAcross ?? 25)) / 2
+                if simd_distance(SIMD2(a.centre.x, a.centre.z), SIMD2(b.centre.x, b.centre.z))
+                    < across { apart = false }
+            }
+        }
+        check(
+            apart && PortsStageScene.widestGap(in: []) == nil &&
+                abs((PortsStageScene.widestGap(in: [0]) ?? 0) - .pi) < 1e-9 &&
+                abs((PortsStageScene.widestGap(in: [0, .pi / 2]) ?? 0) - 5 * .pi / 4) < 1e-9,
+            "a Mac no cable goes to stands in the widest gap, and no Mac stands in another")
+
+        let dashes = PortsStageScene.dashes(
+            along: [SIMD3(0, 0, 0), SIMD3(10, 0, 0), SIMD3(10, 0, 6)], dash: 2, gap: 1)
+        let lengths = dashes.map { piece in
+            zip(piece, piece.dropFirst()).reduce(0) { $0 + simd_distance($1.0, $1.1) }
+        }
+        check(
+            dashes.count == 6 && lengths.dropLast().allSatisfy { abs($0 - 2) < 1e-9 } &&
+                abs((lengths.last ?? 0) - 1) < 1e-9 &&
+                dashes[3].contains(SIMD3(10, 0, 0)),
+            "a dashed cable is cut into equal dashes along its whole length, round its turns")
+    }
+
+    /// One thing is open at a time — a Mac or a port — and opening one
+    /// closes the other. This Mac is centred with no panel, since its work
+    /// is the sidebar's. A busy cable steps brighter by the busier of its
+    /// directions, in a few steps, and a placed Mac knows the face it turns
+    /// to this Mac, which is the face the camera opens it from.
+    private static func testPortsFocus() {
+        let model = PortsStageModel()
+        model.topology = PortsTopology.build(
+            localName: "MacBook", localModelCode: "Mac17,7", localPorts: [],
+            receptaclesOff: [],
+            peers: [PortsPeer(id: "m3", name: "studio-a", modelCode: "Mac15,14", links: [])])
+        check(model.focus == nil && !model.hasPanel, "nothing is open at first")
+        model.open(mac: "m3")
+        check(model.focus == .mac("m3") && model.hasPanel, "a Mac opened has its panel")
+        model.open(port: "this/left.1")
+        check(
+            model.focus == .port("this/left.1") && model.openMacID == nil && model.hasPanel,
+            "a port opened closes the Mac's panel and has its own")
+        model.open(mac: "this")
+        check(
+            model.focus == .mac("this") && model.selectedPortID == nil && !model.hasPanel,
+            "this Mac opened is centred with no panel")
+        model.close()
+        check(model.focus == nil, "closing closes whichever is open")
+
+        check(
+            PortsStageModel.trafficStep(bytesPerSecond: 0) == 0 &&
+                PortsStageModel.trafficStep(bytesPerSecond: 40_000) == 1 &&
+                PortsStageModel.trafficStep(bytesPerSecond: 1_200_000_000) == 2 &&
+                PortsStageModel.trafficStep(bytesPerSecond: 7_800_000_000)
+                    == PortsStageModel.trafficSteps,
+            "a trickle shows, and the top step is a link near its best")
+        check(
+            PortsStageScene.litColor(step: 0) == PortsStageScene.cableColor &&
+                PortsStageScene.litColor(step: PortsStageModel.trafficSteps)
+                    .isEqual(PortsStageScene.trafficColor),
+            "an idle cable is the cable's grey and the busiest the traffic tone")
+
+        let placed = PortsStageScene.layout(model.topology)
+        check(
+            placed["this"]?.facing == nil && placed["m3"]?.facing == .back,
+            "another Mac is opened from the face it turns to this Mac")
+        check(
+            PortsStageMetrics.panelWidth(stageWidth: 639) == 272 &&
+                PortsStageMetrics.panelWidth(stageWidth: 900) == 320,
+            "the panel is narrower in the least window's stage")
+    }
+
+    /// Every Mac's line in the Macs view counts open folders, folders to
+    /// eject and the route that reaches it; the compact rate keeps three
+    /// significant digits on both sides of a unit's edge; and the app's
+    /// colours stand off the page in every appearance.
+    private static func testMacsViewLinesAndColors() throws {
+        let giga = RotorFSPerformanceUnits.bytesPerGigabyte
+        let mega = RotorFSPerformanceUnits.bytesPerMegabyte
+        // The same Mac back on the cable with nothing open: its line says
+        // so.
+        let quiet = RotorFSUIStore()
+        quiet.apply(try catalogServiceReply(
+            connectionIsLive: false, sharesHaveSessions: false))
+        quiet.setFileSystemExtensionState(.enabled)
+        quiet.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        guard let quietCard = quiet.macCards.first else {
+            fail("the quiet fixture has a card")
+        }
+        check(quietCard.isOnline && quietCard.mountedVolumeCount == 0 &&
+                PortsMacState.of(card: quietCard).line(link: nil)
+                    .hasSuffix("No folders open"),
+              "a trusted Mac on the cable with nothing open says no folder is open")
+
+        // The same Mac with a volume a restart found still mounted: no
+        // folder is open, and the one waiting on its eject is what its
+        // line counts, in the sentence the route writes, unless a folder
+        // needs attention, which is said first.
+        let quietReply = try catalogServiceReply(
+            connectionIsLive: false, sharesHaveSessions: false)
+        let adopted = RotorFSUIStore()
+        adopted.apply(RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: quietReply.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: quietReply.status.identity,
+                discoveryAvailable: quietReply.status.discoveryAvailable,
+                trustedPeers: quietReply.status.trustedPeers,
+                peerControl: quietReply.status.peerControl,
+                shares: quietReply.status.shares,
+                connections: quietReply.status.connections.map {
+                    RotorFSServiceConnectionStatus(
+                        connection: $0.connection.withLiveState(
+                            mounted: true, trustState: "pinned_unverified",
+                            runtimeTransport: "rdma", routeClass: nil),
+                        state: .failed, processIdentifier: nil,
+                        detail: "RotorFS Connection Needs Attention. RotorFS restarted and the volume is still mounted.",
+                        interruption: RotorFSConnectionInterruption(
+                            eventID: uuid(95),
+                            connectionID: $0.connection.id,
+                            occurredAt: Date(timeIntervalSinceReferenceDate: 60),
+                            previousTransport: "rdma",
+                            cause: .agentRestarted,
+                            mountOutcome: .exactPresent,
+                            detail: "RotorFS restarted and the volume is still mounted.",
+                            resumable: false,
+                            diagnosticReason: .mountAdoptedAtAgentStart))
+                })))
+        adopted.setFileSystemExtensionState(.enabled)
+        adopted.applyPhysicalPeerDiscovery(
+            physicalDiscovery(peers: [cabledStudioMac()]))
+        guard let adoptedCard = adopted.macCards.first else {
+            fail("the restart-adopted fixture has a card")
+        }
+        let adoptedLine = PortsMacState.of(card: adoptedCard).line(link: nil)
+        check(adoptedCard.isOnline && adoptedCard.mountedVolumeCount == 1 &&
+                adoptedCard.foldersToEject == 1 &&
+                adoptedCard.route?.openFolders == 0 &&
+                !adoptedLine.contains("folder open") &&
+                (adoptedLine.hasSuffix("1 folder to eject") ||
+                    adoptedLine.hasSuffix("1 folder needs attention")),
+              "a volume a restart left mounted is a folder to eject or one that needs attention, not a folder open: \(adoptedLine)")
+        // A line with no attention to report counts the folders to eject
+        // in the route's own sentence; its forms are the route's, in
+        // RotorFSUITests.
+        check([1, 3].allSatisfy { eject in
+                PortsMacState.online(
+                    open: 0, of: 4, attention: 0, hasCatalog: true, route: "Thunderbolt",
+                    toEject: eject).line(link: nil) ==
+                    "Thunderbolt \u{00B7} " + RotorFSMacRoute.openFoldersLine(0, toEject: eject)
+            },
+              "a Mac's line counts folders to eject in the route's own sentence")
+
+        // A Mac reached only over the network, with a folder open. Its
+        // route is the one that keeps it online, and that is the word its
+        // line starts with: never a cable this Mac is not on.
+        let idleNetwork = RotorFSUIStore()
+        let tcp = try catalogServiceReply(sharesHaveSessions: false)
+        idleNetwork.apply(RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: tcp.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: tcp.status.identity,
+                discoveryAvailable: tcp.status.discoveryAvailable,
+                trustedPeers: tcp.status.trustedPeers,
+                peerControl: tcp.status.peerControl,
+                shares: tcp.status.shares,
+                connections: tcp.status.connections.map {
+                    RotorFSServiceConnectionStatus(
+                        connection: $0.connection.withLiveState(
+                            mounted: true, trustState: "verified",
+                            runtimeTransport: "authenticated_tcp",
+                            routeClass: nil),
+                        state: .running,
+                        processIdentifier: $0.processIdentifier,
+                        detail: nil)
+                })))
+        idleNetwork.setFileSystemExtensionState(.enabled)
+        guard let idleCard = idleNetwork.macCards.first, idleCard.trustID != nil else {
+            fail("the idle network fixture keeps its trusted card")
+        }
+        check(idleCard.isOnline && idleCard.route?.title == "Network" &&
+                idleCard.mountedVolumeCount == 1 &&
+                PortsMacState.of(card: idleCard).line(link: nil).hasPrefix("Network \u{00B7} "),
+              "a Mac reached only over the network reports the network as its route")
+
+        // The same Mac where the session proved which network it ran
+        // over: the card names the link rather than the network with no
+        // name, all the way through the store.
+        let idleEthernet = RotorFSUIStore()
+        idleEthernet.apply(RotorFSServiceReply(
+            success: true, message: nil,
+            status: RotorFSServiceStatus(
+                agentProcessIdentifier: tcp.status.agentProcessIdentifier,
+                inventoryError: nil, presentationError: nil,
+                identity: tcp.status.identity,
+                discoveryAvailable: tcp.status.discoveryAvailable,
+                trustedPeers: tcp.status.trustedPeers,
+                peerControl: tcp.status.peerControl,
+                shares: tcp.status.shares,
+                connections: tcp.status.connections.map {
+                    RotorFSServiceConnectionStatus(
+                        connection: $0.connection.withLiveState(
+                            mounted: true, trustState: "verified",
+                            runtimeTransport: "authenticated_tcp",
+                            routeClass: "ethernet"),
+                        state: .running,
+                        processIdentifier: $0.processIdentifier,
+                        detail: nil)
+                })))
+        idleEthernet.setFileSystemExtensionState(.enabled)
+        guard let idleEthernetCard = idleEthernet.macCards.first else {
+            fail("the idle Ethernet fixture keeps its trusted card")
+        }
+        check(idleEthernetCard.isOnline &&
+                idleEthernetCard.route?.title == "Ethernet" &&
+                idleEthernet.snapshot.mounts.first?.routeClass == .ethernet,
+              "a Mac reached over wired Ethernet is named by that link rather than by the network with no name")
+
+        // Monitoring's figure: its number and unit are the compact rate's
+        // own, split.
+        check(RotorFSPerformanceUnits.compactRate(999.5 * mega) == "1.00 GB/s" &&
+                RotorFSPerformanceUnits.compactRate(99.95 * mega) == "100 MB/s" &&
+                RotorFSPerformanceUnits.compactRate(9.995 * mega) == "10.0 MB/s" &&
+                RotorFSPerformanceUnits.compactRate(999.6) == "1.00 kB/s" &&
+                RotorFSPerformanceUnits.compactRate(118 * mega) == "118 MB/s" &&
+                RotorFSPerformanceUnits.compactRate(5.63 * giga) == "5.63 GB/s" &&
+                RotorFSPerformanceUnits.compactRate(12) == "12 B/s" &&
+                RotorFSPerformanceUnits.compactBytes(999_500_000_000) ==
+                    "1.00 TB",
+              "a figure is three significant digits on both sides of a unit's edge")
+        for rate in [0, 12, 12_400, 118 * mega, 5.63 * giga, 17.2 * giga] {
+            let parts = RotorFSPerformanceUnits.compactRateParts(rate)
+            check("\(parts.value) \(parts.unit)" ==
+                    RotorFSPerformanceUnits.compactRate(rate),
+                  "a figure's number and unit are the compact rate's own")
+        }
+
+        // The app's colours, with a value for each
+        // appearance macOS can ask for, and each stands off the page it
+        // is drawn on by the 3 to 1 a graphic needs. Computed from the
+        // palette's own values, in the sRGB they are written in, against
+        // the ground a page paints: the one a text view has.
+        let appearanceNames: [NSAppearance.Name] = [
+            .aqua, .darkAqua, .accessibilityHighContrastAqua,
+            .accessibilityHighContrastDarkAqua,
+        ]
+        let palettes: [RotorFSLinkColors] = [
+            .init(scheme: .light, contrast: .standard),
+            .init(scheme: .dark, contrast: .standard),
+            .init(scheme: .light, contrast: .increased),
+            .init(scheme: .dark, contrast: .increased),
+        ]
+        func luminance(red: Double, green: Double, blue: Double) -> Double {
+            func linear(_ value: Double) -> Double {
+                value <= 0.03928
+                    ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(red) + 0.7152 * linear(green) +
+                0.0722 * linear(blue)
+        }
+        func pageLuminance(_ name: NSAppearance.Name) -> Double {
+            var value = 0.0
+            NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
+                guard let ground = NSColor.textBackgroundColor
+                    .usingColorSpace(.sRGB) else { return }
+                value = luminance(
+                    red: ground.redComponent, green: ground.greenComponent,
+                    blue: ground.blueComponent)
+            }
+            return value
+        }
+        let linkColors: [(String, KeyPath<RotorFSLinkColors, Color>)] = [
+            ("read", \.read), ("write", \.write),
+            ("the cable's near end", \.cableStart),
+            ("the cable's middle", \.cableMiddle),
+            ("the cable's far end", \.cableEnd),
+        ]
+        for (name, keyPath) in linkColors {
+            let values = palettes.map {
+                $0[keyPath: keyPath].resolve(in: EnvironmentValues())
+            }
+            check(Set(values.map { [$0.red, $0.green, $0.blue] }).count ==
+                    palettes.count,
+                  "\(name) has its own value in light, in dark and under Increase Contrast in both")
+            for (appearance, value) in zip(appearanceNames, values) {
+                let ground = pageLuminance(appearance)
+                let own = luminance(
+                    red: Double(value.red), green: Double(value.green),
+                    blue: Double(value.blue))
+                check((max(own, ground) + 0.05) /
+                        (min(own, ground) + 0.05) >= 3,
+                      "\(name) stands 3 to 1 off the page under \(appearance.rawValue)")
+            }
+        }
+        check(palettes.allSatisfy { $0.read != $0.write },
+              "read and write are two colours under every appearance")
+    }
+
+    /// A Mac opened on the stage glides to the middle of what its panel
+    /// leaves, a click just under its name finds it, and closing puts the
+    /// camera back where it was. This Mac opens in the middle, with no
+    /// panel to leave room for. The renderer needs a session with a GPU.
+    /// Two names the camera puts in one place are not drawn over each other:
+    /// the first in the stage's order keeps it, and a name hidden there
+    /// hides no other.
+    private static func testPortsNamesInOnePlace() {
+        let frames: [PortsStageMac.ID: CGRect] = [
+            "open": CGRect(x: 100, y: 100, width: 120, height: 30),
+            "behind": CGRect(x: 160, y: 110, width: 120, height: 30),
+            "past": CGRect(x: 250, y: 100, width: 80, height: 30),
+            "apart": CGRect(x: 100, y: 200, width: 120, height: 30),
+            "close": CGRect(x: 100, y: 131, width: 120, height: 30),
+        ]
+        let covered = PortsStageNames.covered(
+            frames: frames, order: ["open", "behind", "past", "apart", "close"])
+        check(covered.contains("behind"), "a name under the open Mac's is hidden")
+        check(!covered.contains("open"), "the open Mac's name is drawn")
+        check(!covered.contains("past"),
+              "a name that only a hidden one overlaps is drawn")
+        check(!covered.contains("apart"), "a name clear of the others is drawn")
+        check(covered.contains("close"),
+              "a name a point clear of another is still too close to read")
+        check(PortsStageNames.covered(frames: frames, order: ["behind", "open"]) == ["open"],
+              "the order decides which of two names stays")
+        check(PortsStageNames.covered(frames: [:], order: ["open"]).isEmpty,
+              "a name not yet laid out hides nothing")
+        let panel = CGRect(x: 0, y: 0, width: 200, height: 150)
+        check(PortsStageNames.covered(
+                frames: frames, order: ["open", "behind", "past", "apart", "close"],
+                obstacles: [panel]) == ["open", "behind", "close"],
+              "a name the panel would cover is hidden, and hides no other")
+    }
+
+    private static func testPortsCameraFocus() {
+        guard sessionHasGraphicAccess, let renderer = try? RealityRenderer() else {
+            print("SKIP: the stage's camera needs a session with graphic access")
+            return
+        }
+        let model = PortsStageModel()
+        model.topology = PortsTopology.build(
+            localName: "MacBook", localModelCode: "Mac17,7", localPorts: [],
+            receptaclesOff: [],
+            peers: [
+                PortsPeer(id: "m3", name: "studio-a", modelCode: "Mac15,14", links: []),
+                PortsPeer(id: "m5", name: "studio-b", modelCode: "Mac17,15", links: []),
+            ])
+        // The sidebar floats over the stage's trailing edge and leaves 640
+        // points of it.
+        let size = CGSize(width: 640 + PortsStageMetrics.sidebarReserve, height: 600)
+        let clear = size.width - PortsStageMetrics.sidebarReserve
+        let scene = PortsStageScene()
+        scene.viewport = size
+        scene.trailingReserve = PortsStageMetrics.sidebarReserve
+        scene.panelReserve = PortsStageMetrics.panelReserve(stageWidth: clear)
+        scene.install(
+            topology: model.topology, palette: StagePalette(appearance: StageAppearance()),
+            into: renderer, keepingPose: false)
+        func settle() {
+            for _ in 0..<12 { _ = scene.update(deltaTime: 0.1, model: model) }
+        }
+        settle()
+        guard let before = scene.projection.macs["m3"]?.point else {
+            fail("the stage places studio-a's name")
+        }
+        check(scene.projection.macs.values.allSatisfy { $0.distance > 0 },
+              "each name knows how far its Mac is from the camera")
+        check(scene.projection.macs.values.allSatisfy { $0.point.x > 0 && $0.point.x < clear },
+              "at rest every Mac stands in what the sidebar leaves")
+        model.open(mac: "m3")
+        settle()
+        guard let opened = scene.projection.macs["m3"]?.point else {
+            fail("the stage places an opened Mac's name")
+        }
+        check(abs(opened.x - (clear + scene.panelReserve) / 2) < 30,
+              "an opened Mac stands in the middle of what its panel and the sidebar leave: \(opened.x)")
+        check(scene.macID(at: CGPoint(x: opened.x, y: opened.y + 30)) == "m3",
+              "a click just under an opened Mac's name finds that Mac")
+        model.close()
+        settle()
+        guard let after = scene.projection.macs["m3"]?.point else {
+            fail("the stage places studio-a's name again")
+        }
+        check(hypot(after.x - before.x, after.y - before.y) < 1,
+              "closing a Mac puts the camera back where it was")
+        model.open(mac: "this")
+        settle()
+        check(abs((scene.projection.macs["this"]?.point.x ?? 0) - clear / 2) < 30,
+              "this Mac opens in the middle of what the sidebar leaves")
+
+        // Moving the stage, as a secondary-button or Shift drag does, moves
+        // it with the pointer, a click still finds what it shows, and Fit
+        // puts it back.
+        model.close()
+        settle()
+        guard let resting = scene.projection.macs["m3"]?.point else {
+            fail("the stage places studio-a's name at rest")
+        }
+        scene.pan(deltaX: 60, deltaY: 40)
+        settle()
+        guard let moved = scene.projection.macs["m3"]?.point else {
+            fail("the stage places a moved Mac's name")
+        }
+        check(moved.x - resting.x > 30 && moved.y - resting.y > 20,
+              "a Shift-drag moves the stage right and down: \(resting) to \(moved)")
+        check(scene.macID(at: CGPoint(x: moved.x, y: moved.y + 30)) == "m3",
+              "a click just under a moved Mac's name finds that Mac")
+        model.fit()
+        settle()
+        guard let fitted = scene.projection.macs["m3"]?.point else {
+            fail("the stage places studio-a's name after Fit")
+        }
+        check(hypot(fitted.x - resting.x, fitted.y - resting.y) < 1,
+              "Fit puts a moved stage back in the middle: \(fitted)")
+    }
+
+    /// The Macs round an opened Mac stand clear of the sidebar: with a Mac
+    /// Studio on this Mac and a MacBook Pro cabled to it, opening the Mac
+    /// Studio on top from its own side leaves the MacBook Pro clear of the
+    /// sidebar.
+    private static func testPortsCameraKeepsNeighboursClear() {
+        guard sessionHasGraphicAccess, let renderer = try? RealityRenderer() else {
+            print("SKIP: the stage's camera needs a session with graphic access")
+            return
+        }
+        var here = PortsStageMac.make(
+            id: "here", name: "studio-a", isThisMac: true,
+            chassis: MacModelCatalogue.chassis(forModelCode: "Mac15,14"))
+        var top = PortsStageMac.make(
+            id: "top", name: "studio-b", isThisMac: false,
+            chassis: MacModelCatalogue.chassis(forModelCode: "Mac17,15"))
+        var book = PortsStageMac.make(
+            id: "book", name: "MacBook", isThisMac: false,
+            chassis: MacModelCatalogue.chassis(forModelCode: "Mac17,7"))
+        func port(_ mac: inout PortsStageMac, _ name: String) -> PortsStagePort.ID? {
+            guard let index = mac.ports.firstIndex(where: { $0.name == name }) else { return nil }
+            mac.ports[index].state = .carrying
+            return mac.ports[index].id
+        }
+        guard
+            let hereBack = port(&here, "Back, far left"), let topBack = port(&top, "Back, far left"),
+            let hereFront = port(&here, "Front, right"), let bookSide = port(&book, "Left side, rear")
+        else { fail("the stage's chassis have the receptacles this test cables") }
+        let model = PortsStageModel()
+        model.topology = PortsStageTopology(
+            macs: [here, top, book],
+            cables: [
+                PortsStageCable(near: hereBack, far: topBack, style: .carrying),
+                PortsStageCable(near: hereFront, far: bookSide, style: .carrying),
+            ])
+        let size = CGSize(width: 1120, height: 734)
+        let clear = size.width - PortsStageMetrics.sidebarReserve
+        let scene = PortsStageScene()
+        scene.viewport = size
+        scene.trailingReserve = PortsStageMetrics.sidebarReserve
+        scene.panelReserve = PortsStageMetrics.panelReserve(stageWidth: clear)
+        scene.install(
+            topology: model.topology, palette: StagePalette(appearance: StageAppearance()),
+            into: renderer, keepingPose: false, stacked: true)
+        model.open(mac: "top")
+        for _ in 0..<12 { _ = scene.update(deltaTime: 0.1, model: model) }
+        guard let opened = scene.projection.macs["top"]?.point,
+              let beside = scene.projection.macs["book"]?.point
+        else { fail("the stage places the opened Mac's and the MacBook Pro's names") }
+        check(abs(opened.x - (clear + scene.panelReserve) / 2) < 30,
+              "the opened Mac stands in the middle of what its panel and the sidebar leave")
+        check(beside.x < clear,
+              "the MacBook Pro stands clear of the sidebar while the Mac Studio on top is open: \(beside.x)")
+        // Nothing but the opened Mac reaches the window's edges or the
+        // sidebar's: the other Macs are drawn whole.
+        let across = stride(from: 0.5, to: clear, by: 4)
+        let down = stride(from: 0.5, to: size.height, by: 4)
+        let edges = across.flatMap { [CGPoint(x: $0, y: 0.5), CGPoint(x: $0, y: size.height - 0.5)] }
+            + down.flatMap { [CGPoint(x: 0.5, y: $0), CGPoint(x: clear - 0.5, y: $0)] }
+        let reached = Set(edges.compactMap { scene.macID(at: $0) })
+        check(reached.isSubset(of: ["top"]),
+              "no other Mac runs off the window's edges or under the sidebar: \(reached.sorted())")
+        check(opened.y > 0, "the opened Mac's name stays inside the window: \(opened.y)")
+        // A resize keeps the side the opened Mac is seen from: the camera
+        // never swings round it while the window's edge is dragged.
+        let bookOnLeft = beside.x < opened.x
+        for width in stride(from: 920.0, through: 2600, by: 60) {
+            for height in [520.0, 734, 900] {
+                let previous = scene.viewport
+                scene.viewport = CGSize(width: width, height: height)
+                scene.panelReserve = PortsStageMetrics.panelReserve(
+                    stageWidth: width - PortsStageMetrics.sidebarReserve)
+                scene.reframe(previousViewport: previous, model: model)
+                _ = scene.update(deltaTime: 0.1, model: model)
+                guard let mac = scene.projection.macs["top"]?.point,
+                      let book = scene.projection.macs["book"]?.point
+                else { fail("the stage places both names at \(width)×\(height)") }
+                check((book.x < mac.x) == bookOnLeft,
+                      "a resize to \(width)×\(height) keeps the side the opened Mac is seen from")
+            }
+        }
+    }
+
+    /// The Macs stand on a grid that lies just under their feet and reaches
+    /// past every one of them, in either appearance.
+    private static func testPortsStageFloor() {
+        guard sessionHasGraphicAccess, let renderer = try? RealityRenderer() else {
+            print("SKIP: the stage's floor needs a session with graphic access")
+            return
+        }
+        let topology = PortsTopology.build(
+            localName: "MacBook", localModelCode: "Mac17,7", localPorts: [],
+            receptaclesOff: [],
+            peers: [
+                PortsPeer(id: "m3", name: "studio-a", modelCode: "Mac15,14", links: []),
+                PortsPeer(id: "m5", name: "studio-b", modelCode: "Mac17,15", links: []),
+            ])
+        for appearance in [StageAppearance(), StageAppearance(colorScheme: .dark)] {
+            let scene = PortsStageScene()
+            scene.appearance = appearance
+            scene.install(
+                topology: topology, palette: StagePalette(appearance: appearance),
+                into: renderer, keepingPose: false)
+            guard
+                let root = renderer.entities.first(where: { $0.name == "ports.root" }),
+                let floor = root.findEntity(named: "ports.floor")
+            else { fail("the stage has a floor") }
+            let ground = floor.visualBounds(relativeTo: nil)
+            check(ground.max.y <= 0, "the floor lies under the Macs' feet: \(ground.max.y)")
+            for entity in root.children where entity !== floor {
+                let bounds = entity.visualBounds(relativeTo: nil)
+                guard !bounds.isEmpty else { continue }
+                check(
+                    bounds.min.x > ground.min.x && bounds.max.x < ground.max.x
+                        && bounds.min.z > ground.min.z && bounds.max.z < ground.max.z,
+                    "the floor reaches past \(entity.name)")
+            }
+        }
+    }
+
+    /// What the Ports page draws, from what RotorFS knows: this Mac's ports
+    /// as the registry lists them, each with the switch Settings has for
+    /// it, and each cable between the two receptacles it is in.
+    private static func testPortsTopology() {
+        func local(_ receptacle: Int, _ interface: String, _ face: PortFace, _ slot: PortSlot)
+            -> RotorFSThunderboltPort
+        {
+            RotorFSThunderboltPort(
+                receptacle: receptacle, interfaceName: interface, isLinked: true,
+                position: PortPosition(face: face, slot: slot))
+        }
+        let studioPorts = [
+            local(1, "en5", .back, .left), local(2, "en6", .back, .leftMiddle),
+            local(3, "en7", .back, .rightMiddle), local(4, "en8", .back, .right),
+            local(5, "en9", .front, .left), local(6, "en10", .front, .right),
+        ]
+        func far(_ receptacle: Int, _ face: String?, _ slot: String?, off: Bool = false)
+            -> RotorFSPeerPort
+        {
+            RotorFSPeerPort(
+                receptacle: receptacle, face: face, slot: slot,
+                linkLayerAddress: nil, isOff: off)
+        }
+        let book = PortsPeer(
+            id: "book", name: "MacBook", modelCode: "Mac17,7",
+            links: [
+                // Its far end is not named: it takes the port that is left.
+                RotorFSPeerLink(localPort: "en9", remotePort: nil, isOffHere: false),
+                RotorFSPeerLink(
+                    localPort: "en5", remotePort: far(1, "left", "rear"),
+                    isOffHere: false),
+                RotorFSPeerLink(
+                    localPort: "en6", remotePort: far(2, "left", "front", off: true),
+                    isOffHere: false),
+            ])
+        let other = PortsPeer(
+            id: "other", name: "Studio 2", modelCode: "Mac17,15",
+            links: [RotorFSPeerLink(
+                localPort: "en7", remotePort: far(4, "back", "right"),
+                isOffHere: true)])
+        let topology = PortsTopology.build(
+            localName: "Studio", localModelCode: "Mac15,14",
+            localPorts: studioPorts, receptaclesOff: [3],
+            peers: [book, other])
+        let this = topology.thisMac
+        func port(_ name: String, of mac: PortsStageMac?) -> PortsStagePort? {
+            mac?.ports.first { $0.name == name }
+        }
+        let farLeft = port("Back, far left", of: this)
+        let middleLeft = port("Back, middle left", of: this)
+        let middleRight = port("Back, middle right", of: this)
+        let farRight = port("Back, far right", of: this)
+        let frontLeft = port("Front, left", of: this)
+        check(
+            this?.ports.filter { $0.receptacle != nil }.count == 6 &&
+                this?.ports.filter(\.isThunderbolt).allSatisfy {
+                    $0.receptacle != nil
+                } == true &&
+                farLeft?.receptacle == 1 && middleRight?.receptacle == 3 &&
+                middleRight?.isAllowed == false &&
+                this?.ports.filter { !$0.isAllowed }.count == 1,
+            "each Thunderbolt port the registry lists is the receptacle the catalogue drew in its place, with its own switch")
+        let bookMac = topology.macs.first { $0.id == "book" }
+        let otherMac = topology.macs.first { $0.id == "other" }
+        func cable(from near: PortsStagePort?) -> PortsStageCable? {
+            topology.cables.first { $0.near == near?.id }
+        }
+        check(
+            topology.cables.count == 4 &&
+                cable(from: farLeft)?.far == port("Left side, rear", of: bookMac)?.id &&
+                cable(from: farLeft)?.isCarrying == true &&
+                farLeft?.state == .carrying && farLeft?.peerName == "MacBook" &&
+                cable(from: middleLeft)?.far ==
+                    port("Left side, front", of: bookMac)?.id &&
+                cable(from: middleLeft)?.isCarrying == false &&
+                middleLeft?.state == .off && middleLeft?.isAllowed == true &&
+                middleLeft?.isOffAtFarEnd == true &&
+                port("Left side, front", of: bookMac)?.isAllowed == false &&
+                cable(from: frontLeft)?.far == port("Right side", of: bookMac)?.id &&
+                cable(from: frontLeft)?.isCarrying == true,
+            "a cable is drawn between the two ports it is in, a far end the other Mac did not name takes the port that is left, and a far port that is off is no fault of this Mac's switch")
+        check(
+            cable(from: middleRight)?.far == port("Back, far right", of: otherMac)?.id &&
+                cable(from: middleRight)?.isCarrying == false &&
+                middleRight?.state == .off && middleRight?.isOffAtFarEnd == false &&
+                port("Back, far right", of: otherMac)?.state == .off &&
+                port("Back, far right", of: otherMac)?.isAllowed == true &&
+                farRight?.state == .noCable,
+            "a cable on a port that is off here is drawn off at both ends, and a port with no cable stays as it is")
+        check(
+            PortsCopy.detail(port: middleLeft!, mac: this!) ==
+                "MacBook has this cable\u{2019}s port off for RotorFS." &&
+                PortsCopy.status(port: middleLeft!, mac: this!) ==
+                    "To MacBook · off at the other end" &&
+                PortsCopy.detail(port: middleRight!, mac: this!) ==
+                    "Off for RotorFS. Other apps can use this cable." &&
+                PortsCopy.status(port: middleRight!, mac: this!) ==
+                    "To Studio 2 · off for RotorFS" &&
+                PortsCopy.status(port: farLeft!, mac: this!) ==
+                    "To MacBook · carrying folders" &&
+                PortsCopy.detail(
+                    port: port("Left side, front", of: bookMac)!, mac: bookMac!) ==
+                    "Off for RotorFS on MacBook." &&
+                PortsCopy.detail(
+                    port: port("Back, far right", of: otherMac)!, mac: otherMac!) ==
+                    "This cable\u{2019}s port is off for RotorFS on this Mac.",
+            "each port says whose switch has its cable off")
+        // This Mac's switch is read from the preference, which the page
+        // changes at once, and not from the scan, which is a poll behind:
+        // a port just turned on carries again, and one just turned off is
+        // off, whatever the scan last said of this end. Neither blames the
+        // other Mac.
+        let lagging = PortsTopology.build(
+            localName: "Studio", localModelCode: "Mac15,14",
+            localPorts: studioPorts, receptaclesOff: [1],
+            peers: [book, other])
+        let justOff = port("Back, far left", of: lagging.thisMac)
+        let justOn = port("Back, middle right", of: lagging.thisMac)
+        check(
+            justOff?.state == .off && justOff?.isOffAtFarEnd == false &&
+                PortsCopy.status(port: justOff!, mac: lagging.thisMac!) ==
+                    "To MacBook · off for RotorFS" &&
+                justOn?.state == .carrying && justOn?.isAllowed == true &&
+                PortsCopy.status(port: justOn!, mac: lagging.thisMac!) ==
+                    "To Studio 2 · carrying folders",
+            "a switch this Mac just changed is read at once, and never as the other Mac's")
+        // Two contacts of one Mac on one port are one cable, and a far end
+        // named on a chassis that has no such port is drawn into a free one.
+        let doubled = PortsTopology.build(
+            localName: "Studio", localModelCode: "Mac15,14",
+            localPorts: studioPorts, receptaclesOff: [],
+            peers: [PortsPeer(
+                id: "book", name: "MacBook", modelCode: "Mac17,7",
+                links: [
+                    RotorFSPeerLink(localPort: "en5", remotePort: nil, isOffHere: false),
+                    RotorFSPeerLink(localPort: "en5", remotePort: nil, isOffHere: false),
+                    RotorFSPeerLink(
+                        localPort: "en6", remotePort: far(9, "back", "left"),
+                        isOffHere: false),
+                ])])
+        check(
+            doubled.cables.count == 2 &&
+                Set(doubled.cables.map(\.far)).count == 2,
+            "one cable a port, and a far end the chassis has no port for is still drawn")
+        // A Mac that names none of its ports has each cable drawn into the
+        // port in the same place as this Mac's end, so a cable between two
+        // fronts is not drawn round to the back.
+        let unnamed = PortsTopology.build(
+            localName: "Studio", localModelCode: "Mac15,14",
+            localPorts: studioPorts, receptaclesOff: [],
+            peers: [PortsPeer(
+                id: "other", name: "Studio 2", modelCode: "Mac17,15",
+                links: ["en5", "en9", "en10"].map {
+                    RotorFSPeerLink(localPort: $0, remotePort: nil, isOffHere: false)
+                })])
+        let unnamedMac = unnamed.macs.first { $0.id == "other" }
+        check(
+            unnamed.cables.count == 3 &&
+                ["Back, far left", "Front, left", "Front, right"].allSatisfy { name in
+                    unnamed.cables.contains {
+                        $0.near == port(name, of: unnamed.thisMac)?.id &&
+                            $0.far == port(name, of: unnamedMac)?.id
+                    }
+                },
+            "a far end the other Mac did not name is guessed as the port in the same place as this Mac's end")
+        // A Mac no cable carries folders to is on the stage because the
+        // network reaches it, and the line under its name starts with the
+        // link. A cable that carries speaks for itself.
+        func reached(_ links: [RotorFSPeerLink], _ network: PortsNetwork?) -> PortsStageTopology {
+            PortsTopology.build(
+                localName: "Studio", localModelCode: "Mac15,14",
+                localPorts: studioPorts, receptaclesOff: [3],
+                peers: [PortsPeer(
+                    id: "book", name: "MacBook", modelCode: "Mac17,7",
+                    links: links, network: network)])
+        }
+        func summary(_ topology: PortsStageTopology) -> String? {
+            topology.otherMacs.first?.status
+        }
+        let wired = reached([], .ethernet)
+        let wireless = reached([], .wifi)
+        let cabled = reached(
+            [RotorFSPeerLink(localPort: "en5", remotePort: nil, isOffHere: false)], .ethernet)
+        let cabledOff = reached(
+            [RotorFSPeerLink(localPort: "en7", remotePort: nil, isOffHere: true)], .wifi)
+        check(
+            summary(wired) == "Ethernet" && wired.ethernetMacs == ["book"] &&
+                wired.shape != reached([], nil).shape &&
+                summary(wireless) == "Wi-Fi" && wireless.ethernetMacs.isEmpty &&
+                summary(reached([], .other)) == "Network" &&
+                summary(reached([], nil)) == "Paired" &&
+                summary(cabled) == "Thunderbolt" && cabled.otherMacs.first?.network == nil &&
+                cabled.ethernetMacs.isEmpty &&
+                summary(cabledOff) == "Wi-Fi" && cabledOff.networkMacs == ["book"],
+            "a Mac no cable carries folders to says the network link it is reached over, and this Mac's Ethernet cable is drawn only for a Mac reached over it")
+        check(
+            PortsNetwork.reaching(route: .ethernet, lastAuthenticated: .wifi) == .ethernet &&
+                PortsNetwork.reaching(route: .wifi, lastAuthenticated: .ethernet) == .wifi &&
+                PortsNetwork.reaching(route: .unknown, lastAuthenticated: .ethernet) == .ethernet &&
+                PortsNetwork.reaching(route: .thunderbolt, lastAuthenticated: .wifi) == .wifi &&
+                PortsNetwork.reaching(route: .unknown, lastAuthenticated: nil) == .other &&
+                PortsNetwork.reaching(route: nil, lastAuthenticated: nil) == nil,
+            "the link a Mac's open folders travel names its network, and the newest route that answered names it for a Mac with none open")
+        // A port of a drawn Mac whose place the registry does not give is
+        // listed once, by number, in place of the receptacle it would have
+        // claimed.
+        var unplaced = studioPorts
+        unplaced[5] = RotorFSThunderboltPort(
+            receptacle: 6, interfaceName: "en10", isLinked: false)
+        let partly = PortsTopology.build(
+            localName: "Studio", localModelCode: "Mac15,14",
+            localPorts: unplaced, receptaclesOff: [], peers: [])
+        check(
+            partly.thisMac?.ports.filter(\.isThunderbolt).count == 6 &&
+                partly.thisMac?.ports.filter(\.isThunderbolt).allSatisfy {
+                    $0.receptacle != nil
+                } == true &&
+                partly.thisMac?.ports.contains { $0.name == "Port 6" } == true &&
+                partly.thisMac?.ports.contains { $0.name == "Front, right" } == false,
+            "a port with no place is listed once, with its switch")
+        // A port is drawn in its own receptacle, whichever other port has
+        // no place: the port after one with no place does not move into
+        // the hole that port left, and the port with no place is not drawn.
+        if let farLeft = studioPorts.firstIndex(where: {
+            RotorFSThunderboltPorts.name(of: $0, modelCode: "Mac15,14") == "Back, far left"
+        }), let chassis = MacModelCatalogue.chassis(forModelCode: "Mac15,14") {
+            var shifted = studioPorts
+            shifted[farLeft].position = nil
+            let listed = PortsTopology.build(
+                localName: "Studio", localModelCode: "Mac15,14",
+                localPorts: shifted, receptaclesOff: [], peers: []
+            ).thisMac?.ports ?? []
+            let names = Dictionary(
+                uniqueKeysWithValues: listed.map { ($0.id, $0.name) })
+            let drawn = chassis.holes(
+                for: listed.map { StagePort(id: $0.id, face: $0.face) })
+            check(
+                drawn.filter { $0.0.kind == .thunderbolt }.count == 5 &&
+                    drawn.allSatisfy { ($0.0.positionName ?? $0.0.id) == names[$0.1.id] } &&
+                    !drawn.contains { $0.0.positionName == "Back, far left" },
+                "a port is drawn in its own receptacle when another has no place")
+        } else {
+            check(false, "the Mac Studio has a Back, far left port to leave unplaced")
+        }
+        // Every Thunderbolt receptacle the catalogue draws has the name the
+        // registry's place for it is given, on every chassis: a name in one
+        // table and not the other would be a port with no switch.
+        for archetype in Archetype.allCases {
+            guard let chassis = ReceptacleCatalogue.chassis(for: archetype) else { continue }
+            let named = Set(PortFace.allCases.flatMap { face in
+                [PortSlot.left, .leftMiddle, .middle, .rightMiddle, .right, .rear,
+                 .front, .unspecified].compactMap {
+                    PortPosition(face: face, slot: $0).name(archetype: archetype)
+                }
+            })
+            let drawn = chassis.receptacles.filter { $0.kind == .thunderbolt }
+                .compactMap(\.positionName)
+            check(
+                !drawn.isEmpty && Set(drawn).count == drawn.count &&
+                    Set(drawn).isSubset(of: named),
+                "the \(archetype.rawValue) chassis draws a Thunderbolt port the registry's places do not name: \(Set(drawn).subtracting(named))")
+        }
+        // A Mac the catalogue cannot draw still lists its ports, by number,
+        // each with its switch: the list is the whole page for it.
+        let unknown = PortsTopology.build(
+            localName: "Mac", localModelCode: "Mac99,1",
+            localPorts: Array(studioPorts.prefix(2)), receptaclesOff: [2],
+            peers: [])
+        check(
+            unknown.thisMac?.chassis == nil &&
+                unknown.thisMac?.ports.map(\.name) == ["Port 1", "Port 2"] &&
+                unknown.thisMac?.ports.map(\.receptacle) == [1, 2] &&
+                unknown.thisMac?.ports.map(\.isAllowed) == [true, false] &&
+                unknown.cables.isEmpty,
+            "a Mac the catalogue cannot draw lists its ports by number, with their switches")
+    }
+
+    /// The Status pane draws This Mac's checklist with items done, failed,
+    /// waiting on approval and in progress, and the Settings tabs it is
+    /// one of lay out with it. The card draws the same list only until
+    /// setup finishes, so the capture of the three states other than done
+    /// is the one that proves the items are readable after it.
     private static func testSettingsStatusPaneRenders() throws {
         check(RotorFSSettingsStatusView.buildLabel == "Build" &&
                 RotorFSSettingsStatusView.buildCopyTitle ==
@@ -11146,13 +11466,12 @@ private enum RotorFSUIViewTests {
     /// A symbol name the system does not know draws nothing at all, and
     /// says nothing about it: no warning, no placeholder, just a gap where
     /// the glyph belonged. `questionmark.shield` — the obvious name for a
-    /// trust the app cannot read — is not a name SF Symbols holds, and it
-    /// sat in the App for as long as it took someone to look at a pending
-    /// card and notice the shield was missing. So every name the App can
-    /// hand to SF Symbols is resolved here, from both of the places names
-    /// come from: the literals written at its call sites, and the
-    /// vocabularies the model picks from, which never pass a literal to a
-    /// call site at all.
+    /// trust the app cannot read — is not a name SF Symbols holds, and
+    /// nothing but a reader who notices a pending Mac's missing shield
+    /// would catch it. So every name the App can hand to SF Symbols is
+    /// resolved here, from both of the places names come from: the
+    /// literals written at its call sites, and the vocabularies the model
+    /// picks from, which never pass a literal to a call site at all.
     private static func testEverySymbolTheAppNamesExists() throws {
         var names = appSymbolVocabulary()
         for path in try appSourcePaths() {
@@ -11303,12 +11622,11 @@ private enum RotorFSUIViewTests {
     /// this list from drifting away from the store.
     private static func appSymbolVocabulary() -> Set<String> {
         var names: Set<String> = []
-        // The link node picks its glyph from the link it stands for, so
-        // the four names never reach a call site as literals.
-        for link in RotorFSLinkClass.allCases {
-            names.insert(RotorFSMapLinkNode.glyph(for: link))
+        // A Mac's label picks its glyph from the network it is reached
+        // over, so the names never reach a call site as literals.
+        for network in [PortsNetwork.ethernet, .wifi, .other] {
+            names.insert(PortsStageMetrics.symbolName(for: network))
         }
-        names.insert(RotorFSMapLinkNode.glyph(for: nil))
         let trustStates: [RotorFSTrustState] = [
             .prepared, .activePendingConfirmation, .active,
             .revoking, .revoked, .unavailable,
@@ -11399,14 +11717,16 @@ private enum RotorFSUIViewTests {
                         item.state == .updating &&
                         item.detail == update.sentence &&
                         item.remedy == nil &&
-                        store.setupChecklist.banner?.isProblem == false &&
+                        store.setupChecklist.mode == .checklist &&
+                        store.setupChecklist.headlineIsUpdating &&
+                        !store.setupChecklist.headlineNeedsUser &&
                         store.setupChecklist.headline == "Updating",
                       "a marker says RotorFS is finishing an update: \(update) after \(failure)")
                 if update == .localVolumes, case .unavailable = failure {
                     captureForReview(
                         RotorFSThisMacCard(store: store), width: 420, height: 460,
                         as: "this-mac-finishing-update",
-                        "This Mac's card says RotorFS is finishing an update above its folders")
+                        "This Mac's card says RotorFS is finishing an update on its checklist, with folders shared")
                     captureForReview(
                         RotorFSMenuBarView(
                             store: store, performance: RotorFSPerformanceModel()),
@@ -12032,9 +12352,11 @@ private enum RotorFSUIViewTests {
         // reset is offered, and opens the window first.
         let menu = unspaced(try source("App/UI/RotorFSMenuBarView.swift"))
         check(menu.contains(
-                "resetStore:store.snapshot.offersConfigurationReset?store:nil,openWindow:{openRotorFS()})") &&
+                "remedy:store.snapshot.noticeRemedy,store:store,openWindow:{openRotorFS()})") &&
                 menu.contains(
-                    "RotorFSSetupRemedyButton(remedy:.resetConfiguration,store:resetStore,openWindow:openWindow)"),
+                    "RotorFSSetupRemedyButton(remedy:remedy,store:store,openWindow:openWindow)") &&
+                menu.contains(
+                    #"remedy==.resetConfiguration?"menu-notice-reset":"menu-notice-setup-remedy""#),
               "the menu's notice offers Reset RotorFS… whenever its sentence names it")
         // The Agent's live provider is the one place the App's reset
         // reaches the store, and it must ask the store to erase only what
@@ -12053,7 +12375,7 @@ private enum RotorFSUIViewTests {
                   "\(path) activates without stealing the front app")
         }
         // The App is not an agent-style app: macOS activates it at launch,
-        // which is what puts the Map in front. The Agent stays one.
+        // which is what puts the Macs view in front. The Agent stays one.
         let appInfo = try propertyList("App/Info.plist")
         let agentInfo = try propertyList("Agent/Info.plist")
         check(appInfo["LSUIElement"] as? Bool == false &&
@@ -12083,17 +12405,17 @@ private enum RotorFSUIViewTests {
               "the app declares no accent of its own, so its tiles wear the colour Finder's folders do")
 
         // The window's sheets and alerts are the shell's, the destructive
-        // confirmation included, and no page or card carries one. Left on
-        // the Map they would exist only while the Map was the page in
-        // front: a trust request arriving on Network would be raised into
-        // a sheet that is not in the hierarchy.
+        // confirmation included, and no page or card carries one.
+        // Presented by the Macs view, they would exist only while it was
+        // the page in front: a trust request arriving on Monitoring would
+        // be raised into a sheet that is not in the hierarchy.
         let rows = try source("App/UI/RotorFSRows.swift")
         let confirmationModifier = declaration(
             "RotorFSCardConfirmationAlert", in: rows)
         // Forget Connection… is a line of its own under the folder row's
-        // words, where its title fits a 300 pt card: at the trailing edge
-        // it was cut to "Forget Connec…" inside its own button, so the
-        // trailing control must not grow one back.
+        // words, where its whole title fits: at the trailing edge it would
+        // be cut to "Forget Connec…" inside its own button, so the trailing
+        // control carries no Forget Connection… of its own.
         let folderRow = unspaced(declaration("RotorFSFolderRowView", in: rows))
             .components(separatedBy: "privatevartrailing:someView{")
         check(folderRow.count == 2 &&
@@ -12621,6 +12943,25 @@ private enum RotorFSUIViewTests {
     /// the captures that compare one state with another, and by one
     /// capture of each view nothing else draws; this is the cheap pass for
     /// every other state.
+    /// The Macs view lays out, and so does the panel of each Mac it lists,
+    /// as a click on that Mac docks it.
+    private static func checkMacsViewLaysOut(
+        _ store: RotorFSUIStore, performance: RotorFSPerformanceModel, _ message: String
+    ) {
+        checkLaysOut(
+            RotorFSPortsView(store: store, performance: performance), width: 920, message)
+        for card in store.macCards {
+            checkLaysOut(
+                PortsPanel(
+                    title: card.displayName,
+                    subtitle: PortsMacState.of(card: card).line(link: nil), close: {}
+                ) {
+                    RotorFSMacCard(card: card, store: store)
+                },
+                width: 320, "\(message), and the panel of \(card.displayName)")
+        }
+    }
+
     private static func checkLaysOut<V: View>(
         _ view: V, width: CGFloat, _ message: String
     ) {
@@ -12669,7 +13010,8 @@ private enum RotorFSUIViewTests {
     /// blank or uniform capture. The view is hosted in an off-screen window
     /// instead of passed to `ImageRenderer`, because `ImageRenderer` resolves
     /// these grouped forms and inset lists to a blank bitmap it still reports
-    /// as an image — which let a view that drew nothing pass this check.
+    /// as an image, so through it this check could not tell a view that
+    /// draws from one that draws nothing.
     private static func render<V: View>(
         _ view: V, width: CGFloat, height: CGFloat,
         within budget: TimeInterval = 2, appearance: NSAppearance.Name? = nil
@@ -12681,10 +13023,13 @@ private enum RotorFSUIViewTests {
     /// Captures `view` once it resolves, or nil if it never draws. Two
     /// captures of the same row differing in one value differ only by what
     /// that value draws, which is what makes a comparison meaningful.
+    /// `inspect` is handed the hosting view as it was captured, while it
+    /// is still in its window.
     private static func capture<V: View>(
         _ view: V, width: CGFloat, height: CGFloat,
         within budget: TimeInterval = 2, appearance: NSAppearance.Name? = nil,
-        colorFloor: Int = renderedColorFloor
+        colorFloor: Int = renderedColorFloor,
+        inspect: (NSView) -> Void = { _ in }
     ) -> NSBitmapImageRep? {
         guard sessionHasGraphicAccess else { return nil }
         _ = applicationConfigured
@@ -12697,7 +13042,7 @@ private enum RotorFSUIViewTests {
             backing: .buffered, defer: false)
         // The appearance is the window's, so the view resolves every
         // semantic colour against it. Without one the window keeps the
-        // session's, which is what the single-appearance captures had.
+        // session's.
         if let appearance {
             window.appearance = NSAppearance(named: appearance)
         }
@@ -12714,44 +13059,11 @@ private enum RotorFSUIViewTests {
                 in: bounds) else { return nil }
             hosting.cacheDisplay(in: bounds, to: bitmap)
             if distinctColorCount(in: bitmap) >= colorFloor {
+                inspect(hosting)
                 return bitmap
             }
         } while Date() < deadline
         return nil
-    }
-
-    /// Whether two captures of the same view at the same size draw the
-    /// same thing from `fromX` on. Two segments differ only in what their
-    /// elbow hides, so everything past it has to match —
-    /// which is the same statement as "the bolts line up", made without
-    /// hunting for the bolt. A channel may differ by two levels of 255:
-    /// the cable is a gradient, the system dithers a gradient, and the
-    /// dither falls differently under a mask that hides something than
-    /// under one that hides nothing. A bolt one pixel out of place
-    /// differs by most of the scale.
-    private static func capturesMatch(
-        _ lhs: NSBitmapImageRep?, _ rhs: NSBitmapImageRep?,
-        fromX: CGFloat, width: CGFloat
-    ) -> Bool {
-        guard let lhs, let rhs, lhs.pixelsWide == rhs.pixelsWide,
-              lhs.pixelsHigh == rhs.pixelsHigh else { return false }
-        let scale = CGFloat(lhs.pixelsWide) / width
-        for y in 0..<lhs.pixelsHigh {
-            for x in Int(fromX * scale)..<lhs.pixelsWide {
-                guard let left = lhs.colorAt(x: x, y: y)?
-                        .usingColorSpace(.deviceRGB),
-                      let right = rhs.colorAt(x: x, y: y)?
-                        .usingColorSpace(.deviceRGB) else { return false }
-                func near(_ lhs: CGFloat, _ rhs: CGFloat) -> Bool {
-                    abs(Int(channel(lhs)) - Int(channel(rhs))) <= 2
-                }
-                guard near(left.redComponent, right.redComponent),
-                      near(left.greenComponent, right.greenComponent),
-                      near(left.blueComponent, right.blueComponent)
-                else { return false }
-            }
-        }
-        return true
     }
 
     /// Whether two captures of the same view at the same size draw the
@@ -12802,58 +13114,6 @@ private enum RotorFSUIViewTests {
             fail("a capture can be sampled at \(x), \(y)")
         }
         return color
-    }
-
-    /// Whether `view`, at `width`, holds more than the window's 600 pt
-    /// minimum height and still takes less than that: its ideal height is
-    /// all of its rows, and what it answers a proposal of one point tall is
-    /// the least it takes. A scroller takes the one point; a stack of rows
-    /// insists on all of them.
-    private static func scrollsPastTheWindow<V: View>(
-        _ view: V, width: CGFloat
-    ) -> Bool {
-        let controller = NSHostingController(rootView: view)
-        let ideal = controller.sizeThatFits(
-            in: CGSize(width: width, height: .infinity)).height
-        let least = controller.sizeThatFits(
-            in: CGSize(width: width, height: 1)).height
-        return ideal > 600 && least < 600
-    }
-
-    /// A card's fill on a captured Map, 6 pt under its top edge, where
-    /// its padding leaves nothing but the fill. The Map sits in the middle
-    /// of its window, so where a card begins depends on what it holds:
-    /// the edge is found down column `x`, as `cardTop` describes.
-    private static func cardFill(
-        in rep: NSBitmapImageRep, x: CGFloat, ground: NSColor,
-        width: CGFloat
-    ) -> NSColor? {
-        cardTop(in: rep, x: x, ground: ground, width: width).map {
-            color(of: rep, x: x, y: $0 + 6, width: width)
-        }
-    }
-
-    /// How far down a captured Map the card in column `x` begins: the
-    /// first point from which the column stays off the ground's colour for
-    /// 8 pt. A line across the Map is thinner than that and is passed
-    /// over: with Reduce Transparency on, a 2 pt hairline runs across the
-    /// window above the cards, and the first point off the ground would
-    /// be on it.
-    private static func cardTop(
-        in rep: NSBitmapImageRep, x: CGFloat, ground: NSColor,
-        width: CGFloat
-    ) -> CGFloat? {
-        let height = CGFloat(rep.pixelsHigh) * width / CGFloat(rep.pixelsWide)
-        var y: CGFloat = 2
-        while y < height - 8 {
-            if (0..<8).allSatisfy({
-                color(of: rep, x: x, y: y + CGFloat($0), width: width) != ground
-            }) {
-                return y
-            }
-            y += 1
-        }
-        return nil
     }
 
     /// Whether a card's fill stands off the page under it as a grouped

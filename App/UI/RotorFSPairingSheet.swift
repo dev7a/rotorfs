@@ -444,7 +444,8 @@ struct RotorFSTrustRequestSheet: View {
 }
 
 /// The two Macs joined by the cable: their 64 pt pictures either side of
-/// the Map's own line, in the same colours, with the bolt in the middle.
+/// a line in the link's cable colours, cyan to violet, with the bolt in
+/// the middle.
 struct RotorFSMapPairGlyphs: View {
     let localModelCode: String?
     let peerModelCode: String?
@@ -459,7 +460,7 @@ struct RotorFSMapPairGlyphs: View {
                         colors: colors.cable,
                         startPoint: .leading, endPoint: .trailing))
                     .frame(height: 4)
-                RotorFSMapLinkNode(isSolid: true)
+                RotorFSPairingLinkNode()
             }
             .frame(width: 96)
             RotorFSMacPicture(modelCode: peerModelCode, size: 64)
@@ -507,5 +508,29 @@ struct RotorFSMapPairingCodeText: View {
         guard groups.count == 2 else { return Text(display) }
         let separator = Text(" \u{00B7} ").foregroundStyle(.tertiary)
         return Text("\(Text(String(groups[0])))\(separator)\(Text(String(groups[1])))")
+    }
+}
+
+/// The node in the middle of the sheet's cable: a disc in the cable's
+/// colours wearing the bolt, in a soft ring.
+private struct RotorFSPairingLinkNode: View {
+    @Environment(\.rotorFSLinkColors) private var colors
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(colors.cableMiddle)
+                .opacity(0.18)
+                .frame(width: 48, height: 48)
+            Circle()
+                .fill(LinearGradient(
+                    colors: colors.cable,
+                    startPoint: .topLeading, endPoint: .bottomTrailing))
+                .frame(width: 36, height: 36)
+            Image(systemName: "bolt.fill")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(colors.nodeGlyph)
+        }
+        .frame(width: 48, height: 48)
     }
 }
