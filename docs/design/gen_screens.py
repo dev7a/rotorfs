@@ -354,12 +354,13 @@ class Kit:
     def segment(self, title, read, write, first, last, glyph="bolt", gap=16):
         """One Mac's share of the link column: its cable, the link's name and
         its two rates. Further Macs hang off the first cable by a spine."""
-        inset = 0 if first else 28
+        drop = 20  # how far from This Mac the spine leaves the first cable
+        inset = 0 if first else drop + 18
         spine = ""
         if first and not last:
-            spine = self.trunk(10, 36, 0)
+            spine = self.trunk(drop, 36, 0)
         if not first:
-            spine = self.elbow(10, 18, gap) + ("" if last else self.trunk(10, -gap, 0))
+            spine = self.elbow(drop, 18, gap) + ("" if last else self.trunk(drop, -gap, 0))
         return (f'<div style="position: relative; align-self: stretch; width: 240px; display: flex; flex-direction: column; align-items: center; padding-top: 16px">{spine}'
                 f'<div style="width: 240px; height: 44px; display: flex; align-items: center">{self.cable("left", width=98 - inset, inset=inset)}'
                 f'{self.node(glyph=glyph, label=title + ", moving data")}{self.cable("right")}</div>'
