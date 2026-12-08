@@ -4,7 +4,7 @@
 //! would or runs it, instead of libdispatch running it on a null reader.
 use super::*;
 use crate::{
-    cache::TLRemoteReaderRangeBankCount,
+    cache::{CELLS, SLOTS, TLRemoteReaderRangeBankCount},
     cache::{publish_bank, reserve_banks},
     dispatch_hooks::{self, Hold},
     protocol::{TLRangeDepth, TLRangePayloadBytes},
@@ -12,6 +12,9 @@ use crate::{
 use std::{cell::Cell, ffi::c_uint};
 const BANK: u64 = TLRangeDepth as u64 * TLRangePayloadBytes as u64;
 const RANGE: u64 = BANK * TLRemoteReaderRangeBankCount as u64;
+/// The slab under the fixture's pool, a byte for each slot: no test reads a
+/// payload, so nothing touches it.
+static SLAB: [u8; SLOTS] = [0; SLOTS];
 /// Fields drop in order: the hold goes before the worker releases its
 /// executor, whose address a later queue may take.
 struct Fixture {
@@ -80,19 +83,33 @@ impl Fixture {
             // SAFETY: the condition owns the cache; the output holds count banks.
             assert!(unsafe { reserve_banks(&mut state.cache, banks.as_mut_ptr(), count as u32) });
             if publish {
+                let pool = state
+                    .cache
+                    .pool(SLAB.as_ptr().cast_mut(), SLAB.len(), 1)
+                    .unwrap();
                 for (i, bank) in banks[..count].iter().enumerate() {
                     let stopped = self.worker.stopped.load(Ordering::Acquire);
+                    let length = (range.length - i as u64 * BANK).min(BANK);
+                    // The producer's slots, one for each cell: a published
+                    // bank takes them, and a refused one leaves them.
+                    let mut slots = [0; CELLS];
+                    let slots = &mut slots[..crate::cell::cells(length) as usize];
+                    assert!(pool.take(slots));
                     // SAFETY: a bank this fixture reserved, under the condition.
                     let published = unsafe {
                         publish_bank(
                             &mut state.cache,
                             *bank,
                             range.offset + i as u64 * BANK,
-                            (range.length - i as u64 * BANK).min(BANK) as u32,
+                            length as u32,
                             stopped,
+                            slots,
                         )
                     };
                     assert_eq!(published, !stopped);
+                    if !published {
+                        pool.give(slots);
+                    }
                 }
             }
             range
@@ -113,11 +130,7 @@ fn demand_completion_preserves_failure_and_consumes_error_once() {
         assert!(f.begin(7, 19, RotorFSCacheDemand as u32));
         assert!(!f.begin(7, 19, RotorFSCacheDemand as u32));
         assert_eq!(f.arrive(code, code == 0), 19);
-        let mut copy = CopyView {
-            offset: 0,
-            length: 0,
-            bank: 0,
-        };
+        let mut copy = CopyView::default();
         // SAFETY: live owner with completed producer, output local and disjoint.
         assert_eq!(
             // SAFETY: completed worker and disjoint stack output remain live.
@@ -228,6 +241,39 @@ fn stop_and_drain_discard_late_data_and_allow_joined_restart() {
         f.arrive(0, true);
     }
 }
+/// A lane that starts on a new queue pair forgets its pool: the cache drops
+/// the old slab's pool with every bank's table, so nothing it publishes
+/// names a slot of that slab, and the pool the next read takes starts full.
+/// What the worker published as a failure, its fence and its stop stay as
+/// they are: only a restart lifts those.
+#[test]
+fn a_new_lane_forgets_the_pool_and_every_bank() {
+    let f = Fixture::new();
+    assert!(f.begin(0, BANK, RotorFSCacheDemand as u32));
+    assert_eq!(f.arrive(0, true), BANK);
+    // SAFETY: the producer completed; this thread alone touches the worker.
+    unsafe {
+        let old = (*f.worker.state.get())
+            .cache
+            .pool(SLAB.as_ptr().cast_mut(), SLAB.len(), 1)
+            .unwrap();
+        assert_eq!(old.free(), SLOTS - CELLS);
+        assert!((*f.worker.state.get()).cache.contains(0));
+        f.worker.fence().set();
+        f.worker.forget_pool();
+        assert!(!(*f.worker.state.get()).cache.contains(0));
+        assert!(!(*f.worker.state.get()).cache.in_flight);
+        assert!(f.worker.fence().is_set(), "only a restart lifts the fence");
+        // The same slab again, as a new queue pair's may lie where the old
+        // one's did: a new pool, with every slot free.
+        let new = (*f.worker.state.get())
+            .cache
+            .pool(SLAB.as_ptr().cast_mut(), SLAB.len(), 1)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert_eq!(new.free(), SLOTS);
+    }
+}
 #[test]
 fn stopped_queued_job_never_enters_reader_stream() {
     let f = Fixture::new();
@@ -334,16 +380,20 @@ fn streaming_files_cap_each_others_windows_at_their_pool_share() {
     const MIB: u64 = TLRangePayloadBytes as u64;
     // Other streaming files, then this file's read-ahead front in MiB after
     // the first fill and after the stream reads 12 MiB, with pool shares of
-    // 144, 72, 36, 24 and 18 MiB. Refills wait for half the window, at most a
-    // range: alone or beside one other stream, the 48 MiB policy window fits
-    // the share and the 12 MiB gap stays under 24; beside three, the first
-    // fill stops after one range with 12 MiB left, under 18.
-    for (others, first, front) in [
-        (&[][..], 48, 48),
-        (&[9][..], 48, 48),
-        (&[9, 11, 13][..], 24, 12 + 36),
-        (&[9, 11, 13, 15, 17][..], 24, 12 + 24),
-        (&[9, 11, 13, 15, 17, 19, 21][..], 18, 12 + 18),
+    // 144, 72, 48, 36, 24 and 18 MiB. Refills wait for half the window, at most
+    // a range: alone or beside one other stream, the 72 MiB policy window fits
+    // the share and the 12 MiB gap stays under 24; beside two, the 48 MiB share
+    // caps it; beside three, the first fill stops after one range with 12 MiB
+    // left, under 18.
+    for (policy, others, first, front) in [
+        (2 * RANGE, &[][..], 48, 48),
+        (2 * RANGE, &[9][..], 48, 48),
+        (3 * RANGE, &[][..], 72, 72),
+        (3 * RANGE, &[9][..], 72, 72),
+        (3 * RANGE, &[9, 11][..], 48, 48),
+        (3 * RANGE, &[9, 11, 13][..], 24, 12 + 36),
+        (3 * RANGE, &[9, 11, 13, 15, 17][..], 24, 12 + 24),
+        (3 * RANGE, &[9, 11, 13, 15, 17, 19, 21][..], 18, 12 + 18),
     ] {
         let (first, front) = (first * MIB, front * MIB);
         let f = Fixture::new();
@@ -361,7 +411,7 @@ fn streaming_files_cap_each_others_windows_at_their_pool_share() {
             for &other in others {
                 demand_admit(worker, other, true);
             }
-            select(worker, 7, RANGE * 10, 0, 2 * RANGE);
+            select(worker, 7, RANGE * 10, 0, policy);
             demand_admit(worker, 7, true);
             demand_finished(worker, 7, true, true);
         }
@@ -537,12 +587,16 @@ mod concurrent {
                 let mut view = CopyView {
                     offset: 99,
                     length: 99,
-                    bank: 99,
+                    slots: [99; crate::cache::CELLS],
+                    ..CopyView::default()
                 };
                 // SAFETY: the owner outlives the scope. The condition
                 // serializes all cache access; only this waiter owns the output.
                 let status = unsafe { prepare(address as *mut Worker, 100, 7, 19, &mut view) };
-                assert_eq!((view.offset, view.length, view.bank), (99, 99, 99));
+                assert_eq!(
+                    (view.offset, view.length, view.slots),
+                    (99, 99, [99; crate::cache::CELLS])
+                );
                 status
             });
             // The waiter submits under the condition before it waits.
@@ -932,4 +986,184 @@ fn control_end_with_a_demand_lease_fences_the_lane_and_begin_refuses() {
     // SAFETY: the condition is held.
     let error = unsafe { idle_error_locked(ptr::from_ref(f.worker.as_ref())) };
     assert_eq!(error, libc::ENOTCONN);
+}
+
+#[test]
+fn staged_range_and_inline_finish_respect_exclusive_joining_and_handle_switch() {
+    let f = Fixture::new();
+    let worker = ptr::from_ref(f.worker.as_ref());
+    // SAFETY: exclusive fixture setup.
+    unsafe {
+        select(worker, 7, RANGE * 10, 0, 2 * RANGE);
+        assert!(
+            f.worker
+                .begin(RANGE * 10, RANGE, RANGE, RotorFSCacheDemand as u32)
+        );
+        // Advance high_water so begin_staged qualifies (desired >= 24 MiB).
+        select(worker, 7, RANGE * 10, RANGE, 2 * RANGE);
+        // While an exclusive owner holds the lane, staging is declined.
+        exclusive_begin(worker);
+        assert!(f.worker.stage_next().is_none());
+        exclusive_end(worker);
+        // While a caller is joining, staging is declined.
+        f.worker.joining.store(1, Ordering::SeqCst);
+        assert!(f.worker.stage_next().is_none());
+        f.worker.joining.store(0, Ordering::SeqCst);
+        // Normal case: stage_next reserves the next 24 MiB range.
+        let (staged, _, count) = f.worker.stage_next().expect("staged range");
+        assert_eq!(
+            (staged.handle, staged.offset, staged.length, count),
+            (7, 2 * RANGE, RANGE, 8)
+        );
+        // If exclusive_begin arrives before promotion, promote_staged declines
+        // and abort_staged cleans up.
+        exclusive_begin(worker);
+        assert!(!f.worker.promote_staged());
+        exclusive_end(worker);
+        // If joining arrives before promotion, promote_staged declines.
+        f.worker.joining.store(1, Ordering::SeqCst);
+        assert!(!f.worker.promote_staged());
+        f.worker.joining.store(0, Ordering::SeqCst);
+        // If foreground switches to another handle, promote_staged declines.
+        select(worker, 9, RANGE * 10, 0, 2 * RANGE);
+        assert!(!f.worker.promote_staged());
+        f.worker.abort_staged();
+        // Switch back to handle 7, stage again, and verify promote_staged succeeds.
+        select(worker, 7, RANGE * 10, RANGE, 2 * RANGE);
+        let (staged, _, _) = f.worker.stage_next().expect("staged again");
+        assert!(f.worker.promote_staged());
+        assert_eq!((*f.worker.state.get()).range.offset, staged.offset);
+        // Inline finish returns Some(next) on same handle without submitting to
+        // the executor when joining == 0, and falls back to executor submission
+        // when joining != 0.
+        let submitted_before = f.submitted();
+        select(worker, 7, RANGE * 10, 2 * RANGE, 2 * RANGE);
+        let inline_next = f.worker.finish(0, None, false, true);
+        assert!(inline_next.is_some());
+        assert_eq!(
+            f.submitted(),
+            submitted_before,
+            "chained inline without GCD submit"
+        );
+        f.worker.joining.store(1, Ordering::SeqCst);
+        select(worker, 7, RANGE * 10, 3 * RANGE, 2 * RANGE);
+        let yielded = f.worker.finish(0, None, false, true);
+        f.worker.joining.store(0, Ordering::SeqCst);
+        assert!(yielded.is_none(), "yielded to executor when joining");
+        assert_eq!(f.submitted(), submitted_before + 1);
+    }
+}
+
+#[test]
+fn select_and_prepare_fuses_selection_high_water_and_pinning() {
+    let f = Fixture::new();
+    let worker = ptr::from_ref(f.worker.as_ref()).cast_mut();
+    // SAFETY: exclusive fixture setup.
+    unsafe {
+        // Publish two speculative banks for handle 7 (ahead = 0 so arrive does
+        // not auto-chain another prefetch) and one demand bank for handle 9.
+        select(worker, 7, RANGE * 10, 0, 0);
+        assert!(f.begin(
+            0,
+            2 * BANK,
+            crate::cache::RotorFSCacheExplicitPrefetch as u32
+        ));
+        assert_eq!(f.arrive(0, true), 2 * BANK);
+        select(worker, 9, RANGE * 10, 0, 0);
+        assert!(f.begin(0, BANK, RotorFSCacheDemand as u32));
+        assert_eq!(f.arrive(0, true), BANK);
+
+        // `reselect = true` selects handle 7 and pins bank 0 under one lock.
+        let mut view = CopyView::default();
+        assert_eq!(
+            select_and_prepare(
+                worker,
+                7,
+                RANGE * 10,
+                0,
+                2 * RANGE,
+                BANK as usize,
+                true,
+                &mut view,
+            ),
+            0
+        );
+        assert_eq!(
+            (view.offset, view.length, view.consumed),
+            (0, BANK as u32, 0)
+        );
+        assert!(f.worker.speculating.load(Ordering::Relaxed));
+
+        // `reselect = false` updates `high_water` and pins bank 1 without
+        // disturbing the selected handle or ahead window.
+        let mut view2 = CopyView::default();
+        assert_eq!(
+            select_and_prepare(
+                worker,
+                7,
+                RANGE * 10,
+                BANK,
+                2 * RANGE,
+                BANK as usize,
+                false,
+                &mut view2,
+            ),
+            0
+        );
+        assert_eq!(
+            (view2.offset, view2.length, view2.consumed),
+            (BANK, BANK as u32, 0)
+        );
+        assert!(f.worker.speculating.load(Ordering::Relaxed));
+
+        // Switching to handle 9 with `ahead = 0` clears `speculating` and pins
+        // its non-speculative bank (`consumed == u32::MAX`).
+        let mut view3 = CopyView::default();
+        assert_eq!(
+            select_and_prepare(worker, 9, RANGE * 10, 0, 0, BANK as usize, true, &mut view3),
+            0
+        );
+        assert_eq!(
+            (view3.offset, view3.length, view3.consumed),
+            (0, BANK as u32, u32::MAX)
+        );
+        assert!(!f.worker.speculating.load(Ordering::Relaxed));
+    }
+}
+
+#[test]
+fn demand_finished_tracks_stream_in_flight_and_resumes_after_blockers_clear() {
+    let f = Fixture::new();
+    let worker = ptr::from_ref(f.worker.as_ref());
+    // SAFETY: exclusive fixture setup and balanced demand announcements.
+    unsafe {
+        select(worker, 7, RANGE * 10, 0, RANGE);
+        demand_admit(worker, 7, true);
+        demand_admit(worker, 9, false);
+        assert!(!f.worker.stream_in_flight.load(Ordering::Acquire));
+        assert!(f.begin(0, 1, RotorFSCacheDemand as u32));
+        assert!(f.worker.stream_in_flight.load(Ordering::Acquire));
+
+        // While the stream is in flight, retiring streaming demand does not
+        // submit another stream or disturb `stream_in_flight`.
+        demand_finished(worker, 7, true, true);
+        assert_eq!(f.submitted(), 1);
+        assert!(f.worker.stream_in_flight.load(Ordering::Acquire));
+
+        // Completing the stream clears `stream_in_flight`; the remaining
+        // random demand blocks prefetch during `finish()`.
+        assert_eq!(f.arrive(0, true), 1);
+        assert!(!f.worker.stream_in_flight.load(Ordering::Acquire));
+        assert_eq!(f.submitted(), 1);
+
+        // Retiring the blocking random demand sees `!stream_in_flight` and
+        // immediately resumes prefetch.
+        demand_finished(worker, 9, false, true);
+        assert_eq!(f.submitted(), 2);
+        assert!(f.worker.stream_in_flight.load(Ordering::Acquire));
+
+        // `forget_pool` and `restart` clear `stream_in_flight`.
+        assert_eq!(f.arrive(0, true), RANGE - 1);
+        assert!(!f.worker.stream_in_flight.load(Ordering::Acquire));
+    }
 }

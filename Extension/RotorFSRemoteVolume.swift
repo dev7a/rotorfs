@@ -75,6 +75,7 @@ final class RotorFSRemoteVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteH
         guard caseFormat != 0 else { return nil }
         capabilities.caseFormat =
             caseFormat == UInt32(TLShareCaseSensitive) ? .sensitive : .insensitiveCasePreserving
+        _ = Self.smallReadsCache.read()
     }
 
     deinit { RotorFSVolumeDestroy(core) }
@@ -823,17 +824,55 @@ final class RotorFSRemoteVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteH
             // file by its identifier, never by its path.
             RotorFSLog.fskit.error("event=read_stored_failure detail=file=\(file) errno=\(code)")
         },
-        smallReads: { _ in smallReadsEnabled() },
+        smallReads: { _ in smallReadsCache.read() },
         followRemovals: { _ in followsRemovals() })
+
+    /// Caches the user's small-reads preference off the serial volume executor
+    /// so the core's 1 Hz check never stalls read admission on `cfprefsd` IPC.
+    private final class SmallReadsSwitch: @unchecked Sendable {
+        private let lock = NSLock()
+        private let queue = DispatchQueue(
+            label: "com.dev7a.RotorFS.small-reads-preference", qos: .utility)
+        private var cached = true
+        private var refreshing = false
+
+        /// Returns the cached switch immediately and schedules one background
+        /// refresh if none is already in flight.
+        func read() -> Bool {
+            let (value, schedule): (Bool, Bool) = lock.withLock {
+                let schedule = !refreshing
+                if schedule { refreshing = true }
+                return (cached, schedule)
+            }
+            if schedule {
+                queue.async { [self] in
+                    let fresh = RotorFSRemoteVolume.smallReadsEnabled()
+                    lock.withLock {
+                        cached = fresh
+                        refreshing = false
+                    }
+                }
+            }
+            return value
+        }
+
+        func store(_ value: Bool) {
+            lock.withLock { cached = value }
+        }
+    }
+
+    private static let smallReadsCache = SmallReadsSwitch()
 
     /// The user's "Use an extra processor core for small reads" switch
     /// (RotorFSSmallReadsPreference in the App): on unless the suite of the
     /// App Group the bundle's Info.plist names holds false under
     /// RotorFSVolumeSmallReadsKey, and on for a bundle that names none. It
     /// synchronizes the suite first, so it sees the App's latest write; the
-    /// core asks at most once a second.
+    /// core asks at most once a second via `smallReadsCache` off-executor.
     static func smallReadsEnabled() -> Bool {
-        switchEnabled(RotorFSVolumeSmallReadsKey)
+        let enabled = switchEnabled(RotorFSVolumeSmallReadsKey)
+        smallReadsCache.store(enabled)
+        return enabled
     }
 
     /// The user's removals switch, "Watch for items other Macs remove"

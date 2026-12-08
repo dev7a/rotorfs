@@ -289,6 +289,7 @@ private enum RotorFSVerbsLayoutTests {
         check("IBV_QP_DEST_QPN", Int(IBV_QP_DEST_QPN.rawValue), 1048576)
         check("IBV_ACCESS_LOCAL_WRITE", Int(IBV_ACCESS_LOCAL_WRITE.rawValue), 1)
         check("IBV_WC_SUCCESS", Int(IBV_WC_SUCCESS.rawValue), 0)
+        check("IBV_WC_LOC_LEN_ERR", Int(IBV_WC_LOC_LEN_ERR.rawValue), 1)
         check("IBV_WC_WR_FLUSH_ERR", Int(IBV_WC_WR_FLUSH_ERR.rawValue), 5)
         check("IBV_WC_SEND", Int(IBV_WC_SEND.rawValue), 0)
         check("IBV_WC_RECV", Int(IBV_WC_RECV.rawValue), 128)

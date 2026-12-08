@@ -1,12 +1,15 @@
 //! Pending filesystem writes. The volume condition serializes admission and
-//! membership; its serial executor borrows immutable batches through I/O.
+//! membership; its serial executor, or the flusher job the executor hands a
+//! batch to, borrows immutable batches through I/O.
 //! Admission reserves a write's place and storage in the order FSKit sends
 //! writes, and its copier fills the storage outside the condition: a batch
 //! takes only filled writes. A batch is one file's writes in admission order,
 //! wherever they lie in the file, which one write transaction sends as a
 //! table of ranges; none of them overlaps another. A batch retains its files
-//! and payloads even if membership is removed. The executor drops the settled
-//! batch before waking memory-capacity waiters.
+//! and payloads even if membership is removed. Whichever sent the batch
+//! takes its settled writes out of their counts under the condition and
+//! frees their payloads once it is released, so nothing that waits for the
+//! condition waits for a batch's megabytes to be freed.
 use crate::{file_state::Object, protocol};
 use std::{
     cell::{Cell, UnsafeCell},
@@ -68,8 +71,8 @@ pub(super) struct Buffer {
     writes: Vec<Rc<Write>>,
     pub(super) last: u64,
     pub(super) bytes: u64,
-    /// The bytes of the batch the executor is sending, part of `bytes`
-    /// until it settles.
+    /// The bytes of the batch being sent, part of `bytes` until it
+    /// settles.
     pub(super) sending: u64,
 }
 impl Buffer {
@@ -106,6 +109,12 @@ impl Buffer {
         });
         self.writes.push(Rc::clone(&write));
         write
+    }
+    /// Whether a write admitted up to sequence `through` is still buffered.
+    pub(super) fn pending(&self, through: u64) -> bool {
+        self.writes
+            .first()
+            .is_some_and(|write| write.sequence <= through)
     }
     pub(super) fn has_file(&self, file: *mut c_void) -> bool {
         self.writes.iter().any(|w| w.file.pointer == file)

@@ -186,7 +186,10 @@ pub(crate) struct Endpoint {
 impl Endpoint {
     /// `depth` slots of `message` bytes on the device `name`, on its route
     /// `gid` when one is given (endpoint::create_helper), or the failed
-    /// step's errno, named on standard error.
+    /// step's errno, named on standard error. ENOMEM is the device's
+    /// refusal of the queue pair itself, and nothing else: any other
+    /// step's ENOMEM is ENOBUFS (`endpoint::creation_error`), since a
+    /// probe's host takes ENOMEM for a port with no queue pair to give.
     pub(crate) fn open(
         name: &CStr,
         gid: Option<&[u8; 16]>,
@@ -215,7 +218,7 @@ impl Endpoint {
                 setup.created.stage, setup.created.error, setup.created.retained
             ),
         });
-        Err(setup.error)
+        Err(endpoint::creation_error(&setup))
     }
     /// The endpoint of `owner`, whose view is `view`, on the device `name`,
     /// with a fence the link watcher sets once that device loses its peer.

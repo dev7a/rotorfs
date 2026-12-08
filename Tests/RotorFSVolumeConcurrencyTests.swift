@@ -10,10 +10,12 @@ import Synchronization
 // concurrent-volume mode runs the concurrent reads
 // (RotorFSVolumeConcurrentReadTests.swift); the default mode runs the
 // extension's reader (RotorFSShareReader) as the mount runs it, then the
-// metadata file barriers below, with the metadata sibling's peers
+// Agent's link under several mounted folders, then the metadata file
+// barriers below, with the metadata sibling's peers
 // (RotorFSVolumeMetadataChannel.swift). Each volume runs over production Rust
 // readers whose control channels this executable serves on socket pairs,
-// owned by fixtures (StripeReader), with RDMA transports over made-up verbs
+// owned by fixtures (StripeReader), whose RDMA lanes attach to the Agent's
+// link, hosted in this process over made-up verbs
 // (RotorFSVolumeVerbs.swift), and a credential broker in this process
 // (RotorFSVolumeBroker.swift). Naming cases on the command line runs those
 // alone.
@@ -25,14 +27,17 @@ import Synchronization
 // MARK: - The extension's reader
 
 /// The extension's reader as the mount runs it, which no other case here
-/// runs unmodified. An RDMA primary connects through RotorFSShareReader and
-/// selects the device its route names, the one device of that name whose
-/// port carries its route's GID; the share's name it reports keeps a leading
-/// byte-order mark, as the broker client's decoding of the credential's name
-/// does, which the mount compares it with. A lane admitted through
-/// RotorFSReaderAdmitLanes connects as the reader's lane, over the lane
-/// credential's route: its hello sends that route's GIDs and it selects that
-/// route's device.
+/// runs unmodified. An RDMA primary connects through RotorFSShareReader over
+/// the region its credential names: its lane attaches to the Agent's link,
+/// which the Agent's part makes on the device the route names, the one
+/// device of that name whose port carries the route's GID, and the reader
+/// opens no device and makes no queue pair. The share's name it reports
+/// keeps a leading byte-order mark, as the broker client's decoding of the
+/// credential's name does, which the mount compares it with. A lane admitted
+/// through RotorFSReaderAdmitLanes connects as the reader's lane, over the
+/// lane credential's route: its hello sends that route's GIDs and the ID of
+/// the link the broker attached it to, which is made on that route's
+/// device.
 private func readerShellTests() {
     let laneClient = gid(0x31)
     let laneServer = gid(0x41)
@@ -47,7 +52,13 @@ private func readerShellTests() {
     let trust = UUID()
     let share = UUID()
     let connection = UUID()
-    let (primaryEnd, primaryPeer) = socketPair()
+    // The Agent's part attaches the primary's lane to the link to the peer
+    // over the primary's route, which it makes on the device of that route
+    // among the offered ones, and relays the lane's control channel.
+    let agentPeer = AgentPeer()
+    let queuePairs = queuePairsCreated.load(ordering: .sequentiallyConsistent)
+    let primaryLane = agentLane(to: agentPeer, trust: trust, share: share)
+    let (primaryEnd, primaryPeer) = (primaryLane.readerEnd, primaryLane.peer)
     let primaryServed = serveRDMALane(
         primaryPeer, trust: trust, share: share, name: name, count: 2, index: 0, client: clientGID,
         server: serverGID)
@@ -55,7 +66,8 @@ private func readerShellTests() {
     let setup = RotorFSShareReader.Setup(
         trust: trust, share: share, connection: connection, brokerSocket: brokerSocketPath(),
         brokerPID: getpid(), brokerRoot: brokerRoot(), telemetryPath: "", device: "rdma_test",
-        clientGID: clientGID, serverGID: serverGID, write: false, tcp: false, lanes: 2)
+        clientGID: clientGID, serverGID: serverGID, write: false, tcp: false, lanes: 2,
+        region: primaryLane.folder.region)
     do throws(RotorFSReaderError) {
         reader = try RotorFSShareReader.connect(setup, control: primaryEnd)
     } catch {
@@ -70,11 +82,14 @@ private func readerShellTests() {
         check(
             devices[1].selections.load(ordering: .sequentiallyConsistent) == 1
                 && devices[1].proved.load(ordering: .sequentiallyConsistent),
-            "the primary selects and proves its device")
+            "the primary's link is made on its route's device, selected and proved once")
         check(
             devices[0].selections.load(ordering: .sequentiallyConsistent) == 0
                 && devices[2].selections.load(ordering: .sequentiallyConsistent) == 0,
             "no other device")
+        check(
+            queuePairsCreated.load(ordering: .sequentiallyConsistent) == queuePairs + 1,
+            "the primary's lane has one queue pair, its link's")
         guard let shareName = primary.shareName else { fail("the primary names its share") }
         check(
             shareName.utf16.count == 3 && shareName.utf16.first == 0xfeff
@@ -88,6 +103,7 @@ private func readerShellTests() {
             trust: trust, share: share, name: credentialName, descriptor: laneEnd, initialTCP: false
         )
         credential.readWrite = false
+        credential.peer = agentPeer
         credential.rdmaDevice = "rdma_lane1"
         credential.clientGID = laneClient
         credential.serverGID = laneServer
@@ -111,11 +127,14 @@ private func readerShellTests() {
         check(
             devices[2].selections.load(ordering: .sequentiallyConsistent) == 1
                 && devices[2].proved.load(ordering: .sequentiallyConsistent),
-            "the lane selects and proves its device")
+            "the lane's link is made on its route's device, selected and proved once")
         check(
             devices[0].selections.load(ordering: .sequentiallyConsistent) == 0
                 && devices[1].selections.load(ordering: .sequentiallyConsistent) == 1,
             "no other device")
+        check(
+            queuePairsCreated.load(ordering: .sequentiallyConsistent) == queuePairs + 2,
+            "a link's queue pair for each route, and none of a reader's")
         primary.invalidate()
     }
     reader = nil
@@ -125,12 +144,19 @@ private func readerShellTests() {
     }
     _ = Darwin.close(primaryPeer)
     _ = Darwin.close(lanePeer)
+    // Each lane's relay ended with its channel, the Agent's part let the
+    // lane go, and the link its last lane left retired.
+    primaryLane.folder.awaitReleased()
+    check(
+        eventually { devices.allSatisfy { !$0.carriesQueuePair } },
+        "each link retires once its last lane left it")
     offerDevices([])
 }
 
 // MARK: - The metadata file barriers
 
-/// A reader whose prefetch a case holds in its DMA.
+/// A reader whose prefetch a case holds in its DMA: the first group of cells
+/// its lane's server sends once the case armed the gate.
 final class MetadataPrefetchReader: StripeReader, @unchecked Sendable {
     let gatePrefetch = Atomic<Bool>(false)
     let dmaActive = Atomic<Bool>(false)
@@ -140,27 +166,36 @@ final class MetadataPrefetchReader: StripeReader, @unchecked Sendable {
 
     override func observeReadRequest(_ record: ReadRecord) { requests.add() }
 
-    override func pollReceives(_ count: UInt32) -> Bool {
-        guard gatePrefetch.exchange(false, ordering: .sequentiallyConsistent) else {
-            return super.pollReceives(count)
-        }
+    override func groupArrives(wait: Bool) -> Bool {
+        guard gatePrefetch.load(ordering: .sequentiallyConsistent) else { return true }
+        // The prefetch's DMA is in flight once its client polls with nothing
+        // posted since its last poll: a client that may have a cell to send
+        // first sends it.
+        guard wait else { return false }
+        gatePrefetch.store(false, ordering: .sequentiallyConsistent)
         dmaActive.store(true, ordering: .sequentiallyConsistent)
         arrived?.signal()
-        awaitSignal(released!, "the case releases the prefetch")
-        let polled = super.pollReceives(count)
-        dmaActive.store(false, ordering: .sequentiallyConsistent)
-        return polled
+        return true
     }
 
-    override func willRetireTransport() {
-        check(
-            !dmaActive.load(ordering: .sequentiallyConsistent),
-            "no DMA is in flight when the transport retires")
+    /// The held prefetch lands once the case released it.
+    override func groupMayLand() -> Bool {
+        guard dmaActive.load(ordering: .sequentiallyConsistent) else { return true }
+        return released!.wait(timeout: .now()) == .success
+    }
+
+    override func groupAbandonment() -> @Sendable () -> Void {
+        { [weak self] in self?.dmaActive.store(false, ordering: .sequentiallyConsistent) }
+    }
+
+    override func completeGroup(batch: Bool) -> Bool {
+        dmaActive.store(false, ordering: .sequentiallyConsistent)
+        return true
     }
 }
 
-/// A volume over a TCP session whose metadata `serve` answers, with one
-/// file, "fixture", looked up and opened.
+/// A volume over a session whose metadata its control's server answers, with
+/// one file, "fixture", looked up and opened.
 private func prefetchVolume(_ reader: some ReaderOwner) -> (volume: FSVolume, file: RotorFSFileItem) {
     let volume = makeVolume(reader, root: directoryFacts(), name: "metadata-prefetch")
     guard let file = lookup(volume, root(volume), "fixture") else {
@@ -170,8 +205,8 @@ private func prefetchVolume(_ reader: some ReaderOwner) -> (volume: FSVolume, fi
     return (volume, file)
 }
 
-/// The TCP session's metadata for a prefetch volume: every file is the
-/// fixture, of `size` bytes, and `close` sees each Close.
+/// The session's metadata for a prefetch volume: every file is the fixture,
+/// of `size` bytes, and `close` sees each Close.
 private func servePrefetchMetadata(
     _ peer: Int32, size: UInt64, close: @escaping @Sendable (TLShareRequestWire) -> Void,
     done: DispatchSemaphore
@@ -218,11 +253,10 @@ private func servePrefetchMetadata(
 /// A close waits for the speculation of its own file, and keeps an
 /// unrelated file's banks.
 private func metadataCloseWaitsForSpeculation() {
-    let (reader, peer) = tcpSession(MetadataPrefetchReader.self)
+    let (reader, peer) = rdmaSession(MetadataPrefetchReader.self)
     let size = UInt64(66 * payloadBytes)
     openHandle(reader, peer, handle: 123, size: size, allocated: 0)
     openHandle(reader, peer, handle: 456, size: size, allocated: 0)
-    cacheTransport(reader)
     let peerDone = DispatchSemaphore(value: 0)
     let closes = Counter()
     servePrefetchMetadata(
@@ -285,10 +319,9 @@ private func metadataCloseWaitsForSpeculation() {
 /// close returned and the file reopened under the same handle, a read of
 /// that range goes to the server, not to the retired bank.
 private func metadataCloseRetiresItsSpeculation() {
-    let (reader, peer) = tcpSession(MetadataPrefetchReader.self)
+    let (reader, peer) = rdmaSession(MetadataPrefetchReader.self)
     let size = UInt64(66 * payloadBytes)
     openHandle(reader, peer, handle: 123, size: size, allocated: 0)
-    cacheTransport(reader)
     let peerDone = DispatchSemaphore(value: 0)
     let closes = Counter()
     servePrefetchMetadata(peer, size: size, close: { _ in closes.add() }, done: peerDone)
@@ -375,9 +408,7 @@ private func metadataOtherFileProgress() {
     // The second file's stat kept its ready bank.
     check(f.gate.reads[0].count == 1, "the second file stays cached")
     check(!arrived(finished), "the first file's read is held")
-    check(
-        f.gate.resourceRetirements.count == 0 && f.gate.controlRetirements.count == 0,
-        "nothing retired")
+    check(f.gate.controlRetirements.count == 0, "nothing retired")
     f.gate.releaseLane(1)
     awaitSignal(finished)
     f.retire()
@@ -439,9 +470,7 @@ private func metadataCloseOnlyItsFile(reclaim: Bool, sibling: Bool) {
     if let channel { check(channel.closes.count == 1, "the sibling carried the close") }
     check(f.file.file.handle == 0, "the closed file holds no handle")
     check(!arrived(doneB), "the second file's read is still held")
-    check(
-        f.gate.resourceRetirements.count == 0 && f.gate.controlRetirements.count == 0,
-        "nothing retired")
+    check(f.gate.controlRetirements.count == 0, "nothing retired")
     let reads = f.gate.reads[0].count
     startRead(f.volume, f.secondFile, 0, warm, warmRead)
     awaitSignal(warmed)
@@ -489,8 +518,7 @@ private func metadataFailureKeepsSiblingDMA(payload: Bool) {
         corruptReadDescriptor.armed == -1 && f.lanes[0].sessionFailed,
         "the damaged reply failed the session")
     check(
-        held.object != nil && f.gate.resourceRetirements.count == 0
-            && f.gate.controlRetirements.count == 0,
+        held.object != nil && f.gate.controlRetirements.count == 0,
         "the held read keeps its buffer and lanes")
     let stopped = DispatchSemaphore(value: 0)
     handler(f.volume).deactivateVolume(options: []) { _ in stopped.signal() }
@@ -652,40 +680,11 @@ private func metadataCompletedFamilyCannotFailRebind(sibling: Bool) {
         f.lanes = [reader]
     }
     check(!arrived(childRetired), "the old family holds the auxiliary reader")
-    let caseFormat = reader.fileSystemCaseFormat
-    let (descriptor, peer, configured) = credentialChannel(
-        expectedFlags: UInt32(TLShareFlagBulkTCP | TLShareFlagReadWrite), trust: f.trust,
-        share: f.share,
-        config: shareConfig(trust: f.trust, share: f.share))
-    borrowedControls[0].arm(descriptor)
-    let ready = DispatchSemaphore(value: 0)
-    let peerDone = DispatchSemaphore(value: 0)
-    DispatchQueue.global(qos: .userInitiated).async {
-        awaitSignal(configured)
-        if caseFormat != 0 {
-            let request = readRequest(peer, TLShareOperationStatFS)
-            var answer = response(for: request)
-            answer.mode = caseFormat.bigEndian
-            check(sendRecord(peer, answer), "the StatFS reply")
-        }
-        ready.signal()
-        // The replacement lane's read leaves on its uplink; only doorbells
-        // reach this control before its end.
-        check(nextRequest(peer) == nil, "no request on the new control")
-        peerDone.signal()
-    }
-    check(
-        reader.rebind(
-            makeCredential(
-                trust: f.trust, share: f.share, name: "Test", descriptor: descriptor,
-                initialTCP: true))
-            == nil, "the primary rebinds")
-    awaitSignal(ready)
-    f.expectedControlRetirements += 1
-    cacheTransport(reader)
-    reader.stripeCount = 1
-    reader.stripeIndex = 0
-    let newChannel = sibling ? attachMetadata(f, fault: 0) : nil
+    // The replacement lane's reads leave on its link's queue pair: after the
+    // resume's check of the share's case format, only doorbells reach its
+    // control before its end. An RDMA resume attaches the metadata sibling
+    // its credential names, whichever served the old session.
+    let (peer, peerDone, newChannel) = rebindOverRDMA(f)
     if sibling {
         // This case rebinds the reader directly; the volume's own resume
         // resets every old handle first. Open the second file in the new
@@ -702,7 +701,7 @@ private func metadataCompletedFamilyCannotFailRebind(sibling: Bool) {
     }
     // Lane zero's second arrival: the completed read was its first.
     f.gate.waitForArrivals(2, lane: 0)
-    if let newChannel {
+    if sibling {
         guard let record = watchRecord(reader.queue(.metadataWatch)) else {
             fail("the new sibling's watch")
         }
@@ -731,7 +730,7 @@ private func metadataCompletedFamilyCannotFailRebind(sibling: Bool) {
     awaitSignal(childRetired, "the old family's auxiliary reader retires")
     check(!reader.sessionFailed && f.gate.controlRetirements.count == 2, "the new session survives")
     let watch = DispatchSemaphore(value: 0)
-    if let newChannel {
+    if sibling {
         reader.metadataFailedWatch = watch
         newChannel.disconnect()
         awaitSignal(watch)
@@ -741,6 +740,7 @@ private func metadataCompletedFamilyCannotFailRebind(sibling: Bool) {
         reader.failedWatch = watch
         check(shutdown(peer, SHUT_RDWR) == 0, "the new control ends")
         awaitSignal(watch)
+        newChannel.finish()
         reader.failedWatch = nil
     }
     awaitSignal(peerDone)
@@ -775,6 +775,345 @@ private func metadataFileBarrierTests() {
     }
 }
 
+// MARK: - The Agent's link
+
+/// A reader whose lane's server fills its cells from the whole file oracle,
+/// and whose next group of cells a case can hold at its gate.
+final class LinkReader: StripeReader, @unchecked Sendable {
+    let holdNext = Atomic<Bool>(false)
+    private let held = Atomic<Bool>(false)
+    @Guarded var arrived: DispatchSemaphore? = nil
+    @Guarded var released: DispatchSemaphore? = nil
+
+    override func groupArrives(wait: Bool) -> Bool {
+        guard holdNext.load(ordering: .sequentiallyConsistent) else { return true }
+        guard wait else { return false }
+        holdNext.store(false, ordering: .sequentiallyConsistent)
+        held.store(true, ordering: .sequentiallyConsistent)
+        arrived?.signal()
+        return true
+    }
+
+    override func groupMayLand() -> Bool {
+        guard held.load(ordering: .sequentiallyConsistent) else { return true }
+        guard released!.wait(timeout: .now()) == .success else { return false }
+        held.store(false, ordering: .sequentiallyConsistent)
+        return true
+    }
+
+    override func groupAbandonment() -> @Sendable () -> Void {
+        { [weak self] in self?.held.store(false, ordering: .sequentiallyConsistent) }
+    }
+}
+
+/// One mounted folder of a peer: a volume over a session of one RDMA lane,
+/// which the Agent's part attached to its link to the peer, with one file,
+/// "fixture", the whole file oracle, looked up and opened.
+private final class LinkedVolume: @unchecked Sendable {
+    let trust = UUID()
+    let share = UUID()
+    let source = oracleSource()
+    private(set) var reader: LinkReader?
+    private(set) var folder: AgentFolder
+    private(set) var volume: FSVolume?
+    private(set) var file: RotorFSFileItem?
+    private var peer: Int32
+    private var served = DispatchSemaphore(value: 0)
+    /// The metadata sibling a resume attached: its broker socket, the
+    /// server's end of its channel and the signal of that server's end.
+    private var sibling: (socket: String, peer: Int32, served: DispatchSemaphore)?
+
+    private static let siblings = Atomic<Int>(0)
+
+    init(from agentPeer: AgentPeer) {
+        let session = linkSession(LinkReader.self, to: agentPeer, trust: trust, share: share)
+        session.reader.source = source
+        session.reader.stripeCount = 1
+        session.reader.stripeIndex = 0
+        reader = session.reader
+        folder = session.folder
+        peer = session.peer
+        servePrefetchMetadata(peer, size: UInt64(source.count), close: { _ in }, done: served)
+        let made = prefetchVolume(session.reader)
+        volume = made.volume
+        file = made.file
+    }
+
+    /// The lane's channel on its link, as the server drew it.
+    var channel: UInt32 { reader!.verbs!.channel }
+
+    /// The ID of the link the folder is attached to.
+    var link: [UInt8] { bytes(of: folder.region.link) }
+
+    /// Starts a read of `length` bytes at `offset`, and signals `done` once
+    /// it replied: with the oracle's bytes, or with an error when `fails`.
+    func read(_ offset: Int, _ length: Int, fails: Bool = false, _ done: DispatchSemaphore) {
+        let buffer = output(length)
+        let source = source
+        startRead(volume!, file!, offset, buffer) { result, error in
+            check(
+                fails ? (result == nil && error != nil) : (result != nil && error == nil),
+                "the read at \(offset) \(fails ? "fails" : "succeeds"): \(code(error))")
+            if !fails { buffer.verify(source, offset: offset) }
+            done.signal()
+        }
+    }
+
+    /// A read of `length` bytes at `offset` that has replied.
+    func settledRead(_ offset: Int, _ length: Int, fails: Bool = false) {
+        let done = DispatchSemaphore(value: 0)
+        read(offset, length, fails: fails, done)
+        awaitSignal(done, "the read at \(offset) replies")
+    }
+
+    /// The metadata sibling a resume of the folder attaches, which an RDMA
+    /// resume requires: its broker socket and the credential the broker
+    /// answers there, whose channel a server of its own answers with the
+    /// sibling's handshake and then the folder's metadata. A sibling's
+    /// credential names no region.
+    func resumedSibling() -> (socket: String, credential: BrokerCredential) {
+        let number = Self.siblings.add(1, ordering: .sequentiallyConsistent).oldValue
+        let socket = brokerSocket(named: String(format: "LM%04d", number))
+        let (siblingEnd, siblingPeer) = socketPair()
+        let credential = makeCredential(
+            trust: trust, share: share, name: "Test", descriptor: siblingEnd, initialTCP: false)
+        credential.dataLane = false
+        let done = DispatchSemaphore(value: 0)
+        let (trust, share, size) = (trust, share, UInt64(source.count))
+        DispatchQueue.global(qos: .userInitiated).async {
+            serveMetadataHandshake(
+                siblingPeer, trust: trust, share: share,
+                parentID: [UInt8](repeating: 0x41, count: Int(TLShareSessionIDBytes)),
+                parentSecret: [UInt8](repeating: 0x42, count: Int(TLShareSessionSecretBytes)),
+                writable: true, fault: 0, reached: nil, release: nil)
+            servePrefetchMetadata(siblingPeer, size: size, close: { _ in }, done: done)
+        }
+        sibling = (socket, siblingPeer, done)
+        return (socket, credential)
+    }
+
+    /// Resumes the folder's failed session as a granted resume does: the
+    /// Agent's part attaches its lane to the link to `agentPeer`, which it
+    /// makes when none is up, and the primary rebinds onto the credential,
+    /// which names the sibling the case prepared (resumedSibling). Returns
+    /// whether this resume's attach made the link.
+    func resume(to agentPeer: AgentPeer) -> Bool {
+        guard let reader, let sibling else { fail("the folder is mounted, its sibling ready") }
+        check(reader.sessionFailed, "a resume follows a failed session")
+        // The lane the resume replaces leaves the lost link first, as the
+        // Agent's broker stops a relay before it attaches again.
+        folder.detach()
+        let lane = agentLane(to: agentPeer, trust: trust, share: share)
+        let caseFormat = reader.fileSystemCaseFormat
+        let size = UInt64(source.count)
+        let resumed = serveRDMALane(
+            lane.peer, trust: trust, share: share, name: Data("Test".utf8), count: 1, index: 0,
+            client: clientGID, server: serverGID, readWrite: true
+        ) { peer in
+            // The resume checks the share's case format on its primary's
+            // control. The folder's metadata then goes over its sibling,
+            // and what a close synchronizes over the primary's.
+            if caseFormat != 0 {
+                let request = readRequest(peer, TLShareOperationStatFS)
+                var answer = response(for: request)
+                answer.mode = caseFormat.bigEndian
+                check(sendRecord(peer, answer), "the StatFS reply")
+            }
+            let done = DispatchSemaphore(value: 0)
+            servePrefetchMetadata(peer, size: size, close: { _ in }, done: done)
+            done.wait()
+        }
+        let credential = makeCredential(
+            trust: trust, share: share, name: "Test", descriptor: lane.readerEnd, initialTCP: false)
+        credential.metadataSocket = sibling.socket
+        credential.folder = lane.folder
+        let refusal = reader.rebind(credential)
+        check(
+            refusal == nil,
+            "the folder's primary rebinds: \(refusal?.code ?? 0) "
+                + "\(refusal?.message.map { String(cString: $0) } ?? "")")
+        reader.bindLane(takeServedLane(lane.peer))
+        // The session's first control ended with the rebind, and its relay
+        // and its place on the lost link with it.
+        awaitSignal(served, "the first control's server ends")
+        _ = Darwin.close(peer)
+        folder.awaitReleased()
+        check(folder.nameIsGone, "a released folder's region has no name")
+        let made = lane.folder.madeLink
+        folder = lane.folder
+        peer = lane.peer
+        served = resumed
+        return made
+    }
+
+    /// Ejects the folder: its volume stops and its reader goes, its control
+    /// channel and the Agent's relay end, and the Agent's part lets its
+    /// place on the link go.
+    func eject() {
+        guard let volume, let reader else { fail("the folder is mounted") }
+        stop(volume)
+        reader.invalidate()
+        self.volume = nil
+        file = nil
+        self.reader = nil
+        awaitSignal(served, "the folder's server sees its control end")
+        _ = Darwin.close(peer)
+        if let sibling {
+            awaitSignal(sibling.served, "the sibling's server sees its channel end")
+            _ = Darwin.close(sibling.peer)
+        }
+        folder.awaitReleased()
+        check(folder.nameIsGone, "a released folder's region has no name")
+    }
+}
+
+/// Two folders mounted from one peer over one route share one link: the
+/// second folder's attach makes no queue pair, both lanes are channels of
+/// the first's, and both read at once.
+private func linkSharedByVolumes() {
+    let agentPeer = AgentPeer()
+    let created = queuePairsCreated.load(ordering: .sequentiallyConsistent)
+    let first = LinkedVolume(from: agentPeer)
+    let second = LinkedVolume(from: agentPeer)
+    check(
+        queuePairsCreated.load(ordering: .sequentiallyConsistent) == created + 1
+            && first.folder.madeLink && !second.folder.madeLink,
+        "two folders of one peer share one queue pair, which the first's attach made")
+    let device = linkDevice(first.link)
+    check(
+        first.link == second.link && first.channel != second.channel
+            && device.transfers.channels == 2 && device.carriesQueuePair,
+        "each folder's lane is a channel of its own on the one link")
+    check(
+        first.reader!.deviceName == "rdma_test" && second.reader!.deviceName == "rdma_test",
+        "a reader names its route's device")
+    let done = DispatchSemaphore(value: 0)
+    for index in 0..<4 {
+        first.read(index * 3 * payloadBytes, 2 * payloadBytes, done)
+        second.read((index * 3 + 1) * payloadBytes, 2 * payloadBytes, done)
+    }
+    for _ in 0..<8 { awaitSignal(done, "both folders read over the one link") }
+    check(
+        !first.reader!.sessionFailed && !second.reader!.sessionFailed
+            && queuePairsCreated.load(ordering: .sequentiallyConsistent) == created + 1,
+        "the reads made no queue pair")
+    first.eject()
+    second.eject()
+    check(eventually { !device.carriesQueuePair }, "the link retires with its last folder")
+}
+
+/// A folder ejected while another of the same peer reads leaves the link up
+/// and the other folder working: the read in flight completes, and more
+/// follow. The last folder's leaving retires the link and destroys its
+/// queue pair.
+private func linkOutlivesAnEjectedVolume() {
+    let agentPeer = AgentPeer()
+    let created = queuePairsCreated.load(ordering: .sequentiallyConsistent)
+    let leaving = LinkedVolume(from: agentPeer)
+    let staying = LinkedVolume(from: agentPeer)
+    let device = linkDevice(staying.link)
+    leaving.settledRead(0, payloadBytes)
+    // The staying folder's read is in flight, its cells held at its gate.
+    let arrivedSignal = DispatchSemaphore(value: 0)
+    let releasedSignal = DispatchSemaphore(value: 0)
+    staying.reader!.arrived = arrivedSignal
+    staying.reader!.released = releasedSignal
+    staying.reader!.holdNext.store(true, ordering: .sequentiallyConsistent)
+    let read = DispatchSemaphore(value: 0)
+    staying.read(8 * payloadBytes, payloadBytes, read)
+    awaitSignal(arrivedSignal, "the staying folder's read is in flight")
+    let destroyed = queuePairsDestroyed.load(ordering: .sequentiallyConsistent)
+    leaving.eject()
+    check(
+        device.carriesQueuePair
+            && queuePairsDestroyed.load(ordering: .sequentiallyConsistent) == destroyed
+            && !staying.reader!.sessionFailed && !arrived(read),
+        "the link stays up for the folder still on it, whose read is still in flight")
+    releasedSignal.signal()
+    awaitSignal(read, "the read in flight completes")
+    staying.settledRead(20 * payloadBytes, 2 * payloadBytes)
+    check(
+        queuePairsCreated.load(ordering: .sequentiallyConsistent) == created + 1,
+        "the staying folder reads on over the same queue pair")
+    staying.eject()
+    check(
+        eventually {
+            !device.carriesQueuePair
+                && queuePairsDestroyed.load(ordering: .sequentiallyConsistent) == destroyed + 1
+        }, "the last folder's leaving retires the link and destroys its queue pair")
+}
+
+/// A link that is lost fails every folder on it, each as a lost transport,
+/// and each resumes onto a new link, which the resumes make once however
+/// they race: the queue pair of the lost link is destroyed once its folders
+/// let it go, and both folders read again.
+private func lostLinkResumesOnce() {
+    let agentPeer = AgentPeer()
+    let folders = [LinkedVolume(from: agentPeer), LinkedVolume(from: agentPeer)]
+    let lost = linkDevice(folders[0].link)
+    let lostLink = folders[0].link
+    for folder in folders { folder.settledRead(0, payloadBytes) }
+    let created = queuePairsCreated.load(ordering: .sequentiallyConsistent)
+    let destroyed = queuePairsDestroyed.load(ordering: .sequentiallyConsistent)
+    // The queue pair fails, as one whose cable was pulled does.
+    lost.transfers.failPolls()
+    for folder in folders {
+        // A range no read-ahead holds.
+        folder.settledRead(30 * payloadBytes, payloadBytes, fails: true)
+        check(folder.reader!.sessionFailed, "the lost link failed the folder's session")
+    }
+    check(
+        queuePairsCreated.load(ordering: .sequentiallyConsistent) == created,
+        "a failed folder makes no queue pair")
+    // Both folders resume at once, each with the metadata sibling an RDMA
+    // resume attaches.
+    var siblings: [String: BrokerCredential] = [:]
+    for folder in folders {
+        let sibling = folder.resumedSibling()
+        siblings[sibling.socket] = sibling.credential
+    }
+    let table = siblings
+    let outer = swapBrokerSpy(BrokerSpy { socket, _, _, _ in table[socket] })
+    let made = [Box(false), Box(false)]
+    let resumed = DispatchSemaphore(value: 0)
+    for (folder, made) in zip(folders, made) {
+        Thread.detachNewThread {
+            made.value = folder.resume(to: agentPeer)
+            resumed.signal()
+        }
+    }
+    for _ in folders { awaitSignal(resumed, "each folder resumes") }
+    swapBrokerSpy(outer)
+    check(
+        queuePairsCreated.load(ordering: .sequentiallyConsistent) == created + 1
+            && made.filter(\.value).count == 1,
+        "the resumes made one new link between them")
+    check(
+        folders[0].link == folders[1].link && folders[0].link != lostLink
+            && folders[0].channel != folders[1].channel,
+        "both folders are channels of the new link")
+    check(
+        eventually {
+            !lost.carriesQueuePair
+                && queuePairsDestroyed.load(ordering: .sequentiallyConsistent) == destroyed + 1
+        }, "the lost link's queue pair is destroyed once its folders let it go")
+    for folder in folders {
+        check(!folder.reader!.sessionFailed, "the folder's session runs again")
+        folder.settledRead(30 * payloadBytes, 2 * payloadBytes)
+    }
+    let device = linkDevice(folders[0].link)
+    for folder in folders { folder.eject() }
+    check(eventually { !device.carriesQueuePair }, "the new link retires with its last folder")
+}
+
+private func agentLinkTests() {
+    linkSharedByVolumes()
+    linkOutlivesAnEjectedVolume()
+    lostLinkResumesOnce()
+    linkCarriesMoreFoldersThanAPortHasQueuePairs()
+    linkRefusedWhileThePortHasNoQueuePair()
+}
+
 // MARK: - Running the cases
 
 /// -[FSItem tryReclaimWithBlock:] as the kernel accepts every reclaim.
@@ -791,6 +1130,7 @@ private enum RotorFSVolumeConcurrencyTests {
         checkReplyGetters()
         checkGuardedBuffer()
         startBroker()
+        installAgentLinks()
         guard
             let reclaimMethod = class_getInstanceMethod(
                 FSItem.self, NSSelectorFromString("tryReclaimWithBlock:"))
@@ -802,6 +1142,14 @@ private enum RotorFSVolumeConcurrencyTests {
         // mutation run of one behavior does.
         let barrierCases: [(String, () -> Void)] = [
             ("readerShellTests", readerShellTests),
+            ("linkSharedByVolumes", linkSharedByVolumes),
+            ("linkOutlivesAnEjectedVolume", linkOutlivesAnEjectedVolume),
+            ("lostLinkResumesOnce", lostLinkResumesOnce),
+            (
+                "linkCarriesMoreFoldersThanAPortHasQueuePairs",
+                linkCarriesMoreFoldersThanAPortHasQueuePairs
+            ),
+            ("linkRefusedWhileThePortHasNoQueuePair", linkRefusedWhileThePortHasNoQueuePair),
             ("metadataOtherFileProgress", metadataOtherFileProgress),
             (
                 "metadataCloseOnlyItsFile",
@@ -868,6 +1216,8 @@ private enum RotorFSVolumeConcurrencyTests {
             } else {
                 autoreleasepool { readerShellTests() }
                 print("The extension's reader passed")
+                autoreleasepool { agentLinkTests() }
+                print("The Agent's link passed")
                 autoreleasepool { metadataFileBarrierTests() }
             }
         } else {
@@ -885,8 +1235,109 @@ private enum RotorFSVolumeConcurrencyTests {
                     + "failure, lifetimes, reentry and verified replies")
         } else {
             print(
-                "RotorFSVolumeConcurrencyTests passed: the extension's reader and the metadata file barriers"
-            )
+                "RotorFSVolumeConcurrencyTests passed: the extension's reader, the Agent's link and "
+                    + "the metadata file barriers")
         }
     }
+}
+
+// MARK: - More folders than a port has queue pairs
+
+// A Thunderbolt port gives all the processes of a Mac three queue pairs
+// between them. The two cases below are the Agent's side of that budget:
+// however many folders a Mac mounts from a peer, they are channels of one
+// link, on one queue pair; and a port that has no queue pair to give refuses
+// the link with an error of its own, which the Agent tells from every other.
+
+/// Five folders mounted from one peer over one route, more than the port has
+/// queue pairs, are five channels of one link. The first folder's attach
+/// makes the link's queue pair and no other attach makes one. Every folder
+/// reads at once, several reads each, and each read's bytes are the file's.
+/// The folders are then ejected one by one: the link stays up, with its
+/// queue pair, while a folder is on it, and the folders still mounted read
+/// on. The last folder's leaving retires the link and destroys the one
+/// queue pair.
+private func linkCarriesMoreFoldersThanAPortHasQueuePairs() {
+    let agentPeer = AgentPeer()
+    let created = queuePairsCreated.load(ordering: .sequentiallyConsistent)
+    let destroyed = queuePairsDestroyed.load(ordering: .sequentiallyConsistent)
+    let folders = (0..<5).map { _ in LinkedVolume(from: agentPeer) }
+    check(
+        queuePairsCreated.load(ordering: .sequentiallyConsistent) == created + 1
+            && folders.map(\.folder.madeLink) == [true, false, false, false, false],
+        "five folders of one peer share one queue pair, which the first's attach made")
+    let device = linkDevice(folders[0].link)
+    check(
+        Set(folders.map(\.link)).count == 1 && Set(folders.map(\.channel)).count == folders.count
+            && device.transfers.channels == folders.count && device.carriesQueuePair,
+        "each folder's lane is a channel of its own on the one link")
+    let done = DispatchSemaphore(value: 0)
+    var reads = 0
+    for round in 0..<4 {
+        for (index, folder) in folders.enumerated() {
+            folder.read((round * 7 + index) * payloadBytes, 2 * payloadBytes, done)
+            reads += 1
+        }
+    }
+    for _ in 0..<reads { awaitSignal(done, "every folder reads over the one link") }
+    check(
+        folders.allSatisfy { !$0.reader!.sessionFailed }
+            && queuePairsCreated.load(ordering: .sequentiallyConsistent) == created + 1
+            && queuePairsDestroyed.load(ordering: .sequentiallyConsistent) == destroyed,
+        "the reads made no queue pair, and ended none")
+    for (index, folder) in folders.enumerated() {
+        check(
+            device.carriesQueuePair
+                && queuePairsDestroyed.load(ordering: .sequentiallyConsistent) == destroyed,
+            "the link is up while a folder is on it")
+        folder.eject()
+        for staying in folders[(index + 1)...] {
+            check(!staying.reader!.sessionFailed, "an eject fails no other folder")
+            staying.settledRead((20 + index) * payloadBytes, 2 * payloadBytes)
+        }
+    }
+    check(
+        eventually {
+            !device.carriesQueuePair
+                && queuePairsDestroyed.load(ordering: .sequentiallyConsistent) == destroyed + 1
+        }, "the last folder's leaving retires the link and destroys its queue pair")
+    check(
+        queuePairsCreated.load(ordering: .sequentiallyConsistent) == created + 1,
+        "the folders made one queue pair between them")
+}
+
+/// A port whose queue pairs are all taken refuses the link's: the made-up
+/// device answers the queue pair's creation as librdma does there, with
+/// ENOMEM. The attach fails with ENOMEM, which the Agent tells from every
+/// other failure and answers by keeping the folder on a slower connection.
+/// It hands out no folder and leaves no region and no queue pair. Once the
+/// port has a queue pair to give, the next folder's attach makes the link,
+/// and the folder mounts and reads.
+private func linkRefusedWhileThePortHasNoQueuePair() {
+    let agentPeer = AgentPeer()
+    let created = queuePairsCreated.load(ordering: .sequentiallyConsistent)
+    let destroyed = queuePairsDestroyed.load(ordering: .sequentiallyConsistent)
+    queuePairRefusals.store(1, ordering: .sequentiallyConsistent)
+    switch AgentFolder.attach(peer: agentPeer, route: fixtureRoute, trust: UUID(), share: UUID()) {
+    case .success:
+        fail("an attach whose queue pair the port refuses fails")
+    case .failure(let error):
+        check(
+            error.code == .ENOMEM,
+            "a refused queue pair is the attach's ENOMEM: \(error.code.rawValue)")
+    }
+    check(
+        queuePairRefusals.load(ordering: .sequentiallyConsistent) == 0
+            && queuePairsCreated.load(ordering: .sequentiallyConsistent) == created
+            && queuePairsDestroyed.load(ordering: .sequentiallyConsistent) == destroyed,
+        "the port refused the link's queue pair, and none was made")
+    let folder = LinkedVolume(from: agentPeer)
+    check(
+        folder.folder.madeLink
+            && queuePairsCreated.load(ordering: .sequentiallyConsistent) == created + 1,
+        "the next attach makes the link, once the port has a queue pair to give")
+    folder.settledRead(0, 2 * payloadBytes)
+    let device = linkDevice(folder.link)
+    folder.eject()
+    check(eventually { !device.carriesQueuePair }, "the link retires with its folder")
 }

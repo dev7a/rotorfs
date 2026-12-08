@@ -174,7 +174,7 @@ unsafe fn send(
     // untouched until the completion this thread alone waits for.
     unsafe {
         queue
-            .post_sends(sequence, 1, 0, None)
+            .post_sends(sequence, 1, 0)
             .and_then(|()| queue.poll_completions(sequence, 1, false, stop, live))
     }
     .map_err(|()| queue::errno_or(libc::EIO))

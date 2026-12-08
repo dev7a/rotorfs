@@ -142,11 +142,9 @@ fn prove(
         data: view.data_bytes,
         slab_bytes: view.slab_bytes,
         slot: 0,
-        depth: 0,
         stop: ptr::null(),
         control: ptr::null(),
         fence: queue.fence,
-        posts: std::ptr::null(),
     };
     let server = Server {
         io: ChannelIo::complete(&SOCKETS).unwrap(),

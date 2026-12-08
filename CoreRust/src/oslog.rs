@@ -1,8 +1,10 @@
 //! The unified log as the Rust core writes to it itself, for the few lines
 //! that have no reader or server to carry them: the link watcher's (category
-//! link-watch). Every line is one public string under the subsystem
-//! com.dev7a.RotorFS, as the Swift processes' lines are
-//! (Shared/RotorFSLog.swift).
+//! link-watch), the Agent's relay's (category relay) and the links' own
+//! counts (category link, links.rs). Every line is one
+//! public string under the subsystem com.dev7a.RotorFS, as the Swift
+//! processes' lines are (Shared/RotorFSLog.swift), so a line carries only
+//! what the project's log rule lets a line show (docs/SECURITY.md, "Logs").
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     fmt, ptr,
@@ -15,6 +17,8 @@ pub(crate) struct Log {
     object: OnceLock<usize>,
 }
 pub(crate) static LINK_WATCH: Log = Log::new(c"link-watch");
+pub(crate) static RELAY: Log = Log::new(c"relay");
+pub(crate) static LINK: Log = Log::new(c"link");
 
 /// The one format every line uses. The unified log reads a format back from
 /// the image that logged it, in this section, as the compiler places an

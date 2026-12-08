@@ -28,7 +28,10 @@ final class RotorFSHostedConnectionRuntime: RotorFSHostedConnectionHandle,
     private let condition = NSCondition()
     private var thread: pthread_t?
     private var stopRequested = false
+    /// The stop request as the Rust engine that makes a link polls it.
+    private let linkStop = TLEngineStopFlag()
     private var handoverRequested = false
+    private var devices: [String] = []
     private var exited = false
     private var finished = false
 
@@ -94,7 +97,13 @@ final class RotorFSHostedConnectionRuntime: RotorFSHostedConnectionHandle,
             channelDescriptor: sessionDescriptor,
             stopRequested: { self.isStopRequested },
             takeHandoverRequest: { self.takeHandoverRequest() },
+            noteLinkDevices: { devices in
+                self.condition.lock()
+                self.devices = devices
+                self.condition.unlock()
+            },
             routeProbe: .hosted(stopRequested: { self.isStopRequested }),
+            links: .hosted(stop: linkStop),
             // The session's diagnostics can name a mount point.
             diagnostic: { message in
                 RotorFSLog.connection.notice(
@@ -138,12 +147,19 @@ final class RotorFSHostedConnectionRuntime: RotorFSHostedConnectionHandle,
         condition.lock()
         stopRequested = true
         condition.unlock()
+        linkStop.request()
     }
 
     func requestHandover() {
         condition.lock()
         handoverRequested = true
         condition.unlock()
+    }
+
+    var linkDevices: [String] {
+        condition.lock()
+        defer { condition.unlock() }
+        return devices
     }
 
     /// Whether a handover was asked for since the session last looked:

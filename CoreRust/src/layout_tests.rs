@@ -14,8 +14,8 @@ fn rust() -> Vec<(&'static str, usize)> {
     [
         crate::broker::CORE_LAYOUT,
         crate::channel::CORE_LAYOUT,
-        crate::endpoint::CORE_LAYOUT,
         crate::file_record::CORE_LAYOUT,
+        crate::link_client::CORE_LAYOUT,
         crate::mount::CORE_LAYOUT,
         crate::namespace::CORE_LAYOUT,
         crate::peer_proof::CORE_LAYOUT,
@@ -25,8 +25,8 @@ fn rust() -> Vec<(&'static str, usize)> {
         crate::reader::CORE_LAYOUT,
         crate::reader::metadata::CORE_LAYOUT,
         crate::reader::read_operations::CORE_LAYOUT,
+        crate::region::CORE_LAYOUT,
         crate::relay::CORE_LAYOUT,
-        crate::resources::CORE_LAYOUT,
         crate::route_probe::CORE_LAYOUT,
         crate::server::CORE_LAYOUT,
         crate::synthetic::CORE_LAYOUT,
@@ -35,6 +35,7 @@ fn rust() -> Vec<(&'static str, usize)> {
         crate::volume::BACKEND_LAYOUT,
         crate::volume::NAMES_LAYOUT,
         crate::volume::READS_LAYOUT,
+        crate::write_profile::CORE_LAYOUT,
     ]
     .into_iter()
     .flatten()

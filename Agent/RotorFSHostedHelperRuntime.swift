@@ -18,6 +18,8 @@ enum RotorFSHostedHelper {
         /// Why the mode failed, as `RotorFSHelperFailure` describes it;
         /// empty when it completed.
         let failure: String
+        /// The errno the mode failed with; 0 when it completed.
+        let failureCode: Int32
         let stopped: Bool
         let timedOut: Bool
     }
@@ -82,6 +84,7 @@ enum RotorFSHostedHelper {
         let (status, failure) = exit.wait()
         return Outcome(
             status: status, output: output, failure: failure,
+            failureCode: runner.failureCode,
             stopped: stopped, timedOut: timedOut)
     }
 }
@@ -114,6 +117,13 @@ final class RotorFSHostedHelperRunner: @unchecked Sendable {
     private let events: RotorFSHostedHelperEvents
     private let lock = NSLock()
     private var started = false
+    private let exitCode = RotorFSHostedHelperExitCode()
+
+    /// The errno the mode failed with, once its exit was reported: 0 for a
+    /// mode that completed, and until then.
+    var failureCode: Int32 {
+        exitCode.value.load(ordering: .sequentiallyConsistent)
+    }
 
     /// A runner for a command the helper can run; an invalid one is refused
     /// before any descriptor or thread exists.
@@ -154,7 +164,8 @@ final class RotorFSHostedHelperRunner: @unchecked Sendable {
         // mode returns, however early every other owner lets the runner go.
         let context = Unmanaged.passRetained(
             RotorFSHostedHelperThreadContext(
-                host: host, events: events, onExit: onExit)
+                host: host, events: events, exitCode: exitCode,
+                onExit: onExit)
         ).toOpaque()
         var thread: pthread_t?
         let created = pthread_create(&thread, nil, { context in
@@ -166,6 +177,11 @@ final class RotorFSHostedHelperRunner: @unchecked Sendable {
             }
             // The reader sees end of stream once the writing end closes.
             thread.events.close()
+            // Before the exit is reported: whoever hears of the exit may
+            // read the code at once.
+            thread.exitCode.value.store(
+                failure.map { $0.code == 0 ? EIO : $0.code } ?? 0,
+                ordering: .sequentiallyConsistent)
             thread.onExit(failure == nil ? 0 : 1, failure?.description ?? "")
             return nil
         }, context)
@@ -214,17 +230,26 @@ private final class RotorFSHostedHelperEvents: Sendable {
     }
 }
 
+/// The errno a hosted mode failed with, which its thread writes and its
+/// runner reads.
+private final class RotorFSHostedHelperExitCode: Sendable {
+    let value = Atomic<Int32>(0)
+}
+
 private final class RotorFSHostedHelperThreadContext: @unchecked Sendable {
     let host: RotorFSHelperHost
     let events: RotorFSHostedHelperEvents
+    let exitCode: RotorFSHostedHelperExitCode
     let onExit: @Sendable (Int32, String) -> Void
 
     init(
         host: RotorFSHelperHost, events: RotorFSHostedHelperEvents,
+        exitCode: RotorFSHostedHelperExitCode,
         onExit: @escaping @Sendable (Int32, String) -> Void
     ) {
         self.host = host
         self.events = events
+        self.exitCode = exitCode
         self.onExit = onExit
     }
 }
@@ -245,6 +270,13 @@ extension TLShareRouteProbeRunner {
                 throw TLProductError.system(
                     "The authenticated RDMA route probe could not start: " +
                         error.localizedDescription)
+            }
+            // The probe's own queue pair is the first this session asks
+            // the port for. A port that refuses it has given its queue
+            // pairs to other apps, and librdma says so with ENOMEM.
+            if outcome.failureCode == ENOMEM, !outcome.stopped,
+               !outcome.timedOut {
+                throw RotorFSQueuePairsUnavailable(step: .probe)
             }
             guard outcome.status == 0, !outcome.stopped, !outcome.timedOut
             else {

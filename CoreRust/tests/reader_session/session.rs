@@ -1,19 +1,21 @@
 //! The session cases over authenticated TCP: the control watch's failures,
-//! the terminal report, and the resume poll with the outcomes it reports.
+//! the terminal report, and the resume poll with the outcomes it reports,
+//! one of them a resume onto a striped RDMA credential.
 use crate::{
-    big_endian::{put_u32, put_u64, u64_at},
+    agent::Peer,
+    big_endian::{put_u32, put_u64, u32_at, u64_at},
     broker::{Credential, SPY, Server, Spy, broker, install},
     core::{EVENTS, Options, Reader, events, failure, identity},
     hooks::{DUP_ERROR, DUP_FAULT, RESUME_QUEUE, Signal, WATCH_QUEUE},
     peer::{
-        EPOCH_STEP, TCP_WRITE, assert_peer_closed, assert_peer_open, await_resume_beats, config,
-        eventually, expect_hello, expect_request, fail_terminally, response, resumed_server,
-        tcp_session,
+        EPOCH_STEP, FIRST, TCP_WRITE, assert_peer_closed, assert_peer_open, attach,
+        await_resume_beats, config, eventually, expect_hello, expect_request, fail_terminally,
+        response, resumed_server, tcp_session,
     },
 };
 use rotorfs_core::protocol;
 use std::{
-    io::Write,
+    io::{Read, Write},
     os::{
         fd::{AsRawFd, IntoRawFd},
         unix::net::UnixStream,
@@ -391,7 +393,8 @@ pub(crate) fn rebind_refuses_foreign_identity() {
 /// than serving a volume the kernel believes is writable: the resume asks
 /// for the intent the mount was made with. The refusal comes from inside the
 /// handshake, past the epoch step and the resumed server's first generation,
-/// and both are put back.
+/// and both are put back. A striped RDMA credential's lane attaches to the
+/// Agent's link first, and the server's answer on that link grants no write.
 pub(crate) fn rebind_refuses_read_only_downgrade() {
     for striped in [false, true] {
         let options = Options::tcp(true);
@@ -415,19 +418,33 @@ pub(crate) fn rebind_refuses_read_only_downgrade() {
                 // The credential itself offers a read-only session; the
                 // mount's own intent is what travels in the hello.
                 credential.writable = false;
-                let flags = protocol::TLShareFlagReadWrite
-                    | if striped {
-                        protocol::TLShareFlagStripedRead
-                    } else {
-                        protocol::TLShareFlagBulkTCP
-                    };
-                let server = resumed_server(
-                    flags as u64,
-                    trust,
-                    share,
-                    config(trust, share, 0, !striped, false),
-                    served.clone(),
-                );
+                if !striped {
+                    let flags = protocol::TLShareFlagReadWrite | protocol::TLShareFlagBulkTCP;
+                    let config = config(trust, share, 0, true, false);
+                    let server = resumed_server(flags as u64, trust, share, config, served.clone());
+                    return (credential, Some(server));
+                }
+                // The Agent attaches the lane before it hands over the
+                // credential, and the server answers the lane's hello on
+                // that link, with a channel and no write grant.
+                let folder = attach(Peer::new(), trust, share, &credential.route());
+                let link = folder.region().link;
+                credential.folder = Some(folder);
+                let served = served.clone();
+                let server: Server = Box::new(move |mut peer: UnixStream| {
+                    let mut hello = [0u8; size_of::<protocol::TLShareHelloWire>()];
+                    peer.read_exact(&mut hello).unwrap();
+                    let flags = protocol::TLShareFlagReadWrite
+                        | protocol::TLShareFlagStripedRead
+                        | protocol::TLShareFlagAttach;
+                    assert_eq!(u32_at(&hello, 8) as u64, flags as u64);
+                    assert_eq!(hello[128..144], link);
+                    let mut answer = config(trust, share, 0, false, false);
+                    put_u32(&mut answer, 120, FIRST);
+                    answer[36..52].copy_from_slice(&link);
+                    peer.write_all(&answer).unwrap();
+                    let _ = served.send(peer);
+                });
                 (credential, Some(server))
             })
         });

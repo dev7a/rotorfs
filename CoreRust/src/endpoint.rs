@@ -1,15 +1,15 @@
-//! Endpoints for every RDMA path: reader and server lanes, peer proofs and
-//! route probes. The resource module selects the device and creates and owns
-//! every handle, leaving the queue pair in INIT. This module sizes each path's
-//! slab, records the local peer, moves the queue pair through RTR to RTS
-//! toward the remote peer, and runs the client's nonce-bound route proof.
+//! Endpoints for every RDMA path: links, peer proofs and route probes. The
+//! resource module selects the device and creates and owns every handle,
+//! leaving the queue pair in INIT. This module sizes each path's slab,
+//! records the local peer, and moves the queue pair through RTR to RTS
+//! toward the remote peer.
 use crate::{
     big_endian::{put_u32, u16_at, u32_at},
-    ibv, protocol, resources, verbs,
+    ibv, links, protocol, resources,
 };
 use std::{
     ffi::{CStr, c_char, c_int},
-    mem, ptr, slice,
+    mem, ptr,
 };
 const PEER_BYTES: usize = size_of::<protocol::TLRangePeerWire>();
 /// A creation's result: the owner and its view, or the failed step, with the
@@ -45,54 +45,90 @@ impl Setup {
         }
     }
 }
-#[derive(Clone, Copy)]
-enum Geometry {
-    Reader,
-    Server,
-    Proof,
-}
-/// The resources `depth` slots of `slot` bytes take in `mode`'s layout, or
-/// None when the geometry is empty or overflows.
-fn geometry<'a>(
-    name: Option<&'a CStr>,
-    gid: &'a [u8; 16],
-    slot: u32,
-    depth: u32,
-    mode: Geometry,
-) -> Option<resources::Config<'a>> {
-    if slot == 0 || depth == 0 {
-        return None;
+/// The stage of a creation at which librdma is asked for the queue pair
+/// itself (resources.rs, `allocate`).
+pub(crate) const QUEUE_PAIR_STAGE: u32 = 7;
+/// Why an endpoint has no queue pair, from the creation that failed, for a
+/// host that takes ENOMEM for a port with no queue pair to give. ENOMEM is
+/// the device's refusal of the queue pair itself with ENOMEM, and nothing
+/// else: a Thunderbolt port gives all the processes of a Mac a few queue
+/// pairs between them, and that is how it says that they are taken. The
+/// host tells this error from every other, keeps the folder on a slower
+/// connection, and says why. Any other creation that reports ENOMEM, as for
+/// a slab that could not be allocated, is ENOBUFS here. Any other error is
+/// the creation's own.
+pub(crate) fn creation_error(setup: &Setup) -> c_int {
+    let step = &setup.created;
+    if step.stage == QUEUE_PAIR_STAGE && step.error == libc::ENOMEM {
+        libc::ENOMEM
+    } else {
+        elsewhere(setup.error)
     }
-    let banks = match mode {
-        Geometry::Reader => crate::cache::TLRemoteReaderCacheBankCount as u64,
-        Geometry::Server => crate::read::RotorFSReadBankCount as u64,
-        Geometry::Proof => 1,
-    } as usize;
-    let data = (slot as usize)
-        .checked_mul(depth as usize)?
-        .checked_mul(banks)?;
-    // Reader and server slabs end in two control frames: the uplink frame
-    // (the client's send, the server's standing receive) and the downlink frame.
-    let control = match mode {
-        Geometry::Proof => 0,
-        _ => 2 * protocol::TLShareControlFrameBytes as usize,
-    };
-    let staging = match mode {
-        Geometry::Server => (protocol::TLSharePayloadBytes as usize).checked_mul(depth as usize)?,
-        _ => 0,
-    };
-    let frames = slot.checked_add(protocol::TLRangeFrameBytes as u32 - 1)?
-        / protocol::TLRangeFrameBytes as u32;
-    Some(resources::Config {
-        name,
+}
+/// The error of a step that asked a device for no queue pair, for the same
+/// host: such a step's ENOMEM is ENOBUFS, so that ENOMEM stays the port's
+/// refusal alone (`creation_error`).
+pub(crate) fn elsewhere(error: c_int) -> c_int {
+    if error == libc::ENOMEM {
+        libc::ENOBUFS
+    } else {
+        error
+    }
+}
+/// The work requests each queue takes for the cells an end keeps posted:
+/// one per ring frame of each receive, which covers its SENDs in flight too.
+const CELL_WORK_REQUESTS: u32 = (protocol::TLShareCellBytes as u32)
+    .div_ceil(protocol::TLRangeFrameBytes as u32)
+    * protocol::TLShareCellReceiveDepth as u32;
+/// The entries of each completion queue of a lane: eight more than the
+/// receives it keeps posted.
+const CELL_ENTRIES: u32 = protocol::TLShareCellReceiveDepth as u32 + 8;
+const _: () =
+    assert!(protocol::TLShareCellSendDepth as u32 <= protocol::TLShareCellReceiveDepth as u32);
+/// A route proof's resources on the route `gid`, for an access query: two
+/// frames, the proof's send and its receive, one work request and more for
+/// each on either queue, and the queue pair's capacity read back.
+fn proof_geometry(gid: &[u8; 16]) -> resources::Config<'_> {
+    const DEPTH: u32 = 2;
+    const SLAB: usize = protocol::TLShareFrameBytes as usize * DEPTH as usize;
+    resources::Config {
+        name: None,
         gid: Some(gid),
-        slab_bytes: data.checked_add(control)?,
-        data_bytes: data,
-        staging_bytes: staging,
-        work_requests: frames.checked_mul(depth)?,
-        entries: depth.checked_add(8)?,
-        verify_capacity: !matches!(mode, Geometry::Reader),
-    })
+        slab_bytes: SLAB,
+        data_bytes: SLAB,
+        work_requests: (protocol::TLShareFrameBytes as u32)
+            .div_ceil(protocol::TLRangeFrameBytes as u32)
+            * DEPTH,
+        entries: DEPTH + 8,
+        reserve: 0,
+    }
+}
+/// The resources of a queue pair that becomes a link, on the route `gid`: a
+/// server lane's, and a link hello's. Its slab is all cell slots, the pool
+/// of the link (links::SLOTS): the receives', a SEND depth's, the control
+/// cells' and the prepared cells of the sessions the link serves, and the
+/// cells of the folders mounted through it. The staging of a session's
+/// reads is the session's own, outside the slab (server/connection.rs). The
+/// slab is the link's, not a session's or a folder's: the queues carry the
+/// same cells whatever the number of channels and whichever way they go.
+/// Each queue takes one work request per ring frame of each receive the
+/// lane keeps posted, which covers its SENDs in flight too, each completion
+/// queue has eight more entries than those receives, and the queue pair's
+/// capacity is read back.
+fn server_geometry(gid: &[u8; 16]) -> resources::Config<'_> {
+    const SLAB: usize = links::SLOTS * protocol::TLShareCellSlotBytes as usize;
+    const _: () = assert!(SLAB == 41_779_200);
+    resources::Config {
+        name: None,
+        gid: Some(gid),
+        slab_bytes: SLAB,
+        data_bytes: SLAB,
+        work_requests: CELL_WORK_REQUESTS,
+        entries: CELL_ENTRIES,
+        // A folder's extension maps the slab of the link it is mounted
+        // through, and each mounted folder adds an extent to it.
+        reserve: SLAB + resources::EXTENTS * links::EXTENT,
+    }
 }
 /// Creates the resources `config` describes and the local peer record: the
 /// port's LID, the GID index, the queue pair's number, a random initial packet
@@ -120,11 +156,8 @@ fn open(config: &resources::Config) -> Result<Setup, resources::Failure> {
 }
 /// A lane's endpoint, or the failure as a lane reports it: EIO for the
 /// device list and for a verbs step, ENODEV for no unique device, and the
-/// buffer's errno for a buffer.
-fn lane(config: Option<resources::Config>) -> Setup {
-    let Some(config) = config else {
-        return Setup::refused(libc::EINVAL, 4);
-    };
+/// allocation's errno for the slab.
+fn lane(config: resources::Config) -> Setup {
     open(&config).unwrap_or_else(|failure| {
         let error = match &failure {
             resources::Failure::List(_) => libc::EIO,
@@ -139,22 +172,6 @@ fn lane(config: Option<resources::Config>) -> Setup {
         }
     })
 }
-/// A reader lane's endpoint on the named device's route `gid`: its cache
-/// banks of `depth` slots of `slot` bytes, then the two control frames.
-///
-/// # Safety
-/// `name` is null or terminated, borrowed for the call.
-pub(crate) unsafe fn create(name: *const c_char, gid: &[u8; 16], slot: u32, depth: u32) -> Setup {
-    if resources::RotorFSReapRDMAResources().remaining != 0 {
-        return Setup::refused(libc::EBUSY, 1);
-    }
-    if name.is_null() {
-        return Setup::refused(libc::EINVAL, 4);
-    }
-    // SAFETY: the caller's terminated name.
-    let name = unsafe { CStr::from_ptr(name) };
-    lane(geometry(Some(name), gid, slot, depth, Geometry::Reader))
-}
 /// A server lane's endpoint, or a route proof's for an access query. Server
 /// selection binds the unique active GID; a durable device-name hint cannot
 /// override that route.
@@ -163,22 +180,27 @@ pub(crate) fn create_server(gid: &[u8; 16], proof: bool) -> Setup {
         return Setup::refused(libc::EBUSY, 1);
     }
     lane(if proof {
-        geometry(
-            None,
-            gid,
-            protocol::TLShareFrameBytes as u32,
-            2,
-            Geometry::Proof,
-        )
+        proof_geometry(gid)
     } else {
-        geometry(
-            None,
-            gid,
-            protocol::TLShareSlotBytes as u32,
-            protocol::TLShareDepth as u32,
-            Geometry::Server,
-        )
+        server_geometry(gid)
     })
+}
+/// The resources of the end that makes a link, on the device `name`'s
+/// route `gid`: those of the server's end of a link, so the two ends have
+/// the same slab and the same queues.
+fn link_geometry<'a>(name: &'a CStr, gid: &'a [u8; 16]) -> resources::Config<'a> {
+    resources::Config {
+        name: Some(name),
+        ..server_geometry(gid)
+    }
+}
+/// The endpoint of the end that makes a link, on the named device's route
+/// `gid` (link_client.rs).
+pub(crate) fn create_link(name: &CStr, gid: &[u8; 16]) -> Setup {
+    if resources::RotorFSReapRDMAResources().remaining != 0 {
+        return Setup::refused(libc::EBUSY, 1);
+    }
+    lane(link_geometry(name, gid))
 }
 /// A peer proof's or route probe's endpoint: `depth` slots of `message`
 /// bytes on the device `name`, on its route `gid` when one is given. Every
@@ -210,10 +232,9 @@ fn helper_geometry<'a>(
         gid,
         slab_bytes: slab,
         data_bytes: slab,
-        staging_bytes: 0,
         work_requests: frames.checked_mul(depth)?,
         entries: depth.checked_add(8)?,
-        verify_capacity: true,
+        reserve: 0,
     })
 }
 /// The endpoint `config` describes, or the failed step with its own errno.
@@ -331,170 +352,23 @@ pub(crate) unsafe fn connect(
     }
     Ok(())
 }
-/// A route proof's result: zero, or the errno with its static diagnostic.
-pub(crate) struct Outcome {
-    pub(crate) error: c_int,
-    /// Static storage; null on success.
-    pub(crate) message: *const c_char,
-}
-fn failure(code: c_int, message: &'static CStr) -> Outcome {
-    Outcome {
-        error: code,
-        message: message.as_ptr(),
-    }
-}
-fn success() -> Outcome {
-    Outcome {
-        error: 0,
-        message: ptr::null(),
-    }
-}
-pub(crate) unsafe fn prove(
-    context: *const verbs::Context,
-    client: *const u8,
-    server: *const u8,
-    deadline: f64,
-) -> Outcome {
-    // SAFETY: live verbs context and immutable callbacks retained through proof and outstanding DMA.
-    let r = unsafe { verbs::Runtime::new(context) };
-    if client.is_null() || server.is_null() {
-        return failure(libc::EINVAL, c"invalid RDMA proof GID storage");
-    }
-    // SAFETY: caller supplies two complete GIDs, immutable through proof callbacks.
-    let (client, server) = unsafe {
-        (
-            slice::from_raw_parts(client, 16),
-            slice::from_raw_parts(server, 16),
-        )
-    };
-    let transfer = |bytes: *mut u8, length: usize, write: bool| {
-        // SAFETY: caller retains fixed control and lends a valid range for this
-        // synchronous transfer; no Rust slice crosses native I/O effects.
-        unsafe {
-            r.c.control.as_ref().map_or(libc::EINVAL, |control| {
-                control.transfer(bytes, length, write, Some(deadline))
-            })
-        }
-    };
-    let mut challenge = [0u8; 80];
-    // SAFETY: synchronous authenticated control read borrows this stack record only through return.
-    let code = transfer(challenge.as_mut_ptr(), challenge.len(), false);
-    if code != 0 {
-        return failure(code, c"RDMA proof challenge failed");
-    }
-    if !protocol::rdma_proof(
-        &challenge,
-        protocol::TLShareRDMAProofChallenge as u32,
-        None,
-        client,
-        server,
-    ) {
-        return failure(libc::EPROTO, c"invalid RDMA proof challenge");
-    }
-    let frame = protocol::TLRangeFrameBytes as usize;
-    let Some(send) = r.range(0, 2 * frame, r.c.slab_bytes) else {
-        return failure(libc::EINVAL, c"invalid RDMA proof frame storage");
-    };
-    // SAFETY: checked distinct frame ranges, idle new QP with no posted operations yet.
-    let receive = unsafe { send.add(frame) };
-    let mut response = challenge;
-    put_u32(&mut response, 8, protocol::TLShareRDMAProofClient as u32);
-    // SAFETY: exclusive idle ring; no Rust slice/reference survives the first post.
-    unsafe {
-        ptr::write_bytes(send, 0, 2 * frame);
-        ptr::copy_nonoverlapping(response.as_ptr(), send, response.len());
-    }
-    let code = r.post(false, receive, frame as u32, 2);
-    if code != 0 {
-        return failure(code, c"RDMA route proof transfer failed");
-    }
-    let code = r.post(true, send, frame as u32, 1);
-    if code != 0 {
-        return failure(code, c"RDMA route proof transfer failed");
-    }
-    for (queue, opcode, id) in [
-        (r.c.send, ibv::IBV_WC_SEND, 1),
-        (r.c.receive, ibv::IBV_WC_RECV, 2),
-    ] {
-        // SAFETY: exclusive new QP, resources remain registered through validation or retirement.
-        let code = unsafe { verbs::wait_proof(context, queue, opcode, id, deadline) };
-        if code != 0 {
-            return failure(code, c"RDMA route proof transfer failed");
-        }
-    }
-    // SAFETY: exact successful receive completion proves full initialized frame and ended DMA.
-    let received = unsafe { slice::from_raw_parts(receive, frame) };
-    if !protocol::rdma_proof(
-        &received[..80],
-        protocol::TLShareRDMAProofServer as u32,
-        Some(&challenge[16..48]),
-        client,
-        server,
-    ) || !protocol::proof_padding(received)
-    {
-        return failure(libc::EPROTO, c"RDMA route proof response mismatch");
-    }
-    put_u32(&mut response, 8, protocol::TLShareRDMAProofConfirm as u32);
-    let mut accepted = [0u8; 80];
-    // SAFETY: separate owned stack records, synchronous control calls retain neither pointer.
-    let code = transfer(response.as_mut_ptr(), response.len(), true);
-    if code != 0 {
-        return failure(code, c"RDMA route proof acceptance failed");
-    }
-    // SAFETY: writable accepted record borrowed through synchronous read only.
-    let code = transfer(accepted.as_mut_ptr(), accepted.len(), false);
-    if code != 0 {
-        return failure(code, c"RDMA route proof acceptance failed");
-    }
-    if !protocol::rdma_proof(
-        &accepted,
-        protocol::TLShareRDMAProofAccepted as u32,
-        Some(&challenge[16..48]),
-        client,
-        server,
-    ) {
-        return failure(libc::EPROTO, c"RDMA route proof acceptance mismatch");
-    }
-    success()
-}
-
-/// `RotorFSEndpointConfig`.
+/// The geometry RotorFSCreateEndpoint takes.
 #[repr(C)]
 pub struct NativeConfig {
     name: *const c_char,
     gid: *const u8,
     slab_bytes: usize,
     data_bytes: usize,
-    staging_bytes: usize,
     work_requests: u32,
     entries: u32,
-    verify_capacity: bool,
-}
-
-core_layout! {
-    RotorFSEndpointSetup(Setup): size 184, align 8 {
-        created: 0,
-        peer: 128,
-        name: 168,
-        error: 176,
-        stage: 180,
-    }
-    RotorFSEndpointConfig(NativeConfig): size 56, align 8 {
-        name: 0,
-        gid: 8,
-        slabBytes = slab_bytes: 16,
-        dataBytes = data_bytes: 24,
-        stagingBytes = staging_bytes: 32,
-        workRequests = work_requests: 40,
-        entries: 44,
-        verifyCapacity = verify_capacity: 48,
-    }
 }
 
 /// An endpoint of the caller's geometry, created as create_helper's is, with
 /// the failed step's own errno: librdma's for the device list, the step's for
-/// allocation. The volume concurrency suite's made-up verbs
-/// (Tests/RotorFSVolumeVerbs.swift) lay its readers' transports out with it.
+/// allocation. Only tests call it, through their own declarations: the test
+/// binaries that make up librdma's devices and resources
+/// (CoreRust/tests/verbs_inventory.rs and verbs_resources.rs) create their
+/// endpoints with it.
 ///
 /// # Safety
 /// `config` is null or a readable record whose name is null or terminated
@@ -514,10 +388,9 @@ pub unsafe extern "C" fn RotorFSCreateEndpoint(config: *const NativeConfig) -> S
         gid,
         slab_bytes: native.slab_bytes,
         data_bytes: native.data_bytes,
-        staging_bytes: native.staging_bytes,
         work_requests: native.work_requests,
         entries: native.entries,
-        verify_capacity: native.verify_capacity,
+        reserve: 0,
     })
 }
 

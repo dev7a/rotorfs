@@ -15,6 +15,34 @@ let rotorFSApplicationGroupSuffix = "com.dev7a.RotorFS.ipc"
 /// The Info.plist key naming the App Group in every RotorFS bundle.
 let rotorFSApplicationGroupInfoKey = "RotorFSIPCApplicationGroup"
 
+/// The App Group the Agent and the extension name POSIX shared memory below.
+/// A sandboxed process may only create or open a shared memory object whose
+/// name is one of its groups, a slash and the object's own name, and the
+/// whole name holds at most 31 bytes. The group above takes 32 with its
+/// 10-character team prefix. This one takes 18, which leaves an object's own
+/// name 12.
+enum RotorFSSharedMemoryGroup {
+    static let suffix = "rotorfs"
+    /// The Info.plist key naming the group in the Agent's and the
+    /// extension's bundles.
+    static let infoDictionaryKey = "RotorFSSharedMemoryGroup"
+
+    /// The group with its team prefix, or nil for a bundle that names none.
+    static func identifier(in bundle: Bundle = .main) -> String? {
+        identifier(from: bundle.object(
+            forInfoDictionaryKey: infoDictionaryKey))
+    }
+
+    /// An unsigned build has no team prefix, so its key holds the bare
+    /// suffix, which names no group.
+    static func identifier(from rawValue: Any?) -> String? {
+        guard let value = rawValue as? String,
+              value.hasSuffix(".\(suffix)"),
+              value.utf8.count > suffix.utf8.count + 1 else { return nil }
+        return value
+    }
+}
+
 private let rotorFSAgentServiceSuffix = "agent"
 
 /// `<team>.com.dev7a.RotorFS.ipc.agent`, the name both the Agent's listener
@@ -127,6 +155,21 @@ enum RotorFSMultiLinkPreference {
 /// attempt, so turning it off stops the next one.
 enum RotorFSAutoReconnectPreference {
     static let key = "autoReconnect"
+    static func isEnabled(in defaults: UserDefaults? = RotorFSNotificationPreference.sharedDefaults()) -> Bool {
+        defaults?.object(forKey: key) as? Bool ?? true
+    }
+    static func setEnabled(_ enabled: Bool, in defaults: UserDefaults? = RotorFSNotificationPreference.sharedDefaults()) {
+        defaults?.set(enabled, forKey: key)
+    }
+}
+
+/// "Look for paired Macs on the network": the App asks each paired Mac that
+/// is not online for its folders once a minute, which is the one way a Mac
+/// on Ethernet or Wi-Fi is found while no folder of its is open. On unless
+/// the user turned it off. The App writes it from Settings and reads it
+/// before each look, so turning it off stops the next one.
+enum RotorFSNetworkPresencePreference {
+    static let key = "networkPresence"
     static func isEnabled(in defaults: UserDefaults? = RotorFSNotificationPreference.sharedDefaults()) -> Bool {
         defaults?.object(forKey: key) as? Bool ?? true
     }

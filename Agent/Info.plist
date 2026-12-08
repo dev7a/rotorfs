@@ -38,5 +38,7 @@
 	<string>$(ROTORFS_BUILD_IDENTIFIER)</string>
 	<key>RotorFSIPCApplicationGroup</key>
 	<string>$(AppIdentifierPrefix)com.dev7a.RotorFS.ipc</string>
+	<key>RotorFSSharedMemoryGroup</key>
+	<string>$(AppIdentifierPrefix)rotorfs</string>
 </dict>
 </plist>

@@ -3519,7 +3519,15 @@ private let profileKeys = [
     "batch_early_ns", "gap_lt10us", "gap_lt50us", "gap_lt100us", "gap_lt250us", "gap_lt1ms",
     "gap_ge1ms", "lane_groups_1", "lane_groups_2", "lane_groups_3_4", "lane_groups_5_8",
     "lane_groups_9_11", "lane_groups_12", "lane_group_jobs", "verified_replies",
-    "verified_reply_lead_ns",
+    "verified_reply_lead_ns", "event_waits", "event_sleeps", "event_sleep_ns",
+]
+
+/// The keys of the write profile, in order.
+private let writeProfileKeys = [
+    "label", "cumulative", "writes", "write_bytes", "waits", "wait_ns", "wait_line_max_ns",
+    "waits_full", "waits_reads", "waits_fenced", "flushes", "flush_ns", "batches", "batch_bytes",
+    "batch_failures", "batch_copy_wait_ns", "batch_read_wait_ns", "batch_send_ns", "drains",
+    "drain_ns",
 ]
 
 /// One telemetry line as this process's log store keeps it: its kind, its
@@ -3556,7 +3564,8 @@ private func isFixed(_ text: String?, digits: Int) -> Bool {
 /// The extension's telemetry as the unified log keeps it, read back from
 /// this process's own log store: a forced report counts the reads the
 /// volume answered since the last report, then the process's read profile
-/// and the read timeline follow, and an event is logged as it is named.
+/// and the read timeline follow, the process's write profile counts a write
+/// and its flush, and an event is logged as it is named.
 /// Every line is at the info level under the fskit category, every field
 /// public, with the fixed keys and formats a script parsing the log relies
 /// on (Extension/RotorFSTelemetry.swift).
@@ -3570,8 +3579,10 @@ private func telemetryTests() {
     let start = store.position(date: Date(timeIntervalSinceNow: -1))
     let reader = LocalReader()
     reader.hostFile("logged", Data(count: 9000))
+    reader.hostFile("written")
     let v = reader.volume()
     let file = lookup(v, root(v), "logged")!
+    let written = lookup(v, root(v), "written")!
     check(open(v, file) == nil, "open the logged file")
     let before = "before-\(UUID().uuidString)"
     let after = "after-\(UUID().uuidString)"
@@ -3583,6 +3594,14 @@ private func telemetryTests() {
             check(result != nil && error == nil, "the logged file reads")
         }
     }
+    // The process's write counters before this case's one write, which are
+    // zero when no case wrote before it, and one write of 300 bytes that a
+    // flush sends as one batch.
+    var base = RotorFSWriteProfileSnapshot()
+    _ = RotorFSWriteProfileTake(true, &base)
+    check(
+        write(v, written, 0, Data(count: 300)) == nil && synchronize(v) == nil,
+        "the written file takes a write and its flush")
     RotorFSTelemetry.shared.flush(label: after)
     // A profile whose every counter has twenty digits, which a long mount's
     // nanosecond totals approach, distinct so that each sits under its own
@@ -3599,6 +3618,19 @@ private func telemetryTests() {
         }
     }
     RotorFSTelemetry.shared.profile(label: digits, counters)
+    var writeCounters = RotorFSWriteProfileSnapshot()
+    let writeCounts = MemoryLayout<RotorFSWriteProfileSnapshot>.size / MemoryLayout<UInt64>.size
+    check(
+        writeCounts == writeProfileKeys.count - 2,
+        "a write profile counter for each key after the label")
+    withUnsafeMutableBytes(of: &writeCounters) { bytes in
+        for index in 0..<writeCounts {
+            bytes.storeBytes(
+                of: UInt64.max - UInt64(index), toByteOffset: index * MemoryLayout<UInt64>.size,
+                as: UInt64.self)
+        }
+    }
+    RotorFSTelemetry.shared.writeProfile(label: digits, writeCounters)
     RotorFSTelemetry.shared.recordEvent("telemetry_case", detail: after)
     close(v, file)
     stop(v)
@@ -3685,6 +3717,41 @@ private func telemetryTests() {
     check(
         long.entry.composedMessage == whole,
         "a profile of twenty-digit counters is logged whole: \(long.entry.composedMessage.count) of \(whole.count) characters"
+    )
+    // The write profile a forced report logs counts the case's write, its
+    // bytes, its one batch and that batch's flush, on top of what the
+    // process had written before.
+    guard let wrote = lines.last(where: { $0.kind == "write_profile" && $0["label"] == after })
+    else { fail("the forced report logs the write profile") }
+    check(wrote.keys == writeProfileKeys, "the write profile's keys: \(wrote.keys)")
+    check(
+        wrote["cumulative"] == "1"
+            && wrote.fields.dropFirst().allSatisfy { UInt64($0.value) != nil },
+        "the write profile's fields are counts")
+    check(
+        wrote.number("writes") == base.writes + 1
+            && wrote.number("write_bytes") == base.writeBytes + 300
+            && wrote.number("batches") == base.batches + 1
+            && wrote.number("batch_bytes") == base.batchBytes + 300
+            && wrote.number("flushes") == base.flushes + 1
+            && wrote.number("batch_failures") == base.batchFailures
+            && wrote.number("waits") == base.waits,
+        "the write profile counts the write, its batch and its flush once: \(wrote.entry.composedMessage)"
+    )
+    check(
+        (wrote.number("flush_ns") ?? 0) > base.flushNS
+            && (wrote.number("batch_send_ns") ?? 0) > base.batchSendNS,
+        "the flush and its batch took time")
+    let wholeWrite =
+        (["write_profile label=\(digits) cumulative=1"]
+        + writeProfileKeys.dropFirst(2).enumerated().map { "\($1)=\(UInt64.max - UInt64($0))" })
+        .joined(separator: " ")
+    guard
+        let longWrite = lines.first(where: { $0.kind == "write_profile" && $0["label"] == digits })
+    else { fail("the twenty-digit write profile is logged") }
+    check(
+        longWrite.entry.composedMessage == wholeWrite,
+        "a write profile of twenty-digit counters is logged whole: \(longWrite.entry.composedMessage.count) of \(wholeWrite.count) characters"
     )
     for trace in lines where trace.kind == "read_trace" && trace["label"] == after {
         if let events = trace.number("events") {

@@ -57,9 +57,9 @@ pub(crate) const HANDOVER_HOLD_SECONDS: f64 = 15.0;
 /// hand over.
 pub(crate) const HANDOVER_DRAIN_SECONDS: f64 = 10.0;
 /// How long a multi-link session that failed waits to learn whether one of
-/// its links went down: a lane with work posted sees the error the driver
-/// marks on its queue pair up to about 200 ms before IOKit tells the link
-/// watcher (fence.rs), and its failure can come first. Until then the
+/// its links went down: a queue pair with work posted sees the error the
+/// driver marks on it up to about 200 ms before IOKit tells the link
+/// watcher (fence.rs), and a lane's failure can come first. Until then the
 /// volume holds its operations as for a lost link, and lets them go if the
 /// watcher said nothing.
 pub(crate) const LANE_LOSS_SETTLE_SECONDS: f64 =
@@ -130,9 +130,10 @@ pub struct Session {
     monitor: Monitor,
     requested_write: bool,
     /// The lane's fence, which its worker holds: a failed session's lane
-    /// never posts again, even while its failure waits for demand leases.
-    /// A fence the link watcher set marks the lane lost, which makes its
-    /// failure transport loss (lost()).
+    /// opens no request again, even while its failure waits for demand
+    /// leases. A fence marked lost, once the Agent says in the lane's
+    /// region that it serves the lane no more (Reader::transport_lost),
+    /// makes the lane's failure transport loss (lost()).
     fence: Arc<Fence>,
     failed: AtomicBool,
     deferred_failure: AtomicBool,
@@ -194,11 +195,15 @@ impl Session {
         self.generation.load(Ordering::Relaxed)
     }
     /// Publishes the server's `generation` under the current epoch. The
-    /// monitor serializes publication with rebind.
+    /// monitor serializes publication with rebind. The server's generation
+    /// only grows within a session, and so does what is published: a
+    /// write's answer on a write lane and a metadata answer may arrive in
+    /// either order, and the older of the two does not take the newer's
+    /// place.
     pub(crate) fn record_generation(&self, generation: u64) {
         let epoch = self.epoch.load(Ordering::Relaxed);
         self.generation
-            .store(epoch | (generation & WIRE_MASK), Ordering::Relaxed);
+            .fetch_max(epoch | (generation & WIRE_MASK), Ordering::Relaxed);
     }
     /// The wire form of a verifier, or ESTALE for one from before a resume.
     pub(crate) fn wire_generation(&self, generation: u64) -> Result<u64, c_int> {
@@ -286,7 +291,9 @@ impl Session {
         // SAFETY: the monitor excludes configuration changes during this copy.
         let state = unsafe { &*reader.metadata.get() };
         Facts {
-            primary: state.lane == 0,
+            // A write lane's number counts among its session's write
+            // lanes: number 0 is no primary.
+            primary: state.lane == 0 && !reader.write_lane(),
             case_format: state.case.load(Ordering::Relaxed) != 0,
             attached: reader.worker().attached(),
         }
@@ -379,15 +386,20 @@ impl Session {
     }
     /// Fails the session for a transport fault, reporting it as terminal
     /// unless this lane or any other lost its transport, a fenced lane whose
-    /// link went down or whose control ended included.
+    /// link went down or whose control ended included. A lane that lost its
+    /// link while it sat idle has no lost mark of its own until something
+    /// asks its region (`Reader::transport_lost`, which reads atomics only),
+    /// so each child is asked here as well.
     pub(crate) fn terminal_locked(&self) {
         self.assert_held();
         let family = self.family();
         // SAFETY: a projection of the held reader's own control.
         let mut lost = self.lost() || unsafe { self.reader().transport_failed() };
-        for child in family.children.iter() {
+        for child in family.lanes() {
             // SAFETY: the snapshot retains the native child and its Rust reader.
-            lost |= unsafe { &*child.reader }.session().lost();
+            let child = unsafe { &*child.reader };
+            lost |= child.session().lost();
+            lost |= child.transport_lost();
         }
         self.fail_locked(!lost);
     }
@@ -404,9 +416,9 @@ impl Session {
     /// operation.
     pub(crate) fn ensure_metadata(&self, operation: u32) -> Result<(), Failure> {
         let family = self.family();
-        for index in 0..=family.children.len() {
+        for (index, lane) in family.members().enumerate() {
             // SAFETY: retained reader and immutable membership snapshot.
-            let lane = unsafe { &*family.reader(index) };
+            let lane = unsafe { &*lane };
             let child = lane.session();
             let validating = index == 0
                 && self.validating.load(Ordering::Relaxed)
@@ -439,10 +451,10 @@ impl Session {
     pub(crate) fn check_locked(&self, operation: u32) -> Result<(), Failure> {
         self.assert_held();
         let family = self.family();
-        for index in 0..=family.children.len() {
+        for (index, lane) in family.members().enumerate() {
             // SAFETY: the primary is held by the caller, each child by the
             // snapshot; the primary monitor excludes replacement of every lane.
-            let lane = unsafe { &*family.reader(index) };
+            let lane = unsafe { &*lane };
             let child = lane.session();
             let failure = Self::stream_failure(lane);
             // SAFETY: the snapshot retains this reader through the observation.
@@ -564,6 +576,7 @@ impl Session {
         let previous_epoch = self.epoch.fetch_add(EPOCH_STEP, Ordering::Relaxed);
         let input = reader.input(self.requested_write, credential.tcp);
         let lanes: Vec<Vec<u8>> = credential.lanes().map(<[u8]>::to_vec).collect();
+        let writers: Vec<Vec<u8>> = credential.writers().map(<[u8]>::to_vec).collect();
         let metadata = credential.metadata().to_vec();
         let descriptor = grant.control.map_or(-1, IntoRawFd::into_raw_fd);
         // SAFETY: the monitor is held; the handshake consumes the descriptor.
@@ -578,6 +591,11 @@ impl Session {
                 // SAFETY: the same monitor; the native children and their
                 // credentials stay owned through admission.
                 result = unsafe { reader.admit_locked(&lanes) };
+            }
+            if result.is_ok() {
+                // SAFETY: the same monitor, after every read lane, on whose
+                // links the write lanes are.
+                result = unsafe { reader.admit_write_lanes_locked(&writers) };
             }
             if result.is_ok() {
                 // SAFETY: the same monitor, after every data lane.

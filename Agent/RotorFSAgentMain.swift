@@ -2,14 +2,18 @@ import AppKit
 import Darwin
 import Foundation
 import OSLog
+import RotorFSCore
 
 private enum RotorFSAgentStartupError: LocalizedError {
     case invalidIPCApplicationGroup
+    case invalidSharedMemoryApplicationGroup
 
     var errorDescription: String? {
         switch self {
         case .invalidIPCApplicationGroup:
             return "The RotorFS IPC App Group is unavailable to the service Agent."
+        case .invalidSharedMemoryApplicationGroup:
+            return "The RotorFS shared-memory App Group is unavailable to the service Agent."
         }
     }
 }
@@ -754,6 +758,22 @@ private enum RotorFSAgentMain {
                     applicationGroup) != nil else {
             throw RotorFSAgentStartupError.invalidIPCApplicationGroup
         }
+        // A link's slab is shared memory, which the extension of each
+        // folder mounted through the link maps: the core creates it under
+        // the shared-memory App Group, as this build names its regions. A
+        // build that names no group is not sandboxed, and names none here.
+        if let group = RotorFSSharedMemoryGroup.identifier(),
+           group.withCString({ RotorFSSetSharedMemoryGroup($0) }) != 0 {
+            throw RotorFSAgentStartupError.invalidSharedMemoryApplicationGroup
+        }
+        // The ports the user turned off for folders are in force before
+        // the first share is served or folder opened.
+        RotorFSFolderPorts.shared.install(
+            core: RotorFSRDMADevices.setFolderPortsOff,
+            retire: RotorFSRDMADevices.retireFolderPorts,
+            linksUp: { Int(RotorFSFolderPortLinksUp()) })
+        // A catalog request under a pairing says this Mac's ports.
+        RotorFSPeerPortLayouts.shared.install(local: RotorFSLocalPortLayout.live)
         // The App's update marker belongs to an Agent waiting to retire,
         // and this one cannot be waiting yet: whatever marker is there was
         // left by an earlier Agent — one that exited, or was killed before
@@ -848,7 +868,7 @@ private enum RotorFSAgentMain {
             DispatchQueue.global(qos: .utility).async {
                 // RotorFS is the channel for a trust request whenever it
                 // is running, and the banner is the channel when it is
-                // not: an app that is polling opens the Map onto the
+                // not: an app that is polling opens the window onto the
                 // decision sheet and badges the menu bar until somebody
                 // answers, so the banner would be the same question asked
                 // twice, with a sound. The gate is the app's presence
@@ -881,7 +901,7 @@ private enum RotorFSAgentMain {
                     // A running app that polled inside the window, so the
                     // banner is held rather than posted or dropped. A
                     // reader who quits RotorFS seconds after that poll
-                    // leaves a request nothing would raise: the Map that
+                    // leaves a request nothing would raise: the window that
                     // would have opened onto the sheet is gone, and the
                     // badge waits for a launch that may come after the
                     // request has expired. The look below is where that

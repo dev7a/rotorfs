@@ -195,7 +195,7 @@ struct LaneJob {
 /// native input/fence/family; Pending contains no borrowed native/Rust state.
 struct LaneWork {
     jobs: Vec<LaneJob>,
-    pending: Option<crate::client_read_batch::Pending>,
+    pending: Option<crate::reader::read_operations::Pending>,
 }
 impl LaneWork {
     fn single(job: LaneJob) -> Box<Self> {
@@ -674,6 +674,8 @@ unsafe fn drain(core: &Core, batch: u64) {
 /// The drain counted the read out of `scheduled` as it took it.
 unsafe fn start(core: &Core, input: Input) {
     crate::read_profile::record_queue_wait(crate::read_profile::elapsed_ns(input.submitted));
+    // The processor's clock stays up while reads stream (read_warmth.rs).
+    crate::read_warmth::touch();
     // SAFETY: serial preparation; the input passes to what answers it.
     unsafe { admit(core, input) };
     // SAFETY: serial executor, no condition or reader monitor held.
@@ -716,6 +718,16 @@ pub(super) unsafe fn dispatch_armed(core: &Core, force: bool) {
 
 unsafe fn admit(core: &Core, input: Input) {
     let started = Instant::now();
+    // A batch of the read's file that travels beside the executor settles
+    // first: a file's reads and its batches take turns, and the reads that
+    // arrived behind this one wait with it.
+    // SAFETY: serial executor, no condition held.
+    unsafe {
+        if let Some(file) = input.key {
+            core.wait_flight(|key| key == file);
+        }
+        core.begin_unit();
+    }
     // SAFETY: only serial preparation inspects namespace/handle ownership.
     if !unsafe { core.read_ready(input.item.pointer, input.offset, input.wanted) } {
         // SAFETY: serial preparation has no condition or reader monitor held.

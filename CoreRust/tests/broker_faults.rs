@@ -928,7 +928,7 @@ fn transfers(f: &Fixture) {
             i.served.get(),
             size_of::<broker::TLConnectionBrokerResponseWire>()
         );
-        assert!(i.transfers.get() > (24 / 5 + 964 / 7) as u32);
+        assert!(i.transfers.get() > (24 / 5 + 1020 / 7) as u32);
         assert_eq!(i.sending.get(), Some((libc::MSG_NOSIGNAL, true)));
         // A chunk shorter than the call offered or asked for fills or
         // empties the socket as far as the call knows, so the next send or

@@ -7,7 +7,7 @@
 //! Core's header repeats them for the Agent's broker. The module is public so
 //! the test binaries that answer as the Agent's broker build their responses
 //! from the same schema.
-use crate::big_endian::{put_u32, u16_at, u32_at};
+use crate::big_endian::{put_u32, u16_at, u32_at, u64_at};
 use crate::control::{Wait, enlarge_buffers, receive, set_nonblocking, transmit};
 use rustix::{
     io::FdFlags,
@@ -25,7 +25,7 @@ use std::{
 };
 
 header_constants! {
-    TLConnectionBrokerProtocolVersion: c_int = 15;
+    TLConnectionBrokerProtocolVersion: c_int = 17;
     /// Explicit standing-volume access; the authenticated peer still grants
     /// it.
     TLConnectionBrokerReadOnlyIntentMagic: c_int = 0x544c494f;
@@ -46,6 +46,9 @@ header_constants! {
     TLConnectionBrokerDeviceNameBytes: c_int = 64;
     TLConnectionBrokerMaximumReadLanes: c_int = 4;
     TLConnectionBrokerSocketPathBytes: c_int = 104;
+    /// A region's name as a credential carries it: a C string, zero padded,
+    /// of at most TLRegionNameBytes bytes before its terminator.
+    TLConnectionBrokerRegionNameBytes: c_int = 32;
     TLConnectionBrokerFlagReadWrite: c_int = 1 << 0;
     TLConnectionBrokerFlagInitialTCP: c_int = 1 << 1;
     // What the mounted folder's module made of the one credential a resume
@@ -117,6 +120,23 @@ pub struct TLConnectionBrokerResponseWire {
     /// One optional metadata-only sibling. It is not a data lane and owns no
     /// QP.
     pub metadataSocket: [c_char; TLConnectionBrokerSocketPathBytes as usize],
+    /// The region an RDMA lane shares with the Agent, which runs the lane's
+    /// cells on its link (cells/port.rs): the name of its shared memory
+    /// object, a C string, zero padded, its length in bytes, and the ID of
+    /// the link. Every RDMA lane's credential has one: the reader refuses
+    /// one whose `regionBytes` is zero. A TCP session's credential and the
+    /// metadata sibling's never have one, and their name and link ID are
+    /// zero.
+    pub regionName: [c_char; TLConnectionBrokerRegionNameBytes as usize],
+    pub regionBytes: u64,
+    pub linkID: [u8; 16],
+    /// The session's write lanes: none, or one for each read lane, the
+    /// primary among them, in the read lanes' order. Write lane `n` is on
+    /// the route of read lane `n`. Only a primary's credential for a
+    /// session that writes over RDMA lists any.
+    pub writeLaneCount: u32,
+    pub writeLaneSockets: [[c_char; TLConnectionBrokerSocketPathBytes as usize];
+        TLConnectionBrokerMaximumReadLanes as usize],
 }
 
 unsafe extern "C" {
@@ -131,11 +151,14 @@ const PATH_BYTES: usize = size_of::<libc::sockaddr_un>() - offset_of!(libc::sock
 /// (`<netinet6/in6.h>`), which the libc crate lacks.
 pub(crate) const INET6_ADDRSTRLEN: c_int = 46;
 const LANES: usize = TLConnectionBrokerMaximumReadLanes as usize - 1;
+/// The write lanes a credential lists at most: one for each read lane.
+const WRITERS: usize = TLConnectionBrokerMaximumReadLanes as usize;
 const SOCKET_PATH: usize = TLConnectionBrokerSocketPathBytes as usize;
 const ADDRESS: usize = TLConnectionBrokerAddressBytes as usize;
 const HOST: usize = TLConnectionBrokerFallbackHostBytes as usize;
 const DEVICE: usize = TLConnectionBrokerDeviceNameBytes as usize;
 const NAME: usize = TLConnectionBrokerShareNameBytes as usize;
+const REGION_NAME: usize = TLConnectionBrokerRegionNameBytes as usize;
 const RESPONSE: usize = size_of::<TLConnectionBrokerResponseWire>();
 
 /// The two paths a broker request names, as Foundation spells them.
@@ -185,6 +208,13 @@ pub struct Credential {
     pub share: [u8; 16],
     pub client: [u8; 16],
     pub server: [u8; 16],
+    /// The region the lane shares with the Agent: the ID of the Agent's
+    /// link, the name of the region's shared memory object, terminated and
+    /// zero padded, and its length in bytes. All zero for a credential with
+    /// no region: a TCP session's, and the metadata sibling's.
+    pub link: [u8; 16],
+    pub region_name: [u8; REGION_NAME],
+    pub region_bytes: u64,
     pub name_length: u32,
     /// The read lanes beside the primary.
     pub lane_count: u32,
@@ -196,6 +226,11 @@ pub struct Credential {
     pub port: u16,
     pub writable: bool,
     pub tcp: bool,
+    /// The session's write lanes: none, or as many as its read lanes, the
+    /// primary among them.
+    pub writer_count: u32,
+    pub writer_lengths: [u16; WRITERS],
+    pub writers: [[u8; SOCKET_PATH]; WRITERS],
 }
 
 #[repr(C)]
@@ -220,7 +255,7 @@ core_layout! {
         connectionID: 8,
         outcome: 24,
     }
-    TLConnectionBrokerResponseWire(TLConnectionBrokerResponseWire): size 964, align 1 {
+    TLConnectionBrokerResponseWire(TLConnectionBrokerResponseWire): size 1440, align 1 {
         magic: 0,
         version: 4,
         status: 8,
@@ -242,6 +277,11 @@ core_layout! {
         readLaneCount: 544,
         readLaneSockets: 548,
         metadataSocket: 860,
+        regionName: 964,
+        regionBytes: 996,
+        linkID: 1004,
+        writeLaneCount: 1020,
+        writeLaneSockets: 1024,
     }
     RotorFSBrokerPaths(Paths): size 32, align 8 {
         socket: 0,
@@ -249,7 +289,7 @@ core_layout! {
         root: 16,
         rootLength = root_length: 24,
     }
-    RotorFSBrokerCredential(Credential): size 956, align 4 {
+    RotorFSBrokerCredential(Credential): size 1440, align 8 {
         address: 0,
         host: 64,
         device: 320,
@@ -260,16 +300,22 @@ core_layout! {
         share: 880,
         client: 896,
         server: 912,
-        nameLength = name_length: 928,
-        laneCount = lane_count: 932,
-        addressLength = address_length: 936,
-        hostLength = host_length: 938,
-        deviceLength = device_length: 940,
-        laneLengths = lane_lengths: 942,
-        metadataSocketLength = metadata_socket_length: 948,
-        port: 950,
-        writable: 952,
-        tcp: 953,
+        link: 928,
+        regionName = region_name: 944,
+        regionBytes = region_bytes: 976,
+        nameLength = name_length: 984,
+        laneCount = lane_count: 988,
+        addressLength = address_length: 992,
+        hostLength = host_length: 994,
+        deviceLength = device_length: 996,
+        laneLengths = lane_lengths: 998,
+        metadataSocketLength = metadata_socket_length: 1004,
+        port: 1006,
+        writable: 1008,
+        tcp: 1009,
+        writerCount = writer_count: 1012,
+        writerLengths = writer_lengths: 1016,
+        writers: 1024,
     }
     RotorFSBrokerResult(Outcome): size 24, align 8 {
         descriptor: 0,
@@ -737,6 +783,48 @@ fn decode(wire: &[u8; RESPONSE]) -> Result<Credential, Outcome> {
     {
         return Err(fail(libc::EPROTO, c"unsafe metadata control path"));
     }
+    // The write lanes: none, or one for each read lane of a session that
+    // writes over RDMA, at paths that are no other member's.
+    let writable = flags & TLConnectionBrokerFlagReadWrite as u32 != 0;
+    let writer_count = u32_at(
+        wire,
+        offset_of!(TLConnectionBrokerResponseWire, writeLaneCount),
+    );
+    if writer_count != 0 && (writer_count != count || tcp || !writable) {
+        return Err(fail(libc::EPROTO, c"invalid write lane count"));
+    }
+    let mut writers = [[0; SOCKET_PATH]; WRITERS];
+    let mut writer_lengths = [0; WRITERS];
+    for index in 0..WRITERS {
+        let path = field(
+            wire,
+            offset_of!(TLConnectionBrokerResponseWire, writeLaneSockets) as u64
+                + index as u64 * TLConnectionBrokerSocketPathBytes as u64,
+            SOCKET_PATH,
+        );
+        let length = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+        let listed = index < writer_count as usize;
+        if length == path.len() || listed == (length == 0) {
+            return Err(fail(libc::EPROTO, c"invalid write lane path"));
+        }
+        if path[length..].iter().any(|&b| b != 0) {
+            return Err(fail(libc::EPROTO, c"nonzero write lane padding"));
+        }
+        if listed {
+            let value = &path[..length];
+            let taken = lanes[..siblings]
+                .iter()
+                .zip(&lane_lengths)
+                .chain(writers[..index].iter().zip(&writer_lengths))
+                .any(|(lane, &size)| &lane[..size as usize] == value);
+            if std::str::from_utf8(value).is_err() || !rooted(value) || taken || value == metadata {
+                return Err(fail(libc::EPROTO, c"unsafe write lane path"));
+            }
+            writers[index] = padded(value);
+            writer_lengths[index] = length as u16;
+        }
+    }
+    let (link, region_name, region_bytes) = region(wire, tcp)?;
     Ok(Credential {
         address: padded(address),
         host: padded(host),
@@ -748,6 +836,9 @@ fn decode(wire: &[u8; RESPONSE]) -> Result<Credential, Outcome> {
         share: share.try_into().unwrap(),
         client: client.try_into().unwrap(),
         server: server.try_into().unwrap(),
+        link,
+        region_name,
+        region_bytes,
         name_length: name_len as u32,
         lane_count: siblings as u32,
         address_length: address_len as u16,
@@ -756,9 +847,49 @@ fn decode(wire: &[u8; RESPONSE]) -> Result<Credential, Outcome> {
         lane_lengths,
         metadata_socket_length: metadata_length as u16,
         port: u16_at(wire, 16),
-        writable: flags & TLConnectionBrokerFlagReadWrite as u32 != 0,
+        writable,
         tcp,
+        writer_count,
+        writer_lengths,
+        writers,
     })
+}
+/// The region a credential names: the link's ID, the region's name and its
+/// length in bytes, all zero for a credential with none. A region has a
+/// length, a name that is a terminated C string with zero padding, and a
+/// link ID that is not zero; a credential for TCP has none; and a
+/// credential with no region carries zeros for its name and its link ID.
+fn region(wire: &[u8; RESPONSE], tcp: bool) -> Result<([u8; 16], [u8; REGION_NAME], u64), Outcome> {
+    let name = field(
+        wire,
+        offset_of!(TLConnectionBrokerResponseWire, regionName) as u64,
+        REGION_NAME,
+    );
+    let bytes = u64_at(
+        wire,
+        offset_of!(TLConnectionBrokerResponseWire, regionBytes),
+    );
+    let link = field(
+        wire,
+        offset_of!(TLConnectionBrokerResponseWire, linkID) as u64,
+        16,
+    );
+    let length = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    let unnamed = name.iter().all(|&b| b == 0);
+    let unlinked = link.iter().all(|&b| b == 0);
+    let valid = if bytes == 0 {
+        unnamed && unlinked
+    } else {
+        !tcp && length != 0
+            && length != name.len()
+            && name[length..].iter().all(|&b| b == 0)
+            && !unlinked
+            && usize::try_from(bytes).is_ok()
+    };
+    if !valid {
+        return Err(fail(libc::EPROTO, c"invalid shared region"));
+    }
+    Ok((link.try_into().unwrap(), name.try_into().unwrap(), bytes))
 }
 fn field(wire: &[u8], offset: u64, length: usize) -> &[u8] {
     &wire[offset as usize..offset as usize + length]
@@ -896,6 +1027,20 @@ impl Credential {
     }
     pub(crate) fn metadata(&self) -> &[u8] {
         &self.metadata_socket[..self.metadata_socket_length as usize]
+    }
+    /// The sockets of the session's write lanes, in the read lanes' order,
+    /// as sent: none, or one for each read lane.
+    pub(crate) fn writers(&self) -> impl Iterator<Item = &[u8]> {
+        self.writers
+            .iter()
+            .zip(self.writer_lengths)
+            .take(self.writer_count as usize)
+            .map(|(lane, length)| &lane[..length as usize])
+    }
+    /// Whether the credential names a region its lane shares with the
+    /// Agent.
+    pub(crate) fn shared(&self) -> bool {
+        self.region_bytes != 0
     }
 }
 

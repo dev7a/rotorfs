@@ -1,7 +1,7 @@
 //! The file reads and writes the share server's lanes make, as the library's
-//! tests see them. This test binary defines pread and pwrite, so the static
-//! linker binds every call in it to these definitions, the read and write
-//! engines' and std's alike. Each forwards to libSystem's through
+//! tests see them. This test binary defines pread, pwrite and pwritev, so the
+//! static linker binds every call in it to these definitions, the read and
+//! write engines' and std's alike. Each forwards to libSystem's through
 //! dlsym(RTLD_NEXT) unless a hook a test installed claims the call. A hook
 //! claims only its own test's calls: descriptors no file can have, or the
 //! files it names by device and inode, which a lane's duplicated descriptors
@@ -29,11 +29,18 @@ pub(crate) enum Call {
         count: usize,
         offset: u64,
     },
+    /// One pwritev: the `count` vectors at `vectors`, written back to back.
+    Gather {
+        fd: c_int,
+        vectors: *const libc::iovec,
+        count: c_int,
+        offset: u64,
+    },
 }
 impl Call {
     pub(crate) fn fd(&self) -> c_int {
         match *self {
-            Self::Read { fd, .. } | Self::Write { fd, .. } => fd,
+            Self::Read { fd, .. } | Self::Write { fd, .. } | Self::Gather { fd, .. } => fd,
         }
     }
 }
@@ -105,6 +112,22 @@ pub(crate) unsafe fn system_pwrite(
     // SAFETY: the caller's arguments, forwarded unchanged.
     unsafe { real(fd, bytes.cast(), count, offset as libc::off_t) }
 }
+/// libSystem's pwritev.
+///
+/// # Safety
+/// pwritev's contract.
+pub(crate) unsafe fn system_pwritev(
+    fd: c_int,
+    vectors: *const libc::iovec,
+    count: c_int,
+    offset: u64,
+) -> isize {
+    // SAFETY: libSystem's pwritev has this signature.
+    let real: unsafe extern "C" fn(c_int, *const libc::iovec, c_int, libc::off_t) -> isize =
+        unsafe { std::mem::transmute(system(c"pwritev")) };
+    // SAFETY: the caller's arguments, forwarded unchanged.
+    unsafe { real(fd, vectors, count, offset as libc::off_t) }
+}
 /// The (device, inode) of an open descriptor's file, or None.
 pub(crate) fn identity(fd: c_int) -> Option<(u64, u64)> {
     let mut status = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -157,4 +180,24 @@ unsafe extern "C" fn pwrite(
     // SAFETY: the caller's arguments, forwarded unchanged.
     claimed(call)
         .unwrap_or_else(|| unsafe { system_pwrite(fd, bytes.cast(), count, offset as u64) })
+}
+/// Darwin's pwritev, or a hook's.
+///
+/// # Safety
+/// pwritev's contract.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pwritev(
+    fd: c_int,
+    vectors: *const libc::iovec,
+    count: c_int,
+    offset: libc::off_t,
+) -> isize {
+    let call = Call::Gather {
+        fd,
+        vectors,
+        count,
+        offset: offset as u64,
+    };
+    // SAFETY: the caller's arguments, forwarded unchanged.
+    claimed(call).unwrap_or_else(|| unsafe { system_pwritev(fd, vectors, count, offset as u64) })
 }

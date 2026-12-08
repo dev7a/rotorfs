@@ -13,6 +13,17 @@ use std::{ffi::c_int, slice};
 pub(crate) struct ClientContext {
     pub(crate) control: *const crate::control::Control,
 }
+/// A segment of a write: bytes the caller keeps unchanged through the call.
+/// RotorFSReaderWrite takes an array of them.
+#[repr(C)]
+pub struct Segment {
+    pub(crate) bytes: *const u8,
+    pub(crate) length: usize,
+}
+const _: () = assert!(size_of::<Segment>() == 16 && align_of::<Segment>() == 8);
+const _: () = assert!(
+    std::mem::offset_of!(Segment, bytes) == 0 && std::mem::offset_of!(Segment, length) == 8
+);
 pub(crate) struct ClientResult {
     pub(super) error: c_int,
     pub(super) terminal: bool,
@@ -161,7 +172,7 @@ impl<'a> Client<'a> {
     }
     fn send(
         &self,
-        segments: &[crate::client_write::Segment],
+        segments: &[Segment],
         length: usize,
         result: &mut ClientResult,
     ) -> Result<(), c_int> {
@@ -286,7 +297,7 @@ pub(crate) unsafe fn read_tcp(
 }
 // Visits a validated layout without joining payloads or allocating per frame.
 fn visit_segments(
-    segments: &[crate::client_write::Segment],
+    segments: &[Segment],
     cursor: &mut (usize, usize),
     mut length: usize,
     mut visit: impl FnMut(&[u8]) -> Result<(), c_int>,
@@ -318,7 +329,7 @@ pub(crate) unsafe fn write_segments(
     id: u64,
     handle: u64,
     offset: u64,
-    segments: &[crate::client_write::Segment],
+    segments: &[Segment],
     length: usize,
 ) -> ClientResult {
     let mut result = result();

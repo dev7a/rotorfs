@@ -454,7 +454,9 @@ fn channels_are_pinned_to_the_servers_fingerprint() {
 /// The route list comes over one channel: an access query that asks for it,
 /// with no route named, then the list. A refused connection, a server that
 /// closes, a status in its answer and a list that is not valid each fail
-/// the probe with their own errno.
+/// the probe with their own errno, except ENOMEM: a probe's ENOMEM is this
+/// Mac's port with no queue pair to give, and neither a connection nor a
+/// server's status is that, so each is ENOBUFS.
 #[test]
 fn the_route_list_is_asked_for_over_one_channel() {
     let stop = AtomicI32::new(0);
@@ -476,12 +478,19 @@ fn the_route_list_is_asked_for_over_one_channel() {
         bytes.extend_from_slice(&route_list(&[OTHER_GID, SERVER_GID]));
         bytes
     };
+    let starved = |hello: &[u8; HELLO]| {
+        let mut answer = answer(hello, 0);
+        put_u32(&mut answer, 8, libc::ENOMEM as u32);
+        answer.to_vec()
+    };
     let server = Server::new([
         answering(&hellos, reply),
         Connection::Refused(libc::ECONNREFUSED),
         closing(&hellos),
         answering(&hellos, status),
         answering(&hellos, invalid),
+        Connection::Refused(libc::ENOMEM),
+        answering(&hellos, starved),
     ]);
     let config = config(&server, 0, &stop);
     // SAFETY: a complete configuration with static strings.
@@ -506,6 +515,14 @@ fn the_route_list_is_asked_for_over_one_channel() {
     assert_eq!(probe.routes(total), failed(libc::ECONNRESET, no_list));
     assert_eq!(probe.routes(total), failed(libc::EPERM, no_list));
     assert_eq!(probe.routes(total), failed(libc::EPROTO, no_list));
+    assert_eq!(
+        probe.routes(total),
+        failed(
+            libc::ENOBUFS,
+            "the authenticated route list connection failed"
+        )
+    );
+    assert_eq!(probe.routes(total), failed(libc::ENOBUFS, no_list));
     server.join();
 }
 
@@ -1024,6 +1041,7 @@ fn serve_route(
             &endpoint.peer,
             &hello,
             deadline,
+            None,
             |route| {
                 route.exchange(true)?;
                 route.prove(true, &mut proof)

@@ -514,7 +514,11 @@ fn phase_line(name: &str, p: &crate::read_profile::ServerReadSnapshot) -> String
          prepare_ns={} post_ns={} residual_send_poll_ns={} \
          ack_poll_ns={} overhead_ns={} successors={} \
          successors_ready={} successors_abandoned={} \
-         boundary_ns={} cold_first_post_ns={} helper_parts={} advised={}",
+         boundary_ns={} cold_first_post_ns={} helper_parts={} advised={} \
+         takes={} take_ns={} takes_parked={} slot_waits={} \
+         slot_wait_ns={} rests_watched={} rest_watched_ns={} \
+         rests_woken={} rest_woken_ns={} rests_slice={} \
+         rest_slice_ns={} rest_missed={}",
         p.operations,
         p.failures,
         p.entries,
@@ -537,6 +541,18 @@ fn phase_line(name: &str, p: &crate::read_profile::ServerReadSnapshot) -> String
         p.cold_first_post_ns,
         p.helper_parts,
         p.advised,
+        p.takes,
+        p.take_ns,
+        p.takes_parked,
+        p.slot_waits,
+        p.slot_wait_ns,
+        p.rests_watched,
+        p.rest_watched_ns,
+        p.rests_woken,
+        p.rest_woken_ns,
+        p.rests_slice,
+        p.rest_slice_ns,
+        p.rest_missed,
     )
 }
 /// The read profile's lines (server_read_profile): the cumulative calls, then
@@ -947,6 +963,7 @@ pub(super) const IO: Io = Io {
     clock,
     random,
     routes: channel_routes,
+    endpoint: crate::endpoint::create_server,
     transport,
     drop_transport,
     session_event,

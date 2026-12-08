@@ -1,16 +1,18 @@
 //! The handshake's bounds: the server's configuration, the reader's own
-//! lane configuration and route, the RDMA device selection, the route proof
-//! and a local RDMA setup failure; and the read lanes' admission.
+//! lane configuration and route, and an RDMA lane whose credential names no
+//! region; the link watcher a lane's handshake starts; and the read lanes'
+//! and the write lanes' admission.
 use crate::{
+    agent::{Folder, Route, retire_link},
     big_endian::put_u32,
     broker::{Credential, Server, Spy, broker, install},
-    core::{Bytes, CLIENT_GID, Name, Options, Reader, Route, SERVER_GID, identity},
+    core::{Bytes, CLIENT_GID, Name, Options, Reader, Region, SERVER_GID, identity},
     hooks::POLL_MILLISECONDS,
     peer::{
-        Control, Lane, TCP_WRITE, assert_peer_closed, config, expect_hello, serve_lane, serve_rdma,
-        wait_for_end,
+        FIRST, Lane, Session, TCP_WRITE, admit, admit_writer, assert_peer_closed, attach, config,
+        expect_hello, rdma_session, released,
     },
-    verbs::{self, Device, ProofFault, set_proof_fault},
+    verbs,
 };
 use rotorfs_core::protocol;
 use std::{
@@ -18,46 +20,22 @@ use std::{
     net::Shutdown,
     os::{fd::IntoRawFd, unix::net::UnixStream},
     sync::{atomic::Ordering, mpsc},
-    thread,
     time::Duration,
 };
-
-/// The server's side of an RDMA primary's handshake that ends at its
-/// answer: the hello on the test route, the configuration, then the end the
-/// client leaves when its endpoint cannot be made.
-fn serve_configuration(peer: &mut UnixStream, options: Options) {
-    let hello = expect_hello(
-        peer,
-        if options.write {
-            protocol::TLShareFlagReadWrite as u64
-        } else {
-            0
-        },
-        options.trust,
-        options.share,
-    );
-    assert_eq!(hello[96..112], CLIENT_GID);
-    assert_eq!(hello[112..128], SERVER_GID);
-    peer.write_all(&config(
-        options.trust,
-        options.share,
-        0,
-        false,
-        options.write,
-    ))
-    .unwrap();
-    wait_for_end(peer);
-}
 
 /// The configuration a share server answers is held to the protocol: its
 /// magic, version and status, a share name of 1 to 64 bytes of UTF-8, the
 /// slot, depth, retry and acknowledgement values, the share and trust it was
-/// asked for, the transport and the write grant asked for. A name of 64
+/// asked for, the transport and the write grant asked for, and neither a
+/// channel nor a link ID for a TCP session. The slot and depth are the TCP
+/// frame's for a TCP session, which does not take the cell's length or its
+/// receive depth; an RDMA lane's answers are held to theirs in
+/// attach::attach_that_is_not_bound_fails_the_handshake. A name of 64
 /// bytes is whole, and a leading byte-order mark is part of the name, as in
 /// the credential. The reader's own lane count and index and a lane's parent
 /// session are checked before any hello is sent.
 pub(crate) fn configuration_bounds() {
-    for fault in 0..17 {
+    for fault in 0..21 {
         let options = Options::tcp(true);
         let mut answer = config(options.trust, options.share, 0, true, true);
         let mut expected = libc::EPROTO;
@@ -88,11 +66,15 @@ pub(crate) fn configuration_bounds() {
                 put_u32(&mut answer, 32, 64);
                 expected = 0;
             }
-            _ => {
+            16 => {
                 answer[52..57].copy_from_slice(b"\xef\xbb\xbfHi");
                 put_u32(&mut answer, 32, 5);
                 expected = 0;
             }
+            17 => put_u32(&mut answer, 120, 1),
+            18 => put_u32(&mut answer, 16, protocol::TLShareCellBytes as u32),
+            19 => put_u32(&mut answer, 20, protocol::TLShareCellReceiveDepth as u32),
+            _ => answer[36 + 15] = 1,
         }
         let (client, mut peer) = UnixStream::pair().unwrap();
         peer.write_all(&answer).unwrap();
@@ -150,7 +132,7 @@ pub(crate) fn configuration_bounds() {
 pub(crate) fn invalid_selected_gids() {
     for fault in 0..9 {
         let mut options = Options::rdma(true);
-        let mut route = Route::rdma();
+        let mut route = options.route;
         let mut multicast = CLIENT_GID;
         multicast[0] = 0xff;
         match fault {
@@ -177,162 +159,121 @@ pub(crate) fn invalid_selected_gids() {
     }
 }
 
-/// The reader's endpoint is made on the one device that has the route's
-/// name, an active port and the route's GID, and on no device when another
-/// port carries that GID too, whatever its name. Every device opened is
-/// closed. A selected device whose protection domain cannot be allocated
-/// fails the handshake with EIO; no selection, with ENODEV.
-pub(crate) fn selected_device_is_exact_and_unique() {
-    for fault in 0..8 {
-        let mut devices = [
-            Device::new(b"rdma_test", CLIENT_GID),
-            Device::new(b"rdma_other", SERVER_GID),
-        ];
-        for device in &mut devices {
-            device.pd_error = libc::ENOMEM;
-        }
-        match fault {
-            1 => devices[0].name = b"rdma_wrong".to_vec(),
-            2 => devices[0].gid = SERVER_GID,
-            3 => devices[0].active = false,
-            _ => {}
-        }
-        if fault >= 4 {
-            devices[1].gid = CLIENT_GID;
-        }
-        if fault == 5 {
-            devices[1].active = false;
-        }
-        if fault >= 6 {
-            devices[0].name = b"rdma_other".to_vec();
-            devices[1].name = b"rdma_test".to_vec();
-        }
-        if fault == 7 {
-            devices[0].gid = SERVER_GID;
-        }
-        verbs::offer(devices.to_vec());
-        let options = Options::rdma(true);
-        let (client, mut peer) = UnixStream::pair().unwrap();
-        let server = thread::spawn(move || serve_configuration(&mut peer, options));
-        let failure = Reader::connect(options, client.into_raw_fd()).err();
-        server.join().unwrap();
-        let endpoints = verbs::recent(2);
-        let valid = [0, 5, 7].contains(&fault);
-        assert_eq!(
-            failure.map(|(code, _)| code),
-            Some(if valid { libc::EIO } else { libc::ENODEV }),
-            "fault {fault}"
-        );
-        let selected: Vec<bool> = endpoints.iter().map(|e| e.selected()).collect();
-        let expected = match fault {
-            0 | 5 => [true, false],
-            7 => [false, true],
-            _ => [false, false],
-        };
-        assert_eq!(selected, expected, "fault {fault}");
-        let (opened, closed) = endpoints
-            .iter()
-            .map(|endpoint| endpoint.opens())
-            .fold((0, 0), |(o, c), (opened, closed)| (o + opened, c + closed));
-        assert_eq!((opened, closed), (2, 2), "fault {fault}");
-    }
+/// A lane's handshake starts the link watcher of the process it runs in,
+/// before it maps its region or sends anything. In the extension that is
+/// the only thing that starts one: the links, whose queue pairs register
+/// with the Agent's watcher, are in another process. This case stands for
+/// that process. It runs before any other case, while this binary's part
+/// of the Agent has made no link, so nothing has started the watcher yet;
+/// the lane's region names no shared memory object, so its handshake fails
+/// before its hello and no link is made for it either.
+///
+/// The watcher the handshake started is armed: IOKit's report that a
+/// device's peer interface ended reaches it, and it notes the device, with
+/// no queue pair to fence. That note is what a session over more than one
+/// link reads once it failed, to tell a pulled cable, with another left to
+/// carry the folder, from any other failure
+/// (writes::lost_lane_link_polls_at_the_handover_pace).
+pub(crate) fn lane_handshake_starts_the_link_watcher() {
+    assert!(
+        crate::iokit_hooks::notification().is_none(),
+        "this case runs first: a link, which the Agent's part of this binary \
+         makes for any RDMA lane that attaches, starts the watcher too"
+    );
+    let mut options = Options::rdma(false);
+    let mut region = Region {
+        name: [0; 32],
+        bytes: 1 << 20,
+        link: [0x4c; 16],
+    };
+    region.name[..8].copy_from_slice(b"rfs.none");
+    options.route.region = region;
+    let lists = verbs::lists();
+    let (client, peer) = UnixStream::pair().unwrap();
+    // A reader that sent its hello would read the end at once.
+    peer.shutdown(Shutdown::Write).unwrap();
+    let failure = Reader::connect(options, client.into_raw_fd()).err();
+    assert_eq!(
+        failure,
+        Some((libc::ENOENT, "shared lane region is unavailable".to_owned()))
+    );
+    assert_peer_closed(&peer);
+    assert_eq!(verbs::lists(), lists, "no device was opened");
+    let started = crate::iokit_hooks::notification().expect("the handshake started the watcher");
+    assert_eq!(started.kind.as_bytes(), b"IOServiceTerminate");
+    assert_eq!(
+        started.class.as_bytes(),
+        b"AppleThunderboltRDMAPeerInterface"
+    );
+    assert!(started.queued && started.drained);
+    // The device the lane's route names loses its peer. Nothing in this
+    // process registered a queue pair there.
+    crate::iokit_hooks::interface(b"rdma_test", 7);
+    assert_eq!(crate::iokit_hooks::end(Some(7)), 0);
+    let lines = crate::iokit_hooks::logged("event=link_lost device=rdma_test lanes=0 ");
+    assert_eq!(lines.len(), 1, "the watcher noted the device's loss");
 }
 
-/// The route proof over the selected device: the challenge, the client's
-/// proof over its queue pair, the server's echo, the confirmation and the
-/// acceptance are each checked, and each failure ends the handshake with
-/// its own errno: ENODEV for a device whose GID changed, ENOMEM and ENOSPC
-/// for posts that fail before anything else is posted, ECONNRESET for a
-/// server that ends the channel while the proof waits, EPROTO for the rest.
-pub(crate) fn selected_route_proof() {
-    for fault in [
-        ProofFault::None,
-        ProofFault::WrongLocalGid,
-        ProofFault::WrongPeerGid,
-        ProofFault::WrongPeerGidIndex,
-        ProofFault::WrongChallengeGid,
-        ProofFault::ZeroChallengeNonce,
-        ProofFault::WrongResponseNonce,
-        ProofFault::WrongResponseGid,
-        ProofFault::NonzeroPadding,
-        ProofFault::WrongReceiveOpcode,
-        ProofFault::WrongReceiveId,
-        ProofFault::ShortReceive,
-        ProofFault::FailedSend,
-        ProofFault::WrongAcceptedNonce,
-        ProofFault::ClosedControl,
-        ProofFault::PostReceiveFailure,
-        ProofFault::PostSendFailure,
-    ] {
-        let options = Options::rdma(true);
-        set_proof_fault(fault);
-        let (client, mut peer) = UnixStream::pair().unwrap();
-        let server = thread::spawn(move || {
-            serve_rdma(&mut peer, options, fault);
-            // A server that ended its side lets the channel go.
-            (fault != ProofFault::ClosedControl).then_some(peer)
-        });
-        let result = Reader::connect(options, client.into_raw_fd());
-        let endpoint = verbs::recent(1)[0];
-        let expected = match fault {
-            ProofFault::None => 0,
-            ProofFault::WrongLocalGid => libc::ENODEV,
-            ProofFault::PostReceiveFailure => libc::ENOMEM,
-            ProofFault::PostSendFailure => libc::ENOSPC,
-            ProofFault::ClosedControl => libc::ECONNRESET,
-            _ => libc::EPROTO,
-        };
-        match result {
-            Ok(reader) => {
-                assert_eq!(expected, 0, "{fault:?} was accepted");
-                reader.quiesce();
-            }
-            Err((code, _)) => assert_eq!(code, expected, "{fault:?}"),
-        }
-        let posts = match fault {
-            ProofFault::WrongLocalGid
-            | ProofFault::WrongPeerGid
-            | ProofFault::WrongPeerGidIndex
-            | ProofFault::WrongChallengeGid
-            | ProofFault::ZeroChallengeNonce
-            | ProofFault::PostReceiveFailure => (0, 0),
-            ProofFault::PostSendFailure => (1, 0),
-            _ => (1, 1),
-        };
-        assert_eq!(endpoint.proof_posts(), posts, "{fault:?}");
-        if let Some(peer) = server.join().unwrap() {
-            assert_peer_closed(&peer);
-        }
+/// An RDMA lane attaches to the Agent's link, which its credential names
+/// with the region the two share. A lane whose route names no region, or a
+/// region with no link's ID, is refused (EPROTO) before anything is sent on
+/// its control channel, and no device is opened for it: a primary, whose
+/// route native holds, which asks the broker for nothing and reports
+/// nothing, and an admitted lane, whose route is its credential's. The
+/// lane's refusal fails the admission and, with it, the primary's session.
+pub(crate) fn lane_without_a_region_is_refused() {
+    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let refusal = (libc::EPROTO, "invalid shared lane region".to_owned());
+    let mut options = Options::rdma(true);
+    options.lanes = 2;
+    let (trust, share) = (options.trust, options.share);
+    let primary = rdma_session(options, Vec::new());
+    let spy = install(Spy::new(options.connection));
+    let lists = verbs::lists();
+    // The primary's own region, with no link's ID.
+    let mut unlinked = primary.folder.region();
+    unlinked.link = [0; 16];
+    for region in [Region::NONE, unlinked] {
+        let mut regionless = Options::rdma(true);
+        regionless.route.region = region;
+        let (client, peer) = UnixStream::pair().unwrap();
+        // A reader that sent its hello would read the end at once.
+        peer.shutdown(Shutdown::Write).unwrap();
+        let failure = Reader::connect(regionless, client.into_raw_fd()).err();
+        assert_eq!(failure, Some(refusal.clone()));
+        // Nothing reached the server, and the reader closed what it was
+        // handed.
+        assert_peer_closed(&peer);
     }
-}
-
-/// A local RDMA setup failure, a port that is down or a protection domain
-/// that cannot be allocated, ends the connection with its own errno, and
-/// the reader asks the broker for no other route.
-pub(crate) fn local_rdma_error_does_not_retry() {
-    for error in [libc::ENODEV, libc::EIO] {
-        let options = Options::rdma(true);
-        let spy = install(Spy::new(options.connection));
-        let mut device = Device::new(b"rdma_test", CLIENT_GID);
-        if error == libc::ENODEV {
-            device.active = false;
-        } else {
-            device.pd_error = libc::EIO;
-        }
-        verbs::offer(vec![device]);
-        let (client, mut peer) = UnixStream::pair().unwrap();
-        let server = thread::spawn(move || serve_configuration(&mut peer, options));
-        let failure = Reader::connect(options, client.into_raw_fd()).err();
-        assert_eq!(failure.map(|(code, _)| code), Some(error));
-        server.join().unwrap();
-        assert_eq!(spy.credentials(), 0);
-        assert_eq!(spy.terminal(), 0);
-    }
+    assert_eq!((spy.credentials(), spy.terminal()), (0, 0));
+    // A lane's credential that names no region: the Agent attached nothing
+    // for it.
+    let (sent, served) = mpsc::channel();
+    spy.respond(move |ask| {
+        assert_eq!(ask.socket, "LANE01");
+        let mut credential = Credential::lane(trust, share, 1);
+        credential.folder = None;
+        let sent = sent.clone();
+        let server: Server = Box::new(move |peer: UnixStream| sent.send(peer).unwrap());
+        Some((credential, Some(server)))
+    });
+    let failure = primary.reader.admit(&[broker().socket("LANE01")]).err();
+    assert_eq!(failure, Some(refusal));
+    let lane = served.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_peer_closed(&lane);
+    assert_eq!(verbs::lists(), lists, "no device was opened");
+    assert!(primary.reader.failed());
+    assert_eq!((spy.credentials(), spy.terminal()), (1, 1));
+    primary.reader.quiesce();
+    primary.control.assert_closed();
+    released(&primary.folder);
+    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
 }
 
 /// A read lane is admitted only with a credential of its primary's share
 /// and access, over RDMA, with no lanes of its own, and on a route no other
 /// member uses in any part: its device, its client GID or its server GID.
+/// Each lane the family takes attaches to a link over its own route.
 /// The family is published whole or not at all: the first lane, connected
 /// before the second is refused, is invalidated with the primary, whose
 /// session fails terminally. An empty admission and a second admission are
@@ -345,19 +286,15 @@ pub(crate) fn lane_admission_is_unique_and_atomic() {
         options.lanes = 3;
         let (trust, share) = (options.trust, options.share);
         let lane = |index, status| Lane {
-            index,
-            count: 3,
-            writable: false,
             status,
-            fault: ProofFault::None,
+            ..Lane::of(index, 3, false)
         };
-        let (client, mut peer) = UnixStream::pair().unwrap();
-        let primary = thread::spawn(move || {
-            serve_lane(&mut peer, trust, share, lane(0, 0), None);
-            peer
-        });
-        let reader = Reader::connect(options, client.into_raw_fd()).expect("the primary connects");
-        let primary = Control::serve(primary.join().unwrap(), Vec::new());
+        let Session {
+            reader,
+            control: primary,
+            peer,
+            ..
+        } = rdma_session(options, Vec::new());
         let mut first = Credential::lane(trust, share, 1);
         first.writable = false;
         let mut second = Credential::lane(trust, share, 2);
@@ -384,13 +321,16 @@ pub(crate) fn lane_admission_is_unique_and_atomic() {
                 "LANE02" => 2,
                 socket => panic!("an unexpected broker socket {socket}"),
             };
-            let credential = if index == 1 {
+            let mut credential = if index == 1 {
                 first.clone()
             } else {
                 second.clone()
             };
-            // A refused credential's channel is never used.
+            // A refused credential's channel is never used, and its lane
+            // attaches nothing.
             let serve = index == 1 || fault == 0 || fault == 11;
+            let folder = serve.then(|| attach(peer, trust, share, &credential.route()));
+            credential.folder.clone_from(&folder);
             let status = if index == 2 && fault == 11 {
                 libc::EACCES as u32
             } else {
@@ -398,8 +338,8 @@ pub(crate) fn lane_admission_is_unique_and_atomic() {
             };
             let sent = sent.clone();
             let server: Server = Box::new(move |mut peer: UnixStream| {
-                if serve {
-                    serve_lane(&mut peer, trust, share, lane(index, status), None);
+                if let Some(folder) = &folder {
+                    admit(&mut peer, trust, share, lane(index, status), folder);
                 }
                 sent.send((index, peer)).unwrap();
             });
@@ -437,6 +377,137 @@ pub(crate) fn lane_admission_is_unique_and_atomic() {
         reader.quiesce();
         for (_, peer) in &peers {
             assert_peer_closed(peer);
+        }
+        if fault == 11 {
+            // The refused lane bound no channel, so its link did not go
+            // with its folder.
+            retire_link(peer, &Route::lane(2), trust, share);
+        }
+    }
+    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+}
+
+/// A session that writes admits a write lane beside its read lane, on that
+/// read lane's link: the lane asks the broker for a credential of its own
+/// with write access, the Agent attaches its folder to the link its read
+/// lane's route made, and its hello names that link, its place among the
+/// read lanes and its session. Its relay passes it the bell alone, and it
+/// maps no slab. A credential of another share, with no write access, over
+/// TCP, with lanes or write lanes of its own, over another route or on
+/// another link is refused (EPROTO) before anything is sent for it, and a
+/// lane the server refuses fails with the server's status: each fails the
+/// primary's session terminally. A second admission is refused and fails
+/// nothing, and so does none at all. A reader that does not write connects
+/// none and asks for nothing.
+pub(crate) fn write_lane_admission_is_on_its_read_lanes_link() {
+    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let sockets = [broker().socket("WRITE0")];
+    {
+        let options = Options::rdma(false);
+        let reading = rdma_session(options, Vec::new());
+        let spy = install(Spy::new(options.connection));
+        let admitted = reading.reader.admit_writers(&sockets);
+        assert_eq!(admitted, Ok(()), "a reader that does not write");
+        assert_eq!((spy.credentials(), spy.terminal()), (0, 0));
+        reading.finish();
+    }
+    for fault in 0..10 {
+        let options = Options::rdma(true);
+        let (trust, share) = (options.trust, options.share);
+        let Session {
+            reader,
+            control: primary,
+            folder: read_folder,
+            peer,
+            ..
+        } = rdma_session(options, Vec::new());
+        let mut credential = Credential::rdma(trust, share, b"Test");
+        match fault {
+            1 => credential.device = b"rdma_en8".to_vec(),
+            2 => credential.client = [0x33; 16],
+            3 => credential.server = [0x44; 16],
+            4 => credential.share = identity(b'X'),
+            5 => credential.writable = false,
+            6 => credential.tcp = true,
+            7 => credential.lanes = vec![b"nested".to_vec()],
+            _ => {}
+        }
+        let spy = install(Spy::new(options.connection));
+        let (sent, served) = mpsc::channel();
+        spy.respond(move |ask| {
+            assert_eq!(ask.socket, "WRITE0");
+            assert!(ask.write, "a write lane asks for write access");
+            let mut credential = credential.clone();
+            // A refused credential's channel is never used, and its lane
+            // attaches nothing. One fault's folder is on another link.
+            let folder = match fault {
+                0 | 9 => Some(
+                    Folder::attach_writer(peer, &Route::lane(0), trust, share)
+                        .expect("the write lane's folder attaches"),
+                ),
+                8 => Some(attach(peer, trust, share, &Route::lane(1))),
+                _ => None,
+            };
+            credential.folder.clone_from(&folder);
+            let lane = Lane {
+                status: if fault == 9 { libc::EACCES as u32 } else { 0 },
+                ..Lane::writer(0, 1)
+            };
+            let sent = sent.clone();
+            let server: Server = Box::new(move |mut peer: UnixStream| {
+                if let Some(folder) = folder.as_ref().filter(|_| fault != 8) {
+                    // The next number the server draws for the link.
+                    admit_writer(&mut peer, trust, share, lane, folder, FIRST + 2);
+                }
+                sent.send((peer, folder)).unwrap();
+            });
+            Some((credential, Some(server)))
+        });
+        assert_eq!(reader.admit_writers(&[]), Ok(()), "a session with none");
+        assert!(!reader.failed() && spy.credentials() == 0);
+        let result = reader.admit_writers(&sockets);
+        assert_eq!(result.is_ok(), fault == 0, "fault {fault}: {result:?}");
+        assert_eq!(spy.credentials(), 1);
+        let (lane_peer, folder) = served.recv_timeout(Duration::from_secs(2)).unwrap();
+        match result {
+            Ok(()) => {
+                let folder = folder.as_ref().unwrap();
+                assert!(!reader.failed() && spy.terminal() == 0);
+                // The write lane is on its read lane's link, which its
+                // attach did not make, and the Agent bound its channel.
+                assert!(folder.endpoint().is_none());
+                assert_eq!(folder.region().link, read_folder.region().link);
+                assert!(!folder.named());
+                let writers = Reader::admitted(1);
+                assert!(writers[0].writable() && !writers[0].failed());
+                assert_eq!(writers[0].device_name(), b"rdma_test");
+                let again = reader.admit_writers(&sockets).err().map(|(code, _)| code);
+                assert_eq!(again, Some(libc::EINVAL));
+                assert!(!reader.failed() && spy.credentials() == 1);
+            }
+            Err((code, _)) => {
+                let expected = if fault == 9 {
+                    libc::EACCES
+                } else {
+                    libc::EPROTO
+                };
+                assert_eq!(code, expected, "fault {fault}");
+                assert!(reader.failed() && spy.terminal() == 1);
+            }
+        }
+        reader.quiesce();
+        assert_peer_closed(&lane_peer);
+        primary.assert_closed();
+        if fault == 0 {
+            folder.as_ref().unwrap().assert_released();
+        }
+        drop(folder);
+        released(&read_folder);
+        assert!(!peer.linked(&Route::lane(0)), "no link is left");
+        if fault == 8 {
+            // The refused lane bound no channel, so its link did not go
+            // with its folder.
+            retire_link(peer, &Route::lane(1), trust, share);
         }
     }
     POLL_MILLISECONDS.store(20, Ordering::SeqCst);

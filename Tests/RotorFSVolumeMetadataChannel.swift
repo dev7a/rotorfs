@@ -48,6 +48,8 @@ final class MetadataPeer: @unchecked Sendable {
             initialTCP: false)
         credential.readWrite = writable
         credential.metadataSocket = nil
+        // A sibling carries no cells: its credential names no region.
+        credential.dataLane = false
         check(credential.readLaneSockets.isEmpty, "a sibling's credential names no lanes")
         metadataControl.arm(readerEnd)
         metadataControlRetirement.install { [weak self] _ in
@@ -99,6 +101,16 @@ final class MetadataPeer: @unchecked Sendable {
             var handle = host64(request.handle)
             let other = handle == 124 || path.hasSuffix("second")
             var answer = response(for: request)
+            if operation == TLShareOperationChanges.rawValue {
+                // The removals switch, on for an executable with no App
+                // Group, polls the change journal from a second after the
+                // volume's first operation, so a poll may come at any time.
+                // This share keeps no journal, and a poll counts as no call
+                // and takes no fault.
+                answer.status = wire32(ENOTSUP)
+                if !sendRecord(peer, answer) { return }
+                continue
+            }
             answer.itemType = wire32(TLShareItemTypeFile)
             answer.itemID = wire64(other ? 3 : 2)
             answer.parentID = wire64(1)
@@ -109,9 +121,16 @@ final class MetadataPeer: @unchecked Sendable {
             gate.locked {
                 switch operation {
                 case TLShareOperationOpen.rawValue:
+                    // A file a batch is about to be written to is opened
+                    // for writing too.
+                    let flags = host32(request.flags)
                     check(
-                        handle == 0 && host32(request.flags) == UInt32(TLShareRequestFlagOpenRead),
-                        "a sibling opens for reading")
+                        handle == 0
+                            && (flags == UInt32(TLShareRequestFlagOpenRead)
+                                || flags
+                                    == UInt32(TLShareRequestFlagOpenRead)
+                                    | UInt32(TLShareRequestFlagOpenWrite)),
+                        "a sibling opens for reading, or for writing too")
                     handle = other ? 124 : 123
                     gate.handles.insert(handle)
                     answer.handle = handle.bigEndian
@@ -125,6 +144,7 @@ final class MetadataPeer: @unchecked Sendable {
                 case TLShareOperationLookup.rawValue:
                     answer.payloadLength = wire32(other ? 6 : 7)
                 case TLShareOperationStatFS.rawValue:
+                    gate.samples.add()
                     answer.mode = wire32(TLShareCaseSensitive)
                     answer.allocatedSize = wire64(4096)
                     answer.totalBytes = wire64(UInt64(1) << 40)
@@ -135,6 +155,13 @@ final class MetadataPeer: @unchecked Sendable {
                 calls.add()
                 gate.metadata.add()
                 gate.condition.broadcast()
+            }
+            // A lookup's answer a case keeps back (Gate.holdLookup).
+            if operation == TLShareOperationLookup.rawValue
+                && gate.holdLookup.exchange(false, ordering: .sequentiallyConsistent)
+            {
+                gate.lookupArrived.signal()
+                awaitSignal(gate.lookupReleased, "the case releases the lookup's answer")
             }
             let fault = nextFault.exchange(0, ordering: .sequentiallyConsistent)
             if fault == 5 {
@@ -187,9 +214,6 @@ final class MetadataPeer: @unchecked Sendable {
 /// production attachment, its configuration carrying `fault`.
 func attachMetadata(_ fixture: ConcurrentFixture, fault: Int) -> MetadataPeer {
     let primary = fixture.lanes[0]
-    // The fixture substitutes the RDMA transport after a real TCP handshake.
-    // Give its selected route the same facts a full RDMA handshake records.
-    primary.selectRoute(device: "rdma_test", client: clientGID, server: serverGID)
     let channel = MetadataPeer(fixture: fixture, configFault: fault)
     let socket = brokerSocket(named: "METADA")
     let requests = Counter()
@@ -209,8 +233,9 @@ func attachMetadata(_ fixture: ConcurrentFixture, fault: Int) -> MetadataPeer {
             return credential
         })
     check(!fixture.lanes.isEmpty && fixture.lanes.count <= 2, "one or two lanes")
-    for lane in fixture.lanes { lane.forbidEndpoint = true }
-    let slabBytes = fixture.lanes.map { transportView($0)!.pointee.slabBytes }
+    // No reader holds a queue pair, and a reader that opened a device would
+    // fail the case: an attachment makes neither.
+    let queuePairs = queuePairsCreated.load(ordering: .sequentiallyConsistent)
     let completed = DispatchSemaphore(value: 0)
     let failure = Box<(any Error)?>(nil)
     let attached = Box(false)
@@ -228,19 +253,91 @@ func attachMetadata(_ fixture: ConcurrentFixture, fault: Int) -> MetadataPeer {
     channel.allowConfig.signal()
     awaitSignal(channel.configured, "the sibling's configuration")
     awaitSignal(completed, "the attachment returns")
-    for lane in fixture.lanes { lane.forbidEndpoint = false }
     swapBrokerSpy(outer)
     check(
         attached.value == (fault == 0) && (fault != 0) == (failure.value != nil)
             && requests.count == 1,
         "the attachment's outcome for fault \(fault)")
-    for (lane, bytes) in zip(fixture.lanes, slabBytes) {
-        check(transportView(lane)!.pointee.slabBytes == bytes, "a sibling owns no DMA bank")
-    }
+    check(
+        queuePairsCreated.load(ordering: .sequentiallyConsistent) == queuePairs,
+        "a sibling makes no queue pair")
     check(
         primary.metadataState.pointee.laneCount == UInt32(fixture.lanes.count)
             && !primary.metadataState.pointee.tcp, "the family's lanes stay as they were")
     return channel
+}
+
+/// Rebinds the fixture's failed primary as a granted RDMA resume does: onto
+/// a credential whose control channel a lane's server answers with the
+/// handshake of a session of one lane, attached to the Agent's link, and
+/// whose
+/// metadata socket the broker answers with a sibling's credential, which the
+/// rebind attaches. The resumed lane holds every stripe, and its control
+/// carries the resume's check of the share's case format, then nothing but
+/// doorbells. Returns the peer's end of the new control, the signal of its
+/// server's end, and the sibling's peer.
+func rebindOverRDMA(_ fixture: ConcurrentFixture) -> (
+    peer: Int32, served: DispatchSemaphore, channel: MetadataPeer
+) {
+    let primary = fixture.lanes[0]
+    let channel = MetadataPeer(fixture: fixture, configFault: 0)
+    // Nothing holds this sibling's configuration back.
+    channel.allowConfig.signal()
+    let socket = brokerSocket(named: "METADA")
+    let requests = Counter()
+    let connection = primary.identity[2]
+    let sibling = channel.credential
+    let outer = swapBrokerSpy(
+        BrokerSpy { path, access, requested, readerDescriptor in
+            // The failed primary polls its own socket for a resume until
+            // the rebind takes, ten times a second while its family's
+            // failure settles: the broker has no credential for it there.
+            if path == brokerSocketPath() {
+                check(requested == connection, "the primary's own resume poll")
+                return nil
+            }
+            check(
+                path == socket && requested == connection && access == .readWrite,
+                "the sibling's broker request")
+            check(requests.add() == 0, "the sibling asks once")
+            // The reader's end of the exchange is its metadata control from
+            // here on.
+            metadataControl.arm(readerDescriptor)
+            return sibling
+        })
+    // The resume's credential comes with the lane's place on the Agent's
+    // link and the reader's end of the Agent's relay.
+    let lane = fixture.resumeLane()
+    let (descriptor, peer) = (lane.readerEnd, lane.peer)
+    borrowedControls[0].arm(descriptor)
+    let caseFormat = primary.fileSystemCaseFormat
+    let served = serveRDMALane(
+        peer, trust: fixture.trust, share: fixture.share, name: Data("Test".utf8), count: 1,
+        index: 0, client: clientGID, server: serverGID, readWrite: true
+    ) { peer in
+        // The resume checks the share's case format on its primary's control.
+        if caseFormat != 0 {
+            let request = readRequest(peer, TLShareOperationStatFS)
+            var answer = response(for: request)
+            answer.mode = caseFormat.bigEndian
+            check(sendRecord(peer, answer), "the StatFS reply")
+        }
+        check(nextRequest(peer) == nil, "no request on the new control")
+    }
+    let credential = makeCredential(
+        trust: fixture.trust, share: fixture.share, name: "Test", descriptor: descriptor,
+        initialTCP: false)
+    credential.metadataSocket = socket
+    credential.folder = lane.folder
+    check(primary.rebind(credential) == nil, "the primary rebinds")
+    primary.bindLane(takeServedLane(peer))
+    swapBrokerSpy(outer)
+    awaitSignal(channel.configured, "the sibling's configuration")
+    check(requests.count == 1 && !primary.sessionFailed, "the resume attached its sibling")
+    fixture.expectedControlRetirements += 1
+    primary.stripeCount = 1
+    primary.stripeIndex = 0
+    return (peer, served, channel)
 }
 
 /// A second attachment is refused before the broker is asked, which would
@@ -317,9 +414,7 @@ func metadataSiblingProgressesWithBothLanesHeld() {
     for lane in 0..<2 {
         check(f.gate.reads[lane].count == 1 && !arrived(completed[lane]), "lane \(lane) is held")
     }
-    check(
-        f.gate.resourceRetirements.count == 0 && f.gate.controlRetirements.count == 0,
-        "nothing retired")
+    check(f.gate.controlRetirements.count == 0, "nothing retired")
     f.expire(f.secondFile)
     f.gate.releaseLane(0)
     awaitSignal(completed[0])
@@ -363,9 +458,7 @@ func metadataStopCancelsBlockedTransaction() {
     requestAttributes(f.volume, f.secondFile, expectFailure: true, requested)
     awaitSignal(channel.responseHeld, "the sibling holds its reply")
     check(!arrived(requested), "the transaction waits for its reply")
-    check(
-        channel.retiredControls.count == 0 && f.gate.resourceRetirements.count == 0,
-        "nothing retired")
+    check(channel.retiredControls.count == 0, "nothing retired")
     let primary = f.lanes[0]
     DispatchQueue.global(qos: .userInitiated).async {
         primary.invalidate()
@@ -434,25 +527,19 @@ func metadataSiblingFailureRetainsBothLanes(_ fault: Int) {
     check(
         f.lanes[0].sessionFailed && outputs[0].object != nil && outputs[1].object != nil,
         "the failed session keeps both lanes' buffers")
-    check(
-        f.gate.controlRetirements.count == 0 && f.gate.resourceRetirements.count == 0,
-        "nothing retired")
+    check(f.gate.controlRetirements.count == 0, "nothing retired")
     f.gate.releaseLane(0)
     awaitSignal(done[0])
     awaitSignal(retired[0])
     check(
         outputs[0].object == nil && outputs[1].object != nil,
         "lane zero's buffer goes with its read")
-    check(
-        f.gate.controlRetirements.count == 0 && f.gate.resourceRetirements.count == 0,
-        "nothing retired")
+    check(f.gate.controlRetirements.count == 0, "nothing retired")
     let stopped = DispatchSemaphore(value: 0)
     handler(f.volume).deactivateVolume(options: []) { _ in stopped.signal() }
     awaitSignal(f.volumeCondition.entered, "the stop waits for lane one")
     check(outputs[1].object != nil && !arrived(stopped), "the stop waits for lane one")
-    check(
-        f.gate.controlRetirements.count == 0 && f.gate.resourceRetirements.count == 0,
-        "nothing retired")
+    check(f.gate.controlRetirements.count == 0, "nothing retired")
     f.gate.releaseLane(1)
     awaitSignal(done[1])
     awaitSignal(retired[1])

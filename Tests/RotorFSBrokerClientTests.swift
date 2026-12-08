@@ -211,6 +211,22 @@ private func response(trust: UUID, share: UUID, flags: Int) -> TLConnectionBroke
     return wire
 }
 
+/// A region a credential names: its name's 32 bytes, its length and the
+/// link's ID.
+private func regionFields(_ region: RotorFSReaderRegion) -> (name: [UInt8], bytes: UInt64, link: [UInt8]) {
+    (
+        withUnsafeBytes(of: region.name) { Array($0) }, region.bytes,
+        withUnsafeBytes(of: region.link) { Array($0) }
+    )
+}
+
+/// Whether a credential names no region: its name, length and link all zero.
+private func namesNoRegion(_ region: RotorFSReaderRegion) -> Bool {
+    let fields = regionFields(region)
+    return fields.name.allSatisfy { $0 == 0 } && fields.bytes == 0
+        && fields.link.allSatisfy { $0 == 0 }
+}
+
 private func transfer(_ descriptor: Int32, _ bytes: UnsafeMutableRawBufferPointer, write: Bool)
     -> Bool
 {
@@ -322,6 +338,16 @@ private func exchangeTests(_ socket: String, _ listener: Int32, _ container: URL
         }
     }
     setField(&direct.metadataSocket, Array("/private/tmp/rotorfs-metadata/s".utf8))
+    // A write lane for each of the three read lanes.
+    let writers = (0..<3).map { "/private/tmp/rotorfs-writer-\($0)/s" }
+    direct.writeLaneCount = UInt32(writers.count).bigEndian
+    withUnsafeMutableBytes(of: &direct.writeLaneSockets) { field in
+        let stride = Int(TLConnectionBrokerSocketPathBytes)
+        for (index, writer) in writers.enumerated() {
+            UnsafeMutableRawBufferPointer(rebasing: field[index * stride..<(index + 1) * stride])
+                .copyBytes(from: Array(writer.utf8))
+        }
+    }
     let marked: [UInt8] = [0xef, 0xbb, 0xbf, 0x48, 0x69]
     setField(&direct.shareName, marked)
     direct.shareNameLength = UInt32(marked.count).bigEndian
@@ -340,10 +366,12 @@ private func exchangeTests(_ socket: String, _ listener: Int32, _ container: URL
             credential.clientGID == Data(repeating: 0x11, count: 16)
                 && credential.serverGID == Data(repeating: 0x22, count: 16),
             "an RDMA credential's GIDs")
+        check(namesNoRegion(credential.region), "an RDMA credential with no region names one")
         check(
             credential.readLaneSockets == lanes
                 && credential.metadataSocket == "/private/tmp/rotorfs-metadata/s",
             "the sibling lanes and the metadata sibling")
+        check(credential.writeLaneSockets == writers, "the write lanes, in the read lanes' order")
         check(
             Array(credential.shareName.utf16) == [0xfeff, 0x48, 0x69],
             "the share's name keeps its byte-order mark")
@@ -373,10 +401,55 @@ private func exchangeTests(_ socket: String, _ listener: Int32, _ container: URL
             credential.initialTCP && !credential.readWrite && credential.shareName == "Test"
                 && credential.rdmaDevice == nil && credential.clientGID == nil
                 && credential.serverGID == nil && credential.readLaneSockets.isEmpty
-                && credential.metadataSocket == nil,
+                && credential.metadataSocket == nil && credential.writeLaneSockets.isEmpty,
             "a TCP credential has no device, GIDs or siblings")
+        check(namesNoRegion(credential.region), "a TCP credential names a region")
     } catch {
         fail("a TCP credential: \(error.error)")
+    }
+
+    // An RDMA lane's credential names the region it shares with the Agent:
+    // the name, terminated and zero padded, its length and the link's ID.
+    var regioned = response(trust: trust, share: share, flags: 0)
+    let regionName = Array("/rfs.test".utf8)
+    let link = [UInt8](repeating: 0x4c, count: 16)
+    setField(&regioned.regionName, regionName)
+    regioned.regionBytes = UInt64(0x0000_000A_4000_4000).bigEndian
+    setField(&regioned.linkID, link)
+    served = serveNext(
+        listener, answer(Int(TLConnectionBrokerRequestMagic), connection, regioned))
+    do throws(RotorFSBrokerFailure) {
+        let credential = try exchange(socket, pid, root).credential
+        awaitServed(served)
+        let fields = regionFields(credential.region)
+        check(
+            fields.name == regionName + [UInt8](repeating: 0, count: 32 - regionName.count)
+                && fields.bytes == 0x0000_000A_4000_4000 && fields.link == link,
+            "an RDMA credential's region, got \(fields)")
+    } catch {
+        fail("an RDMA credential with a region: \(error.error)")
+    }
+
+    // A region on a TCP credential, a name with no terminator, a region with
+    // no link, and a name and link with no length are each refused.
+    var regionOverTCP = response(
+        trust: trust, share: share, flags: Int(TLConnectionBrokerFlagInitialTCP))
+    setField(&regionOverTCP.regionName, regionName)
+    regionOverTCP.regionBytes = regioned.regionBytes
+    setField(&regionOverTCP.linkID, link)
+    var unterminated = regioned
+    setField(&unterminated.regionName, [UInt8](repeating: 0x61, count: 32))
+    var unlinked = regioned
+    setField(&unlinked.linkID, [UInt8](repeating: 0, count: 16))
+    var unsized = regioned
+    unsized.regionBytes = 0
+    for invalid in [regionOverTCP, unterminated, unlinked, unsized] {
+        served = serveNext(
+            listener, answer(Int(TLConnectionBrokerRequestMagic), connection, invalid))
+        refused(
+            { () throws(RotorFSBrokerFailure) in try exchange(socket, pid, root) },
+            code: EPROTO, "invalid shared region")
+        awaitServed(served)
     }
 
     refused(

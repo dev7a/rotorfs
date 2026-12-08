@@ -1,28 +1,31 @@
 //! Writes across a read-lane family and the reads it stripes: a parallel
-//! write's assembly on every lane at once with a lane's partial commit, its
-//! accounting from the lanes' final answers, and a striped read's assembly
-//! with a lane that fails. The bounds of a write's layout are
-//! CoreRust/src/buffers_tests.rs's.
+//! write's assembly on every lane at once with a lane's partial commit, on
+//! the family's read lanes and on its write lanes, a write on a session's
+//! write lane beside its read lane's reads, a parallel write's
+//! accounting from the lanes' final answers, a striped read's assembly with
+//! a lane whose READ the server refuses, and the resume poll's pace once
+//! one of a family's links lost its peer. The bounds of a write's layout
+//! are CoreRust/src/buffers_tests.rs's.
+use crate::verbs::{Damage, Final, Write};
 use crate::{
+    agent::Route,
     big_endian::{put_u32, put_u64, u64_at},
     broker::{Spy, install},
     core::Options,
     hooks::{POLL_MILLISECONDS, POLL_PACE, poll_pace},
     lifetime::Family,
-    peer::{File, eventually, page, remove_scratch, scratch},
+    peer::{File, eventually, page, rdma_session, remove_scratch, scratch},
     tcp::pattern,
 };
-use rotorfs_core::protocol;
-use rotorfs_core::protocol::Downlink;
+use rotorfs_core::{cell, protocol};
 use std::{
-    sync::{Arc, Condvar, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-unsafe extern "C" {
-    fn qos_class_self() -> u32;
-}
-const USER_INITIATED: u32 = libc::qos_class_t::QOS_CLASS_USER_INITIATED as u32;
 const PAYLOAD: u64 = protocol::TLSharePayloadBytes as u64;
 const STRIPE: u64 = protocol::TLShareReadStripeBytes as u64;
 fn code<T>(failure: Option<(i32, T)>) -> Option<i32> {
@@ -39,13 +42,13 @@ fn file(size: u64) -> Vec<File> {
 /// A FINAL for `write` with `status`, committing `transferred` bytes of a
 /// file of `size` bytes and `allocated` bytes of allocation at `generation`.
 fn last(
-    write: &rotorfs_core::protocol::Uplink,
+    write: &Write,
     status: i32,
     transferred: u64,
     size: u64,
     allocated: u64,
     generation: u64,
-) -> Downlink {
+) -> Final {
     let mut answer = [0u8; size_of::<protocol::TLShareResponseWire>()];
     put_u32(&mut answer, 0, protocol::TLShareResponseMagic as u32);
     put_u32(&mut answer, 4, protocol::TLShareProtocolVersion as u32);
@@ -57,7 +60,10 @@ fn last(
     put_u64(&mut answer, 40, transferred);
     put_u64(&mut answer, 48, size);
     put_u64(&mut answer, 56, allocated);
-    Downlink::last(write.request, false, answer)
+    Final {
+        refused: false,
+        response: answer,
+    }
 }
 
 /// What a family's lane servers share: the file they write into, the lanes
@@ -73,25 +79,15 @@ impl Group {
     /// Lane `lane`'s server: it checks its data arrived as sent, holds its
     /// answer until every lane's WRITE has arrived, so each lane's write is
     /// in flight at once, then commits into the file and answers its FINAL
-    /// with the attributes, as the share server does. An auxiliary lane's
-    /// job runs at user-initiated, as the primary's stream does.
+    /// with the attributes, as the share server does.
     fn answer(
         self: &Arc<Self>,
         lane: usize,
-    ) -> impl FnMut(&protocol::Uplink, &[protocol::WriteExtent], u64, &[u8]) -> Downlink + Send + 'static
-    {
+    ) -> impl FnMut(&Write, &[protocol::WriteExtent], u64, &[u8]) -> Final + Send + 'static {
         let group = Arc::clone(self);
         move |write, extents, sent, data| {
-            // The table, then the data: one window per lane.
-            assert_eq!(
-                sent,
-                1 + write.length.div_ceil(PAYLOAD),
-                "one window per lane"
-            );
-            if lane > 0 {
-                // SAFETY: a query of the calling thread's class.
-                assert_eq!(unsafe { qos_class_self() }, USER_INITIATED);
-            }
+            // The table's cell, then the data's: one window per lane.
+            assert_eq!(sent, 1 + cell::cells(write.length), "one window per lane");
             let mut state = group.state.lock().unwrap();
             state.1 += 1;
             group.changed.notify_all();
@@ -170,7 +166,7 @@ pub(crate) fn parallel_scattered_write_assembly() {
     assert!(state.0 == expected, "the file holds every range's bytes");
     drop(state);
     reader.quiesce();
-    family.control.assert_closed();
+    family.assert_released();
     POLL_MILLISECONDS.store(20, Ordering::SeqCst);
 }
 
@@ -184,16 +180,23 @@ pub(crate) fn parallel_scattered_write_assembly() {
 /// is refused before any lane is asked. The failing lane's own errno
 /// (ENOSPC) is the write's, and the second write finds the handle gone
 /// with the session (EBADF). An empty write asks no lane.
+///
+/// A family with a write lane beside each read lane splits the write over
+/// its write lanes in the same way, on each link's write channel, and a
+/// family with none over its read lanes.
 pub(crate) fn parallel_write_assembly() {
     POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
-    for count in 2..=4u8 {
+    for (count, writers) in (2..=4u8).flat_map(|count| [(count, false), (count, true)]) {
         for failing in std::iter::once(None).chain((0..count as usize).map(Some)) {
             let size = u64::from(count) * PAYLOAD + 137;
             let source: Vec<u8> = (0..size)
                 .map(|index| (index * 37 + index / 251) as u8)
                 .collect();
             let options = Options::rdma(true);
-            let family = Family::new(options, count, file(0));
+            let mut family = Family::new(options, count, file(0));
+            if writers {
+                family.admit_writers(options);
+            }
             let reader = &family.primary;
             assert_eq!(reader.open(b"/file", true).handle, 123);
             let group = Arc::new(Group {
@@ -265,17 +268,215 @@ pub(crate) fn parallel_write_assembly() {
                     assert_eq!(writes(), u32::from(count), "no lane was asked again");
                 }
             }
+            // Every WRITE travelled on a write lane's channel, or none did.
+            let on_writers: u32 = endpoints.iter().map(|e| e.writer_writes()).sum();
+            assert_eq!(on_writers, if writers { writes() } else { 0 });
             reader.quiesce();
-            family.control.assert_closed();
-            for control in &family.lane_controls {
-                control.assert_closed();
-            }
+            family.assert_released();
         }
     }
     POLL_MILLISECONDS.store(20, Ordering::SeqCst);
 }
 
-/// A parallel write over two lanes, each sending one message or two, is
+/// A session with a write lane sends its writes on it. The WRITE and its
+/// cells travel on the write lane's channel, so the read lane keeps what it
+/// holds of another file: a read of those bytes after the write asks the
+/// server nothing. The written file's own bytes go before its write, and
+/// its next read asks again. A write the server refuses keeps the session,
+/// as it does on a lane that reads too, and the next write goes on.
+///
+/// A write does not wait for the read lane either: it is sent and answered
+/// while a READ the read lane's stream asked is open, its answer held. Nor
+/// does the read lane wait for a write: while a write's last answer is kept
+/// back, a read on the primary's own lane is asked and answered.
+pub(crate) fn a_write_lane_carries_writes_beside_the_read_lane() {
+    const MIB: u64 = 1 << 20;
+    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let files = |size| {
+        vec![
+            File {
+                path: b"/file",
+                handle: 123,
+                size,
+            },
+            File {
+                path: b"/other",
+                handle: 124,
+                size,
+            },
+        ]
+    };
+    // The server commits every write but the `refused`th, from 1.
+    let serve = |family: &Family, size: u64, refused: u32| {
+        let taken = Arc::new(AtomicU32::new(0));
+        family.endpoints()[0].answer_writes(move |write, extents, sent, data| {
+            let length = write.length;
+            assert_eq!(extents, &[protocol::WriteExtent { offset: 7, length }][..]);
+            assert_eq!(sent, 1 + cell::cells(length));
+            assert!(data.iter().all(|byte| *byte == write.handle as u8));
+            let ordinal = taken.fetch_add(1, Ordering::SeqCst) + 1;
+            if ordinal == refused {
+                // A refusal names its request and nothing of the file.
+                let mut response = [0u8; size_of::<protocol::TLShareResponseWire>()];
+                put_u32(&mut response, 0, protocol::TLShareResponseMagic as u32);
+                put_u32(&mut response, 4, protocol::TLShareProtocolVersion as u32);
+                put_u32(&mut response, 8, libc::EACCES as u32);
+                put_u64(&mut response, 16, write.request);
+                return Final {
+                    refused: true,
+                    response,
+                };
+            }
+            last(write, 0, length, size, size, u64::from(ordinal) + 1)
+        });
+    };
+    let options = Options::rdma(true);
+
+    // What the read lane keeps, and what it lets go.
+    let (offset, length) = (53, 3 * MIB + 41);
+    let size = offset + length + MIB;
+    let mut family = Family::of(rdma_session(options, files(size)));
+    family.admit_writers(options);
+    let (reader, endpoint) = (&family.primary, family.endpoints()[0]);
+    serve(&family, size, 3);
+    let spy = install(Spy::new(options.connection));
+    assert_eq!(reader.open(b"/file", true).handle, 123);
+    assert_eq!(reader.open(b"/other", true).handle, 124);
+    let read = |length: u64| {
+        let bytes = reader.read(123, offset + 7, length as usize);
+        assert!(bytes.expect("a read of the file").iter().all(|b| *b == 0));
+        family.settle();
+        endpoint.reads().0
+    };
+    reader
+        .read(123, offset, length as usize)
+        .expect("a read of the file");
+    assert_eq!(read(length - 7), 1, "the cache serves the read again");
+    // More than a window of data cells: the write's ACK and its FINAL come
+    // on the write lane's channel too.
+    let other = vec![124u8; 13 * MIB as usize + 5];
+    let written = reader.write(124, 7, &[&other[..5], &other[5..]], 4096);
+    assert!(written.success && written.error.is_none());
+    assert_eq!(written.written, Some(other.len()));
+    let attributes = written.attributes.expect("the write's attributes");
+    assert_eq!(u64_at(&attributes, 48), size);
+    assert_eq!((endpoint.writes().0, endpoint.writer_writes()), (1, 1));
+    assert_eq!(read(length - 7), 1, "the read lane kept the other file");
+    let own = vec![123u8; 2 * MIB as usize];
+    let written = reader.write(123, 7, &[&own], 4096);
+    assert!(written.success && written.written == Some(own.len()));
+    assert_eq!(read(MIB), 2, "the written file's bytes went with its write");
+    let refused = reader.write(124, 7, &[&other[..MIB as usize]], 4096);
+    assert!(!refused.success);
+    assert_eq!(code(refused.error), Some(libc::EACCES));
+    assert!(!reader.failed() && spy.terminal() == 0);
+    let again = reader.write(124, 7, &[&other[..MIB as usize]], 4096);
+    assert!(again.success && again.written == Some(MIB as usize));
+    assert_eq!((endpoint.writes().0, endpoint.writer_writes()), (4, 4));
+    assert_eq!(read(MIB), 2, "a refused write and the next one end no read");
+    assert_eq!((spy.credentials(), spy.terminal()), (0, 0));
+    reader.quiesce();
+    family.assert_released();
+
+    // A READ open beside the write. Dense forward reads establish
+    // read-ahead; the stream's next READ is then held unanswered.
+    let size = 256 * MIB;
+    let mut family = Family::of(rdma_session(options, files(size)));
+    family.admit_writers(options);
+    let (reader, endpoint) = (&family.primary, family.endpoints()[0]);
+    serve(&family, size, 0);
+    let spy = install(Spy::new(options.connection));
+    assert_eq!(reader.open(b"/file", true).handle, 123);
+    assert_eq!(reader.open(b"/other", true).handle, 124);
+    family.read_forward(0, 65 * MIB);
+    family.settle();
+    let hold = endpoint.keep_read();
+    family.read_forward(65 * MIB, 66 * MIB);
+    assert!(hold.entered.wait(2.0), "the stream asked its next READ");
+    let written = reader.write(124, 7, &[&other], 4096);
+    assert!(written.success && written.written == Some(other.len()));
+    assert_eq!((endpoint.writes().0, endpoint.writer_writes()), (1, 1));
+    assert!(endpoint.awaiting_ack(), "the READ is still open");
+    hold.release.signal();
+    family.read_forward(66 * MIB, 68 * MIB);
+    family.settle();
+    assert!(!reader.failed());
+
+    // A read beside an open write: the write holds the primary's monitor
+    // for its checks and its accounting, and not while its cells travel.
+    let hold = endpoint.keep_write();
+    let reads = endpoint.reads().0;
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(|| reader.write(124, 7, &[&other], 4096));
+        assert!(hold.entered.wait(2.0), "the write's cells are in");
+        let bytes = reader.read(123, 200 * MIB, MIB as usize);
+        assert!(
+            bytes
+                .expect("a read beside the write")
+                .iter()
+                .all(|b| *b == 0)
+        );
+        assert!(endpoint.reads().0 > reads, "the read asked the server");
+        assert!(!writing.is_finished(), "the write is still open");
+        hold.release.signal();
+        // The link's thread polls again for the next read.
+        let bytes = reader.read(123, 220 * MIB, MIB as usize);
+        assert!(
+            bytes
+                .expect("a read after the write")
+                .iter()
+                .all(|b| *b == 0)
+        );
+        let written = writing.join().unwrap();
+        assert!(written.success && written.written == Some(other.len()));
+    });
+    assert_eq!((endpoint.writes().0, endpoint.writer_writes()), (2, 2));
+    family.settle();
+    assert!(!reader.failed());
+    assert_eq!((spy.credentials(), spy.terminal()), (0, 0));
+    reader.quiesce();
+    family.assert_released();
+    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+}
+
+/// A write lane whose control ends while the server owes a write's last
+/// answer fails the write and the session as a lost connection, with no
+/// terminal report, though the primary's own control is up: the primary
+/// asks each lane of the family whether it lost its transport before it
+/// reports (`Session::terminal_locked`). The primary's cleanup then takes
+/// the write lane with the rest of the family.
+pub(crate) fn a_write_lane_that_lost_its_control_ends_the_session_as_a_loss() {
+    let options = Options::rdma(true);
+    let size = 64 << 20;
+    let mut family = Family::of(rdma_session(options, file(size)));
+    family.admit_writers(options);
+    let (reader, endpoint) = (&family.primary, family.endpoints()[0]);
+    endpoint.answer_writes(move |write, _, _, _| last(write, 0, write.length, size, size, 2));
+    let spy = install(Spy::new(options.connection));
+    assert_eq!(reader.open(b"/file", true).handle, 123);
+    let hold = endpoint.keep_write();
+    let data = vec![123u8; 1 << 20];
+    let written = std::thread::scope(|scope| {
+        let writing = scope.spawn(|| reader.write(123, 7, &[&data], 4096));
+        assert!(hold.entered.wait(2.0), "the write's cells are in");
+        family.writer_peers[0]
+            .shutdown(std::net::Shutdown::Both)
+            .expect("the write lane's control ends");
+        let ended = eventually(5.0, || writing.is_finished());
+        hold.release.signal();
+        assert!(ended, "the write ends with its lane's control");
+        writing.join().unwrap()
+    });
+    assert!(!written.success && written.written.unwrap_or(0) == 0);
+    assert_eq!(code(written.error), Some(libc::EIO));
+    assert_eq!((endpoint.writes().0, endpoint.writer_writes()), (1, 1));
+    assert!(reader.failed());
+    assert_eq!(spy.terminal(), 0, "a lost control is no terminal end");
+    reader.quiesce();
+    family.assert_released();
+}
+
+/// A parallel write over two lanes, each sending 1 MiB or 2 MiB, is
 /// charged from the lanes' final answers: the growth the latest final's
 /// allocation shows, even when an earlier final showed more; the reserved
 /// growth when the latest final has no allocation to show; and the
@@ -309,7 +510,11 @@ pub(crate) fn parallel_write_accounting() {
                             lane_bytes
                         )
                     );
-                    assert_eq!(sent, 1 + messages, "the lane's range is one window");
+                    assert_eq!(
+                        sent,
+                        1 + cell::cells(lane_bytes),
+                        "the lane's range is one window"
+                    );
                     assert!(data.iter().all(|byte| *byte == 0));
                     let refused = scenario == lane + 1;
                     // The second lane commits last: its final's generation
@@ -331,7 +536,8 @@ pub(crate) fn parallel_write_accounting() {
             let rest = vec![0u8; batch as usize - 13];
             let written = reader.write(123, 0, &[&first[..], &[], &rest[..]], reserved);
             for endpoint in &endpoints {
-                assert_eq!(endpoint.writes(), (1, 1 + messages as u32));
+                // The lane's table and its data's cells.
+                assert_eq!(endpoint.writes(), (1, 1 + cell::cells(lane_bytes) as u32));
             }
             let expected = match scenario {
                 0 => 8192,
@@ -359,10 +565,7 @@ pub(crate) fn parallel_write_accounting() {
                 assert_eq!(counted, Some((0, 0)));
             }
             reader.quiesce();
-            family.control.assert_closed();
-            for control in &family.lane_controls {
-                control.assert_closed();
-            }
+            family.assert_released();
             remove_scratch(&directory);
         }
     }
@@ -372,8 +575,9 @@ pub(crate) fn parallel_write_accounting() {
 /// A read across three of four lanes' stripes asks those three lanes, not
 /// the fourth, and assembles their bytes in file order; the primary's page
 /// counts the read once. After a drain resets the family's cache, a lane
-/// whose read cannot be posted fails the read (EIO), which the page does
-/// not count, and ends the session, which reports once.
+/// whose READ the server refuses fails the read with the server's errno
+/// (EIO), which the page does not count, and ends the session, which
+/// reports once.
 pub(crate) fn stripe_assembly_and_failure() {
     POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
     let count = 4u8;
@@ -401,7 +605,7 @@ pub(crate) fn stripe_assembly_and_failure() {
             .chain(&output[8 + length..])
             .all(|byte| *byte == 0xa5)
     );
-    Family::settle(&family.members());
+    family.settle();
     let asked: Vec<bool> = endpoints.iter().map(|e| e.reads().0 > 0).collect();
     assert_eq!(asked, [true, true, true, false]);
     let counted = || page(&path).map(|(_, read, written)| (read, written));
@@ -409,7 +613,7 @@ pub(crate) fn stripe_assembly_and_failure() {
     let spy = install(Spy::new(options.connection));
     // A root lookup drains the family: the next read is a new arrival.
     assert!(reader.stat(b"").failure.is_none());
-    endpoints[1].fail_post();
+    endpoints[1].refuse_next(libc::EIO as u32, Damage::None);
     let mut byte = [0xa5u8];
     let failed = reader.read_into(123, STRIPE, &mut byte).err();
     assert_eq!(code(failed), Some(libc::EIO));
@@ -418,10 +622,7 @@ pub(crate) fn stripe_assembly_and_failure() {
     assert_eq!((spy.terminal(), spy.credentials()), (1, 0));
     assert_eq!(counted(), Some((length as u64, 0)));
     reader.invalidate();
-    family.control.assert_closed();
-    for control in &family.lane_controls {
-        control.assert_closed();
-    }
+    family.assert_released();
     remove_scratch(&directory);
     POLL_MILLISECONDS.store(20, Ordering::SeqCst);
 }
@@ -429,13 +630,30 @@ pub(crate) fn stripe_assembly_and_failure() {
 /// A family that loses one lane's link while another stays up fails as a
 /// lost connection, with no terminal report, and asks for its resume at the
 /// handover's pace (0.1 s), past the settle as well, since the Agent
-/// downgrades the connection to the links still up at once. A family whose
-/// lane fails with no link gone asks at that pace only while the link
-/// watcher may still speak, one second, and at the ordinary pace (2 s)
-/// after.
+/// downgrades the connection to the links still up at once. The link is
+/// the Agent's, and the lane learns from its region that it is gone: the
+/// read of the lane's stripe that starts after the loss meets it at its
+/// OPEN and answers EIO, as a read that was open at the loss does, whatever
+/// errno the link retired with. Which link's peer went is the link
+/// watcher's to say, by IOKit's report that the peer interface of the
+/// lane's device ended, and the session reads the watcher's note whenever
+/// it comes within the settle.
+///
+/// In the first pass the report comes first: the watcher fences the Agent's
+/// link, which retires with ENOTCONN. In the second the lane fails first,
+/// as it does when the Agent's link sees the error the driver marks on its
+/// queue pair before IOKit speaks: the link's polls fail, it retires with
+/// EIO, the read fails and the session with it, and the report comes only
+/// then. A family whose lane fails with no link gone keeps the handover's
+/// pace only for the settle
+/// (attach::attached_stripe_uses_a_link_for_each_lane).
+///
+/// This process is the Agent too, whose links start the one watcher a
+/// process has. That the extension's own process starts one, with no link
+/// in it, is handshake::lane_handshake_starts_the_link_watcher.
 pub(crate) fn lost_lane_link_polls_at_the_handover_pace() {
     crate::iokit_hooks::interface(b"rdma_en8", 8);
-    for link in [true, false] {
+    for report_first in [true, false] {
         let options = Options::rdma(false);
         let family = Family::new(options, 2, file(4 * STRIPE));
         let endpoints = family.endpoints();
@@ -446,35 +664,90 @@ pub(crate) fn lost_lane_link_polls_at_the_handover_pace() {
         assert_eq!(reader.open(b"/file", false).handle, 123);
         let spy = install(Spy::new(options.connection));
         POLL_PACE.store(0, Ordering::SeqCst);
-        if link {
+        if report_first {
+            // The second lane's device, rdma_en8, loses its peer.
             assert_eq!(crate::iokit_hooks::end(Some(8)), 0);
         } else {
-            endpoints[1].fail_post();
+            endpoints[1].fail_polls();
         }
+        assert!(
+            eventually(3.0, || !family.peer.linked(&Route::lane(1))),
+            "the Agent retired the lane's link"
+        );
+        assert!(
+            family.peer.linked(&Route::lane(0)),
+            "the primary's link is up"
+        );
         // Lane one's stripe.
         let mut byte = [0xa5u8];
         let failed = reader.read_into(123, STRIPE, &mut byte).err();
-        assert_eq!(code(failed), Some(libc::EIO));
+        assert_eq!(code(failed), Some(libc::EIO), "{report_first}");
+        assert_eq!(byte, [0xa5]);
         assert!(reader.failed());
-        if link {
-            assert_eq!(spy.terminal(), 0, "a lost link is no terminal end");
-        }
+        assert_eq!(spy.terminal(), 0, "a lost link is no terminal end");
         assert!(
             eventually(2.0, || poll_pace() == 100),
             "the handover's pace"
         );
-        if link {
-            // Past the settle: the lost link keeps the pace.
-            std::thread::sleep(Duration::from_millis(1200));
-            POLL_PACE.store(0, Ordering::SeqCst);
-            assert!(
-                eventually(1.0, || poll_pace() == 100),
-                "the lost link's pace"
-            );
-        } else {
-            assert!(eventually(3.0, || poll_pace() == 2000), "the ordinary pace");
+        if !report_first {
+            // The session failed, and IOKit's report follows it.
+            assert_eq!(crate::iokit_hooks::end(Some(8)), 0);
         }
-        reader.invalidate();
-        family.control.assert_closed();
+        // Past the settle: the lost link keeps the pace.
+        std::thread::sleep(Duration::from_millis(1200));
+        POLL_PACE.store(0, Ordering::SeqCst);
+        assert!(
+            eventually(1.0, || poll_pace() == 100),
+            "the lost link's pace"
+        );
+        assert_eq!(spy.terminal(), 0);
+        reader.quiesce();
+        family.assert_released();
     }
+}
+
+/// A lane that lost its link while it sat idle still counts as a lost
+/// transport when the primary then fails for a fault of the server's. The
+/// idle lane's region reads lost, but nothing asks that lane, so its fence
+/// has no lost mark of its own until the session looks (`transport_lost`).
+/// The session looks at every lane of the family before it decides whether
+/// the failure is terminal: the volume resumes, as it does for any loss of a
+/// link, and no terminal report reaches the broker. The primary's read
+/// answers EIO, as the fault's own errno.
+pub(crate) fn an_idle_lane_that_lost_its_link_keeps_a_server_fault_from_ending_the_volume() {
+    crate::iokit_hooks::interface(b"rdma_en8", 8);
+    let options = Options::rdma(false);
+    let family = Family::new(options, 2, file(4 * STRIPE));
+    let endpoints = family.endpoints();
+    for (lane, endpoint) in endpoints.iter().enumerate() {
+        endpoint.serve_pattern(2, lane as u32);
+    }
+    let reader = &family.primary;
+    assert_eq!(reader.open(b"/file", false).handle, 123);
+    let spy = install(Spy::new(options.connection));
+    // The second lane's device loses its peer, and no read goes to that lane.
+    assert_eq!(crate::iokit_hooks::end(Some(8)), 0);
+    assert!(
+        eventually(3.0, || !family.peer.linked(&Route::lane(1))),
+        "the Agent retired the lane's link"
+    );
+    assert!(
+        family.peer.linked(&Route::lane(0)),
+        "the primary's link is up"
+    );
+    // The primary's first cell lands damaged in every pass: a fault of the
+    // server's, with the primary's link up.
+    endpoints[0].corrupt(1, 0, protocol::TLShareMaximumRetries as u32 + 1);
+    let mut output = [0xa5u8; 32];
+    let failed = reader.read_into(123, 0, &mut output).err();
+    assert_eq!(code(failed), Some(libc::EIO));
+    assert!(output.iter().all(|byte| *byte == 0xa5));
+    assert!(reader.failed());
+    assert_eq!(
+        spy.terminal(),
+        0,
+        "a lost link elsewhere is no terminal end"
+    );
+    reader.quiesce();
+    family.assert_released();
 }

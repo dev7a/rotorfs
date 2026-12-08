@@ -277,9 +277,12 @@ impl Core {
         // SAFETY: namespace serialized, names/facts readable through synchronous
         // call. Take record lease and set observation before releasing condition.
         let result = unsafe {
+            // An answer a batch of the file crossed leaves the file's size
+            // and times to the batch's own.
+            let (facts, crossed) = self.settled(ns::known(self.ns(), facts.identity), facts);
             let file = ns::observe(
                 self.ns(),
-                facts,
+                &facts,
                 name.as_ptr(),
                 name.len(),
                 parent.reference,
@@ -287,7 +290,9 @@ impl Core {
             if file.is_null() {
                 Err(self.error(libc::EPROTO as u64))
             } else {
-                self.set_observed(file, monotonic());
+                if !crossed {
+                    self.set_observed(file, monotonic());
+                }
                 self.own_file(self.file_reference(file))
             }
         };
@@ -1140,10 +1145,15 @@ impl Core {
                     let (identity, identifier) = ns::identity(self.ns(), &row.facts)
                         .ok_or_else(|| self.error(libc::EOVERFLOW as u64))?;
                     let known = ns::known(self.ns(), row.facts.identity);
+                    let mut shown = row.facts;
                     if !known.is_null() {
+                        // A row a batch of its file crossed leaves the
+                        // file's size and times to the batch's own.
+                        let (facts, crossed) = self.settled(known, &row.facts);
+                        shown = facts;
                         let known = ns::observe(
                             self.ns(),
-                            &row.facts,
+                            &facts,
                             row.value.as_ptr(),
                             row.value.len(),
                             directory.reference,
@@ -1151,11 +1161,13 @@ impl Core {
                         if known.is_null() {
                             return Err(self.error(libc::EPROTO as u64));
                         }
-                        self.set_observed(known, monotonic());
+                        if !crossed {
+                            self.set_observed(known, monotonic());
+                        }
                     }
                     entries.push(views::Entry {
                         name: row.name,
-                        facts: row.facts,
+                        facts: shown,
                         identifier,
                         _identity: identity,
                     });

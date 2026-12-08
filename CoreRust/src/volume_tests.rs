@@ -149,3 +149,20 @@ fn every_immediate_executor_job_counts_itself() {
         "an immediate executor job bypasses Core::submit_job"
     );
 }
+
+#[test]
+fn flight_active_tracks_inflight_and_crossed_state() {
+    let mut state = State::default();
+    assert!(!flight_active(&state));
+    // Launching a flight activates the lock path.
+    state.flight = Some(42);
+    state.crossed.insert(42);
+    assert!(flight_active(&state));
+    // Settling clears `flight` while keeping `crossed` active until begin_unit.
+    state.flight = None;
+    assert!(flight_active(&state));
+    // begin_unit clears `crossed` once no flight travels, restoring fast path.
+    state.crossed.clear();
+    state.crossed.extend(state.flight);
+    assert!(!flight_active(&state));
+}

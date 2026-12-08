@@ -133,9 +133,7 @@ private func failureCancelsQueuedAndRetainsOutput(failedLanes: Int, firstLane: I
     f.gate.releaseLane(firstLane)
     awaitSignal(cancelled)
     check(f.gate.reads[firstLane].count == 1, "the queued read never reached its lane")
-    check(
-        f.gate.resourceRetirements.count == 0 && f.gate.controlRetirements.count == 0,
-        "nothing retired")
+    check(f.gate.controlRetirements.count == 0, "nothing retired")
     check(!arrived(completed) && held.object != nil, "the other lane still holds the read")
     f.gate.releaseLane(1 - firstLane)
     awaitSignal(completed)
@@ -174,6 +172,290 @@ private func interleavedFiles() {
     awaitSignal(completed[3])
     check(f.gate.reads[1].count == 2, "lane one served both files")
     f.retire()
+}
+
+/// A session with write lanes sends a batch beside the reads of other
+/// files. The executor chooses the batch and hands it to a flusher job, and
+/// while the batch travels, its last answer kept back by the server, a read
+/// of another file is prepared, asked and answered. A read of the batch's
+/// own file waits for the batch to settle: a file's reads and its batches
+/// take turns.
+private func batchTravelsBesideAnotherFilesRead() {
+    let f = ConcurrentFixture(secondFile: true, writeLanes: true)
+    f.gate.releaseLane(0)
+    f.gate.releaseLane(1)
+    let length = 1024 * 1024
+    let writer = f.writers[0]
+    // The server commits the write and answers with the file's attributes.
+    let size = UInt64(f.secondSource!.count)
+    writer.endWrite = { write in secondFileEnd(write, size: size, generation: 2) }
+    let (due, released) = holdFinal(f)
+    check(
+        write(f.volume, f.secondFile, 0, Data(repeating: 0x5a, count: length)) == nil,
+        "the write is admitted")
+    awaitSignal(due, "the batch's cells are with the server")
+    check(
+        writer.writesTaken == 1 && f.writers[1].writesTaken == 0,
+        "a batch of one payload travels on write lane zero")
+    let other = DispatchSemaphore(value: 0)
+    verifiedRead(f, f.file, f.source, 0, length, other)
+    awaitSignal(other, "a read of another file is answered beside the batch")
+    let same = DispatchSemaphore(value: 0)
+    verifiedRead(f, f.secondFile, f.secondSource!, 4 * length, length, same)
+    usleep(200_000)
+    check(!arrived(same), "a read of the batch's file waits for the batch")
+    released.signal()
+    awaitSignal(same, "the file's read follows its batch")
+    check(!f.lanes[0].sessionFailed, "the session goes on")
+    f.retire()
+}
+
+/// A read of another file that the executor admitted just before a read of
+/// the batch's file is asked while that read waits for its batch: the
+/// executor dispatches the lanes it armed before it waits. A lookup keeps
+/// the executor while both reads arrive, so one drain admits them, the
+/// other file's first.
+private func readAdmittedBeforeAFilesBatchWaitIsAsked() {
+    let f = ConcurrentFixture(secondFile: true, writeLanes: true)
+    let channel = attachMetadata(f, fault: 0)
+    f.gate.releaseLane(0)
+    f.gate.releaseLane(1)
+    let length = 1024 * 1024
+    let size = UInt64(f.secondSource!.count)
+    f.writers[0].endWrite = { write in secondFileEnd(write, size: size, generation: 2) }
+    let hold = holdFinal(f)
+    check(
+        write(f.volume, f.secondFile, 0, Data(repeating: 0x5a, count: length)) == nil,
+        "the write is admitted")
+    awaitSignal(hold.due, "the batch's cells are with the server")
+    f.gate.holdLookup.store(true, ordering: .sequentiallyConsistent)
+    let found = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        _ = lookup(f.volume, root(f.volume), "second")
+        found.signal()
+    }
+    awaitSignal(f.gate.lookupArrived, "the lookup is with the server")
+    let other = DispatchSemaphore(value: 0)
+    verifiedRead(f, f.file, f.source, 0, length, other)
+    usleep(50_000)
+    let same = DispatchSemaphore(value: 0)
+    verifiedRead(f, f.secondFile, f.secondSource!, 4 * length, length, same)
+    usleep(50_000)
+    check(!arrived(other) && !arrived(same), "both reads wait behind the lookup")
+    f.gate.lookupReleased.signal()
+    awaitSignal(found, "the lookup returns")
+    awaitSignal(other, "the other file's read is asked while the file's read waits")
+    check(!arrived(same), "the read of the batch's file waits for the batch")
+    hold.released.signal()
+    awaitSignal(same, "the file's read follows its batch")
+    check(!f.lanes[0].sessionFailed, "the session goes on")
+    f.retire()
+    channel.finish()
+}
+
+/// The second file's attributes as a write lane's server answers a write
+/// with them: the file is `size` bytes long.
+private func secondFileEnd(_ write: WriteRecord, size: UInt64, generation: UInt64) -> WriteEnd {
+    var end = WriteEnd.committed(write, size: size, generation: generation)
+    end.response.itemID = wire64(3)
+    end.response.parentID = wire64(1)
+    end.response.mode = wire32(0o600)
+    end.response.linkCount = wire32(1)
+    return end
+}
+
+/// Keeps write lane zero's next FINAL back: the signal that a poll found it
+/// due, and the one that lets it land.
+private func holdFinal(_ f: ConcurrentFixture) -> (due: DispatchSemaphore, released: DispatchSemaphore)
+{
+    let due = DispatchSemaphore(value: 0)
+    let released = DispatchSemaphore(value: 0)
+    f.writers[0].finalDue = due
+    f.writers[0].finalReleased = released
+    f.writers[0].holdFinal.store(true, ordering: .sequentiallyConsistent)
+    return (due, released)
+}
+
+/// While a batch travels beside the executor, an operation on another file
+/// runs, and one on the batch's own file, or on the whole volume, waits for
+/// the batch to settle. A batch the server ends with an error leaves that
+/// error on its file, which the file's next write reports, and the volume
+/// goes on.
+private func operationsWaitForTheirFilesBatch() {
+    let f = ConcurrentFixture(secondFile: true, writeLanes: true)
+    f.gate.releaseLane(0)
+    f.gate.releaseLane(1)
+    let length = 1024 * 1024
+    let size = UInt64(f.secondSource!.count)
+    let failing = Atomic<Bool>(false)
+    f.writers[0].endWrite = { write in
+        var end = secondFileEnd(write, size: size, generation: 2)
+        if failing.load(ordering: .sequentiallyConsistent) {
+            end.response.status = wire32(ENOSPC)
+            end.response.bytesTransferred = 0
+        }
+        return end
+    }
+    let data = Data(repeating: 0x5a, count: length)
+    var hold = holdFinal(f)
+    check(write(f.volume, f.secondFile, 0, data) == nil, "the write is admitted")
+    awaitSignal(hold.due, "the batch's cells are with the server")
+    // The other file's attributes are stale, so the operation asks the server.
+    f.expire(f.file)
+    let other = DispatchSemaphore(value: 0)
+    requestAttributes(f.volume, f.file, other)
+    awaitSignal(other, "an operation on another file runs beside the batch")
+    let same = DispatchSemaphore(value: 0)
+    requestAttributes(f.volume, f.secondFile, same)
+    let whole = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        check(synchronize(f.volume) == nil, "the volume synchronizes")
+        whole.signal()
+    }
+    usleep(200_000)
+    check(!arrived(same) && !arrived(whole), "the file's operation and the volume's wait")
+    hold.released.signal()
+    awaitSignal(same, "the file's operation follows its batch")
+    awaitSignal(whole, "the volume's operation follows the batch")
+    check(f.writers[0].writesTaken == 1, "the synchronize found nothing left to send")
+
+    // A batch the server fails.
+    failing.store(true, ordering: .sequentiallyConsistent)
+    hold = holdFinal(f)
+    check(write(f.volume, f.secondFile, 0, data) == nil, "the second write is admitted")
+    awaitSignal(hold.due, "the second batch's cells are with the server")
+    hold.released.signal()
+    check(
+        eventually {
+            f.volumeCondition.withLock { RotorFSFileRecordFailure(f.secondFile.file.record) }
+                == ENOSPC
+        }, "the failed batch leaves its error on the file")
+    failing.store(false, ordering: .sequentiallyConsistent)
+    check(
+        code(write(f.volume, f.secondFile, 0, data)) == Int(ENOSPC),
+        "the file's next write reports the batch's error")
+    check(write(f.volume, f.secondFile, 0, data) == nil, "and the one after it is admitted")
+    check(synchronize(f.volume) == nil, "the volume sends it")
+    check(f.writers[0].writesTaken == 3 && !f.lanes[0].sessionFailed, "the session goes on")
+    f.retire()
+}
+
+/// An answer that left before a batch settled does not undo the batch. A
+/// batch makes the second file longer while a lookup of the file is with
+/// the server, which answers it with the file's old size only after the
+/// batch settled. The file keeps the size the batch's own answer gave it.
+/// The session has a metadata sibling, as a mounted RDMA folder has:
+/// without one a metadata request holds the primary's monitor, which the
+/// batch's accounting waits for, so no answer arrives behind the batch's.
+private func answerCrossedByABatchKeepsTheBatchsSize() {
+    let f = ConcurrentFixture(secondFile: true, writeLanes: true)
+    let channel = attachMetadata(f, fault: 0)
+    f.gate.releaseLane(0)
+    f.gate.releaseLane(1)
+    let length = 1024 * 1024
+    let old = UInt64(f.secondSource!.count)
+    let grown = old + UInt64(length)
+    f.writers[0].endWrite = { write in secondFileEnd(write, size: grown, generation: 2) }
+    let hold = holdFinal(f)
+    check(
+        write(f.volume, f.secondFile, Int64(old), Data(repeating: 0x5a, count: length)) == nil,
+        "the appending write is admitted")
+    awaitSignal(hold.due, "the batch's cells are with the server")
+    let size = { f.volume.attributes(forFile: f.secondFile.file, parent: nil).size }
+    check(size() == grown, "the buffered write shows in the file's size")
+    f.gate.holdLookup.store(true, ordering: .sequentiallyConsistent)
+    let found = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        _ = lookup(f.volume, root(f.volume), "second")
+        found.signal()
+    }
+    awaitSignal(f.gate.lookupArrived, "the lookup is with the server")
+    hold.released.signal()
+    check(
+        eventually { f.volumeCondition.withLock { f.secondFile.file.facts.size } == grown },
+        "the batch settles while the lookup is out, and its answer gives the file its size")
+    f.gate.lookupReleased.signal()
+    awaitSignal(found, "the lookup returns")
+    check(size() == grown, "the older answer does not shorten the file")
+    f.retire()
+    channel.finish()
+}
+
+/// A sample of the share's space is never taken beside a batch: the
+/// server's free space and the reader's count of what its writes allocated
+/// are one pair only when no write allocates between them. A sample asked
+/// for while a batch travels is taken once the batch settled, and before
+/// the next batch leaves when a flush reaches the executor first: a lookup
+/// keeps the executor while the second write's flush queues behind it and
+/// the first batch settles.
+private func spaceSampleWaitsForATravellingBatch() {
+    let f = ConcurrentFixture(secondFile: true, writeLanes: true)
+    let channel = attachMetadata(f, fault: 0)
+    f.gate.releaseLane(0)
+    f.gate.releaseLane(1)
+    let length = 1024 * 1024
+    let old = UInt64(f.secondSource!.count)
+    let reported = Atomic<UInt64>(old)
+    f.writers[0].endWrite = { write in
+        secondFileEnd(
+            write, size: reported.load(ordering: .sequentiallyConsistent), generation: 2)
+    }
+    let data = Data(repeating: 0x5a, count: length)
+    let free = UInt64(1) << 39
+    let sample = { execute(f.volume) { f.volume.remote.sampleSpace() } }
+    let settled = { f.volumeCondition.withLock { f.secondFile.file.facts.size } }
+
+    // No batch follows: the batch's settle has the sample taken.
+    var hold = holdFinal(f)
+    check(write(f.volume, f.secondFile, 0, data) == nil, "the write is admitted")
+    awaitSignal(hold.due, "the batch's cells are with the server")
+    var sampled = f.gate.samples.count
+    sample()
+    check(f.gate.samples.count == sampled, "no sample is taken beside the batch")
+    hold.released.signal()
+    check(eventually { f.gate.samples.count == sampled + 1 }, "the sample follows the batch")
+    execute(f.volume) {}
+    check(statistics(f.volume).freeBytes == free, "the sample counts the batch once")
+
+    // A flush is on the executor's queue when the batch settles.
+    reported.store(old + UInt64(length), ordering: .sequentiallyConsistent)
+    hold = holdFinal(f)
+    check(write(f.volume, f.secondFile, Int64(old), data) == nil, "the second write is admitted")
+    awaitSignal(hold.due, "the second batch's cells are with the server")
+    sampled = f.gate.samples.count
+    sample()
+    check(f.gate.samples.count == sampled, "no sample is taken beside the second batch")
+    f.gate.holdLookup.store(true, ordering: .sequentiallyConsistent)
+    let found = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        _ = lookup(f.volume, root(f.volume), "second")
+        found.signal()
+    }
+    awaitSignal(f.gate.lookupArrived, "the lookup is with the server")
+    check(
+        write(f.volume, f.secondFile, Int64(old) + Int64(length), data) == nil,
+        "a write is admitted while the lookup keeps the executor")
+    // The write's flush timer ends, and its job queues behind the lookup.
+    usleep(50_000)
+    hold.released.signal()
+    check(
+        eventually { settled() == old + UInt64(length) },
+        "the second batch settles while the lookup keeps the executor")
+    check(f.gate.samples.count == sampled, "the sample waits for the executor")
+    reported.store(old + 2 * UInt64(length), ordering: .sequentiallyConsistent)
+    hold = holdFinal(f)
+    f.gate.lookupReleased.signal()
+    awaitSignal(found, "the lookup returns")
+    awaitSignal(hold.due, "the third batch's cells are with the server")
+    check(f.gate.samples.count == sampled + 1, "the sample is taken before the next batch leaves")
+    execute(f.volume) {}
+    check(f.gate.samples.count == sampled + 1, "and the job the settle scheduled takes none")
+    check(statistics(f.volume).freeBytes == free, "the sample counts the settled batch once")
+    hold.released.signal()
+    check(synchronize(f.volume) == nil, "the volume synchronizes")
+    check(f.writers[0].writesTaken == 3 && !f.lanes[0].sessionFailed, "the session goes on")
+    f.retire()
+    channel.finish()
 }
 
 private func finalOwnerAndCompletionReentry() {
@@ -270,9 +552,7 @@ private func cachedCohortObservesEOF() {
     // no manual watch call, delay or cache miss advances this.
     awaitSignal(watch, "lane zero's watch sees its channel end")
     check(f.lanes[0].sessionFailed && held.object != nil, "the session failed, the held read holds")
-    check(
-        f.gate.resourceRetirements.count == 0 && f.gate.controlRetirements.count == 0,
-        "nothing retired")
+    check(f.gate.controlRetirements.count == 0, "nothing retired")
     let reentered = DispatchSemaphore(value: 0)
     let completed = DispatchSemaphore(value: 0)
     let failedReplies = Counter()
@@ -288,9 +568,7 @@ private func cachedCohortObservesEOF() {
         f.gate.reads[0].count == 1 && f.gate.locked { f.gate.arrivals[0] } == 1, "no further DMA")
     check(!arrived(finished) && held.object != nil, "the held read is still held")
     check(!arrived(completed), "the failed read's metadata waits")
-    check(
-        f.gate.resourceRetirements.count == 0 && f.gate.controlRetirements.count == 0,
-        "nothing retired")
+    check(f.gate.controlRetirements.count == 0, "nothing retired")
     f.gate.releaseLane(1)
     awaitSignal(finished)
     awaitSignal(retired)
@@ -304,22 +582,26 @@ private func cachedCohortObservesEOF() {
 
 /// One real singleton starts before a complete group is queued. The held CQ
 /// makes the grouping deterministic without a fill delay or a production
-/// hook. The sources and the guard bytes are independent of the frames.
+/// hook. The sources and the guard bytes are independent of the cells.
 private func queuedBatch(_ scenario: Int) {
     fputs("queued-read-batch scenario=\(scenario)\n", stderr)
     let f = ConcurrentFixture(secondFile: true)
     let count = 12
     let lengths = [1, 4096, 16384, 1_048_576, 17, 4096, 16384, 1, 1_048_576, 17, 4096, 16384]
     let failed = scenario == 2 || scenario == 3
+    // The group's lane. Only a primary watches its control channel, so the
+    // scenario that ends it while a batch is in flight (3) runs the batch on
+    // lane one.
+    let lane = scenario == 3 ? 1 : 0
     var cached = [Bool](repeating: false, count: count)
     func target(_ index: Int) -> (FSItem, Source, Int) {
         (
             index % 2 == 1 ? f.secondFile : f.file, index % 2 == 1 ? f.secondSource! : f.source,
-            laneOffset(0, index * payloadBytes)
+            laneOffset(lane, index * payloadBytes)
         )
     }
     if scenario >= 4 {
-        f.gate.releaseLane(0)
+        f.gate.releaseLane(lane)
         for index in 0..<count {
             cached[index] =
                 scenario == 5
@@ -335,26 +617,26 @@ private func queuedBatch(_ scenario: Int) {
             awaitLanes(f.volume, item)
         }
         f.gate.locked {
-            f.gate.released[0] = false
-            f.gate.permits[0] = f.gate.arrivals[0]
+            f.gate.released[lane] = false
+            f.gate.permits[lane] = f.gate.arrivals[lane]
         }
     }
-    let before = f.gate.reads[0].count
-    let arrivalsBefore = f.gate.locked { f.gate.arrivals[0] }
+    let before = f.gate.reads[lane].count
+    let arrivalsBefore = f.gate.locked { f.gate.arrivals[lane] }
     // A warmed whole 1 MiB read was its own one-entry batch.
-    let batchesBefore = f.gate.batches[0].count
-    let entriesBefore = f.gate.batchEntries[0].count
+    let batchesBefore = f.gate.batches[lane].count
+    let entriesBefore = f.gate.batchEntries[lane].count
     let led = DispatchSemaphore(value: 0)
-    burstRead(f, laneOffset(0, 12 * payloadBytes), 4096, led)
-    f.gate.waitForArrivals(arrivalsBefore + 1, lane: 0)
+    burstRead(f, laneOffset(lane, 12 * payloadBytes), 4096, led)
+    f.gate.waitForArrivals(arrivalsBefore + 1, lane: lane)
     check(
-        f.gate.reads[0].count == before + 1 && f.gate.batches[0].count == batchesBefore,
+        f.gate.reads[lane].count == before + 1 && f.gate.batches[lane].count == batchesBefore,
         "the leader is a lone read")
     // Scenario 7 retries, with a successor queued behind the batch.
     let queuedRetry = scenario == 7
-    f.lanes[0].corruptBatchSequence = 4
-    f.lanes[0].corruptBatchRemaining = scenario == 1 || queuedRetry ? 1 : 0
-    f.lanes[0].failBatchCompletion = scenario == 2
+    f.lanes[lane].corruptBatchEntry = 4
+    f.lanes[lane].corruptBatchRemaining = scenario == 1 || queuedRetry ? 1 : 0
+    f.lanes[lane].failBatchCompletion = scenario == 2
     let completed = DispatchSemaphore(value: 0)
     let retired = DispatchSemaphore(value: 0)
     let replies = Counter()
@@ -386,16 +668,16 @@ private func queuedBatch(_ scenario: Int) {
     if queuedRetry {
         for index in 0..<2 {
             // Queued behind the batch of the nine misses, they go as its
-            // successor once three of its frames are left: before entry 4's
-            // failure is found. The client absorbs the successor's first
-            // group and sends it again in the retry pass, before the success
-            // ACK.
-            burstRead(f, laneOffset(0, (13 + index) * payloadBytes), 4096, tailed)
+            // successor once at most 3 MiB of it are left to land, which is
+            // from its first cell: before entry 4's failure is found. The
+            // retry leaves the successor as it is, and the server sends the
+            // batch's pass again behind the successor's cells.
+            burstRead(f, laneOffset(lane, (13 + index) * payloadBytes), 4096, tailed)
         }
     }
     f.awaitPreparation()
     check(!arrived(retired), "the volume holds the group's buffers")
-    f.gate.releaseNext(0)
+    f.gate.releaseNext(lane)
     awaitSignal(led)
     let written = DispatchSemaphore(value: 0)
     let closed = DispatchSemaphore(value: 0)
@@ -403,10 +685,10 @@ private func queuedBatch(_ scenario: Int) {
     let hits = cached.filter { $0 }.count
     var awaited = 0
     if scenario != 5 {
-        f.gate.waitForArrivals(arrivalsBefore + 2, lane: 0)
-        check(f.gate.batches[0].count == batchesBefore + 1, "the misses went as one batch")
-        let record = f.gate.lastRecord(0)
-        check(record.operation == TLShareOperationReadBatch.rawValue, "the misses' batch")
+        f.gate.waitForArrivals(arrivalsBefore + 2, lane: lane)
+        check(f.gate.batches[lane].count == batchesBefore + 1, "the misses went as one batch")
+        let record = f.gate.lastRecord(lane)
+        check(record.operation == TLShareCellOperationBatch.rawValue, "the misses' batch")
         var misses = 0
         for index in 0..<count where !cached[index] {
             check(misses < record.entries.count, "the batch names miss \(index)")
@@ -419,9 +701,9 @@ private func queuedBatch(_ scenario: Int) {
         }
         check(
             record.count == UInt64(misses)
-                && f.gate.batchEntries[0].count == entriesBefore + misses,
+                && f.gate.batchEntries[lane].count == entriesBefore + misses,
             "the batch names every miss")
-        check(f.gate.reads[0].count == before + 2, "one batch request")
+        check(f.gate.reads[lane].count == before + 2, "one batch request")
         // Hits reply once they are copied, before the misses land, all but
         // the first: its metadata call waits for the lane.
         while awaited + 1 < hits {
@@ -444,19 +726,17 @@ private func queuedBatch(_ scenario: Int) {
             check(!arrived(closed), "the close waits")
         } else if scenario == 3 {
             let watch = DispatchSemaphore(value: 0)
-            f.lanes[1].failedWatch = watch
-            f.disconnectLane(1)
+            f.lanes[0].failedWatch = watch
+            f.disconnectLane(0)
             awaitSignal(watch)
-            check(f.lanes[1].sessionFailed, "lane one failed")
-            check(
-                f.gate.resourceRetirements.count == 0 && f.gate.controlRetirements.count == 0,
-                "nothing retired")
+            check(f.lanes[0].sessionFailed, "the primary failed")
+            check(f.gate.controlRetirements.count == 0, "nothing retired")
             handler(f.volume).deactivateVolume(options: []) { _ in stopped.signal() }
             awaitSignal(f.volumeCondition.entered, "the stop waits for the batch")
             check(!arrived(stopped), "the stop waits")
         }
     }
-    f.gate.releaseLane(0)
+    f.gate.releaseLane(lane)
     while awaited < count {
         awaitSignal(completed)
         awaited += 1
@@ -468,14 +748,14 @@ private func queuedBatch(_ scenario: Int) {
         awaitSignal(tailed)
         awaitSignal(tailed)
         check(
-            f.gate.successorAcks.count == 1 && f.gate.batches[0].count == batchesBefore + 3,
-            "the successor went again after the retry")
+            f.gate.successorAcks.count == 1 && f.gate.batches[lane].count == batchesBefore + 2,
+            "the successor went once, ahead of the batch's closing ACK")
     }
     if scenario == 0 { awaitSignal(closed) }
     if scenario == 3 { awaitSignal(stopped) }
     if scenario == 5 {
         check(
-            f.gate.reads[0].count == before + 1 && f.gate.batches[0].count == batchesBefore,
+            f.gate.reads[lane].count == before + 1 && f.gate.batches[lane].count == batchesBefore,
             "an all-hit group sends nothing")
     }
     if scenario == 2 {
@@ -520,7 +800,7 @@ private func queuedBatch(_ scenario: Int) {
         reader.failedWatch = nil
         _ = Darwin.close(resumedPeer)
     }
-    f.lanes[1].failedWatch = nil
+    f.lanes[0].failedWatch = nil
     f.retire()
 }
 
@@ -551,10 +831,14 @@ private func publishedCohortBeforeOrdinaryAck(hasMiss: Bool) {
     let before = RotorFSReadProfileReadSnapshot()
     let ackEntered = DispatchSemaphore(value: 0)
     let ackReleased = DispatchSemaphore(value: 0)
+    // The leader's READ is held at its end: its last cell landed, and the
+    // Agent's part has not closed it, so the producer's stream still runs.
+    holdFirstOrdinaryAck(f.lanes[0], ackEntered, ackReleased)
+    let closingAcks = Counter()
     f.lanes[0].beforeOrdinaryAck = { ack in
-        check(ack.ackStatus == 0 && host64(ack.ackNext) == 1, "the leader's success ACK")
-        ackEntered.signal()
-        awaitSignal(ackReleased, "the case releases the ACK")
+        if closingAcks.add() == 0 {
+            check(ack.status == 0 && host64(ack.sequence) == 1, "the leader's closing ACK")
+        }
     }
     let led = DispatchSemaphore(value: 0)
     let completed = DispatchSemaphore(value: 0)
@@ -575,9 +859,9 @@ private func publishedCohortBeforeOrdinaryAck(hasMiss: Bool) {
         awaitSignal(joined, "the miss joins the producer")
         check(!arrived(completed), "the miss's cohort waits")
     } else {
-        // Waiting for the producer's final ACK cannot satisfy this while the
-        // ACK is held. The deadline is shorter than the ACK gate's, so a
-        // failure names this check rather than the gate's.
+        // Waiting for the producer's end cannot satisfy this while the READ
+        // is held there. The deadline is shorter than the hold's, so a
+        // failure names this check rather than the hold's.
         for _ in 0..<count {
             check(
                 completed.wait(timeout: .now() + 2) == .success,
@@ -632,6 +916,7 @@ private func publishedCohortBeforeOrdinaryAck(hasMiss: Bool) {
     }
     stream.sync {}
     f.lanes[0].beforeOrdinaryAck = nil
+    f.lanes[0].afterOrdinaryPass = nil
     check(joinDisarmed, "the armed join happened")
     f.retire()
 }
@@ -653,7 +938,7 @@ private func batchHonorsIneligibleHead() {
     check(f.gate.reads[0].count == 2 && f.gate.batches[0].count == 0, "the head is no batch entry")
     let head = f.gate.lastRecord(0)
     check(
-        head.operation == TLShareOperationRead.rawValue
+        head.operation == TLShareCellOperationRead.rawValue
             && host64(head.request.length) == UInt64(lengths[1]),
         "the ineligible head goes as a lone read")
     f.gate.releaseNext(0)
@@ -702,15 +987,16 @@ private func batchLeavesBoundedSuccessor() {
     check(f.gate.reads[0].count == 3 && f.gate.batches[0].count == 2, "the thirteenth went alone")
     let tail = f.gate.lastRecord(0)
     check(
-        tail.operation == TLShareOperationReadBatch.rawValue && tail.count == 1
+        tail.operation == TLShareCellOperationBatch.rawValue && tail.count == 1
             && host64(tail.entries[0].offset) == 12 * 32768, "the successor's one entry")
     f.retire()
 }
 
 /// A partial FIFO behind a busy lane goes as its successor once the batch in
-/// flight has at most three frames left to land, while callbacks may still
-/// arrive: held neither for the batch's ACK nor for a quiet burst. Its BATCH
-/// is seen while the batch's final group is still held. The callbacks of the
+/// flight has at most 3 MiB left to land, while callbacks may still arrive:
+/// held neither for the batch's ACK nor for a quiet burst. A batch of twelve
+/// pages is that short from its first cell, so the successor's REQUEST is
+/// seen while the batch's final group is still held. The callbacks of the
 /// three groups that landed have replied by then, and metadata on their file
 /// still waits for the lane.
 private func partialSuccessorLeavesEarly() {
@@ -748,7 +1034,7 @@ private func partialSuccessorLeavesEarly() {
     awaitSignal(attributed)
     check(
         f.gate.batches[0].count == 2 && f.gate.reads[0].count == 3, "two batches after the leader")
-    check(f.gate.successorAcks.count == 1, "the successor was posted behind the batch's ACK")
+    check(f.gate.successorAcks.count == 1, "the successor's REQUEST came ahead of the batch's ACK")
     f.retire()
 }
 
@@ -761,7 +1047,7 @@ private func checkBurstBatch(
         "lane \(lane)'s burst is one batch", file: file, line: line)
     let record = gate.firstRecord(lane)
     check(
-        record.operation == TLShareOperationReadBatch.rawValue,
+        record.operation == TLShareCellOperationBatch.rawValue,
         "burst head was sent as a lone Read",
         file: file, line: line)
     check(record.count == UInt64(count), "the burst's count", file: file, line: line)
@@ -846,7 +1132,7 @@ private func burstDispatch(_ scenario: Int) {
         // A lone whole 1 MiB read, sent at once as a one-entry batch.
         check(f.gate.reads[1].count == 1 && f.gate.batches[1].count == 1, "lane one's lone read")
         check(
-            record.operation == TLShareOperationReadBatch.rawValue && record.count == 1
+            record.operation == TLShareCellOperationBatch.rawValue && record.count == 1
                 && record.entries[0].offset == 0, "a one-entry batch")
     } else {
         check(f.gate.reads[1].count == 0, "lane one is idle")
@@ -874,7 +1160,7 @@ private func burstDispatch(_ scenario: Int) {
     if twice {
         let record = f.gate.lastRecord(0)
         check(
-            record.operation == TLShareOperationReadBatch.rawValue && record.count == 1
+            record.operation == TLShareCellOperationBatch.rawValue && record.count == 1
                 && host64(record.entries[0].offset) == UInt64(12 * mib),
             "the trailing one-entry batch")
     }
@@ -916,7 +1202,7 @@ private func stripeCrossingBurst() {
         f.gate.waitForArrivals(1, lane: lane)
         let record = f.gate.firstRecord(lane)
         check(
-            record.operation == TLShareOperationReadBatch.rawValue,
+            record.operation == TLShareCellOperationBatch.rawValue,
             "a stripe-crossing span left the batch")
         check(record.count == UInt64(offsets[lane].count), "lane \(lane)'s spans")
         for (index, entry) in record.entries.enumerated() {
@@ -998,12 +1284,13 @@ private func verifiedStraddle(_ scenario: Int) {
     if scenario == 0 {
         let ackEntered = DispatchSemaphore(value: 0)
         let ackReleased = DispatchSemaphore(value: 0)
-        f.lanes[0].beforeBatchAck = { _ in
+        f.lanes[0].afterBatchPass = {
             ackEntered.signal()
-            awaitSignal(ackReleased, "the case releases lane zero's ACK")
+            awaitSignal(ackReleased, "the case releases lane zero's batch's end")
         }
-        // Lane zero delivered its part and holds its ACK: the straddle waits
-        // for lane one's part.
+        // Lane zero delivered its part, and its batch is held at its end,
+        // before the Agent's part closes it: the straddle waits for lane
+        // one's part.
         f.gate.releaseLane(0)
         awaitSignal(ackEntered)
         check(!arrived(straddled), "the straddle waits for lane one")
@@ -1022,26 +1309,27 @@ private func verifiedStraddle(_ scenario: Int) {
         check(!arrived(attributed), "the straddle's file waits")
         ackReleased.signal()
         awaitSignal(attributed)
-        f.lanes[0].beforeBatchAck = nil
+        f.lanes[0].afterBatchPass = nil
     } else if scenario == 3 {
         f.lanes[0].failCompletion = true
         f.gate.releaseLane(0)
         awaitSignal(trailed)
         check(!arrived(straddled), "the straddle waits for lane one")
-        // Lane one delivers the straddle's last fragment while it holds its
-        // ACK: the straddle replies with the error lane zero stored.
+        // Lane one delivers the straddle's last fragment while its batch is
+        // held at its end: the straddle replies with the error lane zero
+        // stored.
         let ackEntered = DispatchSemaphore(value: 0)
         let ackReleased = DispatchSemaphore(value: 0)
-        f.lanes[1].beforeBatchAck = { _ in
+        f.lanes[1].afterBatchPass = {
             ackEntered.signal()
-            awaitSignal(ackReleased, "the case releases lane one's ACK")
+            awaitSignal(ackReleased, "the case releases lane one's batch's end")
         }
         f.gate.releaseLane(1)
         awaitSignal(ackEntered)
         awaitSignal(straddled)
         awaitSignal(other)
         ackReleased.signal()
-        f.lanes[1].beforeBatchAck = nil
+        f.lanes[1].afterBatchPass = nil
     } else {
         if scenario == 2 {
             f.gate.releaseLane(1)
@@ -1070,20 +1358,27 @@ private func verifiedStraddle(_ scenario: Int) {
         "verified replies' lead")
 }
 
-/// The real SDK post. The successor's BATCH went once the old cohort had
-/// three frames left to land; its first receives are posted when the
-/// cohort's final group retired, before that group is verified: the cohort
-/// copied each earlier group as it verified, but not one byte of its final
-/// group yet. Those copies follow this post and precede the success ACK,
-/// then the old owner makes one early poll. This tells the order apart from
-/// merely scheduling the successor before the old callbacks, an order that
-/// still serialized every copy into the callers' buffers.
+/// The reader hands the successor to the Agent's part once the old cohort
+/// has 3 MiB left to land, and the successor's REQUEST leaves while the
+/// cohort's last group is still to land: the cohort copied each earlier
+/// group as it was ready, and not one byte of its final one yet. The Agent's
+/// part posts the REQUEST on its own thread, so the copy of the group that
+/// landed before it may run beside the post. Every copy of the cohort
+/// precedes the reply of its callbacks, and the cohort's closing ACK is the
+/// Agent's part's, sent as the cohort's last cell lands. The old owner then
+/// looks once at the successor, which never waits. This tells the order
+/// apart from merely scheduling the successor before the old callbacks, an
+/// order that still serialized every copy into the callers' buffers.
 private func batchStartsSuccessorBeforeCopy(_ scenario: Int) {
     let failSuccessorPost = scenario == 1
     let revokeSuccessor = scenario == 2
-    let failSuccessAck = scenario == 3
-    let failSuccessorStart = failSuccessorPost || failSuccessAck
+    let failClosingAck = scenario == 3
+    let failSuccessorStart = failSuccessorPost || failClosingAck
     let advanceEarly = scenario == 4 || scenario == 5
+    // The cohorts' lane. Only a primary watches its control channel, so the
+    // scenario that ends it while the successor is held (2) runs the cohorts
+    // on lane one.
+    let lane = revokeSuccessor ? 1 : 0
     fputs("queued-read-successor scenario=\(scenario)\n", stderr)
     let f = ConcurrentFixture(secondFile: true)
     let led = DispatchSemaphore(value: 0)
@@ -1091,10 +1386,21 @@ private func batchStartsSuccessorBeforeCopy(_ scenario: Int) {
     let observed = DispatchSemaphore(value: 0)
     let reentered = DispatchSemaphore(value: 0)
     let retired = DispatchSemaphore(value: 0)
-    burstRead(f, laneOffset(0, 12 * payloadBytes), 4096, led)
-    f.gate.waitForArrivals(1, lane: 0)
+    // Signalled as each of cohort one's callbacks has its reply, ahead of
+    // any reentry: the reader delivered that entry.
+    let delivered = DispatchSemaphore(value: 0)
+    // Cohort one's lane ended, as its first callback sees it ahead of its
+    // metadata call and then tells the case.
+    let laneEnded = DispatchSemaphore(value: 0)
+    let cohortRetired = DispatchSemaphore(value: 0)
+    burstRead(f, laneOffset(lane, 12 * payloadBytes), 4096, led)
+    f.gate.waitForArrivals(1, lane: lane)
     let replies = Counter()
-    let tail = (batchMaximum - 1) / rangeDepth * rangeDepth
+    // Cohort one's megabytes that have landed when its successor's REQUEST
+    // leaves, and those of them it has copied by then: all but the group
+    // that just landed.
+    let landed = batchMaximum - successorLeadBytes / payloadBytes
+    let copied = landed - groupParts
     let pendingCopy = Box<[GuardedBuffer]?>(nil)
     autoreleasepool {
         var first: [GuardedBuffer] = []
@@ -1102,25 +1408,42 @@ private func batchStartsSuccessorBeforeCopy(_ scenario: Int) {
             let buffer = output(payloadBytes, retired: retired)
             if index < 12 { first.append(buffer) }
             let weak = Weak(buffer)
-            let offset = laneOffset(0, (index % 12) * payloadBytes)
+            let offset = laneOffset(lane, (index % 12) * payloadBytes)
             let source = index < 12 ? f.source : f.secondSource!
             startRead(f.volume, index < 12 ? f.file : f.secondFile, offset, buffer) {
                 result, error in
                 check(weak.object != nil, "the volume holds the buffer")
                 // Cohort one's callbacks reply once their bytes verified: a
                 // failure after that leaves them their data. The successor's
-                // failed post (1) comes at cohort one's final retire, before
-                // that group verified; its failed ACK (3) after all did.
+                // failed REQUEST (1) comes ahead of the check of the group
+                // that landed before it; the cohort's failed ACK (3) once
+                // every entry replied.
+                // The group that landed before the failed REQUEST (1) is
+                // the reader's to copy from the moment it handed the
+                // successor over, while the Agent's part posts the REQUEST:
+                // its callbacks reply either way.
+                let either = failSuccessorPost && (copied..<landed).contains(index)
                 let failed =
                     index >= 12
-                    ? failSuccessorStart || revokeSuccessor : failSuccessorPost && index >= tail
+                    ? failSuccessorStart || revokeSuccessor
+                    : failSuccessorPost && (either ? result == nil : index >= landed)
                 check(
                     failed ? (result == nil && error != nil) : (result != nil && error == nil),
                     "successor scenario=\(scenario) index=\(index) result=\(result != nil) "
                         + "error=\(code(error)) expectedFailure=\(failed)")
                 if !failed { weak.object?.verify(source, offset: offset) }
+                if index < 12 { delivered.signal() }
                 replies.add()
                 if index == 0 && !failSuccessorStart {
+                    // Cohort one's lane ends behind a barrier queued ahead
+                    // of the metadata call on the volume's serial executor,
+                    // with this callback still running: the old owner
+                    // copied every entry, looked once at the successor, and
+                    // the cohort retired collectively.
+                    signalLanesEnded(f.volume, f.file, laneEnded)
+                    awaitSignal(laneEnded, "cohort one's lane ends")
+                    f.volumeCondition.drainEntered()
+                    cohortRetired.signal()
                     // This metadata call fences the successor's file. Its
                     // completion must not need this callback to return.
                     requestAttributes(
@@ -1134,86 +1457,106 @@ private func batchStartsSuccessorBeforeCopy(_ scenario: Int) {
         pendingCopy.value = first
     }
     let checked = Atomic<Bool>(false)
-    let earlyPolls = Counter()
-    let lane = f.lanes[0]
-    guard let verbs = lane.verbs else { fail("lane zero's transfers") }
+    let reader = f.lanes[lane]
+    guard let verbs = reader.verbs else { fail("the cohorts' lane has its transfers") }
+    if failClosingAck {
+        // The Agent's part closes cohort one as the cohort's last cell
+        // lands, on its own thread, whatever the reader has delivered by
+        // then. Its closing ACK fails to post once the reader delivered the
+        // rest of the cohort: a failure after that leaves every entry its
+        // data.
+        verbs.beforeFailedSend = {
+            for _ in 0..<(batchMaximum - 2 * groupParts) {
+                awaitSignal(delivered, "cohort one's last entries reply")
+            }
+        }
+    }
     let gate = f.gate
     let source = f.source
-    lane.beforeReadPost = {
-        // The successor's first receives are posted after cohort one's final
-        // receive retired and before its ACK: the next group posted once that
-        // final group (at `tail`) was, while cohort one awaits its ACK.
-        if checked.load(ordering: .sequentiallyConsistent) || !verbs.awaitingAck
-            || verbs.ackEntryCount != UInt32(batchMaximum) || verbs.requestID != verbs.ackRequestID
-            || verbs.sequence != UInt64(tail)
-        {
-            return true
-        }
-        check(gate.batchAcks[0].count == 0, "cohort one awaits its ACK")
-        checked.store(true, ordering: .sequentiallyConsistent)
+    let before = RotorFSReadProfileReadSnapshot()
+    reader.beforeRequest = { behind in
+        // The successor's REQUEST, behind cohort one, which awaits its ACK.
+        if !behind || checked.exchange(true, ordering: .sequentiallyConsistent) { return true }
+        check(gate.batchAcks[lane].count == 0, "cohort one awaits its ACK")
+        // The reader copied every group before the one that landed last,
+        // and handed the successor to the Agent's part before it copies
+        // that one, which it may be doing now. The cohort's last group is
+        // held at the gate.
         for (index, buffer) in (pendingCopy.value ?? []).enumerated() {
-            if index < tail {
-                buffer.verify(source, offset: laneOffset(0, index * payloadBytes))
-            } else {
-                check(buffer.untouched, "the final group is not yet copied")
+            if index < copied {
+                buffer.verify(source, offset: laneOffset(lane, index * payloadBytes))
+            } else if index >= landed {
+                check(buffer.untouched, "the group at the gate is not yet copied")
             }
         }
-        lane.beforeReadPost = nil
-        // Cohort one's success ACK, the next uplink frame, fails to send.
-        if failSuccessAck { verbs.failUplink = EPIPE }
-        if !failSuccessorStart {
-            verbs.receiveReady = {
-                if earlyPolls.add() != 0 { return true }
-                // The old owner's one early poll follows every copy of its
-                // final group; the successor's owner starts only after it.
-                for (index, buffer) in (pendingCopy.value ?? []).enumerated() {
-                    buffer.verify(source, offset: laneOffset(0, index * payloadBytes))
-                }
-                pendingCopy.value = nil
-                return advanceEarly
-            }
-            if scenario == 5 {
-                verbs.receiveDeliveryLimit = 1
-                verbs.reverseReceiveOrder = true
-            }
-        }
+        // Cohort one's closing ACK, the next cell the lane sends, fails to
+        // post.
+        if failClosingAck { verbs.failSend = EPIPE }
+        // The successor's cells land one at a poll.
+        if scenario == 5 { verbs.receiveDeliveryLimit = 1 }
         observed.signal()
         return !failSuccessorPost
     }
-    f.gate.releaseNext(0)
+    let batchAcked = DispatchSemaphore(value: 0)
+    reader.beforeBatchAck = { _ in
+        // The Agent's part closes cohort one as the cohort's last cell
+        // lands, whatever the reader has copied by then: every copy is
+        // checked where its callback replies.
+        pendingCopy.value = nil
+        batchAcked.signal()
+    }
+    f.gate.releaseNext(lane)
     awaitSignal(led)
-    f.gate.waitForArrivals(2, lane: 0)
-    check(f.gate.batches[0].count == 1, "cohort one's batch")
-    // Retire cohort one's four groups. Cohort two either yields an empty
-    // early poll or retires its first group there, then holds its receives.
-    for _ in 0..<4 { f.gate.releaseNext(0) }
-    // Two groups can become ready at once; later receives stay pending.
-    if advanceEarly { for _ in 0..<2 { f.gate.releaseNext(0) } }
-    awaitSignal(observed, "the successor's first post")
+    f.gate.waitForArrivals(2, lane: lane)
+    check(f.gate.batches[lane].count == 1, "cohort one's batch")
+    // Land cohort one's first three groups, each of the first two once the
+    // reader delivered the one before it. The reader then hands the
+    // successor to the Agent's part, which posts its REQUEST on its own
+    // thread: the cohort's last group stays at the gate until the REQUEST
+    // went, so the REQUEST is behind the cohort.
+    for group in 0..<3 {
+        f.gate.releaseNext(lane)
+        if group < 2 {
+            for _ in 0..<groupParts {
+                awaitSignal(delivered, "cohort one's group \(group) replies")
+            }
+        }
+    }
+    awaitSignal(observed, "the successor's REQUEST")
+    // Land the cohort's last group. Cohort two's first group meets the gate
+    // at the turn that posts cohort one's closing ACK: it is held there, or
+    // lands at that turn.
+    f.gate.releaseNext(lane)
+    // Two groups can become ready at once; later ones stay held.
+    if advanceEarly { for _ in 0..<2 { f.gate.releaseNext(lane) } }
     if failSuccessorStart { pendingCopy.value = nil }
     if !failSuccessorStart {
-        f.gate.waitForArrivals(advanceEarly ? 8 : 6, lane: 0)
-        // The successor's request went before cohort one's success ACK.
+        f.gate.waitForArrivals(advanceEarly ? 8 : 6, lane: lane)
+        // The successor's REQUEST went before cohort one's closing ACK.
         check(
-            f.gate.batches[0].count == 2 && f.gate.batchEntries[0].count == 24,
+            f.gate.batches[lane].count == 2 && f.gate.batchEntries[lane].count == 24,
             "the successor's batch")
-        check(f.gate.successorAcks.count == 1, "the successor was posted behind the ACK")
+        check(
+            f.gate.successorAcks.count == 1,
+            "the successor's REQUEST came ahead of cohort one's closing ACK")
+        // Cohort one retires while the gate holds the rest of the
+        // successor: its owner's one early look came without waiting for
+        // it.
+        awaitSignal(cohortRetired, "cohort one retires")
         if revokeSuccessor {
-            // The first cohort copied, retired collectively and reentered
-            // metadata. Its callback waits on the independently owned
-            // successor, whose receives are still held in the made-up SDK.
+            // The first cohort's callback reentered metadata, which waits on
+            // the independently owned successor, whose cells are still held
+            // at the gate.
             awaitSignal(
                 f.volumeCondition.entered, "the callback's metadata waits for the successor")
             let watch = DispatchSemaphore(value: 0)
-            f.lanes[1].failedWatch = watch
-            f.disconnectLane(1)
+            f.lanes[0].failedWatch = watch
+            f.disconnectLane(0)
             awaitSignal(watch)
-            check(f.lanes[1].sessionFailed, "lane one failed")
-            check(
-                f.gate.resourceRetirements.count == 0 && f.gate.controlRetirements.count == 0,
-                "nothing retired")
+            check(f.lanes[0].sessionFailed, "the primary failed")
+            check(f.gate.controlRetirements.count == 0, "nothing retired")
         }
-        f.gate.releaseLane(0)
+        f.gate.releaseLane(lane)
     }
     for _ in 0..<24 { awaitSignal(completed) }
     for _ in 0..<24 { awaitSignal(retired) }
@@ -1221,21 +1564,44 @@ private func batchStartsSuccessorBeforeCopy(_ scenario: Int) {
         checked.load(ordering: .sequentiallyConsistent) && replies.count == 24, "every read replied"
     )
     if revokeSuccessor {
-        check(f.gate.batchAcks[0].count >= 1 && f.gate.batchAcks[0].count <= 2, "the batch ACKs")
+        check(
+            f.gate.batchAcks[lane].count >= 1 && f.gate.batchAcks[lane].count <= 2,
+            "the batch ACKs")
+    } else if failSuccessorStart {
+        check(f.gate.batchAcks[lane].count == 0, "the batch ACKs")
     } else {
-        check(f.gate.batchAcks[0].count == (failSuccessorStart ? 0 : 2), "the batch ACKs")
+        // Each cohort's closing ACK, which the Agent's part sends on its
+        // own thread as the cohort's last cell lands: the successor's may
+        // come after its callbacks replied.
+        for _ in 0..<2 { awaitSignal(batchAcked, "a cohort's closing ACK") }
+        check(!arrived(batchAcked), "the batch ACKs")
     }
     if failSuccessorStart {
-        check(f.lanes[0].sessionFailed, "the failed start failed the family")
+        check(f.lanes[lane].sessionFailed, "the failed start failed the family")
         check(f.gate.controlRetirements.count == 2, "both controls retired")
     }
-    lane.beforeReadPost = nil
-    f.lanes[1].failedWatch = nil
-    verbs.receiveReady = nil
-    if !failSuccessorStart {
-        check(earlyPolls.count > 1 && pendingCopy.value == nil, "the early poll checked the copies")
+    reader.beforeRequest = nil
+    reader.beforeBatchAck = nil
+    verbs.beforeFailedSend = nil
+    f.lanes[0].failedWatch = nil
+    if !failSuccessorStart { check(pendingCopy.value == nil, "cohort one's closing ACK came") }
+    if !failSuccessorStart && !revokeSuccessor {
+        awaitLanes(f.volume, f.secondFile)
+        // The old owner's one early look at the successor, once its own
+        // cohort is whole, and before cohort one's lane ended. It never
+        // waits: it finds the megabytes the Agent's part has landed of the
+        // successor by then, nothing while the gate holds the successor's
+        // first group, and at most the two groups the gate let through. The
+        // Agent's part counts each entry ready as it lands, so the look may
+        // come part way through a group.
+        let after = RotorFSReadProfileReadSnapshot()
+        let early = after.batchEarlyRetiredGroups - before.batchEarlyRetiredGroups
+        check(
+            after.batchEarlyPolls == before.batchEarlyPolls + 1
+                && early <= UInt64(advanceEarly ? 2 * groupParts : 0),
+            "the old owner's one early look")
     }
-    if failSuccessAck { check(verbs.failUplink == 0, "the ACK's post failed") }
+    if failClosingAck { check(verbs.failSend == 0, "the ACK's post failed") }
     f.retire()
 }
 
@@ -1280,30 +1646,34 @@ private func denseRun(secondFile: Bool, split: Bool) -> ConcurrentFixture {
             settledRead(f, f.file, f.source, offset, payloadBytes)
         }
     }
-    f.lanes[0].streamQueue.setSpecific(key: streamKey, value: true)
     return f
 }
 
 /// Whether a direct batch or metadata owns lane zero now.
 private let laneOwned = Atomic<Bool>(false)
 
-/// Holds `lane`'s first ordinary ACK until `released`.
+/// Holds `lane`'s first ordinary READ at its end until `released`: the
+/// Agent's part has landed the READ's last cell, whose bytes the reader may
+/// publish and copy, and has not closed the READ yet, so the reader's stream
+/// still waits for its end and its closing ACK has not gone.
 private func holdFirstOrdinaryAck(
     _ lane: ConcurrentReader, _ entered: DispatchSemaphore, _ released: DispatchSemaphore
 ) {
     let held = Atomic<Bool>(false)
-    lane.beforeOrdinaryAck = { _ in
+    lane.afterOrdinaryPass = {
         if held.exchange(true, ordering: .sequentiallyConsistent) { return }
         entered.signal()
-        awaitSignal(released, "the case releases the first ACK")
+        awaitSignal(released, "the case releases the first READ's end")
     }
 }
 
-/// A mixed same-file group is a direct batch: it owns lane zero's CQ from
-/// its join through its final ACK. The leader's demand fill is held at its
-/// ACK while the group joins, so that fill's completion (and the group's
-/// own cache hit) would chain a 1 MiB read-ahead into the batch without the
-/// exclusive owner.
+/// A mixed same-file group is a direct batch: it owns lane zero from its
+/// join through its end. The leader's demand fill is held at its end while
+/// the group joins, so that fill's completion (and the group's own cache
+/// hit) would chain a 1 MiB read-ahead into the batch without the exclusive
+/// owner. The lane's server sees the reader's requests in the order the
+/// reader handed them to the Agent's part: while the batch owns the lane,
+/// its REQUEST is the only one.
 private func batchExcludesSpeculation() {
     fputs("exclusive-batch-guard\n", stderr)
     let f = denseRun(secondFile: false, split: false)
@@ -1323,12 +1693,13 @@ private func batchExcludesSpeculation() {
     let ackEntered = DispatchSemaphore(value: 0)
     let ackReleased = DispatchSemaphore(value: 0)
     holdFirstOrdinaryAck(f.lanes[0], ackEntered, ackReleased)
-    f.lanes[0].beforeReadPost = {
-        check(
-            !(DispatchQueue.getSpecific(key: streamKey) == true
-                && laneOwned.load(ordering: .sequentiallyConsistent)
-                && gate.batchAcks[0].count == acks),
-            "speculative Read posted while a direct batch owned lane zero")
+    let owned = Counter()
+    f.lanes[0].beforeRequest = { _ in
+        if laneOwned.load(ordering: .sequentiallyConsistent) && gate.batchAcks[0].count == acks {
+            check(
+                owned.add() == 0,
+                "speculative READ sent while a direct batch owned lane zero")
+        }
         return true
     }
     let led = DispatchSemaphore(value: 0)
@@ -1341,7 +1712,7 @@ private func batchExcludesSpeculation() {
     let joined = armJoin(stream)
     gate.releaseNext(0)
     // The leader retired while its fill was in flight; the group now owns
-    // the CQ.
+    // the lane.
     awaitSignal(ackEntered)
     awaitSignal(led)
     awaitSignal(joined, "the group joins the producer")
@@ -1353,7 +1724,7 @@ private func batchExcludesSpeculation() {
         "the group's batch")
     var record = gate.lastRecord(0)
     check(
-        record.operation == TLShareOperationReadBatch.rawValue && record.count == 1
+        record.operation == TLShareCellOperationBatch.rawValue && record.count == 1
             && host64(record.entries[0].handle) == 123
             && host32(record.entries[0].length) == UInt32(length)
             && host64(record.entries[0].offset) == UInt64(36 * mib), "the miss's one entry")
@@ -1378,13 +1749,13 @@ private func batchExcludesSpeculation() {
     check(gate.reads[0].count == reads + 3, "the read-ahead resumed")
     record = gate.lastRecord(0)
     check(
-        record.operation == TLShareOperationRead.rawValue
+        record.operation == TLShareCellOperationRead.rawValue
             && host64(record.request.offset) == UInt64(36 * mib + length)
             && host64(record.request.length) == UInt64(mib - length),
         "the resumed read-ahead's range")
-    f.lanes[0].beforeReadPost = nil
-    f.lanes[0].beforeOrdinaryAck = nil
-    check(joinDisarmed, "the armed join happened")
+    f.lanes[0].beforeRequest = nil
+    f.lanes[0].afterOrdinaryPass = nil
+    check(joinDisarmed && owned.count == 1, "the armed join happened, and the batch's REQUEST")
     f.retire()
 }
 
@@ -1404,11 +1775,10 @@ private func metadataExcludesSpeculation() {
     let ackEntered = DispatchSemaphore(value: 0)
     let ackReleased = DispatchSemaphore(value: 0)
     holdFirstOrdinaryAck(f.lanes[0], ackEntered, ackReleased)
-    f.lanes[0].beforeReadPost = {
+    f.lanes[0].beforeRequest = { _ in
         check(
-            !(DispatchQueue.getSpecific(key: streamKey) == true
-                && laneOwned.load(ordering: .sequentiallyConsistent)),
-            "speculative Read posted while metadata owned lane zero")
+            !laneOwned.load(ordering: .sequentiallyConsistent),
+            "speculative READ sent while metadata owned lane zero")
         return true
     }
     let demanded = DispatchSemaphore(value: 0)
@@ -1456,8 +1826,8 @@ private func metadataExcludesSpeculation() {
     check(gate.reads[0].count == reads + 1 && !f.lanes[0].sessionFailed, "nothing more was read")
     check(readGateDescriptor.armed == -1 && joinDisarmed, "the gate and join were met")
     readGate.install(nil)
-    f.lanes[0].beforeReadPost = nil
-    f.lanes[0].beforeOrdinaryAck = nil
+    f.lanes[0].beforeRequest = nil
+    f.lanes[0].afterOrdinaryPass = nil
     f.retire()
 }
 
@@ -1519,7 +1889,7 @@ private func cachedCohortRefetchesRecycledEntry() {
     awaitSignal(completed)
     awaitLanes(f.volume, f.file)
     f.settle()
-    f.lanes[0].beforeOrdinaryAck = nil
+    f.lanes[0].afterOrdinaryPass = nil
     let after = RotorFSReadProfileReadSnapshot()
     check(!f.lanes[0].sessionFailed && gate.batches[0].count == batches, "no batch, no failure")
     check(
@@ -1540,10 +1910,52 @@ private func cachedCohortRefetchesRecycledEntry() {
     let expected = [(35 * mib + nearLength, mib), (35 * mib + 2048, farLength)]
     for (record, (offset, length)) in zip(records, expected) {
         check(
-            record.operation == TLShareOperationRead.rawValue
+            record.operation == TLShareCellOperationRead.rawValue
                 && host64(record.request.offset) == UInt64(offset)
                 && host64(record.request.length) == UInt64(length), "read at \(offset)")
     }
+    f.retire()
+}
+
+/// A cache-only group whose entries follow one another inside one bank
+/// copies them together, from that pinned bank. Four quarter-megabyte reads
+/// of one of lane zero's demand banks queue behind the parked first: each
+/// lands its own bytes, and the group needs no batch and no failure.
+private func cachedCohortCopiesABankRun() {
+    fputs("cache-only-bank-run\n", stderr)
+    let f = denseRun(secondFile: false, split: false)
+    let quarter = payloadBytes / 4
+    let base = laneOffset(0, 20 * payloadBytes)
+    let gate = f.gate
+    let batches = gate.batches[0].count
+    let before = RotorFSReadProfileReadSnapshot()
+    let completed = DispatchSemaphore(value: 0)
+    f.volumeCondition.parkNextLock()
+    for index in 0..<4 {
+        let offset = base + index * quarter
+        let buffer = output(quarter)
+        concurrentRead(f, offset, buffer) { result, error in
+            check(result != nil && error == nil, "the run's read at \(offset)")
+            buffer.verify(f.source, offset: offset)
+            completed.signal()
+        }
+        // The first entry's lane job parks before collecting its FIFO
+        // successors.
+        if index == 0 { awaitSignal(f.volumeCondition.parked, "the first entry parks") }
+    }
+    f.awaitPreparation()
+    f.volumeCondition.resume.signal()
+    for _ in 0..<4 { awaitSignal(completed) }
+    awaitLanes(f.volume, f.file)
+    f.settle()
+    let after = RotorFSReadProfileReadSnapshot()
+    check(!f.lanes[0].sessionFailed && gate.batches[0].count == batches, "no batch, no failure")
+    check(
+        after.batchCohorts == before.batchCohorts + 1
+            && after.batchEntries == before.batchEntries + 4
+            && after.batchFailures == before.batchFailures
+            && after.batchRequests == before.batchRequests,
+        "one cache-only cohort of four")
     f.retire()
 }
 
@@ -1636,37 +2048,8 @@ private func laneLossHold(resume: Bool) {
         f.retire()
         return
     }
-    let caseFormat = reader.fileSystemCaseFormat
-    let (descriptor, peer, configured) = credentialChannel(
-        expectedFlags: UInt32(TLShareFlagBulkTCP | TLShareFlagReadWrite), trust: f.trust,
-        share: f.share, config: shareConfig(trust: f.trust, share: f.share))
-    borrowedControls[0].arm(descriptor)
-    let ready = DispatchSemaphore(value: 0)
-    let peerDone = DispatchSemaphore(value: 0)
-    DispatchQueue.global(qos: .userInitiated).async {
-        awaitSignal(configured)
-        if caseFormat != 0 {
-            let request = readRequest(peer, TLShareOperationStatFS)
-            var answer = response(for: request)
-            answer.mode = caseFormat.bigEndian
-            check(sendRecord(peer, answer), "the StatFS reply")
-        }
-        ready.signal()
-        // The resumed reads leave on lane zero's uplink.
-        check(nextRequest(peer) == nil, "no request on the new control")
-        peerDone.signal()
-    }
-    check(
-        reader.rebind(
-            makeCredential(
-                trust: f.trust, share: f.share, name: "Test", descriptor: descriptor,
-                initialTCP: true))
-            == nil, "the primary rebinds")
-    awaitSignal(ready)
-    f.expectedControlRetirements += 1
-    cacheTransport(reader)
-    reader.stripeCount = 1
-    reader.stripeIndex = 0
+    // The resumed reads leave on lane zero's queue pair.
+    let (peer, peerDone, channel) = rebindOverRDMA(f)
     executor.signal()
     f.gate.waitForArrivals(1, lane: 0)
     f.gate.releaseLane(0)
@@ -1685,6 +2068,7 @@ private func laneLossHold(resume: Bool) {
     awaitSignal(peerDone)
     _ = Darwin.close(peer)
     f.retire()
+    channel.finish()
 }
 
 /// The concurrent-volume mode's cases, in the order it runs them.
@@ -1698,6 +2082,11 @@ func concurrentReadCases() -> [(String, () -> Void)] {
             }
         ),
         ("interleavedFiles", interleavedFiles),
+        ("batchTravelsBesideAnotherFilesRead", batchTravelsBesideAnotherFilesRead),
+        ("readAdmittedBeforeAFilesBatchWaitIsAsked", readAdmittedBeforeAFilesBatchWaitIsAsked),
+        ("operationsWaitForTheirFilesBatch", operationsWaitForTheirFilesBatch),
+        ("answerCrossedByABatchKeepsTheBatchsSize", answerCrossedByABatchKeepsTheBatchsSize),
+        ("spaceSampleWaitsForATravellingBatch", spaceSampleWaitsForATravellingBatch),
         (
             "failureCancelsQueuedAndRetainsOutput",
             {
@@ -1744,6 +2133,7 @@ func concurrentReadCases() -> [(String, () -> Void)] {
         ("batchExcludesSpeculation", batchExcludesSpeculation),
         ("metadataExcludesSpeculation", metadataExcludesSpeculation),
         ("cachedCohortRefetchesRecycledEntry", cachedCohortRefetchesRecycledEntry),
+        ("cachedCohortCopiesABankRun", cachedCohortCopiesABankRun),
         ("failedReadAheadFailsTheNextRead", failedReadAheadFailsTheNextRead),
         (
             "laneLossHold",

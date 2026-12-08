@@ -36,6 +36,7 @@ unsafe extern "C" {
         capacity: c_int,
     ) -> c_int;
     fn RotorFSCopyRDMARouteList(arrival: *const c_char, list: *mut u8) -> c_int;
+    fn RotorFSSetFolderPortsOff(devices: *const *const c_char, count: usize) -> c_int;
     fn RotorFSReapRDMAResources() -> Retirement;
     fn RotorFSCreateEndpoint(config: *const Config) -> Setup;
     fn RotorFSPeerProofRun(config: *const ProofConfig, failure: *mut c_char, bytes: usize)
@@ -46,7 +47,7 @@ unsafe extern "C" {
         bytes: usize,
     ) -> c_int;
 }
-/// `RotorFSRDMARetirement`.
+/// `resources::Retirement`.
 #[repr(C)]
 struct Retirement {
     remaining: usize,
@@ -54,25 +55,23 @@ struct Retirement {
     stage: c_uint,
 }
 
-/// `RotorFSEndpointConfig`.
+/// `endpoint::NativeConfig`.
 #[repr(C)]
 struct Config {
     name: *const c_char,
     gid: *const u8,
     slab_bytes: usize,
     data_bytes: usize,
-    staging_bytes: usize,
     work_requests: u32,
     entries: u32,
-    verify_capacity: bool,
 }
-/// `RotorFSEndpointSetup`, whose created record starts with the owner, its
-/// nine borrowed aliases and the three buffer lengths.
+/// `endpoint::Setup`, whose created record starts with the owner, its eight
+/// borrowed aliases and the slab's two lengths.
 #[repr(C)]
 struct Setup {
     owner: *mut c_void,
-    view: [*mut c_void; 9],
-    lengths: [usize; 3],
+    view: [*mut c_void; 8],
+    lengths: [usize; 2],
     created_error: c_int,
     created_stage: c_uint,
     retained: usize,
@@ -120,8 +119,8 @@ unsafe extern "C" fn unused() {
 }
 const _: () = assert!(size_of::<ProofConfig>() == 120);
 const _: () = assert!(size_of::<ProbeConfig>() == 104);
-const _: () = assert!(size_of::<Config>() == 56);
-const _: () = assert!(size_of::<Setup>() == 184);
+const _: () = assert!(size_of::<Config>() == 40);
+const _: () = assert!(size_of::<Setup>() == 168);
 
 /// How a made-up device's context answers ibv_query_port.
 #[derive(Clone, Copy, PartialEq)]
@@ -731,6 +730,76 @@ fn route_list_names_the_port_on_the_querys_cable() {
     world(|w| assert_eq!((w.lists_requested, w.opens), (0, 0)));
     released();
 }
+/// Names the ports that are off for folders.
+fn ports_off(devices: &[&CStr]) -> c_int {
+    let names: Vec<*const c_char> = devices.iter().map(|name| name.as_ptr()).collect();
+    // SAFETY: as many terminated names as the count says, or none.
+    unsafe { RotorFSSetFolderPortsOff(names.as_ptr(), names.len()) }
+}
+/// A port the user turned off for folders has no route in any list: not in
+/// the list for a query over its own cable, which then names none, and not
+/// in a bridge's, which names the other ports. The device inventory still
+/// lists it, for discovery and pairing. Each call replaces the ports of the
+/// call before, and one that names none turns every port on again. A count
+/// with no names and a null name change nothing.
+fn route_list_leaves_out_a_port_that_is_off() {
+    assert_eq!(ports_off(&[c"rdma_en7"]), 0);
+    set(three());
+    let (result, list) = routes(Some(c"en7"));
+    assert_eq!((result, u32_at(&list, 8)), (0, 0));
+    assert!(valid(&list));
+    // The port's device is not even opened.
+    world(|w| assert_eq!((w.lists_requested, w.opens), (1, 0)));
+    released();
+    set(three());
+    let (result, list) = routes(Some(c"en6"));
+    assert_eq!((result, u32_at(&list, 8)), (0, 1));
+    world(|w| assert_eq!(&list[16..32], &w.devices[1].gid));
+    released();
+    set(three());
+    let (result, list) = routes(Some(c"bridge0"));
+    assert_eq!((result, u32_at(&list, 8)), (0, 1));
+    world(|w| assert_eq!(&list[16..32], &w.devices[1].gid));
+    released();
+    set(three());
+    let (count, names) = inventory(3);
+    assert_eq!(
+        (count, names),
+        (2, vec!["rdma_en6".into(), "rdma_en7".into()])
+    );
+    released();
+
+    // The other port, in place of the first.
+    assert_eq!(ports_off(&[c"rdma_en6"]), 0);
+    set(three());
+    let (result, list) = routes(Some(c"en7"));
+    assert_eq!((result, u32_at(&list, 8)), (0, 1));
+    world(|w| assert_eq!(&list[16..32], &w.devices[2].gid));
+    released();
+    set(three());
+    assert_eq!(u32_at(&routes(Some(c"en6")).1, 8), 0);
+    released();
+
+    // A refused call leaves the ports as they were.
+    // SAFETY: a count with no names.
+    let refused = unsafe { RotorFSSetFolderPortsOff(ptr::null(), 1) };
+    assert_eq!(refused, libc::EINVAL);
+    let null: [*const c_char; 1] = [ptr::null()];
+    // SAFETY: one readable pointer, which is null.
+    let refused = unsafe { RotorFSSetFolderPortsOff(null.as_ptr(), 1) };
+    assert_eq!(refused, libc::EINVAL);
+    set(three());
+    assert_eq!(u32_at(&routes(Some(c"en6")).1, 8), 0);
+    released();
+
+    assert_eq!(ports_off(&[]), 0);
+    set(three());
+    assert_eq!(u32_at(&routes(Some(c"en6")).1, 8), 1);
+    released();
+    set(three());
+    assert_eq!(u32_at(&routes(Some(c"bridge0")).1, 8), 2);
+    released();
+}
 /// A device list that cannot be read, an active GID that is not a route GID
 /// and more distinct GIDs than the list holds fail the list with an errno.
 fn route_list_failures() {
@@ -770,10 +839,8 @@ fn setup(name: Option<&CStr>, gid: Option<&[u8; 16]>) -> Setup {
         gid: gid.map_or(ptr::null(), |gid| gid.as_ptr()),
         slab_bytes: 2 * protocol::TLShareFrameBytes as usize,
         data_bytes: 2 * protocol::TLShareFrameBytes as usize,
-        staging_bytes: 0,
         work_requests: 2,
         entries: 10,
-        verify_capacity: true,
     };
     // SAFETY: a complete record whose name and GID outlive the call.
     unsafe { RotorFSCreateEndpoint(&config) }
@@ -915,7 +982,9 @@ fn proof(device: &CStr) -> (c_int, String) {
 /// device they are given before they reach any channel: a run on an active
 /// device gets as far as allocating on it, and one on a device whose port is
 /// down selects nothing. Each names why on standard error and fails with
-/// the step's errno.
+/// the step's errno, except that an allocation other than the queue pair's
+/// that fails with ENOMEM fails the run with ENOBUFS: a run's ENOMEM is a
+/// port with no queue pair to give, and nothing else.
 fn helper_runs_open_the_named_device() {
     let not_opened = |error| {
         (
@@ -927,7 +996,7 @@ fn helper_runs_open_the_named_device() {
     set(three());
     let mut result = None;
     assert_eq!(stderr_of(|| result = Some(probe(c"rdma_en7"))), allocation);
-    assert_eq!(result.take().unwrap(), not_opened(libc::ENOMEM));
+    assert_eq!(result.take().unwrap(), not_opened(libc::ENOBUFS));
     world(|w| assert_eq!(w.allocated, Some(2)));
     released();
     set(three());
@@ -938,13 +1007,13 @@ fn helper_runs_open_the_named_device() {
     released();
     set(three());
     assert_eq!(stderr_of(|| result = Some(proof(c"rdma_en6"))), allocation);
-    assert_eq!(result.take().unwrap(), not_opened(libc::ENOMEM));
+    assert_eq!(result.take().unwrap(), not_opened(libc::ENOBUFS));
     world(|w| assert_eq!(w.allocated, Some(1)));
     released();
 }
 
 fn main() {
-    let cases: [(&str, fn()); 11] = [
+    let cases: [(&str, fn()); 12] = [
         (
             "inventory_lists_active_thunderbolt_devices",
             inventory_lists_active_thunderbolt_devices,
@@ -969,6 +1038,10 @@ fn main() {
         (
             "route_list_names_the_port_on_the_querys_cable",
             route_list_names_the_port_on_the_querys_cable,
+        ),
+        (
+            "route_list_leaves_out_a_port_that_is_off",
+            route_list_leaves_out_a_port_that_is_off,
         ),
         ("route_list_failures", route_list_failures),
         (

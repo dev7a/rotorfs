@@ -21,8 +21,9 @@ const HEADER: usize = size_of::<protocol::TLShareDataHeader>();
 
 /// Whether the rule draws message `sequence` of request `request_id`, a
 /// payload of `length` bytes, for a payload check: every small payload, and
-/// one in TLShareDataCheckEvery of the rest by a splitmix64 hash.
-fn required(request_id: u64, sequence: u64, length: u32) -> bool {
+/// one in TLShareDataCheckEvery of the rest by a splitmix64 hash. A cell's
+/// payload follows the same rule (cell.rs).
+pub(crate) fn required(request_id: u64, sequence: u64, length: u32) -> bool {
     if length < TLShareDataSmallPayloadBytes as u32 {
         return true;
     }

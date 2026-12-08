@@ -734,6 +734,14 @@ private enum RotorFSHostedSessionMock {
                 "ROTORFS_TEST_SERVICE_CONNECTION_READ_LANES"].flatMap(Int.init) {
             object["readLanes"] = lanes
         }
+        // A session that took a route over the network because its
+        // Thunderbolt port had no RDMA queue pair to give says so, where
+        // the test asks it to.
+        if event == "connection_ready", runtimeTransport != "rdma",
+           environment["ROTORFS_TEST_SERVICE_CONNECTION_QUEUE_PAIRS_TAKEN"] ==
+            "true" {
+            object["queuePairsUnavailable"] = true
+        }
         // Omit access on interruption to exercise retention from the ready event.
         if ["connection_mounted", "connection_ready"].contains(event), let access = environment[
             "ROTORFS_TEST_SERVICE_CONNECTION_RUNTIME_ACCESS"] {

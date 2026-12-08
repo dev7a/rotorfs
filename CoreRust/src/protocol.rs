@@ -14,14 +14,23 @@ header_constants! {
     // The share protocol: bounded ReadBatch (ordinary product reads keep
     // compact frames); reads stripe in 4 MiB, so a 16 MiB read covers both
     // lanes evenly; per-transaction RDMA read/write control travels on the
-    // lane QP; a batch's successor is sent before its predecessor's ACK;
+    // lane QP; a batch's successor is sent while the batch is in flight;
     // operation 16 is Changes, the serving Mac's folder change journal; an
-    // RDMA write names its file ranges in a table and sends each message at
-    // its own length; a file's creation opens the file and answers its
-    // read-write handle; a data header's checksum covers the header on every
-    // message and its payload on the messages it flags; Changes names the
-    // files that went away (`TLShareChangeGone`).
-    TLShareProtocolVersion: c_int = 28;
+    // RDMA write names its file ranges in a table; a file's creation opens
+    // the file and answers its read-write handle; a data header's checksum
+    // covers the header on every message and its payload on the messages it
+    // flags; Changes names the files that went away (`TLShareChangeGone`);
+    // the server's config hands an RDMA lane a channel number; every
+    // message on an RDMA lane's queue pair is a cell of one length,
+    // `TLShareCellBytes` (`TLShareCellHeader`, cell.rs); an RDMA lane is a
+    // channel on a link, the queue pair its config names by `linkID`; a
+    // link is made only by a link hello (`TLShareFlagLink`), and every RDMA
+    // lane's hello names its link with `TLShareFlagAttach`; a writable RDMA
+    // session has write lanes (`TLShareFlagWriteLane`), each on the link of
+    // one of its read lanes; and a stream READ's successor may be sent while
+    // the READ is in flight, and a READ's window is 24 MiB
+    // (`TLRangeWindowMessages`, 384 cells).
+    TLShareProtocolVersion: c_int = 34;
     TLShareReadBatchMaximum: c_int = 12;
     TLShareMaximumReadLanes: c_int = 4;
     TLShareReadStripeBytes: c_int = 4 * 1024 * 1024;
@@ -63,22 +72,11 @@ header_constants! {
     TLShareRDMAProofVersion: c_int = 1;
     TLShareMaximumRDMARoutes: c_int = 8;
     TLShareGIDBytes: c_int = 16;
+    TLShareLinkIDBytes: c_int = 16;
     TLShareRDMAProofNonceBytes: c_int = 32;
-    /// 'TLSU': client to server control.
-    TLShareUplinkMagic: c_int = 0x544c5355;
-    /// 'TLSW': server to client write control.
-    TLShareDownlinkMagic: c_int = 0x544c5357;
-    /// 'TLSX': a refused read, in data receives.
-    TLShareRefusalMagic: c_int = 0x544c5358;
-    /// One TN3205 frame.
-    TLShareControlFrameBytes: c_int = TLShareFrameBytes;
-    /// The wr_id of U and uplink SENDs.
-    TLShareUplinkWorkID: c_int = TLShareUplinkMagic;
-    /// The wr_id of downlink SENDs and RECVs.
-    TLShareDownlinkWorkID: c_int = TLShareDownlinkMagic;
-    /// A server lane polls its uplink this long after each step, then sleeps
-    /// on TLS; a client idle for longer than the doorbell interval rings
-    /// first.
+    /// A server lane polls its receive queue this long after each step, then
+    /// sleeps on TLS; a client idle for longer than the doorbell interval
+    /// rings first.
     TLShareUplinkKeepWarmMilliseconds: c_int = 1000;
     TLShareUplinkDoorbellMilliseconds: c_int = 500;
 
@@ -108,8 +106,8 @@ header_constants! {
     TLShareOperationChanges: u32 = 16;
     TLShareOperationLookup: u32 = 17;
     TLShareOperationReadBatch: u32 = 18;
-    /// Wakes an RDMA lane's uplink polling; no reply. See
-    /// `TLShareUplinkWire`.
+    /// Wakes an RDMA lane's server, which sleeps on TLS once it has polled
+    /// its receive queue for `TLShareUplinkKeepWarmMilliseconds`; no reply.
     TLShareOperationDoorbell: u32 = 19;
 
     TLShareFlagReadWrite: c_int = 1 << 0;
@@ -125,6 +123,23 @@ header_constants! {
     /// The TLS-only metadata sibling of a live RDMA session; never a bulk
     /// lane.
     TLShareFlagMetadataOnly: c_int = 1 << 7;
+    /// The hello opens a channel on the link its `linkID` names, a queue
+    /// pair an earlier hello of the same peer made: only on an RDMA lane's
+    /// hello.
+    TLShareFlagAttach: c_int = 1 << 8;
+    /// A link hello: the hello makes a link, a proved queue pair with no
+    /// channel, and asks for no session. Only with `TLShareFlagAccessQuery`
+    /// and `TLShareFlagRequireRDMA`, no other flag and a zero `linkID`. Its
+    /// config names the new link's ID and channel 0; sessions then open
+    /// channels on the link with `TLShareFlagAttach`.
+    TLShareFlagLink: c_int = 1 << 9;
+    /// A write lane of a live writable RDMA session: a lane that carries
+    /// writes only, on the link of one of the session's read lanes. Only
+    /// with `TLShareFlagReadWrite` and `TLShareFlagAttach`, the session's ID
+    /// and secret, and that read lane's GIDs and `linkID`. `reserved` is
+    /// `lanes << 16 | lane` as on a striped lane, and counts the session's
+    /// write lanes, one for each of its read lanes, from 1.
+    TLShareFlagWriteLane: c_int = 1 << 10;
     TLShareRequestFlagDirectory: c_int = 1 << 0;
     TLShareRequestFlagReplace: c_int = 1 << 1;
     TLShareRequestFlagOpenRead: c_int = 1 << 2;
@@ -192,47 +207,61 @@ header_constants! {
     TLPeerProofRoleServer: u32 = 2;
     TLPeerProofFrameBytes: c_int = TLShareFrameBytes;
 
-    // TLShareUplinkKind. Kind 5 is reserved and invalid.
-    TLShareUplinkBatch: u32 = 1;
-    TLShareUplinkRead: u32 = 2;
-    TLShareUplinkWrite: u32 = 3;
-    TLShareUplinkReadAck: u32 = 4;
-    // TLShareDownlinkKind.
-    TLShareDownlinkWindowAck: u32 = 1;
-    TLShareDownlinkFinal: u32 = 2;
-    TLShareDownlinkRefused: c_int = 1 << 0;
+    // The fixed-length cell (cell.rs): one RDMA message of the one length a
+    // queue pair of cells carries, so a receive need not know what arrives
+    // in it.
+    /// 'TLSL': the first word of every cell.
+    TLShareCellMagic: c_int = 0x544c534c;
+    TLShareCellHeaderBytes: c_int = 64;
+    /// The most payload a cell carries.
+    TLShareCellPayloadBytes: c_int = 64 * 1024;
+    /// The length of every SEND and every receive: the header, the payload,
+    /// then padding, which the sender zeroes.
+    TLShareCellBytes: c_int = TLShareCellHeaderBytes + TLShareCellPayloadBytes;
+    /// Where a cell lives in a slab: 17 frames of the receive ring.
+    TLShareCellSlotBytes: c_int = 17 * TLShareFrameBytes;
+    /// The receives a Mac keeps posted.
+    TLShareCellReceiveDepth: c_int = 60;
+    /// The most SENDs a Mac keeps in flight.
+    TLShareCellSendDepth: c_int = 48;
+    // TLShareCellKind. REQUEST opens a request and carries its
+    // `TLShareCellRequest`; DATA carries file bytes, or a write's table of
+    // ranges, from the side that has them; ACK answers DATA from the side
+    // that received it; FINAL is the server's end of a write, with its
+    // response record, or of a refused or cancelled request; CANCEL is the
+    // client's end of a request it gives up, a header alone.
+    TLShareCellKindRequest: u32 = 1;
+    TLShareCellKindData: u32 = 2;
+    TLShareCellKindAck: u32 = 3;
+    TLShareCellKindFinal: u32 = 4;
+    TLShareCellKindCancel: u32 = 5;
+    /// `TLShareCellHeader::flags`: payloadChecksum covers the payload.
+    TLShareCellPayloadChecked: c_int = 1 << 0;
+    /// `TLShareCellHeader::flags`: the server refused the request, on a FINAL
+    /// only.
+    TLShareCellRefused: c_int = 1 << 1;
+    // TLShareCellOperation, a `TLShareCellRequest`'s.
+    TLShareCellOperationBatch: u32 = 1;
+    TLShareCellOperationRead: u32 = 2;
+    TLShareCellOperationWrite: u32 = 3;
 
-    /// A write is one uplink WRITE frame, then its messages in windows of
-    /// this many messages: message 0 holds its table of file ranges, and the
-    /// messages after it the data of those ranges back to back, a payload
-    /// each and the last one the rest (`TLShareWriteExtentWire`). Every
-    /// message is sent at exactly the length of its header and payload, which
-    /// the frame's count and length decide. The server posts a window's
-    /// receives, at those lengths, only after it admits the request;
-    /// Thunderbolt holds each SEND until its receive exists, so posting is
-    /// both the readiness and the only flow control. Each window but the
-    /// last ends in a downlink WINDOW_ACK: status 0 with next at the window
-    /// end advances, EBADMSG with next inside the window resends from it
-    /// within the retry budget. The last window, a file error or a refusal
-    /// ends in the downlink FINAL, which carries the response a final Write
-    /// response carried. A refused write still sends its first window, which
-    /// the server absorbs.
+    /// A write's first window is its table and this many times
+    /// `TLSharePayloadBytes`, 12 MiB or 192 cells, of data, and each window
+    /// after it 12 MiB more; the server answers each window but the last with
+    /// an ACK, and the write with its FINAL. A read's DATA cells travel in
+    /// windows of `TLRangeWindowMessages` times `TLRangePayloadBytes`, 24 MiB
+    /// or 384 cells.
     TLShareWindowMessages: c_int = TLShareDepth * TLShareAckEveryBatches;
-    /// The client prepares the next write messages while up to
-    /// `TLShareDepth` sends are in flight, so its send ring is two batches
-    /// deep; a slot is reused only after the send that last used it
-    /// completed.
-    TLShareWriteSendSlots: c_int = 2 * TLShareDepth;
 
     // The range protocol: the RDMA peer exchange record and the read slot,
-    // depth and payload geometry, which equal the share values above.
+    // depth, payload and read-window geometry.
     TLRangeProtocolVersion: c_int = 2;
     TLRangeFrameBytes: c_int = 4096;
     TLRangeSlotFrames: c_int = 257;
     TLRangeSlotBytes: c_int = TLRangeFrameBytes * TLRangeSlotFrames;
     TLRangePayloadBytes: c_int = 1024 * 1024;
     TLRangeDepth: c_int = 3;
-    TLRangeAckEveryBatches: c_int = 4;
+    TLRangeAckEveryBatches: c_int = 8;
     TLRangeMaximumRetries: c_int = 3;
     TLRangePeerMagic: c_int = 0x544c5250;
     TLRangeWindowMessages: c_int = TLRangeDepth * TLRangeAckEveryBatches;
@@ -252,9 +281,23 @@ header_constants! {
 /// one control round trip per this many bytes.
 #[allow(non_upper_case_globals)]
 pub(crate) const TLShareMaximumCoalescedWriteBytes: c_int = 64 * 1024 * 1024;
-/// The bytes of one entry of a batch read.
-#[allow(non_upper_case_globals)]
-const TLShareReadBatchEntryBytes: c_int = size_of::<TLShareReadBatchEntryWire>() as c_int;
+/// A client requests a batch's successor once at most this much of the
+/// batch's payload is not ready (cells/port_batch.rs): three full messages,
+/// ~333 us of wire, against the ~120-200 us the server needs to take its
+/// REQUEST, check it and prepare its first cells from cache. Both ends hold
+/// it: the server's link polls for that REQUEST once the last cell of the
+/// fewest entries after which this much or less of the batch is left has
+/// crossed (cells/server.rs, `successor`), since none can come before.
+pub(crate) const SUCCESSOR_LEAD_BYTES: usize = 3 * TLSharePayloadBytes as usize;
+/// A client pre-stages a stream READ's successor once at least one group
+/// (3 MiB bank) has landed and at most this many groups remain
+/// (`cells/port_read.rs`): four groups (12 MiB, halfway through a 24 MiB
+/// range), strictly above the server's three-group `HELD` preparation bound
+/// so the successor's REQUEST lands while the predecessor still has more
+/// than three groups left to transmit. Both ends hold it: the server's link
+/// watches for that REQUEST from the group whose landing leaves at most
+/// this many groups (`cells/server.rs`, `read_successor`).
+pub(crate) const READ_SUCCESSOR_LEAD_GROUPS: usize = 4;
 /// The bytes of one range of a write's table.
 const EXTENT: usize = size_of::<TLShareWriteExtentWire>();
 
@@ -266,8 +309,7 @@ pub const SHARE_NAME_BYTES: usize = 64;
 
 const _: () = {
     assert!(TLShareReadBatchMaximum <= TLShareWindowMessages);
-    assert!(size_of::<TLShareUplinkWire>() <= TLShareControlFrameBytes as usize);
-    assert!(size_of::<TLShareDownlinkWire>() <= TLShareControlFrameBytes as usize);
+    assert!(TLShareReadBatchMaximum <= TLRangeWindowMessages);
     assert!(size_of::<TLPeerProofWire>() <= TLPeerProofFrameBytes as usize);
     // A lane rings well before the server stops polling.
     assert!(2 * TLShareUplinkDoorbellMilliseconds <= TLShareUplinkKeepWarmMilliseconds);
@@ -277,19 +319,17 @@ const _: () = {
         size_of::<TLShareDataHeader>() + TLSharePayloadBytes as usize <= TLShareSlotBytes as usize
     );
     assert!(TLShareSlotFrames * TLShareDepth < 1024);
-    // Two bounded control windows, and the write send ring, fit the client
-    // slab.
+    // A read's banks hold two windows.
     assert!(TLShareBufferBankCount >= 2 * TLShareAckEveryBatches);
-    assert!(TLShareWriteSendSlots <= TLShareBufferBankCount * TLShareDepth);
     // A maximum read or write is whole payloads, and a coalesced write is at
     // most a maximum write and at least one window.
     assert!(TLShareMaximumReadBytes % TLSharePayloadBytes == 0);
     assert!(TLShareMaximumWriteBytes % TLSharePayloadBytes == 0);
     assert!(TLShareMaximumCoalescedWriteBytes <= TLShareMaximumWriteBytes);
-    // A write's whole table is one message.
+    // A write's whole table is one cell.
     assert!(
         TLShareMaximumWriteExtents as usize * size_of::<TLShareWriteExtentWire>()
-            <= TLSharePayloadBytes as usize
+            <= TLShareCellPayloadBytes as usize
     );
     assert!(
         TLShareMaximumCoalescedWriteBytes as u64
@@ -302,6 +342,27 @@ const _: () = {
     );
     assert!(TLRangeSlotFrames * TLRangeDepth < 1024);
     assert!(TLRangePayloadBytes >= 1024 * 1024);
+    // A cell is its header and a full payload, and fits a slot of whole
+    // frames; the receives a Mac keeps posted stay below the ring's 1024
+    // frames, and no Mac holds more SENDs than its peer keeps receives.
+    assert!(size_of::<TLShareCellHeader>() == TLShareCellHeaderBytes as usize);
+    assert!(TLShareCellBytes == TLShareCellHeaderBytes + TLShareCellPayloadBytes);
+    assert!(TLShareCellBytes <= TLShareCellSlotBytes);
+    assert!(TLShareCellSlotBytes % TLShareFrameBytes == 0);
+    assert!(TLShareCellSlotBytes / TLShareFrameBytes * TLShareCellReceiveDepth < 1024);
+    assert!(TLShareCellSendDepth <= TLShareCellReceiveDepth);
+    // Only a full cell's payload can go unchecked, and a batch entry's or a
+    // message's payload is whole cells.
+    assert!(TLShareCellPayloadBytes == TLShareDataSmallPayloadBytes);
+    assert!(TLSharePayloadBytes % TLShareCellPayloadBytes == 0);
+    // A request record, a write's response and a write's whole table are
+    // each one cell's payload.
+    assert!(size_of::<TLShareCellRequest>() <= TLShareCellPayloadBytes as usize);
+    assert!(size_of::<TLShareResponseWire>() <= TLShareCellPayloadBytes as usize);
+    assert!(
+        TLShareMaximumWriteExtents as usize * size_of::<TLShareWriteExtentWire>()
+            <= TLShareCellPayloadBytes as usize
+    );
 };
 
 // The records. Each is packed as the header declares it, except
@@ -320,6 +381,10 @@ pub struct TLShareHelloWire {
     pub sessionSecret: [u8; TLShareSessionSecretBytes as usize],
     pub clientGID: [u8; TLShareGIDBytes as usize],
     pub serverGID: [u8; TLShareGIDBytes as usize],
+    /// With `TLShareFlagAttach`, the ID of the link the hello opens a
+    /// channel on, never zero; zero in every other hello, a link hello's
+    /// too.
+    pub linkID: [u8; TLShareLinkIDBytes as usize],
 }
 
 #[allow(non_snake_case)]
@@ -334,7 +399,10 @@ pub struct TLShareRDMARouteListWire {
 
 /// A separate, one-use nonce proves this QP. Never put a session resume
 /// credential in an unencrypted RDMA frame. RDMA frames contain this record
-/// followed by zero padding.
+/// followed by zero padding. A server that opened a channel for a hello
+/// with `TLShareFlagAttach` answers its config and then this record over
+/// TLS, with the role Accepted, the hello's GIDs and a zero nonce: no queue
+/// pair was proved.
 #[allow(non_snake_case)]
 #[repr(C, packed)]
 pub struct TLShareRDMAProofWire {
@@ -359,11 +427,16 @@ pub struct TLShareConfigWire {
     pub maximumRetries: u32,
     pub ackEveryBatches: u32,
     pub nameLength: u32,
-    pub totalBytes: u64,
-    pub freeBytes: u64,
+    /// The ID of the link the RDMA lane this connection serves is a channel
+    /// on: never zero, and the server's alone. Zero when the connection
+    /// serves none.
+    pub linkID: [u8; TLShareLinkIDBytes as usize],
     pub shareName: [c_char; SHARE_NAME_BYTES],
     pub selectedTransport: u32,
-    pub reserved: u32,
+    /// The channel number of the RDMA lane this connection serves: nonzero,
+    /// and no other channel of its link has it. 0 when the connection
+    /// serves none.
+    pub channel: u32,
     pub shareID: [u8; 16],
     pub trustID: [u8; TLShareTrustIDBytes as usize],
     pub sessionID: [u8; TLShareSessionIDBytes as usize],
@@ -415,13 +488,12 @@ pub struct TLShareRequestWire {
     pub reserved: u32,
 }
 
-/// A batch read names up to `TLShareReadBatchMaximum` entries in one uplink
-/// BATCH frame. Each entry produces one data frame with the batch requestID
-/// and its zero-based entry sequence, and one READ_ACK covers the complete
-/// (at most 12-frame) window. A BATCH sent while another batch is in flight
-/// names it in ackRequestID ("follows"); its first group's frames follow the
-/// final group of that batch's pass in progress and precede everything the
-/// server does about that pass's READ_ACK.
+/// A batch read names up to `TLShareReadBatchMaximum` entries in one BATCH
+/// request (`TLShareCellRequest`). The server sends the entries in order as
+/// DATA cells under the batch's requestID: each entry starts a new cell and
+/// the sequence counts cells across the batch, and one ACK closes it. A BATCH
+/// may be sent while another batch is in flight; the server sends its cells
+/// after the last cell of that batch's pass in progress.
 #[repr(C, packed)]
 pub struct TLShareReadBatchEntryWire {
     pub handle: u64,
@@ -430,12 +502,12 @@ pub struct TLShareReadBatchEntryWire {
     pub reserved: u32,
 }
 
-/// One file range of an RDMA write: message 0 of the write is a table of
-/// the WRITE frame's count of these, at most `TLShareMaximumWriteExtents`.
+/// One file range of an RDMA write: DATA cell 0 of the write is a table of
+/// the WRITE request's count of these, at most `TLShareMaximumWriteExtents`.
 /// The data that follows is the ranges' bytes back to back in table order,
-/// and the frame's length is the sum of their lengths. Each range is at least
-/// one byte and ends at a signed file offset, and no two overlap, so a write
-/// split over lanes can commit its parts at once.
+/// and the request's length is the sum of their lengths. Each range is at
+/// least one byte and ends at a signed file offset, and no two overlap, so a
+/// write split over lanes can commit its parts at once.
 #[repr(C, packed)]
 pub struct TLShareWriteExtentWire {
     pub offset: u64,
@@ -515,72 +587,48 @@ pub struct TLShareDataHeader {
     pub reserved: [u8; 20],
 }
 
-/// Client to server, on a lane QP of an RDMA session, as one fixed-size SEND
-/// frame of exactly `TLShareControlFrameBytes`: the record, then zero
-/// padding. BATCH carries count entries and, in ackRequestID, the batch it
-/// follows (0 when sent to an idle lane); READ carries handle, offset and
-/// length; WRITE carries handle, in count the ranges of its table and in
-/// length its data bytes; READ_ACK names the request it acknowledges with the
-/// window end (or first bad frame) and status. Every field a kind does not
-/// use is zero.
-/// The checksum is a CRC32 of every byte before it; sequence is per lane (1
-/// after the RDMA proof, +1 per uplink frame).
+/// The first `TLShareCellHeaderBytes` of every cell. version is
+/// `TLShareProtocolVersion` and channel the lane's, from its
+/// `TLShareConfigWire`, never 0. sequence is a DATA cell's index in its
+/// request's data and the next index an ACK wants; offset is the offset of a
+/// DATA cell's first payload byte; status is an ACK's or a FINAL's, 0 or an
+/// errno. linkSequence is 1 on the first cell a Mac sends after the RDMA
+/// proof, then one more per cell of any kind, and 0 follows 0xFFFFFFFF.
+/// payloadChecksum is the CRC32 of the payload when the flags say
+/// `TLShareCellPayloadChecked`, by the rule of `TLShareDataCheckEvery`, and
+/// checksum the CRC32 of the 60 bytes before it. Every field a kind does not
+/// use is zero (cell.rs).
 #[allow(non_snake_case)]
 #[repr(C, packed)]
-pub struct TLShareUplinkWire {
+pub struct TLShareCellHeader {
     pub magic: u32,
     pub version: u32,
     pub kind: u32,
-    pub count: u32,
-    pub sequence: u64,
-    pub ackRequestID: u64,
-    pub ackNext: u64,
-    pub ackStatus: u32,
-    pub reserved: u32,
+    pub channel: u32,
     pub requestID: u64,
+    pub sequence: u64,
+    pub offset: u64,
+    pub payloadBytes: u32,
+    pub flags: u32,
+    pub status: u32,
+    pub linkSequence: u32,
+    pub payloadChecksum: u32,
+    pub checksum: u32,
+}
+
+/// A REQUEST cell's payload. BATCH carries count entries, at most
+/// `TLShareReadBatchMaximum`; READ carries handle, offset and length; WRITE
+/// carries handle, in count the ranges of its table and in length its data
+/// bytes. Every field an operation does not use is zero, and so is every
+/// entry past count.
+#[repr(C, packed)]
+pub struct TLShareCellRequest {
+    pub operation: u32,
+    pub count: u32,
     pub handle: u64,
     pub offset: u64,
     pub length: u64,
     pub entries: [TLShareReadBatchEntryWire; TLShareReadBatchMaximum as usize],
-    pub reserved2: u32,
-    pub checksum: u32,
-}
-
-/// Server to client, writes only: a window acknowledgement, or the final
-/// result carrying the response record a final TLS Write response carried.
-#[allow(non_snake_case)]
-#[repr(C, packed)]
-pub struct TLShareDownlinkWire {
-    pub magic: u32,
-    pub version: u32,
-    pub kind: u32,
-    pub flags: u32,
-    pub requestID: u64,
-    pub next: u64,
-    pub status: u32,
-    pub reserved: u32,
-    pub response: TLShareResponseWire,
-    pub reserved2: u32,
-    pub checksum: u32,
-}
-
-/// Server to client in place of a data frame: a refused READ or BATCH fills
-/// each receive the client posted for its first group with this header and
-/// payloadBytes of zeros, so the frame is exactly the receive's length. Its
-/// first 36 bytes line up with `TLShareDataHeader`; the magic tells them
-/// apart.
-#[allow(non_snake_case)]
-#[repr(C, packed)]
-pub struct TLShareRefusalWire {
-    pub magic: u32,
-    pub version: u32,
-    pub requestID: u64,
-    pub sequence: u64,
-    pub logicalOffset: u64,
-    pub payloadBytes: u32,
-    pub status: u32,
-    pub reserved: [u8; 20],
-    pub checksum: u32,
 }
 
 #[allow(non_snake_case)]
@@ -666,7 +714,7 @@ pub struct Request {
 }
 
 core_layout! {
-    TLShareHelloWire(TLShareHelloWire): size 128, align 1 {
+    TLShareHelloWire(TLShareHelloWire): size 144, align 1 {
         magic: 0,
         version: 4,
         requestedFlags: 8,
@@ -677,6 +725,7 @@ core_layout! {
         sessionSecret: 64,
         clientGID: 96,
         serverGID: 112,
+        linkID: 128,
     }
     TLShareRDMARouteListWire(TLShareRDMARouteListWire): size 144, align 1 {
         magic: 0,
@@ -704,11 +753,10 @@ core_layout! {
         maximumRetries: 24,
         ackEveryBatches: 28,
         nameLength: 32,
-        totalBytes: 36,
-        freeBytes: 44,
+        linkID: 36,
         shareName: 52,
         selectedTransport: 116,
-        reserved: 120,
+        channel: 120,
         shareID: 124,
         trustID: 140,
         sessionID: 156,
@@ -816,47 +864,28 @@ core_layout! {
         flags: 40,
         reserved: 44,
     }
-    TLShareUplinkWire(TLShareUplinkWire): size 376, align 1 {
+    TLShareCellHeader(TLShareCellHeader): size 64, align 1 {
         magic: 0,
         version: 4,
         kind: 8,
-        count: 12,
-        sequence: 16,
-        ackRequestID: 24,
-        ackNext: 32,
-        ackStatus: 40,
-        reserved: 44,
-        requestID: 48,
-        handle: 56,
-        offset: 64,
-        length: 72,
-        entries: 80,
-        reserved2: 368,
-        checksum: 372,
-    }
-    TLShareDownlinkWire(TLShareDownlinkWire): size 176, align 1 {
-        magic: 0,
-        version: 4,
-        kind: 8,
-        flags: 12,
+        channel: 12,
         requestID: 16,
-        next: 24,
-        status: 32,
-        reserved: 36,
-        response: 40,
-        reserved2: 168,
-        checksum: 172,
-    }
-    TLShareRefusalWire(TLShareRefusalWire): size 64, align 1 {
-        magic: 0,
-        version: 4,
-        requestID: 8,
-        sequence: 16,
-        logicalOffset: 24,
-        payloadBytes: 32,
-        status: 36,
-        reserved: 40,
+        sequence: 24,
+        offset: 32,
+        payloadBytes: 40,
+        flags: 44,
+        status: 48,
+        linkSequence: 52,
+        payloadChecksum: 56,
         checksum: 60,
+    }
+    TLShareCellRequest(TLShareCellRequest): size 320, align 1 {
+        operation: 0,
+        count: 4,
+        handle: 8,
+        offset: 16,
+        length: 24,
+        entries: 32,
     }
     TLRangePeerWire(TLRangePeerWire): size 36, align 4 {
         magic: 0,
@@ -911,7 +940,7 @@ pub fn request(bytes: &[u8], auxiliary: bool) -> Option<Request> {
         second_path_length: u32_at(bytes, 64),
     };
     let doorbell = r.operation as u64 == TLShareOperationDoorbell as u64;
-    // Batches travel only on the RDMA uplink; auxiliary lanes carry no
+    // Batches travel only on the RDMA queue pair; auxiliary lanes carry no
     // metadata, so their TLS channel carries nothing but doorbells.
     if r.request_id == 0
         || !(1..=TLShareOperationDoorbell).contains(&r.operation)
@@ -969,8 +998,8 @@ pub struct ReadBatchEntry {
 }
 
 /// One 24-byte batch entry. No descriptor lookup or DMA occurs until every
-/// entry of a frame has passed this syntax and signed-offset validation.
-fn batch_entry(entry: &[u8]) -> Option<ReadBatchEntry> {
+/// entry of a request has passed this syntax and signed-offset validation.
+pub(crate) fn batch_entry(entry: &[u8]) -> Option<ReadBatchEntry> {
     let handle = u64_at(entry, 0);
     let offset = u64_at(entry, 8);
     let length = u32_at(entry, 16);
@@ -986,148 +1015,6 @@ fn batch_entry(entry: &[u8]) -> Option<ReadBatchEntry> {
         })
 }
 
-const FRAME: usize = TLShareControlFrameBytes as usize;
-const UPLINK: usize = size_of::<TLShareUplinkWire>();
-const ENTRIES: usize = 80;
-const BATCH: usize = TLShareReadBatchMaximum as usize;
-
-/// One uplink frame, host order.
-/// Fields a kind does not use are zero.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Uplink {
-    pub kind: u32,
-    pub sequence: u64,
-    pub ack_request: u64,
-    pub ack_next: u64,
-    pub ack_status: u32,
-    pub request: u64,
-    pub handle: u64,
-    pub offset: u64,
-    pub length: u64,
-    pub count: usize,
-    pub entries: [ReadBatchEntry; BATCH],
-}
-impl Uplink {
-    /// A BATCH's entries; none for every other kind.
-    pub fn entries(&self) -> &[ReadBatchEntry] {
-        if self.kind as u64 == TLShareUplinkBatch as u64 {
-            &self.entries[..self.count.min(BATCH)]
-        } else {
-            &[]
-        }
-    }
-}
-
-/// A complete uplink frame: exact length, magic, version, CRC32 over every
-/// record byte before the checksum, zero reserved words and padding, and each
-/// kind's field rules. The server checks sequence and request order itself.
-pub fn uplink(frame: &[u8], crc: impl Fn(&[u8]) -> u32) -> Option<Uplink> {
-    const UPLINK_BATCH: u64 = TLShareUplinkBatch as u64;
-    const UPLINK_READ: u64 = TLShareUplinkRead as u64;
-    const UPLINK_WRITE: u64 = TLShareUplinkWrite as u64;
-    const UPLINK_READ_ACK: u64 = TLShareUplinkReadAck as u64;
-    if frame.len() != FRAME
-        || u32_at(frame, 0) as u64 != TLShareUplinkMagic as u64
-        || u32_at(frame, 4) as u64 != TLShareProtocolVersion as u64
-        || u32_at(frame, 44) != 0
-        || u32_at(frame, UPLINK - 8) != 0
-        || frame[UPLINK..].iter().any(|&b| b != 0)
-        || crc(&frame[..UPLINK - 4]) != u32_at(frame, UPLINK - 4)
-    {
-        return None;
-    }
-    let mut u = Uplink {
-        kind: u32_at(frame, 8),
-        count: u32_at(frame, 12) as usize,
-        sequence: u64_at(frame, 16),
-        ack_request: u64_at(frame, 24),
-        ack_next: u64_at(frame, 32),
-        ack_status: u32_at(frame, 40),
-        request: u64_at(frame, 48),
-        handle: u64_at(frame, 56),
-        offset: u64_at(frame, 64),
-        length: u64_at(frame, 72),
-        entries: [ReadBatchEntry::default(); BATCH],
-    };
-    let kind = u.kind as u64;
-    let batch = kind == UPLINK_BATCH;
-    let write = kind == UPLINK_WRITE;
-    let entries = if batch { u.count } else { 0 };
-    let size = TLShareReadBatchEntryBytes as usize;
-    if (batch && !(1..=BATCH).contains(&u.count))
-        || (write && !(1..=TLShareMaximumWriteExtents as usize).contains(&u.count))
-        || (!batch && !write && u.count != 0)
-        || frame[ENTRIES + entries * size..ENTRIES + BATCH * size]
-            .iter()
-            .any(|&b| b != 0)
-    {
-        return None;
-    }
-    for (index, entry) in u.entries[..entries].iter_mut().enumerate() {
-        let at = ENTRIES + index * size;
-        *entry = batch_entry(&frame[at..at + size])?;
-    }
-    let range = |maximum: u64| {
-        u.handle != 0 && (1..=maximum).contains(&u.length) && u.offset <= i64::MAX as u64 - u.length
-    };
-    let no_ack = u.ack_request == 0 && u.ack_next == 0 && u.ack_status == 0;
-    let no_range = u.handle == 0 && u.offset == 0 && u.length == 0;
-    let valid = match kind {
-        // A BATCH's ack_request names the batch it follows (0 at an idle lane).
-        UPLINK_BATCH => u.ack_next == 0 && u.ack_status == 0 && no_range && u.request != 0,
-        UPLINK_READ => no_ack && u.request != 0 && range(TLShareMaximumReadBytes as u64),
-        UPLINK_WRITE => {
-            no_ack
-                && u.request != 0
-                && u.handle != 0
-                && u.offset == 0
-                && (1..=TLShareMaximumWriteBytes as u64).contains(&u.length)
-        }
-        UPLINK_READ_ACK => {
-            u.ack_request != 0
-                && (u.ack_status == 0 || u.ack_status as u64 == libc::EBADMSG as u64)
-                && u.request == 0
-                && no_range
-        }
-        _ => false,
-    };
-    valid.then_some(u)
-}
-
-/// Seals `u` into one complete frame, padding included.
-pub fn encode_uplink(u: &Uplink, frame: &mut [u8; FRAME], crc: impl Fn(&[u8]) -> u32) {
-    frame.fill(0);
-    for (at, value) in [
-        (0, TLShareUplinkMagic as u32),
-        (4, TLShareProtocolVersion as u32),
-        (8, u.kind),
-        (12, u.count as u32),
-        (40, u.ack_status),
-    ] {
-        frame[at..at + 4].copy_from_slice(&value.to_be_bytes());
-    }
-    for (at, value) in [
-        (16, u.sequence),
-        (24, u.ack_request),
-        (32, u.ack_next),
-        (48, u.request),
-        (56, u.handle),
-        (64, u.offset),
-        (72, u.length),
-    ] {
-        frame[at..at + 8].copy_from_slice(&value.to_be_bytes());
-    }
-    let size = TLShareReadBatchEntryBytes as usize;
-    for (index, entry) in u.entries().iter().enumerate() {
-        let at = ENTRIES + index * size;
-        frame[at..at + 8].copy_from_slice(&entry.handle.to_be_bytes());
-        frame[at + 8..at + 16].copy_from_slice(&entry.offset.to_be_bytes());
-        frame[at + 16..at + 20].copy_from_slice(&entry.length.to_be_bytes());
-    }
-    let checksum = crc(&frame[..UPLINK - 4]);
-    frame[UPLINK - 4..UPLINK].copy_from_slice(&checksum.to_be_bytes());
-}
-
 /// One file range of an RDMA write, host order (`TLShareWriteExtentWire`).
 /// RotorFSReaderWrite takes an array of them.
 #[repr(C)]
@@ -1135,25 +1022,6 @@ pub fn encode_uplink(u: &Uplink, frame: &mut [u8; FRAME], crc: impl Fn(&[u8]) ->
 pub struct WriteExtent {
     pub offset: u64,
     pub length: u64,
-}
-/// The messages of a write of `length` data bytes: its table, then its data.
-pub fn write_messages(length: u64) -> u64 {
-    1 + length.div_ceil(TLSharePayloadBytes as u64)
-}
-/// The payload bytes of message `sequence` of a write whose table names
-/// `count` ranges and whose data is `length` bytes: the table, then a
-/// payload of data each, the last message the rest.
-pub fn write_payload(sequence: u64, count: usize, length: u64) -> usize {
-    if sequence == 0 {
-        return count * EXTENT;
-    }
-    let start = (sequence - 1).saturating_mul(TLSharePayloadBytes as u64);
-    length.saturating_sub(start).min(TLSharePayloadBytes as u64) as usize
-}
-/// The data offset of message `sequence`'s first byte, which its header
-/// carries: 0 for the table.
-pub fn write_data_offset(sequence: u64) -> u64 {
-    sequence.saturating_sub(1) * TLSharePayloadBytes as u64
 }
 /// The ranges data bytes `start..start + length` of `extents` fill, cut to
 /// those bytes: the table of that part of the write.
@@ -1219,7 +1087,7 @@ pub fn write_extents_valid(extents: &[WriteExtent], length: u64) -> bool {
     spans.sort_unstable();
     spans.windows(2).all(|pair| pair[0].1 <= pair[1].0)
 }
-/// The table of a write whose WRITE frame names `count` ranges and `length`
+/// The table of a write whose WRITE request names `count` ranges and `length`
 /// data bytes, when it is one (`write_extents_valid`).
 pub fn write_extents(table: &[u8], count: usize, length: u64) -> Option<Vec<WriteExtent>> {
     if table.len() != count.checked_mul(EXTENT)? {
@@ -1235,168 +1103,6 @@ pub fn write_extents(table: &[u8], count: usize, length: u64) -> Option<Vec<Writ
         })
         .collect();
     write_extents_valid(&extents, length).then_some(extents)
-}
-
-const DOWNLINK: usize = size_of::<TLShareDownlinkWire>();
-const RESPONSE: usize = size_of::<TLShareResponseWire>();
-
-/// One downlink frame, host order.
-/// `response` is a FINAL's response record, and zero in a WINDOW_ACK.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Downlink {
-    pub kind: u32,
-    pub flags: u32,
-    pub request: u64,
-    pub next: u64,
-    pub status: u32,
-    pub response: [u8; RESPONSE],
-}
-impl Downlink {
-    /// A WINDOW_ACK: `next` is the window end (status 0) or the first
-    /// message that failed verification (EBADMSG).
-    pub fn window(request: u64, next: u64, status: u32) -> Self {
-        Self {
-            kind: TLShareDownlinkWindowAck,
-            flags: 0,
-            request,
-            next,
-            status,
-            response: [0; RESPONSE],
-        }
-    }
-    /// A FINAL carrying `response`, whose status is the frame's.
-    pub fn last(request: u64, refused: bool, response: [u8; RESPONSE]) -> Self {
-        Self {
-            kind: TLShareDownlinkFinal,
-            flags: if refused {
-                TLShareDownlinkRefused as u32
-            } else {
-                0
-            },
-            request,
-            next: 0,
-            status: u32_at(&response, 8),
-            response,
-        }
-    }
-}
-
-/// Seals `d` into one complete frame, padding included.
-pub fn encode_downlink(d: &Downlink, frame: &mut [u8; FRAME], crc: impl Fn(&[u8]) -> u32) {
-    frame.fill(0);
-    for (at, value) in [
-        (0, TLShareDownlinkMagic as u32),
-        (4, TLShareProtocolVersion as u32),
-        (8, d.kind),
-        (12, d.flags),
-        (32, d.status),
-    ] {
-        frame[at..at + 4].copy_from_slice(&value.to_be_bytes());
-    }
-    frame[16..24].copy_from_slice(&d.request.to_be_bytes());
-    frame[24..32].copy_from_slice(&d.next.to_be_bytes());
-    frame[40..40 + RESPONSE].copy_from_slice(&d.response);
-    let checksum = crc(&frame[..DOWNLINK - 4]);
-    frame[DOWNLINK - 4..DOWNLINK].copy_from_slice(&checksum.to_be_bytes());
-}
-
-/// A complete downlink frame for the write `request`: exact length, magic,
-/// version, CRC32, zero reserved words and padding, and each kind's rules.
-/// A FINAL's response names the request and carries the frame's status; a
-/// refused FINAL has a nonzero status and no handle or transferred bytes.
-pub fn downlink(frame: &[u8], request: u64, crc: impl Fn(&[u8]) -> u32) -> Option<Downlink> {
-    const WINDOW_ACK: u64 = TLShareDownlinkWindowAck as u64;
-    const FINAL: u64 = TLShareDownlinkFinal as u64;
-    if frame.len() != FRAME
-        || u32_at(frame, 0) as u64 != TLShareDownlinkMagic as u64
-        || u32_at(frame, 4) as u64 != TLShareProtocolVersion as u64
-        || u32_at(frame, 36) != 0
-        || u32_at(frame, DOWNLINK - 8) != 0
-        || frame[DOWNLINK..].iter().any(|&b| b != 0)
-        || crc(&frame[..DOWNLINK - 4]) != u32_at(frame, DOWNLINK - 4)
-    {
-        return None;
-    }
-    let d = Downlink {
-        kind: u32_at(frame, 8),
-        flags: u32_at(frame, 12),
-        request: u64_at(frame, 16),
-        next: u64_at(frame, 24),
-        status: u32_at(frame, 32),
-        response: frame[40..40 + RESPONSE].try_into().unwrap(),
-    };
-    let r = &d.response;
-    let valid = d.request == request
-        && match d.kind as u64 {
-            WINDOW_ACK => {
-                d.flags == 0
-                    && (d.status == 0 || d.status as u64 == libc::EBADMSG as u64)
-                    && r.iter().all(|&b| b == 0)
-            }
-            FINAL => {
-                let refused = d.flags as u64 == TLShareDownlinkRefused as u64;
-                (d.flags == 0 || refused)
-                    && d.next == 0
-                    && d.status <= i32::MAX as u32
-                    && u32_at(r, 0) as u64 == TLShareResponseMagic as u64
-                    && u32_at(r, 4) as u64 == TLShareProtocolVersion as u64
-                    && u64_at(r, 16) == request
-                    && u32_at(r, 8) == d.status
-                    && (!refused || (d.status != 0 && u64_at(r, 24) == 0 && u64_at(r, 40) == 0))
-            }
-            _ => false,
-        };
-    valid.then_some(d)
-}
-
-const REFUSAL: usize = size_of::<TLShareRefusalWire>();
-
-/// Writes the 64-byte header of a refusal frame. The caller zeroes the
-/// `length` payload bytes that follow it in the same receive-sized frame.
-pub fn encode_refusal(
-    header: &mut [u8],
-    request: u64,
-    sequence: u64,
-    offset: u64,
-    length: u32,
-    status: u32,
-    crc: impl Fn(&[u8]) -> u32,
-) {
-    let header = &mut header[..REFUSAL];
-    header.fill(0);
-    header[0..4].copy_from_slice(&(TLShareRefusalMagic as u32).to_be_bytes());
-    header[4..8].copy_from_slice(&(TLShareProtocolVersion as u32).to_be_bytes());
-    header[8..16].copy_from_slice(&request.to_be_bytes());
-    header[16..24].copy_from_slice(&sequence.to_be_bytes());
-    header[24..32].copy_from_slice(&offset.to_be_bytes());
-    header[32..36].copy_from_slice(&length.to_be_bytes());
-    header[36..40].copy_from_slice(&status.to_be_bytes());
-    let checksum = crc(&header[..REFUSAL - 4]);
-    header[REFUSAL - 4..].copy_from_slice(&checksum.to_be_bytes());
-}
-
-/// The refused request's nonzero errno, when `header` is the exact refusal
-/// the server sends into the receive posted for this frame.
-pub fn refusal(
-    header: &[u8],
-    request: u64,
-    sequence: u64,
-    offset: u64,
-    length: u32,
-    crc: impl Fn(&[u8]) -> u32,
-) -> Option<i32> {
-    let status = (header.len() >= REFUSAL).then(|| u32_at(header, 36))?;
-    (u32_at(header, 0) as u64 == TLShareRefusalMagic as u64
-        && u32_at(header, 4) as u64 == TLShareProtocolVersion as u64
-        && u64_at(header, 8) == request
-        && u64_at(header, 16) == sequence
-        && u64_at(header, 24) == offset
-        && u32_at(header, 32) == length
-        && status != 0
-        && status <= i32::MAX as u32
-        && header[40..REFUSAL - 4].iter().all(|&b| b == 0)
-        && crc(&header[..REFUSAL - 4]) == u32_at(header, REFUSAL - 4))
-    .then_some(status as i32)
 }
 
 /// Validate one listing record before native code reads its fixed-size fields.

@@ -61,8 +61,9 @@ harness = false
 # source calls, dup, connect, send, close, clock_gettime and librdma's device
 # and resource calls to keep each reader's queues and watch sources, speed up
 # its resume poll, observe a join, fail a dup, run broker exchanges one at a
-# time, move one thread's raw clock and make up verbs, and registers an
-# Objective-C class, so it runs alone in its own process.
+# time, move one thread's raw clock and make up the verbs of the links it
+# makes as the Agent of its readers' RDMA lanes, and registers an Objective-C
+# class, so it runs alone in its own process.
 [[test]]
 name = "reader_session"
 harness = false
@@ -79,6 +80,12 @@ harness = false
 # process-wide resource owner, so it runs alone in its own process.
 [[test]]
 name = "verbs_resources"
+harness = false
+
+# Forks, to hold the two ends of a shared region in two processes, so it
+# runs alone in its own single-threaded process.
+[[test]]
+name = "region_processes"
 harness = false
 
 [profile.release]

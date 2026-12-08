@@ -253,9 +253,65 @@ private func rotorFSHelperLocalCertificate(
         bytes: certificateBytes)
 }
 
-/// One route probe attempt's channel to the server, pinned to its
-/// fingerprint and retained for Rust, which cancels and releases it:
-/// `context` is the run's identity (`SecIdentity`).
+extension TLAgentLinks {
+    /// The Agent's links, made over this host's authenticated channels: an
+    /// attach that has to make a link opens its link hello's channel as a
+    /// route probe opens its own, pinned to the peer's fingerprint and
+    /// presenting the request's identity, and ends its waits once `stop` is
+    /// requested, and at the request's deadline.
+    static func hosted(stop: TLEngineStopFlag) -> TLAgentLinks {
+        TLAgentLinks { request in
+            var attachment = RotorFSLinkAttachment()
+            let code = withUnsafePointer(to: request.identity) { identity in
+                request.address.withCString { address in
+                    request.device.withCString { device in
+                        request.peerFingerprint.withCString { fingerprint in
+                            request.regionName.withCString { regionName in
+                                withUnsafePointer(to: RotorFSTLSChannels.io) { io in
+                                    var config = RotorFSLinkConfig()
+                                    config.address = address
+                                    config.port = request.port
+                                    config.device = device
+                                    config.peerFingerprint = fingerprint
+                                    withUnsafeMutableBytes(of: &config.localGID) {
+                                        $0.copyBytes(from: request.localGID.prefix($0.count))
+                                    }
+                                    withUnsafeMutableBytes(of: &config.remoteGID) {
+                                        $0.copyBytes(from: request.remoteGID.prefix($0.count))
+                                    }
+                                    withUnsafeBytes(of: request.trustID.uuid) { source in
+                                        withUnsafeMutableBytes(of: &config.trust) {
+                                            $0.copyMemory(from: source)
+                                        }
+                                    }
+                                    withUnsafeBytes(of: request.shareID.uuid) { source in
+                                        withUnsafeMutableBytes(of: &config.share) {
+                                            $0.copyMemory(from: source)
+                                        }
+                                    }
+                                    config.regionName = regionName
+                                    config.channelIO = io
+                                    config.context = UnsafeMutableRawPointer(mutating: identity)
+                                    config.connect = rotorFSHelperConnect
+                                    config.stop = stop.pointer
+                                    config.deadline = request.deadline
+                                    return request.writes
+                                        ? RotorFSLinkAttachWriter(&config, &attachment)
+                                        : RotorFSLinkAttach(&config, &attachment)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return (code, attachment)
+        }
+    }
+}
+
+/// One route probe attempt's channel to the server, or one link hello's,
+/// pinned to its fingerprint and retained for Rust, which cancels and
+/// releases it: `context` is the run's identity (`SecIdentity`).
 private func rotorFSHelperConnect(
     _ context: UnsafeMutableRawPointer?, _ address: UnsafePointer<CChar>?,
     _ port: UInt16, _ fingerprint: UnsafePointer<CChar>?, _ timeout: Int32,

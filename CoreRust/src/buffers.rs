@@ -1,6 +1,6 @@
 //! Immutable write-segment layout: checked lengths and the lane slices of a
 //! parallel write, over segment bytes the caller retains.
-use crate::client_write::Segment;
+use crate::client::Segment;
 use std::ffi::c_int;
 
 #[derive(Clone, Copy)]

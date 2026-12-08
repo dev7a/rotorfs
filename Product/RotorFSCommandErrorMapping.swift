@@ -13,6 +13,9 @@ enum RotorFSCommandErrorMapping {
         if let multiLink = error as? RotorFSMultiLinkConnectionFailure {
             return multiLink.commandError(step: step)
         }
+        if let queuePairs = error as? RotorFSQueuePairsUnavailable {
+            return queuePairs.commandError
+        }
         if let identity = error as? TLIdentityError {
             let code: String
             let recovery: String

@@ -6,12 +6,14 @@ mod names;
 use super::*;
 use crate::{
     buffers::Buffers,
-    client_write::Segment,
+    client::Segment,
     protocol::Request,
+    read_profile::elapsed_ns,
     reader::{
         self,
         metadata::{self, Attributes, Input, OperationResult, Value},
     },
+    write_profile::BatchPhases,
 };
 #[cfg(test)]
 pub(crate) use names::CORE_LAYOUT as NAMES_LAYOUT;
@@ -103,6 +105,77 @@ pub struct Io {
         unsafe extern "C" fn(*mut c_void, *const u8, usize, *const Projection, u64, bool) -> bool,
 }
 use crate::file_record::Data as Record;
+/// A batch on its way: its writes, the file ranges they fill, their bytes,
+/// the charge reserved for them and what the batch has taken so far, for
+/// the write profile.
+pub(super) struct Outbound {
+    batch: Vec<std::rc::Rc<writes::Write>>,
+    extents: Vec<protocol::WriteExtent>,
+    length: u64,
+    charge: u64,
+    phases: BatchPhases,
+}
+/// A batch a flusher job sends beside the executor (`Core::launch`).
+struct Flight {
+    core: *const Core,
+    /// Held through the job's return, so a final native release on the
+    /// flusher never ends the core under it.
+    owner: native::Strong,
+    outbound: Outbound,
+    /// The file's handle, which the executor opened for writing.
+    handle: u64,
+}
+/// Sends a flight's batch and settles it, on a global queue, then has the
+/// executor start the next batch of the flush the flight belongs to, if
+/// one remains. Only the executor starts a flight, and it starts none
+/// while one travels, so flights run one after another.
+unsafe extern "C" fn run_flight(context: *mut c_void) {
+    let _pool = native::Pool::push();
+    // SAFETY: launch leaked exactly this box for exactly one call. The
+    // batch's reference counts change only under the volume's condition:
+    // the executor moved the batch here whole, and settle drops it there.
+    let Flight {
+        core,
+        owner,
+        mut outbound,
+        handle,
+    } = *unsafe { Box::from_raw(context.cast::<Flight>()) };
+    // SAFETY: the flight's owner keeps the core alive through this call.
+    let core = unsafe { &*core };
+    let sending = Instant::now();
+    // SAFETY: the executor waited for the file's reads and admits none
+    // before the batch settles; the batch retains the file.
+    let operation = unsafe { core.send(&outbound, handle) };
+    outbound.phases.send_ns = elapsed_ns(sending);
+    // SAFETY: the batch's reader I/O has ended.
+    unsafe { core.settle(outbound, operation, true) };
+    let held = core.lock();
+    // SAFETY: condition held: whether the flush has more to send, and
+    // scheduling ordered with a stop under the same condition.
+    unsafe {
+        let (through, sample) = core.state(|s| {
+            let through = s.flush_through;
+            (
+                (!s.invalidated && s.writes.pending(through)).then_some(through),
+                s.sample_waits && !s.stopping && !s.invalidated,
+            )
+        });
+        // A sample of the share's space that waited for this batch goes
+        // first: the flush's next batch leaves behind it.
+        if sample {
+            core.schedule(Kind::Sample, 0);
+        }
+        if let Some(through) = through {
+            core.schedule(Kind::Continue(through), 0);
+        }
+    }
+    drop(held);
+    // SAFETY: a stateless effect, with no lock or state borrow held: the
+    // write profile may be due.
+    unsafe { (core.io.report)() };
+    // The native owner goes last, after every Rust value the job dropped.
+    drop(owner);
+}
 impl Core {
     pub(super) unsafe fn record_locked(&self, file: *mut c_void) -> Record {
         // SAFETY: caller holds the condition and lends a live native record.
@@ -268,7 +341,14 @@ impl Core {
         // Other files retain their independent banks and demand ownership.
         // SAFETY: retained record; helper snapshots facts under the condition.
         let old = unsafe { self.record(file) };
-        if old.handle != 0
+        let held = self.lock();
+        // SAFETY: condition held, live record. A batch of the file that
+        // crossed the answer explains the difference, and let the file's
+        // read-ahead go itself.
+        let crossed = unsafe { self.settled(file, facts) }.1;
+        drop(held);
+        if !crossed
+            && old.handle != 0
             && old.facts.identity == facts.identity
             && old.facts.kind == facts.kind
             && (old.facts.size != facts.size
@@ -295,8 +375,11 @@ impl Core {
         // SAFETY: namespace and native record share the condition; no borrowed
         // state crosses metadata callbacks. facts/file remain live throughout.
         let matches = unsafe {
-            let matches = crate::namespace::update(self.ns(), facts, self.file_reference(file));
-            if matches {
+            // An answer a batch of the file crossed leaves the file's size
+            // and times to the batch's own.
+            let (facts, crossed) = self.settled(file, facts);
+            let matches = crate::namespace::update(self.ns(), &facts, self.file_reference(file));
+            if matches && !crossed {
                 self.set_observed(file, monotonic());
             }
             matches
@@ -612,141 +695,348 @@ impl Core {
             }
         }
     }
+    /// The next batch of a flush of `only`'s writes, or of every file's for
+    /// null, through the write `cutoff`: empty when none remains. A batch
+    /// whose first write is still being copied waits for its copier, which
+    /// never waits for the executor. The batch's bytes count as sending
+    /// from here until it settles.
+    unsafe fn next_batch(&self, only: *mut c_void, cutoff: u64) -> Outbound {
+        let mut phases = BatchPhases::default();
+        let mut held = self.lock();
+        let batch = loop {
+            // SAFETY: the condition protects snapshot membership and Rc
+            // counts. The batch retains immutable payload/file leases
+            // through I/O.
+            match unsafe { self.state(|s| s.writes.batch(only, cutoff)) } {
+                Some(batch) => break batch,
+                None => {
+                    let waiting = Instant::now();
+                    held = self.wait_retirement(held);
+                    phases.copy_wait_ns += elapsed_ns(waiting);
+                }
+            }
+        };
+        let length: u64 = batch.iter().map(|write| write.length).sum();
+        // SAFETY: the condition protects the buffer's accounting and the
+        // space snapshot, copied before reader callbacks.
+        let unit = unsafe {
+            self.state(|s| {
+                s.writes.sending = length;
+                s.space.unit
+            })
+        };
+        drop(held);
+        let unit = if (4096..=1 << 30).contains(&unit) && unit.is_power_of_two() {
+            unit
+        } else {
+            4096
+        };
+        let extents = writes::extents(&batch);
+        let charge = extents
+            .iter()
+            .map(|extent| (extent.length + extent.offset % unit).div_ceil(unit) * unit)
+            .sum();
+        Outbound {
+            batch,
+            extents,
+            length,
+            charge,
+            phases,
+        }
+    }
+    /// Sends `outbound` through `handle`, its file's, which is open for
+    /// writing, and takes the server's answer. Any thread may send: the
+    /// batch retains its file and its immutable payloads through every
+    /// lane's join, and the segments borrow the payloads' own bytes.
+    unsafe fn send(
+        &self,
+        outbound: &Outbound,
+        handle: u64,
+    ) -> Result<reader::write_operations::ResultValue, Failure> {
+        let segments = outbound
+            .batch
+            .iter()
+            .map(|write| Segment {
+                bytes: write.bytes().as_ptr(),
+                length: write.bytes().len(),
+            })
+            .collect();
+        // SAFETY: the batch keeps every payload unchanged through the write.
+        let buffers =
+            unsafe { Buffers::borrowed(segments) }.map_err(|code| self.error(code as u64))?;
+        if buffers.info().length != outbound.length {
+            return Err(self.error(libc::EINVAL as u64));
+        }
+        // SAFETY: the batch's reads have retired, and the core retains the
+        // reader through the write.
+        Ok(unsafe {
+            reader::write_operations::write(
+                self.reader,
+                &buffers,
+                handle,
+                &outbound.extents,
+                outbound.charge,
+                true,
+            )
+        })
+    }
+    /// Settles a batch the server answered, or one that never left
+    /// (`operation` is then the failure that kept it): the file's facts and
+    /// its failure, the buffer's accounting and the settled growth, under
+    /// the condition, on whichever thread sent it. A batch that travelled
+    /// beside the executor (`flight`) ends its flight here, and the answers
+    /// the executor has on their way count as crossed by it
+    /// (`Core::settled`).
+    unsafe fn settle(
+        &self,
+        outbound: Outbound,
+        operation: Result<reader::write_operations::ResultValue, Failure>,
+        flight: bool,
+    ) {
+        let Outbound {
+            batch,
+            extents,
+            length,
+            phases,
+            ..
+        } = outbound;
+        let file = batch[0].file.pointer;
+        let mut committed = 0usize;
+        let mut attributes = None;
+        // The batch went out through the file's handle, so some of its
+        // bytes may be on the server, whatever its outcome.
+        let left = operation.is_ok();
+        let (mut success, mut failure) = match operation {
+            Err(error) => (false, Some(error)),
+            Ok(result) => {
+                committed = result.written.unwrap_or(0);
+                attributes = result
+                    .attributes
+                    .map(|wire| metadata::Attributes { wire, name: None });
+                (
+                    result.success,
+                    result
+                        .error
+                        .map(|failure| Failure::reader(failure, c"write")),
+                )
+            }
+        };
+        if committed as u64 > length || (success && committed as u64 != length) {
+            success = false;
+            failure = Some(self.error(libc::EPROTO as u64));
+            committed = committed.min(length as usize);
+        }
+        let held = self.lock();
+        // SAFETY: the condition protects record, namespace, buffer and space
+        // state. Record callbacks cannot reenter; reader I/O has ended.
+        unsafe {
+            if left {
+                self.set_unsynchronized(file, true);
+            }
+            if let Some(a) = &attributes {
+                if !crate::namespace::update(self.ns(), &a.facts(), self.file_reference(file)) {
+                    success = false;
+                    failure = Some(self.error(libc::ESTALE as u64));
+                }
+            } else if committed != 0 {
+                let mut facts = self.record_locked(file).facts;
+                facts.size = facts
+                    .size
+                    .max(protocol::write_extents_reach(&extents, committed as u64));
+                self.set_facts(file, &facts);
+            }
+            self.set_observed(file, if attributes.is_some() { monotonic() } else { 0 });
+            self.state(|s| {
+                s.writes.settle(&batch);
+                s.writes.sending = 0;
+            });
+            let growth = reader::RotorFSReaderCommitted(self.reader);
+            self.state(|s| s.settled_growth = growth);
+            if !success {
+                let error = self.fallback(failure, libc::EIO as u64);
+                self.record_error(file, error);
+                self.state(|s| s.writes.discard(file));
+            }
+            if flight {
+                let key = self.file_reference(file).identifier;
+                self.state(|s| {
+                    s.flight = None;
+                    s.crossed.insert(key);
+                });
+            }
+        }
+        // The buffer let the batch's writes go above, and each write's copier
+        // dropped its own reference when it filled the write, so the batch
+        // holds the last one. Each write leaves its count here, under the
+        // condition every count changes under, and its megabytes are freed
+        // once the condition is released: reads and write admission wait
+        // for the condition, and freeing a whole batch under it would hold
+        // them back for as long. A write something else still holds is
+        // dropped here.
+        let (retired, shared): (Vec<_>, Vec<_>) = batch
+            .into_iter()
+            .map(std::rc::Rc::try_unwrap)
+            .partition(Result::is_ok);
+        drop(shared);
+        self.notify();
+        drop(held);
+        // The payloads and the file leases, as a write's copier lets its
+        // own lease go: with no lock held.
+        drop(retired);
+        crate::write_profile::record_batch(length, !success, &phases);
+    }
+    /// Sends every buffered write of `only`, or of every file for null,
+    /// that was admitted before the call, batch by batch, on the serial
+    /// executor, which waits for each: an operation that needs its file's
+    /// writes sent, a stop, a handover, and every flush of a session with
+    /// no write lane. A batch travelling beside the executor settles first:
+    /// one batch travels at a time.
+    ///
+    /// A session with write lanes sends a batch beside the reads of other
+    /// files, so only the batch's file's reads retire first; a session
+    /// with none sends on its read lanes, and every read retires.
     pub(super) unsafe fn flush(&self, only: *mut c_void) {
+        // SAFETY: serial executor with no condition held.
+        unsafe { self.wait_flight(|_| true) };
         let held = self.lock();
         // SAFETY: caller is serial executor; pending writes share the volume condition.
         let cutoff = unsafe { self.state(|s| s.writes.last) };
         drop(held);
+        // What this flush and each of its batches take, for the write
+        // profile (write_profile.rs).
+        let started = Instant::now();
+        let mut sent = false;
         loop {
-            let mut held = self.lock();
-            // A batch whose first write is still being copied waits for its
-            // copier, which never waits for the executor.
-            let batch = loop {
-                // SAFETY: the condition protects snapshot membership and Rc
-                // counts. The serial executor retains immutable payload/file
-                // leases through I/O.
-                match unsafe { self.state(|s| s.writes.batch(only, cutoff)) } {
-                    Some(batch) => break batch,
-                    None => held = self.wait_retirement(held),
+            // SAFETY: serial executor with no condition held.
+            let mut outbound = unsafe { self.next_batch(only, cutoff) };
+            if outbound.batch.is_empty() {
+                if sent {
+                    crate::write_profile::record_flush(elapsed_ns(started));
+                    // SAFETY: a stateless effect, with no lock or state
+                    // borrow held: the write profile may be due.
+                    unsafe { (self.io.report)() };
                 }
-            };
-            let length: u64 = batch.iter().map(|write| write.length).sum();
-            // SAFETY: the condition protects the buffer's accounting.
-            unsafe { self.state(|s| s.writes.sending = length) };
-            drop(held);
-            if batch.is_empty() {
                 return;
             }
-            // SAFETY: a real buffered write still owns all transport lanes.
-            // Empty read-only preparation/close does not pay this global wait.
-            unsafe { self.wait_reads() };
-            let file = batch[0].file.pointer;
-            let extents = writes::extents(&batch);
-
-            let held = self.lock();
-            // SAFETY: locked space snapshot, copied before reader callbacks.
-            let unit = unsafe { self.state(|s| s.space.unit) };
-            drop(held);
-            let unit = if (4096..=1 << 30).contains(&unit) && unit.is_power_of_two() {
-                unit
-            } else {
-                4096
-            };
-            let charge = extents
-                .iter()
-                .map(|extent| (extent.length + extent.offset % unit).div_ceil(unit) * unit)
-                .sum();
-            let mut committed = 0usize;
-            let mut attributes = None;
-            // SAFETY: batch retains file and immutable payloads through all lane
-            // joins; the segments borrow the payloads' own bytes.
-            let operation = unsafe {
-                (|| {
-                    self.open_file(file, true)?;
-                    let segments = batch
-                        .iter()
-                        .map(|write| Segment {
-                            bytes: write.bytes().as_ptr(),
-                            length: write.bytes().len(),
-                        })
-                        .collect();
-                    let buffers =
-                        Buffers::borrowed(segments).map_err(|code| self.error(code as u64))?;
-                    if buffers.info().length != length {
-                        return Err(self.error(libc::EINVAL as u64));
-                    }
-                    let handle = self.record(file).handle;
-                    let _monitor = self.reader().session().monitor();
-                    Ok(reader::write_operations::execute(
-                        self.reader,
-                        &buffers,
-                        handle,
-                        &extents,
-                        charge,
-                        true,
-                    ))
-                })()
-            };
-            // The batch went out through the file's handle, so some of its
-            // bytes may be on the server, whatever its outcome.
-            let sent = operation.is_ok();
-            let (mut success, mut failure) = match operation {
-                Err(error) => (false, Some(error)),
-                Ok(result) => {
-                    committed = result.written.unwrap_or(0);
-                    attributes = result
-                        .attributes
-                        .map(|wire| metadata::Attributes { wire, name: None });
-                    (
-                        result.success,
-                        result
-                            .error
-                            .map(|failure| Failure::reader(failure, c"write")),
-                    )
-                }
-            };
-            if committed as u64 > length || (success && committed as u64 != length) {
-                success = false;
-                failure = Some(self.error(libc::EPROTO as u64));
-                committed = committed.min(length as usize);
-            }
-            let held = self.lock();
-            // SAFETY: the condition protects record, namespace, buffer and space
-            // state. Record callbacks cannot reenter; reader I/O has ended.
+            let file = outbound.batch[0].file.pointer;
+            let waiting = Instant::now();
+            // SAFETY: serial executor with no condition held. A real
+            // buffered write of a session with no write lane still owns
+            // all transport lanes. Empty read-only preparation/close does
+            // not pay this global wait.
             unsafe {
-                if sent {
-                    self.set_unsynchronized(file, true);
-                }
-                if let Some(a) = &attributes {
-                    if !crate::namespace::update(self.ns(), &a.facts(), self.file_reference(file)) {
-                        success = false;
-                        failure = Some(self.error(libc::ESTALE as u64));
-                    }
-                } else if committed != 0 {
-                    let mut facts = self.record_locked(file).facts;
-                    facts.size = facts
-                        .size
-                        .max(protocol::write_extents_reach(&extents, committed as u64));
-                    self.set_facts(file, &facts);
-                }
-                self.set_observed(file, if attributes.is_some() { monotonic() } else { 0 });
-                self.state(|s| {
-                    s.writes.settle(&batch);
-                    s.writes.sending = 0;
-                });
-                let growth = reader::RotorFSReaderCommitted(self.reader);
-                self.state(|s| s.settled_growth = growth);
-                if !success {
-                    let error = self.fallback(failure, libc::EIO as u64);
-                    self.record_error(file, error);
-                    self.state(|s| s.writes.discard(file));
+                if self.duplex() {
+                    let held = self.lock();
+                    let key = self.file_reference(file).identifier;
+                    drop(held);
+                    self.wait_file_read(key);
+                } else {
+                    self.wait_reads();
                 }
             }
-            // Snapshot payloads must retire before accounting admits more bytes.
-            // Rc drops remain under the same condition as all membership changes.
-            drop(batch);
-            self.notify();
+            outbound.phases.read_wait_ns = elapsed_ns(waiting);
+            let sending = Instant::now();
+            // SAFETY: the executor owns the file's handle; the batch retains
+            // the file.
+            let operation = unsafe {
+                self.open_file(file, true)
+                    .and_then(|()| self.send(&outbound, self.record(file).handle))
+            };
+            outbound.phases.send_ns = elapsed_ns(sending);
+            // SAFETY: the batch's reader I/O has ended.
+            unsafe { self.settle(outbound, operation, false) };
+            sent = true;
+        }
+    }
+    /// Starts the next batch of a flush through the write `through` on its
+    /// way and returns, on the serial executor, for a session with write
+    /// lanes: the executor chooses the batch, waits for its file's reads in
+    /// flight, opens the file for writing, and hands the batch to a flusher
+    /// job, which sends it and settles it beside whatever the executor does
+    /// next (`run_flight`), then asks for the flush's next batch. While a
+    /// batch travels this only notes how far the flush goes. A batch whose
+    /// file cannot be opened settles as failed here, and the next one is
+    /// tried.
+    ///
+    /// The batch is cut at the furthest write any launch asked for, not at
+    /// this one's `through`: a flight's continuation can reach the executor
+    /// behind a flush that asked for more and found that flight travelling,
+    /// and no batch up to the mark means the flush sent all it had to.
+    pub(super) unsafe fn launch(&self, through: u64) {
+        let started = Instant::now();
+        loop {
+            let held = self.lock();
+            // SAFETY: condition held; only this executor starts a flight.
+            let (travelling, through, sample) = unsafe {
+                self.state(|s| {
+                    s.flush_through = s.flush_through.max(through);
+                    (s.flight.is_some(), s.flush_through, s.sample_waits)
+                })
+            };
             drop(held);
+            if travelling {
+                return;
+            }
+            if sample {
+                // SAFETY: serial executor with no condition held, and no
+                // batch travels: the sample that waited for one is taken
+                // before the next leaves.
+                unsafe { self.sample_space() };
+            }
+            // SAFETY: serial executor with no condition held: a unit of its
+            // work begins, and no batch travels.
+            let mut outbound = unsafe {
+                self.begin_unit();
+                self.next_batch(ptr::null_mut(), through)
+            };
+            if outbound.batch.is_empty() {
+                let held = self.lock();
+                // SAFETY: condition held: the flush sent all it had to.
+                unsafe { self.state(|s| s.flush_through = 0) };
+                drop(held);
+                return;
+            }
+            let file = outbound.batch[0].file.pointer;
+            let held = self.lock();
+            // SAFETY: retained file, native immutable identity read under condition.
+            let key = unsafe { self.file_reference(file).identifier };
+            drop(held);
+            let waiting = Instant::now();
+            // SAFETY: serial executor with no condition held: it admits no
+            // new read of the file while it waits here, or before the batch
+            // settles (`reads::admit`).
+            unsafe { self.wait_file_read(key) };
+            outbound.phases.read_wait_ns = elapsed_ns(waiting);
+            // SAFETY: the executor owns the file's handle; the batch retains
+            // the file.
+            if let Err(error) = unsafe { self.open_file(file, true) } {
+                // SAFETY: nothing of the batch left.
+                unsafe { self.settle(outbound, Err(error), false) };
+                continue;
+            }
+            // SAFETY: the record of the file the batch retains.
+            let handle = unsafe { self.record(file).handle };
+            let held = self.lock();
+            // SAFETY: condition held: the flight begins, and every answer on
+            // its way to the executor from here counts as crossed by it.
+            unsafe {
+                self.state(|s| {
+                    s.flight = Some(key);
+                    s.crossed.insert(key);
+                })
+            };
+            drop(held);
+            let flight = Box::into_raw(Box::new(Flight {
+                core: ptr::from_ref(self),
+                // SAFETY: the native owner is live while its core runs a job.
+                owner: unsafe { native::Strong::retain(self.native) },
+                outbound,
+                handle,
+            }));
+            crate::write_profile::record_flush(elapsed_ns(started));
+            // SAFETY: run_flight consumes the flight exactly once.
+            unsafe { dispatch::submit_global(USER_INITIATED, flight.cast(), run_flight) };
+            return;
         }
     }
     pub(super) unsafe fn flush_before(&self, file: *mut c_void) -> Result<(), Failure> {
@@ -856,7 +1146,27 @@ impl Core {
             drop(held);
         }
     }
+    /// Samples the share's space, on the serial executor, unless a batch
+    /// travels beside it: the server's free space and the reader's
+    /// committed growth are one pair only when no write allocates between
+    /// them. A sample that finds a batch travelling is taken once none
+    /// does: before the executor starts the next batch (`launch`), or by
+    /// the job the batch's settle schedules (`run_flight`). Only the
+    /// executor starts a batch, so none starts under a sample.
     pub(super) unsafe fn sample_space(&self) {
+        let held = self.lock();
+        // SAFETY: condition held.
+        let travelling = unsafe {
+            self.state(|s| {
+                s.sample_waits = s.flight.is_some();
+                s.sampling |= s.sample_waits;
+                s.sample_waits
+            })
+        };
+        drop(held);
+        if travelling {
+            return;
+        }
         let input = Input::new(
             Request {
                 operation: protocol::TLShareOperationStatFS,

@@ -3,12 +3,11 @@
 use crate::{
     broker::broker,
     hooks::{CREATED, Queue},
-    verbs::{self, Endpoint},
 };
 use rotorfs_core::protocol;
 use rotorfs_core::protocol::Request;
 use std::{
-    ffi::{CStr, CString, c_char, c_int, c_void},
+    ffi::{CStr, c_char, c_int, c_void},
     ptr,
     sync::{
         Mutex, OnceLock,
@@ -38,9 +37,6 @@ impl Bytes {
             length: value.len(),
             present: true,
         }
-    }
-    fn value(&self) -> Option<&[u8]> {
-        self.present.then(|| &self.bytes[..self.length.min(32)])
     }
 }
 /// `RotorFSReaderText`.
@@ -78,6 +74,22 @@ impl Name {
         self.bytes[..self.length.min(64)].to_vec()
     }
 }
+/// `RotorFSReaderRegion`: the region an RDMA lane shares with the Agent, as
+/// its credential names it, all zero for a session over TCP.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Region {
+    pub(crate) name: [u8; 32],
+    pub(crate) bytes: u64,
+    pub(crate) link: [u8; 16],
+}
+impl Region {
+    pub(crate) const NONE: Self = Self {
+        name: [0; 32],
+        bytes: 0,
+        link: [0; 16],
+    };
+}
 /// `RotorFSReaderRoute`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -85,9 +97,12 @@ pub(crate) struct Route {
     pub(crate) device: Name,
     pub(crate) client: Bytes,
     pub(crate) server: Bytes,
+    pub(crate) region: Region,
 }
-/// The made-up RDMA route the tests' readers select: device `rdma_test`
-/// between the client GID 0x11… and the server GID 0x22….
+/// The made-up RDMA route of the tests' primaries: device `rdma_test`
+/// between the client GID 0x11… and the server GID 0x22…. The region is the
+/// one the Agent's attach of the reader's folder made, which a fixture puts
+/// in.
 pub(crate) const CLIENT_GID: [u8; 16] = [0x11; 16];
 pub(crate) const SERVER_GID: [u8; 16] = [0x22; 16];
 impl Route {
@@ -96,6 +111,7 @@ impl Route {
             device: Name::of(b""),
             client: Bytes::ABSENT,
             server: Bytes::ABSENT,
+            region: Region::NONE,
         }
     }
     pub(crate) fn rdma() -> Self {
@@ -103,6 +119,7 @@ impl Route {
             device: Name::of(b"rdma_test"),
             client: Bytes::of(&CLIENT_GID),
             server: Bytes::of(&SERVER_GID),
+            region: Region::NONE,
         }
     }
 }
@@ -125,6 +142,7 @@ pub(crate) struct Config {
     broker_present: bool,
     write: bool,
     tcp: bool,
+    write_lane: bool,
 }
 /// `RotorFSReaderFailure`.
 #[repr(C)]
@@ -167,9 +185,6 @@ struct NativeIo {
     release: unsafe extern "C" fn(*mut c_void),
     route: unsafe extern "C" fn(*mut c_void) -> Route,
     select: unsafe extern "C" fn(*mut c_void, *const Route),
-    device: unsafe extern "C" fn(*mut c_void) -> *const c_char,
-    publish: unsafe extern "C" fn(*mut c_void, *const c_void),
-    take: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     child: unsafe extern "C" fn(
         *mut c_void,
         *const Config,
@@ -184,7 +199,6 @@ struct NativeIo {
 struct Storage {
     session: *mut c_void,
     _metadata: *mut c_void,
-    transport: *mut *const c_void,
 }
 /// `RotorFSMetadataInput`.
 #[repr(C)]
@@ -251,7 +265,7 @@ struct WriteOutcome {
     attributes: [u8; size_of::<protocol::TLShareResponseWire>()],
     failure: Failure,
 }
-/// A segment `RotorFSReaderWrite` takes: `client_write.rs`'s `Segment`.
+/// A segment `RotorFSReaderWrite` takes: `client.rs`'s `Segment`.
 #[repr(C)]
 struct SegmentRecord {
     bytes: *const u8,
@@ -259,11 +273,12 @@ struct SegmentRecord {
 }
 const _: () = assert!(size_of::<WriteOutcome>() == 168);
 const _: () = assert!(size_of::<Config>() == 208);
-const _: () = assert!(size_of::<Route>() == 168);
-const _: () = assert!(size_of::<NativeIo>() == 64);
+const _: () = assert!(size_of::<Region>() == 56);
+const _: () = assert!(size_of::<Route>() == 224);
+const _: () = assert!(size_of::<NativeIo>() == 40);
 const _: () = assert!(size_of::<Failure>() == 16);
 const _: () = assert!(size_of::<Child>() == 16);
-const _: () = assert!(size_of::<Storage>() == 24);
+const _: () = assert!(size_of::<Storage>() == 16);
 const _: () = assert!(size_of::<MetadataInput>() == 112);
 const _: () = assert!(size_of::<MetadataResult>() == 88);
 const _: () = assert!(size_of::<Item>() == 32);
@@ -301,6 +316,12 @@ unsafe extern "C" {
         count: usize,
         failure: *mut Failure,
     ) -> bool;
+    fn RotorFSReaderAdmitWriteLanes(
+        reader: *const c_void,
+        sockets: *const Text,
+        count: usize,
+        failure: *mut Failure,
+    ) -> bool;
     fn RotorFSReaderWrite(
         reader: *mut c_void,
         segments: *const SegmentRecord,
@@ -312,7 +333,6 @@ unsafe extern "C" {
         attributes: bool,
     ) -> WriteOutcome;
     fn RotorFSReaderDestroyCore(reader: *mut c_void);
-    fn RotorFSRDMAOwnerView(owner: *const c_void) -> *const c_void;
     fn RotorFSSessionFailed(session: *const c_void) -> bool;
     fn RotorFSSessionGeneration(session: *const c_void) -> u64;
     fn RotorFSReaderShareName(reader: *const c_void) -> Name;
@@ -360,17 +380,12 @@ unsafe extern "C" {
 }
 
 /// What a native owner holds for its core: the core, the RDMA route it was
-/// asked for, the endpoint owner it was handed and the view slot it
-/// publishes in, the queues its core created and the made-up device its
-/// endpoint opened.
+/// asked for, with the region its credential named, and the queues its core
+/// created.
 pub(crate) struct OwnerState {
     core: AtomicPtr<c_void>,
     route: Mutex<Route>,
-    device: Mutex<CString>,
-    rdma: AtomicPtr<c_void>,
-    view: AtomicPtr<*const c_void>,
     queues: Mutex<Vec<(String, Queue)>>,
-    endpoint: AtomicPtr<Endpoint>,
 }
 /// The owner class and the offset of its state pointer.
 struct OwnerClass {
@@ -440,15 +455,10 @@ unsafe extern "C" fn dealloc(owner: *mut c_void, _: *const c_void) {
 }
 /// A new owner with one reference and no core.
 fn new_owner(route: Route) -> *mut c_void {
-    let device = CString::new(route.device.value()).unwrap();
     let state = Box::new(OwnerState {
         core: AtomicPtr::new(ptr::null_mut()),
         route: Mutex::new(route),
-        device: Mutex::new(device),
-        rdma: AtomicPtr::new(ptr::null_mut()),
-        view: AtomicPtr::new(ptr::null_mut()),
         queues: Mutex::new(Vec::new()),
-        endpoint: AtomicPtr::new(ptr::null_mut()),
     });
     // SAFETY: the registered class; the new instance's slot takes the state.
     unsafe {
@@ -502,40 +512,7 @@ unsafe extern "C" fn native_route(owner: *mut c_void) -> Route {
 }
 unsafe extern "C" fn native_select(owner: *mut c_void, route: *const Route) {
     // SAFETY: the core's readable route.
-    let route = unsafe { *route };
-    let state = state(owner);
-    *state.route.lock().unwrap() = route;
-    *state.device.lock().unwrap() = CString::new(route.device.value()).unwrap();
-}
-/// The requested device's name, whose made-up endpoint the core's next
-/// device list on this thread opens.
-unsafe extern "C" fn native_device(owner: *mut c_void) -> *const c_char {
-    let state = state(owner);
-    let route = *state.route.lock().unwrap();
-    let gid = |bytes: Bytes| -> [u8; 16] { bytes.value().unwrap_or(&[0; 16]).try_into().unwrap() };
-    let endpoint = verbs::arm(&route.device.value(), gid(route.client), gid(route.server));
-    state
-        .endpoint
-        .store(ptr::from_ref(endpoint).cast_mut(), Ordering::SeqCst);
-    // The reader's monitor excludes a select while the core uses the name.
-    state.device.lock().unwrap().as_ptr()
-}
-unsafe extern "C" fn native_publish(owner: *mut c_void, setup: *const c_void) {
-    // SAFETY: an endpoint setup's created record starts with its owner.
-    let rdma = unsafe { *setup.cast::<*mut c_void>() };
-    let state = state(owner);
-    state.rdma.store(rdma, Ordering::SeqCst);
-    // SAFETY: the core's transport slot, which lives as long as the core.
-    unsafe { *state.view.load(Ordering::SeqCst) = RotorFSRDMAOwnerView(rdma) };
-}
-unsafe extern "C" fn native_take(owner: *mut c_void) -> *mut c_void {
-    let state = state(owner);
-    let view = state.view.load(Ordering::SeqCst);
-    if !view.is_null() {
-        // SAFETY: as above.
-        unsafe { *view = ptr::null() };
-    }
-    state.rdma.swap(ptr::null_mut(), Ordering::SeqCst)
+    *state(owner).route.lock().unwrap() = unsafe { *route };
 }
 unsafe extern "C" fn native_child(
     _: *mut c_void,
@@ -594,9 +571,6 @@ static NATIVE_IO: NativeIo = NativeIo {
     release: native_release,
     route: native_route,
     select: native_select,
-    device: native_device,
-    publish: native_publish,
-    take: native_take,
     child: native_child,
     event: native_event,
 };
@@ -625,9 +599,6 @@ fn create_core(owner: *mut c_void, config: &Config) -> *mut c_void {
     assert!(!core.is_null());
     let state = state(owner);
     state.core.store(core, Ordering::Release);
-    // SAFETY: the new core's storage.
-    let storage = unsafe { RotorFSReaderBorrowStorage(core) };
-    state.view.store(storage.transport, Ordering::SeqCst);
     *state.queues.lock().unwrap() = CREATED.with(|created| created.take());
     core
 }
@@ -656,6 +627,9 @@ pub(crate) struct Options {
     pub(crate) lane: u32,
     pub(crate) parent_id: Bytes,
     pub(crate) parent_secret: Bytes,
+    /// The reader is a write lane of its parent session: `lanes` counts the
+    /// session's write lanes and `lane` is its number among them.
+    pub(crate) write_lane: bool,
 }
 impl Options {
     pub(crate) fn tcp(write: bool) -> Self {
@@ -670,6 +644,7 @@ impl Options {
             lane: 0,
             parent_id: Bytes::ABSENT,
             parent_secret: Bytes::ABSENT,
+            write_lane: false,
         }
     }
     pub(crate) fn rdma(write: bool) -> Self {
@@ -728,6 +703,7 @@ impl Reader {
             broker_present: true,
             write: options.write,
             tcp: options.tcp,
+            write_lane: options.write_lane,
         };
         let owner = new_owner(options.route);
         let core = create_core(owner, &config);
@@ -801,19 +777,6 @@ impl Reader {
             .find(|(name, _)| name == label)
             .map(|(_, queue)| queue.clone())
             .unwrap_or_else(|| panic!("the reader created {label}"))
-    }
-    /// The made-up device its last endpoint opened.
-    pub(crate) fn endpoint(&self) -> &'static Endpoint {
-        let endpoint = state(self.owner).endpoint.load(Ordering::SeqCst);
-        // SAFETY: endpoints are never freed.
-        unsafe { endpoint.as_ref() }.expect("the reader opened an endpoint")
-    }
-    /// Whether native holds an RDMA owner, or its core a view of one.
-    pub(crate) fn holds_transport(&self) -> bool {
-        let state = state(self.owner);
-        let view = state.view.load(Ordering::SeqCst);
-        // SAFETY: the core's transport slot, which the held owner keeps.
-        !state.rdma.load(Ordering::SeqCst).is_null() || !unsafe { *view }.is_null()
     }
     pub(crate) fn weak(&self) -> WeakOwner {
         WeakOwner::new(self.owner)
@@ -1061,6 +1024,19 @@ impl Reader {
         // SAFETY: the held owner retains the core; the paths live through the call.
         if unsafe { RotorFSReaderAdmitLanes(self.core, texts.as_ptr(), texts.len(), &mut failure) }
         {
+            Ok(())
+        } else {
+            Err((failure.code, failure.text()))
+        }
+    }
+    /// Admits the write lanes whose broker sockets are `sockets`.
+    pub(crate) fn admit_writers(&self, sockets: &[Vec<u8>]) -> Result<(), (c_int, String)> {
+        let texts: Vec<Text> = sockets.iter().map(|socket| Text::of(socket)).collect();
+        let mut failure = Failure::NONE;
+        // SAFETY: the held owner retains the core; the paths live through the call.
+        if unsafe {
+            RotorFSReaderAdmitWriteLanes(self.core, texts.as_ptr(), texts.len(), &mut failure)
+        } {
             Ok(())
         } else {
             Err((failure.code, failure.text()))

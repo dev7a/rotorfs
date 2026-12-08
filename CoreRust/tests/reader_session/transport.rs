@@ -1,53 +1,40 @@
-//! The cases over an RDMA session on made-up verbs: retirement after the
-//! stream's quiescence, the terminal report while cleanup waits on a held
-//! stream, the control watch beside a stream in flight and after a failed
-//! uplink, and the route proof's deadline.
+//! The cases over an RDMA session whose lane runs through its port:
+//! retirement after the stream's quiescence, the terminal report while
+//! cleanup waits for the stream's executor, the control watch beside a
+//! stream in flight and after a stream that failed; a resume that rebuilds
+//! a read-lane family, a metadata relay that aliases a data relay, and a
+//! rebind from RDMA onto authenticated TCP.
 use crate::{
+    agent::{Peer, Route, retire_link},
     big_endian::put_u32,
     broker::{Credential, Server, Spy, broker, install},
     core::{EVENTS, Options, Reader, events, failure},
     hooks::{
-        CLOSE_WATCH, CLOSED, DESTROYS, HeldSource, JOIN_QUEUE, JOINED, JUMPED, JUMPS,
-        POLL_MILLISECONDS, RESUME_QUEUE, STREAM_QUEUE, Signal, WATCH_QUEUE, WATCHES, deliver,
-        poll_pace, polls_scheduled, watch_on,
+        CLOSE_WATCH, CLOSED, HeldSource, JOIN_QUEUE, JOINED, POLL_MILLISECONDS, RESUME_QUEUE,
+        STREAM_QUEUE, Signal, WATCH_QUEUE, WATCHES, deliver, polls_scheduled, watch_on,
     },
     peer::{
-        Control, EPOCH_STEP, File, Lane, TCP_WRITE, assert_peer_closed, assert_peer_open, config,
-        eventually, fail_terminally, hold_queue, next_request, page, rdma_session,
-        rdma_session_with, remove_scratch, response, resumed_server, scratch, serve_lane,
-        serve_metadata, serve_rdma, tcp_session,
+        Attach, EPOCH_STEP, FIRST, File, Lane, Session, TCP_WRITE, admit, assert_peer_closed,
+        assert_peer_open, attach, config, device, eventually, fail_terminally, hold_queue,
+        next_request, page, rdma_session, rdma_session_with, released, remove_scratch, response,
+        resumed_server, scratch, serve_attach, serve_metadata, settle, tcp_session,
     },
-    verbs::{ProofFault, set_proof_fault},
+    verbs::{Damage, Endpoint},
 };
-use errno::{Errno, set_errno};
 use rotorfs_core::protocol;
 use std::{
-    ffi::{c_int, c_uint},
+    ffi::c_int,
     fs,
     io::Write,
     net::Shutdown,
-    os::{
-        fd::IntoRawFd,
-        unix::{
-            fs::{FileExt, MetadataExt},
-            net::UnixStream,
-        },
+    os::unix::{
+        fs::{FileExt, MetadataExt},
+        net::UnixStream,
     },
     sync::{Arc, atomic::Ordering, mpsc},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
-
-/// `RotorFSRDMARetirement`.
-#[repr(C)]
-struct Retirement {
-    remaining: usize,
-    error: c_int,
-    stage: c_uint,
-}
-unsafe extern "C" {
-    fn RotorFSReapRDMAResources() -> Retirement;
-}
 
 const PAYLOAD: u64 = protocol::TLRangePayloadBytes as u64;
 /// The file the cases read: 66 payloads, behind handle 123.
@@ -65,11 +52,11 @@ fn open(reader: &Reader) -> u64 {
     opened.handle
 }
 /// Establishes read-ahead through 64 forward reads of one payload, then lets
-/// the stream fill the first speculative range: 65 READs, each with its one
-/// window ACK.
-pub(crate) fn prime(reader: &Reader, handle: u64) {
-    let endpoint = reader.endpoint();
-    let frames = endpoint.frames();
+/// the stream fill the first speculative range: 65 READs, each one REQUEST
+/// cell and, since none is longer than a window, its one closing ACK, which
+/// the Agent sends on the link whose made-up device is `endpoint`.
+pub(crate) fn prime(reader: &Reader, endpoint: &Endpoint, handle: u64) {
+    let controls = endpoint.controls();
     for index in 0..64 {
         let bytes = reader
             .read(handle, index * PAYLOAD, PAYLOAD as usize)
@@ -78,11 +65,9 @@ pub(crate) fn prime(reader: &Reader, handle: u64) {
     }
     // The stream fills the range on its executor, after the last read
     // returned.
-    assert!(eventually(2.0, || endpoint.frames() - frames == 2 * 65));
-    thread::sleep(Duration::from_millis(10));
-    reader.queue(STREAM_QUEUE).fence();
-    assert_eq!(endpoint.frames() - frames, 2 * 65);
-    assert!(!endpoint.awaiting_ack());
+    assert!(eventually(2.0, || endpoint.controls() - controls == 2 * 65));
+    settle(&[reader], &[endpoint]);
+    assert_eq!(endpoint.controls() - controls, 2 * 65);
 }
 /// Consumes the speculative range, which admits the stream's next READ.
 pub(crate) fn start_read_ahead(reader: &Reader, handle: u64) {
@@ -97,90 +82,73 @@ fn open_descriptor(descriptor: c_int) -> bool {
 }
 
 /// Reader retirement waits for the stream's quiescence: cleanup stops the
-/// worker and joins the executor a held stream job occupies before it takes
-/// the RDMA owner back from native code and retires it. Retirement releases
-/// the queue pair first, then each dependency, with the control channel
-/// still open and native's aliases already cleared; teardown keeps its
-/// errno across the destructors' and the watch is cancelled once, after
-/// them. A queue pair whose destruction fails keeps its group for a reap,
-/// and an owner taken back is never retired twice.
+/// worker and joins the stream's executor, which a held job occupies,
+/// before it lets the lane's port go and closes the control channel. Until
+/// the join nothing of the lane is let go: its watch is live, its control
+/// channel is open, and the Agent holds the lane's folder on a link that is
+/// up. After it the watch is cancelled once and the channel closes; the
+/// Agent, whose relay then ends, lets the folder go and destroys the queue
+/// pair of the link with its last folder, each dependency after it. A
+/// second invalidation retires nothing again.
 pub(crate) fn retirement_after_quiescence() {
-    for failure in [false, true] {
-        let options = Options::rdma(true);
-        let (reader, control) = rdma_session(options, files());
-        let endpoint = reader.endpoint();
-        let reader = Arc::new(reader);
-        {
-            let reader = Arc::clone(&reader);
-            endpoint.inspect(move || {
-                assert!(!reader.holds_transport(), "native's aliases are cleared");
-                assert!(open_descriptor(reader.control), "the control stays open");
-            });
-        }
-        let destroys = DESTROYS.load(Ordering::SeqCst);
-        if failure {
-            endpoint.fail_qp(libc::EBUSY);
-            set_errno(Errno(libc::E2BIG));
-            reader.invalidate();
-        } else {
-            let handle = open(&reader);
-            prime(&reader, handle);
-            let hold = endpoint.hold_post();
-            start_read_ahead(&reader, handle);
-            assert!(hold.entered.wait(2.0), "the stream posted its next READ");
-            // Cleanup stops the worker, then joins the executor the job holds.
-            JOIN_QUEUE.store(reader.queue(STREAM_QUEUE).0, Ordering::SeqCst);
-            let finished = {
-                let reader = Arc::clone(&reader);
-                thread::spawn(move || {
-                    set_errno(Errno(libc::E2BIG));
-                    reader.invalidate();
-                })
-            };
-            assert!(JOINED.wait(2.0), "cleanup reached the executor's join");
-            thread::sleep(Duration::from_millis(20));
-            assert!(!finished.is_finished());
-            assert_eq!(endpoint.trace(), "", "nothing retires before the join");
-            hold.release.signal();
-            finished.join().unwrap();
-        }
-        let first = endpoint.first_errno().expect("a destructor ran");
-        watch_on(&reader.queue(WATCH_QUEUE), |watch| {
-            assert_eq!(watch.cancels.len(), 1, "the watch is cancelled once");
-            let (error, before) = watch.cancels[0];
-            assert_eq!(error, first, "teardown keeps its errno");
-            assert!(before > destroys, "the watch goes after retirement");
-        });
-        assert_eq!(endpoint.trace(), if failure { "q" } else { "QMSRPCL" });
-        assert!(!reader.holds_transport());
-        control.assert_closed();
-        // The owner taken back cannot be retired again.
-        reader.invalidate();
-        assert_eq!(endpoint.trace(), if failure { "q" } else { "QMSRPCL" });
-        // A reap retries the retained group after the reader's teardown.
-        endpoint.inspect(|| {});
-        // SAFETY: the process-wide reap, with no retirement under way.
-        let reaped = unsafe { RotorFSReapRDMAResources() };
-        assert!(reaped.error == 0 && reaped.remaining == 0 && reaped.stage == 0);
-        assert_eq!(
-            endpoint.trace(),
-            if failure { "qQMSRPCL" } else { "QMSRPCL" }
-        );
-        endpoint.inspect(|| {});
-    }
+    let options = Options::rdma(true);
+    let Session {
+        reader,
+        control,
+        folder,
+        endpoint,
+        peer,
+    } = rdma_session(options, files());
+    let handle = open(&reader);
+    prime(&reader, endpoint, handle);
+    let reader = Arc::new(reader);
+    let (stream, watch) = (reader.queue(STREAM_QUEUE), reader.queue(WATCH_QUEUE));
+    // Cleanup stops the worker, then joins the executor the job holds.
+    let held = hold_queue(&stream);
+    JOIN_QUEUE.store(stream.0, Ordering::SeqCst);
+    let finished = {
+        let reader = Arc::clone(&reader);
+        thread::spawn(move || reader.invalidate())
+    };
+    assert!(JOINED.wait(2.0), "cleanup reached the executor's join");
+    assert!(!finished.is_finished());
+    // Nothing retires before the join.
+    watch_on(&watch, |watch| assert_eq!(watch.cancels, 0));
+    assert!(open_descriptor(reader.control) && !control.reached_end());
+    assert!(peer.linked(&Route::lane(0)));
+    assert_eq!(endpoint.trace(), "");
+    held.signal();
+    finished.join().unwrap();
+    watch_on(&watch, |watch| {
+        assert_eq!(watch.cancels, 1, "the watch is cancelled once");
+    });
+    control.assert_closed();
+    released(&folder);
+    assert!(!peer.linked(&Route::lane(0)), "no link is left");
+    // What was retired cannot be retired again.
+    reader.invalidate();
+    watch_on(&watch, |watch| assert_eq!(watch.cancels, 1));
+    // The slab, and the extent the folder brought.
+    assert_eq!(endpoint.trace(), "QMMSRPCL");
+    assert_eq!(endpoint.opens(), (1, 1));
 }
 
 /// The terminal report reaches the broker before cleanup closes the relay:
-/// the report is visible while cleanup still waits on the held stream, and
-/// the relay is open when the broker hears it. A session that only failed
-/// asks the broker for nothing until its poll.
+/// the report is visible while cleanup still waits for the stream's
+/// executor, which a held job occupies, and the relay is open when the
+/// broker hears it. A session that only failed asks the broker for nothing
+/// until its poll.
 pub(crate) fn terminal_report_precedes_blocked_cleanup() {
     POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
     let options = Options::rdma(true);
-    let (reader, control) = rdma_session(options, files());
-    let endpoint = reader.endpoint();
+    let Session {
+        reader,
+        control,
+        endpoint,
+        ..
+    } = rdma_session(options, files());
     let handle = open(&reader);
-    prime(&reader, handle);
+    prime(&reader, endpoint, handle);
     let mut spy = Spy::new(options.connection);
     let observed = control.descriptor();
     spy.observer = Some(Box::new(move || {
@@ -188,10 +156,9 @@ pub(crate) fn terminal_report_precedes_blocked_cleanup() {
         assert_peer_open(observed);
     }));
     let spy = install(spy);
-    let hold = endpoint.hold_post();
-    start_read_ahead(&reader, handle);
-    assert!(hold.entered.wait(2.0));
-    JOIN_QUEUE.store(reader.queue(STREAM_QUEUE).0, Ordering::SeqCst);
+    let stream = reader.queue(STREAM_QUEUE);
+    let held = hold_queue(&stream);
+    JOIN_QUEUE.store(stream.0, Ordering::SeqCst);
     control.unsolicited();
     assert!(eventually(2.0, || spy.terminal() == 1));
     assert!(JOINED.wait(2.0), "cleanup reached the executor's join");
@@ -200,7 +167,7 @@ pub(crate) fn terminal_report_precedes_blocked_cleanup() {
     // The report is visible while cleanup is blocked and the relay open, so
     // the relay's end cannot be classified first.
     assert_peer_open(observed);
-    hold.release.signal();
+    held.signal();
     control.assert_closed();
     reader.quiesce();
     assert_eq!(spy.terminal(), 1);
@@ -208,28 +175,33 @@ pub(crate) fn terminal_report_precedes_blocked_cleanup() {
     POLL_MILLISECONDS.store(20, Ordering::SeqCst);
 }
 
-/// The stream sends its READ on the uplink and waits for RDMA with no reply
-/// pending on the control channel: the watch stays live, and an idle channel
-/// delivers it nothing. The channel's end while the stream waits fails the
-/// session at once as transport loss, before the stream drains and without
-/// a terminal report.
+/// The stream's READ leaves through the lane's port, and the stream waits
+/// for its cells with no reply pending on the control channel: the watch
+/// stays live, and an idle channel delivers it nothing. The channel's end
+/// while the stream waits fails the session at once as transport loss,
+/// before the server's answer to the stream arrives and without a terminal
+/// report.
 pub(crate) fn control_watch_respects_read_ahead() {
     let options = Options::rdma(true);
-    let (reader, control) = rdma_session(options, files());
-    let endpoint = reader.endpoint();
+    let Session {
+        reader,
+        control,
+        endpoint,
+        ..
+    } = rdma_session(options, files());
     let handle = open(&reader);
-    prime(&reader, handle);
+    prime(&reader, endpoint, handle);
     let watch_queue = reader.queue(WATCH_QUEUE);
     watch_queue.fence();
     let mut before = 0;
     watch_on(&watch_queue, |watch| before = watch.events);
     let spy = install(Spy::new(options.connection));
-    let hold = endpoint.hold_poll();
-    let frames = endpoint.frames();
+    let hold = endpoint.hold_read(None);
+    let controls = endpoint.controls();
     start_read_ahead(&reader, handle);
     assert!(hold.entered.wait(2.0), "the stream waits for its data");
-    // The READ left on the uplink; nothing reached the control channel.
-    assert!(endpoint.frames() == frames + 1 && endpoint.awaiting_ack());
+    // The READ left in its REQUEST cell; nothing reached the control channel.
+    assert!(endpoint.controls() == controls + 1 && endpoint.awaiting_ack());
     thread::sleep(Duration::from_millis(20));
     watch_queue.fence();
     assert!(!reader.failed() && spy.terminal() == 0);
@@ -237,7 +209,7 @@ pub(crate) fn control_watch_respects_read_ahead() {
         assert_eq!(watch.events, before, "an idle channel spins nothing");
     });
     control.shutdown();
-    // The end marks the session failed before the held stream drains.
+    // The end marks the session failed while the stream's answer is held.
     assert!(eventually(2.0, || reader.failed()));
     assert_eq!(spy.terminal(), 0);
     hold.release.signal();
@@ -252,10 +224,14 @@ pub(crate) fn control_watch_respects_read_ahead() {
 /// channel is closed only once it returns.
 pub(crate) fn stale_watch_event_after_rebind() {
     let options = Options::rdma(true);
-    let (reader, control) = rdma_session(options, files());
-    let endpoint = reader.endpoint();
+    let Session {
+        reader,
+        control,
+        endpoint,
+        ..
+    } = rdma_session(options, files());
     let handle = open(&reader);
-    prime(&reader, handle);
+    prime(&reader, endpoint, handle);
     let watch_queue = reader.queue(WATCH_QUEUE);
     watch_queue.fence();
     let (mut source, mut descriptor, mut handler, mut context) = (0, -1, None, 0);
@@ -284,7 +260,10 @@ pub(crate) fn stale_watch_event_after_rebind() {
             )
         })
     });
-    let hold = endpoint.hold_poll();
+    // The server refuses the stream's next READ, once the case lets its
+    // answer through.
+    endpoint.refuse_next(libc::EIO as u32, Damage::None);
+    let hold = endpoint.hold_read(None);
     start_read_ahead(&reader, handle);
     assert!(hold.entered.wait(2.0));
     let stale = Arc::new((Signal::new(), Signal::new()));
@@ -337,19 +316,26 @@ pub(crate) fn stale_watch_event_after_rebind() {
     reader.quiesce();
 }
 
-/// A stream READ whose uplink post fails leaves the watch live: the
-/// channel's end afterwards still fails the session as transport loss.
-pub(crate) fn control_watch_rearms_after_send_failure() {
+/// A stream READ that failed, here one the server refused, leaves the watch
+/// live: the session has not failed until an operation meets the stream's
+/// failure, and the channel's end before that still fails it as transport
+/// loss.
+pub(crate) fn control_watch_outlives_a_failed_stream() {
     let options = Options::rdma(true);
-    let (reader, control) = rdma_session(options, files());
-    let endpoint = reader.endpoint();
+    let Session {
+        reader,
+        control,
+        endpoint,
+        ..
+    } = rdma_session(options, files());
     let handle = open(&reader);
-    prime(&reader, handle);
+    prime(&reader, endpoint, handle);
     let spy = install(Spy::new(options.connection));
-    endpoint.fail_uplink(libc::EPIPE);
+    let reads = endpoint.reads().0;
+    endpoint.refuse_next(libc::EIO as u32, Damage::None);
     start_read_ahead(&reader, handle);
     reader.queue(STREAM_QUEUE).fence();
-    assert!(!endpoint.uplink_failure_pending() && !endpoint.awaiting_ack());
+    assert!(endpoint.reads().0 == reads + 1 && !endpoint.awaiting_ack());
     assert!(!reader.failed());
     control.shutdown();
     assert!(eventually(2.0, || reader.failed()));
@@ -357,48 +343,25 @@ pub(crate) fn control_watch_rearms_after_send_failure() {
     assert!(reader.failed() && spy.terminal() == 0);
 }
 
-/// The route proof ends at its deadline: a server that never sends its
-/// challenge, and a proof receive that never completes, each fail the
-/// handshake with ETIMEDOUT once the handshake thread's raw clock passes
-/// the deadline, a minute ahead, well before the ten seconds a missed
-/// deadline would take.
-pub(crate) fn proof_deadline() {
-    for fault in [ProofFault::NoChallenge, ProofFault::NoCompletion] {
-        let options = Options::rdma(true);
-        set_proof_fault(fault);
-        let (client, mut peer) = UnixStream::pair().unwrap();
-        let server = thread::spawn(move || serve_rdma(&mut peer, options, fault));
-        JUMPS.store(0, Ordering::SeqCst);
-        let started = Instant::now();
-        let failure = Reader::connect(options, client.into_raw_fd()).err();
-        JUMPED.store(0, Ordering::SeqCst);
-        assert_eq!(failure.map(|(code, _)| code), Some(libc::ETIMEDOUT));
-        assert!(
-            JUMPS.load(Ordering::SeqCst) > 0,
-            "the deadline passed by the jump"
-        );
-        assert!(started.elapsed() < Duration::from_secs(5));
-        server.join().unwrap();
-    }
-}
-
-/// A resumed credential rebuilds the whole read-lane family: the primary's
-/// handshake alone acknowledges nothing; a lane the server refuses, or a
-/// metadata sibling it refuses, fails the resume and leaves the epoch; a
-/// family that took answers once, its lane has no watch of its own, and a
-/// lane's failure schedules no poll. A fresh one-lane TCP credential then
-/// discards the stripe count, the lanes' channels, routes and the parent
-/// session.
+/// A resumed credential rebuilds the whole read-lane family, each lane
+/// attached to a link over its own route: the primary's handshake alone
+/// acknowledges nothing; a lane the server refuses, or a metadata sibling
+/// it refuses or answers with a channel number, fails the resume and leaves
+/// the epoch; a family that took answers once, its lane has no watch of its
+/// own, and a lane's failure schedules no poll. A fresh one-lane TCP
+/// credential then discards the stripe count, the lanes' channels, routes
+/// and the parent session.
 pub(crate) fn resume_rebuilds_read_lane_family() {
     let lane_socket = broker().socket("LANE01");
     let metadata_socket = broker().socket("METADA");
     for writable in [false, true] {
-        for reject in 0..=2 {
+        for reject in 0..=3 {
             let options = Options::tcp(writable);
             let (trust, share) = (options.trust, options.share);
             let (reader, mut first) = tcp_session(options);
             let generation = reader.generation();
             let spy = install(Spy::new(options.connection));
+            let peer = Peer::new();
             let gate = Arc::new((Signal::new(), Signal::new()));
             let (primary_sent, primary_peer) = mpsc::channel();
             let (child_sent, child_peer) = mpsc::channel();
@@ -417,19 +380,31 @@ pub(crate) fn resume_rebuilds_read_lane_family() {
                 spy.respond(move |ask| {
                     assert_eq!(ask.write, writable);
                     let striped = move |index, status| Lane {
-                        index,
-                        count: 2,
-                        writable,
                         status,
-                        fault: ProofFault::None,
+                        ..Lane::of(index, 2, writable)
+                    };
+                    // The Agent attaches each lane's folder before it hands
+                    // over the lane's credential.
+                    let attached = |mut credential: Credential| {
+                        let folder = attach(peer, trust, share, &credential.route());
+                        credential.folder = Some(folder.clone());
+                        (credential, folder)
                     };
                     match ask.socket.as_str() {
                         "LANE01" => {
                             let (gate, sent) = (Arc::clone(&gate), child_sent.clone());
                             let status = if reject == 1 { libc::EIO as u32 } else { 0 };
+                            let (child, folder) = attached(child.clone());
                             let server: Server = Box::new(move |mut peer: UnixStream| {
                                 let lane = striped(1, status);
-                                serve_lane(&mut peer, trust, share, lane, Some((&gate.0, &gate.1)));
+                                let answer = Attach::on(folder.region().link, FIRST);
+                                // The lane's hello is in: the case lets the
+                                // answer go.
+                                serve_attach(&mut peer, trust, share, lane, answer, || {
+                                    gate.0.signal();
+                                    assert!(gate.1.wait(5.0), "the case released the lane");
+                                    device(&folder).attach(FIRST);
+                                });
                                 let _ = sent.send(peer.try_clone().unwrap());
                                 // A lane asked anything is answered with a
                                 // response it cannot accept.
@@ -441,13 +416,16 @@ pub(crate) fn resume_rebuilds_read_lane_family() {
                                     }
                                 }
                             });
-                            Some((child.clone(), Some(server)))
+                            Some((child, Some(server)))
                         }
                         "METADA" => {
                             let sent = metadata_sent.clone();
                             let status = if reject == 2 { libc::EACCES as u32 } else { 0 };
+                            // A metadata sibling serves no RDMA lane: an
+                            // answer that names a channel is refused.
+                            let channel = u32::from(reject == 3);
                             let server: Server = Box::new(move |mut peer: UnixStream| {
-                                serve_metadata(&mut peer, trust, share, writable, status);
+                                serve_metadata(&mut peer, trust, share, writable, status, channel);
                                 let _ = sent.send(peer);
                             });
                             Some((metadata.clone(), Some(server)))
@@ -456,11 +434,12 @@ pub(crate) fn resume_rebuilds_read_lane_family() {
                             assert_eq!(socket, "BROKER");
                             (!std::mem::replace(&mut delivered, true)).then(|| {
                                 let sent = primary_sent.clone();
+                                let (primary, folder) = attached(primary.clone());
                                 let server: Server = Box::new(move |mut peer: UnixStream| {
-                                    serve_lane(&mut peer, trust, share, striped(0, 0), None);
+                                    admit(&mut peer, trust, share, striped(0, 0), &folder);
                                     let _ = sent.send(peer);
                                 });
-                                (primary.clone(), Some(server))
+                                (primary, Some(server))
                             })
                         }
                     }
@@ -481,6 +460,12 @@ pub(crate) fn resume_rebuilds_read_lane_family() {
                     rotorfs_core::broker::TLConnectionBrokerResumeOutcomeTransportFailure as u64;
                 assert_eq!(spy.outcome(failed), 1);
                 assert_peer_closed(&primary_peer);
+                if reject == 1 {
+                    // The refused lane bound no channel, so its link did
+                    // not go with its folder.
+                    assert_peer_closed(&child_peer);
+                    retire_link(peer, &Route::lane(1), trust, share);
+                }
             } else {
                 assert!(!reader.failed() && reader.generation() > generation);
                 assert_eq!(reader.writable(), writable);
@@ -605,13 +590,8 @@ pub(crate) fn metadata_relay_alias_is_refused_before_the_broker() {
         primary.lanes = (0..lanes).map(|_| lane_socket.clone()).collect();
         primary.metadata = alias;
         let count = lanes + 1;
-        let lane = move |index| Lane {
-            index,
-            count,
-            writable: true,
-            status: 0,
-            fault: ProofFault::None,
-        };
+        let lane = move |index| Lane::of(index, count, true);
+        let peer = Peer::new();
         let mut asked = std::collections::HashSet::new();
         spy.respond(move |ask| {
             // A relay asked twice was asked through its alias.
@@ -622,7 +602,7 @@ pub(crate) fn metadata_relay_alias_is_refused_before_the_broker() {
             );
             // The refusal's poll comes after the case.
             POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
-            let (sent, credential, lane) = match ask.socket.as_str() {
+            let (sent, mut credential, lane) = match ask.socket.as_str() {
                 "BROKER" => (primary_sent.clone(), primary.clone(), lane(0)),
                 "LANE01" => (
                     lane_sent.clone(),
@@ -631,8 +611,11 @@ pub(crate) fn metadata_relay_alias_is_refused_before_the_broker() {
                 ),
                 socket => panic!("an unexpected broker socket {socket}"),
             };
+            // The Agent attaches the lane before it hands over the credential.
+            let folder = attach(peer, trust, share, &credential.route());
+            credential.folder = Some(folder.clone());
             let server: Server = Box::new(move |mut peer: UnixStream| {
-                serve_lane(&mut peer, trust, share, lane, None);
+                admit(&mut peer, trust, share, lane, &folder);
                 let _ = sent.send(peer);
             });
             Some((credential, Some(server)))
@@ -687,14 +670,20 @@ fn descriptors_on(page: &fs::Metadata) -> usize {
 
 /// The cable is out and the resumed credential names the network: the
 /// rebind replaces the device and both GIDs, and the server checks the
-/// hello carries neither. The resumed session is a telemetry epoch of its
+/// hello carries neither, nor a link. The Agent lets the folder of the
+/// lane the session had go. The resumed session is a telemetry epoch of its
 /// own: a fresh page at the kept path, a new inode with a new session ID
 /// over zeroed counters, which the reader holds open until invalidation.
 pub(crate) fn rebind_replaces_rdma_route_with_tcp() {
     let (directory, page_path) = scratch("t");
     let path = directory.join("t");
     let options = Options::rdma(true);
-    let (reader, control) = rdma_session_with(options, files(), Some(&page_path));
+    let Session {
+        reader,
+        control,
+        folder,
+        ..
+    } = rdma_session_with(options, files(), Some(&page_path));
     assert_eq!(reader.generation(), 1);
     let (interrupted, read, written) = page(&page_path).expect("the reader's page");
     assert!(read == 0 && written == 0);
@@ -722,6 +711,8 @@ pub(crate) fn rebind_replaces_rdma_route_with_tcp() {
     let _resumed = resumed.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(reader.device_name(), b"authenticated_tcp");
     assert_eq!(reader.generation(), EPOCH_STEP + 1);
+    control.assert_closed();
+    released(&folder);
     let (session, read, written) = page(&page_path).expect("the resumed page");
     assert_ne!(session, interrupted);
     assert!(read == 0 && written == 0);
@@ -734,106 +725,4 @@ pub(crate) fn rebind_replaces_rdma_route_with_tcp() {
     reader.quiesce();
     assert_eq!(descriptors_on(&resumed_page), 0);
     remove_scratch(&directory);
-}
-
-/// Each RDMA session proves its own queue pair, whose uplink starts at
-/// sequence 1: the resumed session's first READ is its new queue pair's
-/// first frame. A resumed RDMA session attaches its metadata sibling.
-pub(crate) fn rdma_reproof_restarts_the_uplink() {
-    let metadata_socket = broker().socket("METADA");
-    let options = Options::rdma(true);
-    let (trust, share) = (options.trust, options.share);
-    let (reader, control) = rdma_session(options, files());
-    let spy = install(Spy::new(options.connection));
-    let first = reader.endpoint();
-    let handle = open(&reader);
-    reader.read(handle, 0, PAYLOAD as usize).unwrap();
-    // The READ and its ACK, from sequence 1 on (the made-up server checks
-    // each frame's sequence).
-    assert_eq!(first.frames(), 2);
-    let (served, resumed) = mpsc::channel();
-    let (sibling_sent, sibling) = mpsc::channel();
-    let mut handed = false;
-    spy.respond(move |ask| match ask.socket.as_str() {
-        "METADA" => {
-            let sent = sibling_sent.clone();
-            let server: Server = Box::new(move |mut peer: UnixStream| {
-                serve_metadata(&mut peer, trust, share, true, 0);
-                let _ = sent.send(peer);
-            });
-            Some((Credential::rdma(trust, share, b"Test"), Some(server)))
-        }
-        _ => (!std::mem::replace(&mut handed, true)).then(|| {
-            let mut credential = Credential::rdma(trust, share, b"Test");
-            credential.metadata = metadata_socket.clone();
-            let sent = served.clone();
-            let server: Server = Box::new(move |mut peer: UnixStream| {
-                serve_rdma(&mut peer, options, ProofFault::None);
-                let _ = sent.send(Control::serve(peer, files()));
-            });
-            (credential, Some(server))
-        }),
-    });
-    control.unsolicited();
-    assert!(eventually(2.0, || spy.terminal() == 1));
-    assert!(eventually(2.0, || !reader.failed()));
-    let control = resumed.recv_timeout(Duration::from_secs(2)).unwrap();
-    let sibling = sibling.recv_timeout(Duration::from_secs(2)).unwrap();
-    let second = reader.endpoint();
-    assert!(
-        !std::ptr::eq(first, second),
-        "the resume made its own endpoint"
-    );
-    second.serve_files(&files(), 1, 0);
-    let handle = open(&reader);
-    reader.read(handle, 0, PAYLOAD as usize).unwrap();
-    assert_eq!(second.frames(), 2);
-    control.unsolicited();
-    assert!(eventually(2.0, || spy.terminal() == 2));
-    reader.quiesce();
-    assert_peer_closed(&sibling);
-}
-
-/// A lane whose device loses its peer posts nothing more, and its session
-/// fails as a lost connection. The handshake starts the lane's link watch
-/// on its device, and IOKit's report that the device's peer interface
-/// ended, as a pulled cable ends it, fences the lane and marks it lost: the
-/// next read the cache cannot serve answers EIO, no work request reaches
-/// the device after the loss, and the session fails without a terminal
-/// report to the broker, as an ended relay does, while its control is
-/// still open. The watcher logs the loss.
-pub(crate) fn lost_link_fences_the_lane() {
-    crate::iokit_hooks::interface(b"rdma_test", 7);
-    let options = Options::rdma(false);
-    let (reader, control) = rdma_session(options, files());
-    let n = crate::iokit_hooks::notification().expect("the watcher started");
-    assert_eq!(n.kind.as_bytes(), b"IOServiceTerminate");
-    assert_eq!(n.class.as_bytes(), b"AppleThunderboltRDMAPeerInterface");
-    assert!(n.queued && n.drained);
-    let spy = install(Spy::new(options.connection));
-    let endpoint = reader.endpoint();
-    let handle = open(&reader);
-    reader
-        .read(handle, 0, PAYLOAD as usize)
-        .expect("a read before the loss");
-    reader.queue(STREAM_QUEUE).fence();
-    let requests = endpoint.requests();
-    assert_eq!(crate::iokit_hooks::end(Some(7)), 0);
-    let lines = crate::iokit_hooks::logged("event=link_lost device=rdma_test lanes=1 ");
-    assert_eq!(lines.len(), 1);
-    assert!(!reader.failed());
-    let failed = reader.read(handle, 32 * PAYLOAD, PAYLOAD as usize).err();
-    assert_eq!(failed.map(|(code, _)| code), Some(libc::EIO));
-    reader.queue(STREAM_QUEUE).fence();
-    assert_eq!(endpoint.requests(), requests);
-    assert!(reader.failed());
-    assert_eq!(spy.terminal(), 0, "a lost link is no terminal end");
-    assert!(
-        eventually(2.0, || poll_pace() == 2000),
-        "a session over one link asks for its resume at the ordinary pace, not {}",
-        poll_pace()
-    );
-    reader.invalidate();
-    control.assert_closed();
-    assert_eq!(spy.terminal(), 0);
 }

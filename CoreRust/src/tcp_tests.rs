@@ -106,6 +106,7 @@ fn file_call(call: &Call) -> Option<isize> {
             f.committed += n.max(0) as usize;
             n
         }
+        Call::Gather { .. } => unreachable!("a TCP transfer writes with pwrite"),
     })
 }
 /// The transfer's channel: the fixture's scripted stream.

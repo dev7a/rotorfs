@@ -3,8 +3,16 @@
 //! monitor serializes each connection's operations; a short mutex protects the
 //! shared ledger. The reader owns its identity, its broker client and its
 //! names. What its native owner (Extension/RotorFSShareReader.swift) keeps is
-//! listed on NativeIo: the RDMA route and owner custody, the lane readers and
-//! telemetry events. Failures cross to native code as plain values.
+//! listed on NativeIo: the RDMA route, the lane readers and telemetry events.
+//! Failures cross to native code as plain values.
+//!
+//! An RDMA lane has no queue pair. It runs its cells through a port to the
+//! Agent (cells/port.rs), which owns the queue pair of a link that every
+//! folder to the same peer shares. The lane's credential names the region
+//! the port maps, its handshake attaches a channel to the link, and the lane
+//! hands whole requests to the Agent through the region and reads the cells
+//! the Agent verified from the region's slab.
+use crate::cells::port::Port;
 use crate::{
     broker::{self, Credential, Grant},
     file_state::Object,
@@ -17,9 +25,9 @@ use std::{
     cell::UnsafeCell,
     ffi::{CStr, CString, c_char, c_int, c_void},
     ptr, slice,
-    sync::Arc,
     sync::Mutex,
     sync::atomic::Ordering,
+    sync::{Arc, PoisonError},
 };
 #[path = "reader_accounting.rs"]
 mod accounting;
@@ -150,18 +158,49 @@ impl Name {
         bytes[..length].copy_from_slice(&value[..length]);
         Self { bytes, length }
     }
-    fn value(&self) -> &[u8] {
+    pub(crate) fn value(&self) -> &[u8] {
         &self.bytes[..self.length.min(self.bytes.len())]
     }
 }
+/// The region a lane shares with the Agent, as its credential names it: the
+/// name of the region's shared memory object, terminated and zero padded,
+/// its length in bytes, and the ID of the Agent's link. All zero for a
+/// session that has no RDMA lane.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shared {
+    pub(crate) name: [u8; broker::TLConnectionBrokerRegionNameBytes as usize],
+    pub(crate) bytes: u64,
+    pub(crate) link: [u8; 16],
+}
+impl Shared {
+    pub(crate) const NONE: Self = Self {
+        name: [0; broker::TLConnectionBrokerRegionNameBytes as usize],
+        bytes: 0,
+        link: [0; 16],
+    };
+    fn of(credential: &Credential) -> Self {
+        Self {
+            name: credential.region_name,
+            bytes: credential.region_bytes,
+            link: credential.link,
+        }
+    }
+    /// Whether there is a region.
+    pub(crate) fn present(&self) -> bool {
+        self.bytes != 0
+    }
+}
 /// The RDMA route native holds for a reader: the device it asked for, empty
-/// for none, and the client and server GIDs.
+/// for none, the client and server GIDs, and the region the credential
+/// named, which native keeps as it was handed over.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Route {
     pub(crate) device: Name,
     pub(crate) client: Bytes,
     pub(crate) server: Bytes,
+    pub(crate) region: Shared,
 }
 impl Route {
     pub(crate) fn of(credential: &Credential) -> Self {
@@ -176,6 +215,7 @@ impl Route {
             device: Name::of(credential.device()),
             client: gid(&credential.client),
             server: gid(&credential.server),
+            region: Shared::of(credential),
         }
     }
     /// Whether `credential` shares any part of this route.
@@ -230,6 +270,9 @@ pub struct Config {
     pub(crate) broker_present: bool,
     pub(crate) write: bool,
     pub(crate) tcp: bool,
+    /// The reader is a write lane of its parent session: `lanes` counts the
+    /// session's write lanes, and `lane` is its number among them, from 0.
+    pub(crate) write_lane: bool,
 }
 /// A lane reader native made: its owner, +1, and its Rust reader.
 #[repr(C)]
@@ -249,12 +292,6 @@ pub struct NativeIo {
     /// credential's.
     pub(crate) route: unsafe extern "C" fn(*mut c_void) -> Route,
     pub(crate) select: unsafe extern "C" fn(*mut c_void, *const Route),
-    /// The requested device's name, which native keeps through endpoint
-    /// creation; native takes the created owner, publishes its view in
-    /// RotorFSReaderStorage.transport, and hands it back after cleanup's join.
-    pub(crate) device: unsafe extern "C" fn(*mut c_void) -> *const c_char,
-    pub(crate) publish: unsafe extern "C" fn(*mut c_void, *const crate::endpoint::Setup),
-    pub(crate) take: unsafe extern "C" fn(*mut c_void) -> *mut crate::resources::Owner,
     /// A connected lane reader for an admitted lane, from the lane's
     /// configuration and route; it consumes the descriptor. A null owner
     /// reports its failure.
@@ -286,6 +323,11 @@ pub(crate) struct Lane {
 pub(crate) struct Family {
     primary: *mut Reader,
     pub(crate) children: Arc<Vec<Lane>>,
+    /// The session's write lanes, by number: write lane `n` is on the link
+    /// of read lane `n`. None on a session that does not write, or that
+    /// runs over TCP. They are no part of the read stripes, which
+    /// `children` alone counts.
+    pub(crate) writers: Arc<Vec<Lane>>,
 }
 impl Family {
     pub(crate) fn reader(&self, index: usize) -> *mut Reader {
@@ -294,6 +336,15 @@ impl Family {
         } else {
             self.children[index - 1].reader
         }
+    }
+    /// Every lane of the family beside its primary: its read lanes, then
+    /// its write lanes.
+    pub(crate) fn lanes(&self) -> impl Iterator<Item = &Lane> {
+        self.children.iter().chain(self.writers.iter())
+    }
+    /// Every reader of the family, its primary first.
+    pub(crate) fn members(&self) -> impl Iterator<Item = *mut Reader> + '_ {
+        std::iter::once(self.primary).chain(self.lanes().map(|lane| lane.reader))
     }
 }
 /// What a reader is: the share it serves, its own session secrets when it is
@@ -305,6 +356,9 @@ struct Identity {
     parent_secret: Bytes,
     write: bool,
     tcp: bool,
+    /// The reader is a write lane: it carries writes only, on the link of
+    /// the read lane of its number.
+    write_lane: bool,
 }
 /// The names a session publishes: the share's, as its server spelled it, the
 /// transport's (an RDMA device, or authenticated TCP), the lanes' sockets
@@ -316,6 +370,8 @@ struct Names {
     share: Vec<u8>,
     device: Vec<u8>,
     lanes: Vec<Vec<u8>>,
+    /// The write lanes' sockets last requested.
+    writers: Vec<Vec<u8>>,
     links: Vec<Vec<u8>>,
     links_since: u64,
 }
@@ -335,6 +391,8 @@ pub struct Reader {
     names: Mutex<Names>,
     coordinator: Mutex<Option<Coordinator>>,
     children: Mutex<Arc<Vec<Lane>>>,
+    /// The session's write lanes, which only a primary has (`Family`).
+    writers: Mutex<Arc<Vec<Lane>>>,
     pub(crate) telemetry: crate::telemetry::Slot,
     control: UnsafeCell<Option<Box<crate::control::Control>>>,
     pub(crate) metadata_control: crate::metadata_control::Channel,
@@ -350,25 +408,18 @@ pub struct Reader {
     accounting: Accounting,
     read_history: Mutex<policy::History>,
     tcp_cache: UnsafeCell<tcp_read::Cache>,
-    pub(crate) uplink: crate::uplink::Lane,
-    /// The link watcher's watch of this lane's RDMA device, from the
-    /// handshake that made its queue pair until cleanup retires it.
-    link: Mutex<Option<crate::link_watch::Watched>>,
-    /// The view of the RDMA owner native holds, or null: native sets it when
-    /// the handshake hands it the owner and clears it before cleanup takes
-    /// the owner back (RotorFSReaderStorage).
-    transport: UnsafeCell<*const crate::resources::Resources>,
+    /// The lane's port to the Agent, which runs its cells: none before the
+    /// first handshake of an RDMA lane, and for a session over TCP. A
+    /// handshake replaces it (start_port) and cleanup drops it (end_port).
+    /// An operation holds the port it began on.
+    port: Mutex<Option<Arc<Port>>>,
 }
 impl Reader {
     pub(crate) unsafe fn restart(&self) {
         // SAFETY: resume holds the operation monitor and prior jobs are joined.
         unsafe {
             self.worker.restart();
-            *self.copy.get() = crate::cache::CopyView {
-                offset: 0,
-                length: 0,
-                bank: 0,
-            };
+            *self.copy.get() = crate::cache::CopyView::default();
             reader_reset(ptr::from_ref(self).cast_mut());
         }
     }
@@ -377,11 +428,31 @@ impl Reader {
         // SAFETY: caller holds the operation monitor or an admitted worker lease.
         unsafe { (&*self.control.get()).is_some() }
     }
+    /// The lane's port now.
+    pub(crate) fn port(&self) -> Option<Arc<Port>> {
+        self.port
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+    /// Whether the lane lost its transport: its fence marks it lost. It is
+    /// marked here, once the Agent says so in the port's region
+    /// (Port::lost): the link retired, the Agent stopped serving the lane's
+    /// channel for the extension's own doing, or the folder was detached. A
+    /// channel the Agent closed for a fault of the server's is no loss: the
+    /// session then ends with a terminal report. Any thread may ask.
+    pub(crate) fn transport_lost(&self) -> bool {
+        let fence = self.worker.fence();
+        if self.port().is_some_and(|port| port.lost()) {
+            fence.lose();
+        }
+        fence.lost()
+    }
     /// Whether the lane's transport failed: its control's I/O failed or a
-    /// wait saw the control end, or its fence marks it lost, as the link
-    /// watcher marks a lane whose link went down.
+    /// wait saw the control end, or the lane lost its transport
+    /// (transport_lost).
     pub(crate) unsafe fn transport_failed(&self) -> bool {
-        if self.worker.fence().lost() {
+        if self.transport_lost() {
             return true;
         }
         // SAFETY: the owner excludes control replacement during this observation.
@@ -391,11 +462,9 @@ impl Reader {
                 .is_some_and(crate::control::Control::transport_failed)
         }
     }
-    /// Whether the transport native holds is a queue pair.
-    pub(crate) unsafe fn has_transport(&self) -> bool {
-        // SAFETY: the caller holds the operation monitor, which serializes
-        // the native publication and retirement of the view.
-        unsafe { !(*self.transport.get()).is_null() }
+    /// Whether the lane has a transport for its cells: a port.
+    pub(crate) fn has_transport(&self) -> bool {
+        self.port().is_some()
     }
     /// Watches the control channel: an event loads the native owner and,
     /// while it is alive, runs the watch's policy for this reader.
@@ -449,6 +518,16 @@ impl Reader {
         // The membership mutex protects this value-only snapshot.
         self.children.lock().unwrap().len()
     }
+    /// Replaces the session's write lanes, as `publish_children` replaces
+    /// its read lanes.
+    pub(crate) unsafe fn publish_writers(&self, writers: Vec<Lane>) {
+        // SAFETY: primary monitor held, as for `publish_children`: the
+        // field's borrow ends before the old leases drop.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let replacement = Arc::new(writers);
+        let old = std::mem::replace(&mut *self.writers.lock().unwrap(), replacement);
+        drop(old);
+    }
     pub(crate) unsafe fn publish_children(&self, children: Vec<Lane>) {
         // SAFETY: primary monitor held. End field borrow before dropping leases,
         // because native final release can reenter Rust cleanup.
@@ -465,11 +544,17 @@ impl Reader {
         ptr::eq(family.primary, self)
             && Arc::ptr_eq(&family.children, &self.children.lock().unwrap())
     }
+    /// How many write lanes the session has. Any thread may ask: the count
+    /// changes under the reader's monitor, at admission and at cleanup.
+    pub(crate) fn writer_count(&self) -> usize {
+        self.writers.lock().unwrap().len()
+    }
     pub(crate) unsafe fn family(&self) -> Family {
         Family {
             primary: ptr::from_ref(self).cast_mut(),
             // Membership mutex protects the clone; no native callback occurs.
             children: Arc::clone(&self.children.lock().unwrap()),
+            writers: Arc::clone(&self.writers.lock().unwrap()),
         }
     }
 
@@ -483,40 +568,83 @@ impl Reader {
         crate::client::ClientContext { control }
     }
 
-    /// This lane's verbs context: its RDMA owner's queue pair and slab, or
-    /// none, with the negotiated slot and depth, the worker's stop flag, the
-    /// fixed control and the lane's fence.
+    /// What this lane's operations borrow beside its port: the slab of
+    /// `port`'s region, with the region's slots, or none, the worker's stop
+    /// flag, the fixed control and the lane's fence. The lane has no queue
+    /// pair: the Agent owns the one its cells travel on.
     ///
     /// # Safety
     /// The operation monitor, or the admitted worker, excludes replacement of
-    /// the transport and control until the operation using the context
-    /// returns.
-    pub(crate) unsafe fn verbs(&self) -> crate::verbs::Context {
-        // SAFETY: the caller's exclusion; a view stays put until its owner
-        // is destroyed, after cleanup has cleared it.
-        let view = unsafe { (*self.transport.get()).as_ref() };
-        // SAFETY: immutable negotiated configuration for this operation.
-        let state = unsafe { &*self.metadata.get() };
+    /// the control until the operation using the context returns, and
+    /// `port` is the lane's and outlives the context.
+    pub(crate) unsafe fn verbs(&self, port: Option<&Port>) -> crate::verbs::Context {
+        let (slab, bytes, slot) = port.map_or((ptr::null_mut(), 0, 0), |port| {
+            let bytes = port.slots() as usize * port.slot_bytes();
+            (port.slab(), bytes, port.slot_bytes() as u32)
+        });
         crate::verbs::Context {
-            native: view.map_or(ptr::null_mut(), |view| {
-                ptr::from_ref(view).cast_mut().cast()
-            }),
-            send: view.map_or(ptr::null_mut(), |view| view.send.cast()),
-            receive: view.map_or(ptr::null_mut(), |view| view.receive.cast()),
-            slab: view.map_or(ptr::null_mut(), |view| view.slab.cast()),
-            data: view.map_or(0, |view| view.data_bytes),
-            slab_bytes: view.map_or(0, |view| view.slab_bytes),
-            slot: state.slot,
-            depth: state.depth,
+            native: ptr::null_mut(),
+            send: ptr::null_mut(),
+            receive: ptr::null_mut(),
+            slab,
+            data: bytes,
+            slab_bytes: bytes,
+            slot,
             // SAFETY: the worker's flag lives as long as the reader.
             stop: unsafe { crate::worker::stop_flag(Arc::as_ptr(&self.worker)) },
             // SAFETY: the caller's exclusion.
             control: unsafe { self.client() }.control,
             // SAFETY: the worker's fence lives as long as the reader.
             fence: unsafe { crate::worker::fence(Arc::as_ptr(&self.worker)) },
-            // SAFETY: the worker's log lives as long as the reader.
-            posts: unsafe { crate::worker::posts(Arc::as_ptr(&self.worker)) },
         }
+    }
+    /// Starts the lane on `port`, which its handshake mapped and whose
+    /// region the Agent bound to the lane's channel. The cache drops the
+    /// pool of the slab before it with every bank's table: the pool over
+    /// the port's slab starts full. The port before this one, if cleanup
+    /// left one, goes with its region.
+    ///
+    /// # Safety
+    /// The caller holds the reader's monitor, the worker runs no job, and no
+    /// copy reads a bank.
+    pub(crate) unsafe fn start_port(&self, port: Port) {
+        // SAFETY: the caller's exclusion; the condition serializes the cache.
+        unsafe {
+            self.worker.forget_pool();
+            *self.copy.get() = crate::cache::CopyView::default();
+        }
+        let old = self
+            .port
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(Arc::new(port));
+        drop(old);
+    }
+    /// Lets the lane's port go, once the worker joined: the cache drops the
+    /// pool over the port's slab with every bank's table, and the region is
+    /// unmapped when the last operation that began on the port has let go
+    /// of it. A loss the Agent wrote in the region is kept in the lane's
+    /// fence first.
+    ///
+    /// # Safety
+    /// The caller holds the reader's monitor or owns the reader, the worker
+    /// joined, and no copy reads a bank.
+    pub(crate) unsafe fn end_port(&self) {
+        if self.port().is_none() {
+            return;
+        }
+        self.transport_lost();
+        // SAFETY: the caller's exclusion; the condition serializes the cache.
+        unsafe {
+            self.worker.forget_pool();
+            *self.copy.get() = crate::cache::CopyView::default();
+        }
+        let old = self
+            .port
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(old);
     }
 
     fn storage(&self) -> Storage {
@@ -550,9 +678,18 @@ impl Reader {
             trust_present: self.identity.trust.is_some(),
             share_present: self.identity.share.is_some(),
             device_present: route.device.length != 0,
+            // A TCP session shares nothing with the Agent, whatever the
+            // route native kept names.
+            region: if tcp { Shared::NONE } else { route.region },
             tcp,
             write,
+            write_lane: self.identity.write_lane,
         }
+    }
+    /// Whether the reader is a write lane of its parent session. Its lane
+    /// number counts among the write lanes, so number 0 is no primary.
+    pub(crate) fn write_lane(&self) -> bool {
+        self.identity.write_lane
     }
     /// Hands native the route `credential` names.
     pub(crate) fn select(&self, credential: &Credential) {
@@ -585,8 +722,11 @@ impl Reader {
     }
     /// Whether one of the links the family last admitted lost its peer since
     /// then while another did not: a pulled cable, with a cable left to
-    /// carry the folder. The record outlives the family's cleanup, which
-    /// ends the lanes' link watches.
+    /// carry the folder. This process's link watcher noted each peer that
+    /// ended, by its device: every lane's handshake started it
+    /// (handshake.rs), since the watcher that fences the links is the
+    /// Agent's, in another process. The record outlives the family's
+    /// cleanup.
     pub(crate) fn lane_lost(&self) -> bool {
         let names = self.names.lock().unwrap();
         let lost = names
@@ -596,22 +736,19 @@ impl Reader {
             .count();
         lost != 0 && lost < names.links.len()
     }
-    /// Has the link watcher fence this lane once RDMA device `device`
-    /// loses its peer, in place of any earlier watch.
-    pub(crate) fn watch_link(&self, device: &[u8]) {
-        let watched = crate::link_watch::watch(device, self.worker.fence());
-        *self.link.lock().unwrap() = Some(watched);
-    }
-    /// Ends the lane's link watch, once its queue pair has retired.
-    pub(crate) fn unwatch_link(&self) {
-        self.link.lock().unwrap().take();
-    }
     /// The read lanes' broker sockets last asked for.
     pub(crate) fn lane_sockets(&self) -> Vec<Vec<u8>> {
         self.names.lock().unwrap().lanes.clone()
     }
     pub(crate) fn set_lane_sockets(&self, sockets: &[Vec<u8>]) {
         sockets.clone_into(&mut self.names.lock().unwrap().lanes);
+    }
+    /// The write lanes' broker sockets last asked for.
+    pub(crate) fn writer_sockets(&self) -> Vec<Vec<u8>> {
+        self.names.lock().unwrap().writers.clone()
+    }
+    pub(crate) fn set_writer_sockets(&self, sockets: &[Vec<u8>]) {
+        sockets.clone_into(&mut self.names.lock().unwrap().writers);
     }
     pub(crate) fn trust(&self) -> Option<[u8; 16]> {
         self.identity.trust
@@ -800,11 +937,13 @@ pub unsafe extern "C" fn RotorFSReaderCreate(
             parent_secret: config.parent_secret,
             write: config.write,
             tcp: config.tcp,
+            write_lane: config.write_lane,
         },
         broker,
         names: Mutex::default(),
         coordinator: Mutex::new(None),
         children: Mutex::new(Arc::default()),
+        writers: Mutex::new(Arc::default()),
         telemetry: crate::telemetry::Slot::new(telemetry),
         control: UnsafeCell::new(None),
         metadata_control: crate::metadata_control::Channel::new(),
@@ -819,17 +958,11 @@ pub unsafe extern "C" fn RotorFSReaderCreate(
             ..metadata::State::default()
         }),
         write: UnsafeCell::new(write_operations::State::default()),
-        copy: UnsafeCell::new(crate::cache::CopyView {
-            offset: 0,
-            length: 0,
-            bank: 0,
-        }),
+        copy: UnsafeCell::new(crate::cache::CopyView::default()),
         accounting: Accounting::default(),
         read_history: Mutex::new(policy::History::default()),
         tcp_cache: UnsafeCell::new(tcp_read::Cache::default()),
-        uplink: crate::uplink::Lane::default(),
-        link: Mutex::new(None),
-        transport: UnsafeCell::new(ptr::null()),
+        port: Mutex::new(None),
     }));
     // SAFETY: stable heap owner is not yet published; session borrows its owner
     // until final destruction and cannot independently outlive it.
@@ -849,7 +982,6 @@ struct Storage {
 pub struct NativeStorage {
     session: *mut Session,
     metadata: *mut metadata::State,
-    transport: *mut *const crate::resources::Resources,
 }
 
 core_layout! {
@@ -870,10 +1002,16 @@ core_layout! {
         bytes: 0,
         length: 64,
     }
-    RotorFSReaderRoute(Route): size 168, align 8 {
+    RotorFSReaderRegion(Shared): size 56, align 8 {
+        name: 0,
+        bytes: 32,
+        link: 40,
+    }
+    RotorFSReaderRoute(Route): size 224, align 8 {
         device: 0,
         client: 72,
         server: 120,
+        region: 168,
     }
     RotorFSReaderConfig(Config): size 208, align 8 {
         trust: 0,
@@ -892,29 +1030,26 @@ core_layout! {
         brokerPresent = broker_present: 198,
         write: 199,
         tcp: 200,
+        writeLane = write_lane: 201,
     }
     RotorFSReaderChild(Child): size 16, align 8 {
         native: 0,
         core: 8,
     }
-    RotorFSReaderNativeIO(NativeIo): size 64, align 8 {
+    RotorFSReaderNativeIO(NativeIo): size 40, align 8 {
         release: 0,
         route: 8,
         select: 16,
-        device: 24,
-        publish: 32,
-        take: 40,
-        child: 48,
-        event: 56,
+        child: 24,
+        event: 32,
     }
     RotorFSReaderCounters(Counters): size 16, align 8 {
         committed: 0,
         released: 8,
     }
-    RotorFSReaderStorage(NativeStorage): size 24, align 8 {
+    RotorFSReaderStorage(NativeStorage): size 16, align 8 {
         session: 0,
         metadata: 8,
-        transport: 16,
     }
 }
 
@@ -926,7 +1061,6 @@ pub unsafe extern "C" fn RotorFSReaderBorrowStorage(owner: *mut Reader) -> Nativ
     NativeStorage {
         session: ptr::from_ref(owner.session.as_ref()).cast_mut(),
         metadata: owner.metadata.get(),
-        transport: owner.transport.get(),
     }
 }
 /// The connected share's name as its server spelled it, empty before the
@@ -939,7 +1073,7 @@ pub unsafe extern "C" fn RotorFSReaderShareName(owner: *const Reader) -> Name {
     // SAFETY: the caller's contract; a leaf lock.
     Name::of(&unsafe { &*owner }.names.lock().unwrap().share)
 }
-/// The transport's name: the RDMA device the endpoint opened, or
+/// The transport's name: the RDMA device the lane's link is on, or
 /// authenticated_tcp; empty before the handshake picks one.
 ///
 /// # Safety

@@ -448,6 +448,7 @@ enum TLConnectionTransportSelector {
         livePorts: Set<String>?,
         policy: TLConnectionTransportRacePolicy = .standard,
         additionalDirectCandidates: [TLConnectionTransportSelection] = [],
+        cablePortsProvedForOtherMacs: [String: Date] = [:],
         alreadyFailed: [ReadLanes.FailedRoute] = [],
         sessionStopRequested: @escaping @Sendable () -> Bool = { false },
         probe: @escaping @Sendable (
@@ -463,7 +464,8 @@ enum TLConnectionTransportSelector {
         let candidates = candidatesForProbing(
             peerTrust: peerTrust, activeRDMADevices: activeRDMADevices,
             livePorts: livePorts,
-            additionalDirectCandidates: additionalDirectCandidates)
+            additionalDirectCandidates: additionalDirectCandidates,
+            cablePortsProvedForOtherMacs: cablePortsProvedForOtherMacs)
         guard !candidates.isEmpty else {
             throw TLProductError.invalidConfiguration(
                 "the saved connection has no authenticated route")
@@ -523,11 +525,13 @@ enum TLConnectionTransportSelector {
     private static func candidatesForProbing(
         peerTrust: TLPeerTrust, activeRDMADevices: Set<String>,
         livePorts: Set<String>?,
-        additionalDirectCandidates: [TLConnectionTransportSelection]
+        additionalDirectCandidates: [TLConnectionTransportSelection],
+        cablePortsProvedForOtherMacs: [String: Date]
     ) -> [TLConnectionTransportSelection] {
         let saved = orderedCandidates(
             peerTrust: peerTrust, activeRDMADevices: activeRDMADevices,
             livePorts: livePorts)
+        let rediscovered = Set(additionalDirectCandidates.map(directEndpointKey))
         var directByEndpoint = [String: TLConnectionTransportSelection]()
         var savedEndpoints = Set<String>()
         for candidate in saved.filter({ $0.kind == .rdma }) +
@@ -547,6 +551,16 @@ enum TLConnectionTransportSelector {
             // the proof commit finds the saved route it proved by that timestamp.
             let key = directEndpointKey(candidate)
             if directByEndpoint[key] != nil { continue }
+            // A port holds one cable, to one Mac. A saved cable route is
+            // older than a route the same port has since proved to another
+            // Mac only if the cable was moved in between, and the Mac it
+            // names is no longer behind that port: trying it spends a
+            // connect timeout while a mounted volume waits. The browse
+            // overrules the rule: a route it found again just now is tried.
+            if saved.contains(candidate), !rediscovered.contains(key),
+               isCableRoute(candidate.host, rdmaDevice: device),
+               let provedForAnother = cablePortsProvedForOtherMacs[device],
+               provedForAnother > candidate.authenticatedAt { continue }
             var unproved = candidate
             unproved.rdmaRoute = nil
             unproved.linkClass = .thunderbolt
@@ -597,11 +611,47 @@ enum TLConnectionTransportSelector {
     private static func isOnLivePort(
         _ host: String, rdmaDevice: String?, livePorts: Set<String>?
     ) -> Bool {
-        guard let livePorts,
-              let separator = host.lastIndex(of: "%") else { return true }
+        guard let livePorts, let port = cablePort(host, rdmaDevice: rdmaDevice)
+        else { return true }
+        return livePorts.contains(port)
+    }
+
+    /// The local port a cable route names: the scope of its address, when
+    /// its own RDMA device is that port's.
+    private static func cablePort(_ host: String, rdmaDevice: String?) -> String? {
+        guard let separator = host.lastIndex(of: "%") else { return nil }
         let scope = String(host[host.index(after: separator)...])
-        guard rdmaDevice == "rdma_" + scope else { return true }
-        return livePorts.contains(scope)
+        return rdmaDevice == "rdma_" + scope ? scope : nil
+    }
+
+    private static func isCableRoute(_ host: String, rdmaDevice: String?) -> Bool {
+        cablePort(host, rdmaDevice: rdmaDevice) != nil
+    }
+
+    /// When each Thunderbolt port last proved a cable route to a trusted
+    /// Mac other than `peer`, by the port's RDMA device. The times are the
+    /// saved routes' own, which a proof stamps and nothing else moves.
+    /// Only the ports in `browsed` are answered for: the ports the browse
+    /// for `peer` has just looked at without failing. The browse is what
+    /// overrules a later proof for another Mac, so on a port it did not
+    /// look at, because the ports could not be read, the port is barred
+    /// from discovery or its browse failed, the proof says nothing and
+    /// every saved route is tried.
+    static func cablePortsProvedForOtherMacs(
+        than peer: TLPeerTrust, among trusts: [TLPeerTrust],
+        browsed: Set<String>
+    ) -> [String: Date] {
+        var proved = [String: Date]()
+        for trust in trusts where trust.state == .active && trust.id != peer.id {
+            for route in trust.routeHints {
+                guard let device = route.rdmaDevice, browsed.contains(device),
+                      let address = route.directAddress,
+                      isCableRoute(address, rdmaDevice: device) else { continue }
+                proved[device] = max(
+                    proved[device] ?? route.authenticatedAt, route.authenticatedAt)
+            }
+        }
+        return proved
     }
 
     private static func directEndpointKey(
@@ -839,6 +889,7 @@ enum TLConnectionTransportSelector {
         peerTrust: TLPeerTrust, activeRDMADevices: Set<String>,
         livePorts: Set<String>?,
         additionalDirectCandidates: [TLConnectionTransportSelection] = [],
+        cablePortsProvedForOtherMacs: [String: Date] = [:],
         sessionStopRequested: @escaping @Sendable () -> Bool = { false },
         probe: @escaping @Sendable (
             TLConnectionTransportSelection, TLTransportProbeCancellation
@@ -854,7 +905,8 @@ enum TLConnectionTransportSelector {
         for var candidate in candidatesForProbing(
             peerTrust: peerTrust, activeRDMADevices: activeRDMADevices,
             livePorts: livePorts,
-            additionalDirectCandidates: additionalDirectCandidates
+            additionalDirectCandidates: additionalDirectCandidates,
+            cablePortsProvedForOtherMacs: cablePortsProvedForOtherMacs
         ) {
             guard !sessionStopRequested() else { throw stoppedError }
             guard candidate.kind == .rdma, candidate.host.contains("%"),
@@ -1172,6 +1224,7 @@ enum TLAuthenticatedShareGrantProbe {
         guard grantedFlags & ~UInt32(1) == 0,
               read(response, at: 116) == 0,
               (1...64).contains(Int(read(response, at: 32))),
+              response[36..<52].allSatisfy({ $0 == 0 }),
               response[156..<204].allSatisfy({ $0 == 0 }) else {
             throw TLProductError.invalidConfiguration(
                 "the server returned an unsafe access response")
@@ -1193,11 +1246,31 @@ enum TLAuthenticatedShareGrantProbe {
         return grantedFlags & 1 == 0 ? .readOnly : .readWrite
     }
 
+    /// The route of the Agent's link to the peer whose certificate has
+    /// `peerFingerprint`, when one is up on this Mac's RDMA device `device`
+    /// (`RotorFSLinkProved`): the link's two GIDs, which its own hello
+    /// proved when the link was made. Nil when no link is up there. The
+    /// link may retire at any moment afterwards.
+    static func provedLinkRoute(
+        peerFingerprint: String, device: String
+    ) -> TLProbedRDMARoute? {
+        var local = [UInt8](repeating: 0, count: 16)
+        var remote = [UInt8](repeating: 0, count: 16)
+        guard RotorFSLinkProved(peerFingerprint, device, &local, &remote)
+        else { return nil }
+        let route = TLProbedRDMARoute(
+            clientGID: Data(local), serverGID: Data(remote))
+        return route.isValid ? route : nil
+    }
+
     static func probe(
         for connection: TLRemoteMountDefinition, peerTrust: TLPeerTrust,
         identity: SecIdentity,
         selection: TLConnectionTransportSelection,
         routeProbe: TLShareRouteProbeRunner,
+        provedLinkRoute: (_ peerFingerprint: String, _ device: String)
+            -> TLProbedRDMARoute? = TLAuthenticatedShareGrantProbe
+            .provedLinkRoute(peerFingerprint:device:),
         cancellation: TLTransportProbeCancellation
     ) throws -> TLConnectionTransportProbeResult {
         guard peerTrust.id == connection.peerTrustID,
@@ -1206,6 +1279,28 @@ enum TLAuthenticatedShareGrantProbe {
                 "the saved connection does not have an active peer trust")
         }
         if selection.kind == .rdma {
+            // A link the Agent has up to this peer from this device proved
+            // the route when it was made, and a proof of the probe's own
+            // would cost the port another queue pair. The probe then keeps
+            // only its access query, which this Mac's certificate and the
+            // peer's pinned one still authenticate over TLS, and names the
+            // link's GIDs where the proof would have named its own. A link
+            // that retires before the lane attaches is made again by the
+            // attach.
+            if let device = selection.rdmaDevice,
+               let route = provedLinkRoute(
+                peerTrust.fingerprint.rawValue, device) {
+                let probed = try access(
+                    host: selection.host, connection: connection,
+                    fingerprint: peerTrust.fingerprint, identity: identity,
+                    connectTimeoutSeconds:
+                        TLRouteProbePolicy.connectTimeoutSeconds,
+                    queryTimeoutSeconds:
+                        TLRouteProbePolicy.connectTimeoutSeconds,
+                    overCable: true, cancellation: cancellation)
+                return TLConnectionTransportProbeResult(
+                    access: probed.access, rdmaRoute: route)
+            }
             let command = try TLShareRouteProbeProcess.command(
                 connection: connection, peerTrust: peerTrust,
                 selection: selection)
@@ -1237,6 +1332,7 @@ enum TLAuthenticatedShareGrantProbe {
         connectTimeoutSeconds: Int, queryTimeoutSeconds: Int,
         selectedTransport: TLConnectionTransportSelection.Kind? = nil,
         linkClass: RotorFSLinkClass = .unknown,
+        overCable: Bool = false,
         cancellation: TLTransportProbeCancellation
     ) throws -> (access: TLShareAccess, provedLinkClass: RotorFSLinkClass?) {
         // The query runs under the bound the candidate's own link
@@ -1246,7 +1342,7 @@ enum TLAuthenticatedShareGrantProbe {
             host: host, port: connection.cachedPort, identity: identity,
             expectedPeer: fingerprint,
             timeoutSeconds: connectTimeoutSeconds,
-            keepalive: selectedTransport == .rdma
+            keepalive: selectedTransport == .rdma || overCable
                 ? .cable : .authenticatedTCP(over: linkClass),
             stopRequested: { cancellation.isCancelled })
         defer {
@@ -2334,8 +2430,16 @@ enum TLMountSafety {
         return .absent
     }
 
+    /// The spelling two names of one mount point share. It asks the file
+    /// system about the parent only, never about the mount point: a volume
+    /// answers an `lstat` of the place it is mounted at, and a RotorFS
+    /// volume that is being handed over answers nothing until the session
+    /// that makes this comparison has resumed. Told nothing,
+    /// `URL(fileURLWithPath:)` makes that `lstat` to learn whether the path
+    /// is a directory, and the resume then waits out the volume's hold.
     static func comparisonPath(_ path: String) -> String {
-        let requested = URL(fileURLWithPath: path).standardizedFileURL
+        let requested = URL(fileURLWithPath: path, isDirectory: true)
+            .standardizedFileURL
         let parent = requested.deletingLastPathComponent()
             .resolvingSymlinksInPath()
         return parent.appendingPathComponent(
@@ -2620,8 +2724,9 @@ struct TLConnectionResumeTimingPolicy: Sendable {
     static let credentialRequestWaitSeconds: TimeInterval = 10
     let reportWaitSeconds: TimeInterval
 
-    init(laneCount: Int, metadataControl: Bool = false) {
+    init(laneCount: Int, metadataControl: Bool = false, writeLaneCount: Int = 0) {
         let lanes = min(4, max(1, laneCount))
+        let writers = min(4, max(0, writeLaneCount))
         // Each lane permits a 10 s hello write, a 10 s config read and
         // the shared 10 s peer/GID/challenge phase. Each auxiliary also
         // requests a credential over a fresh local socket (10 s write +
@@ -2629,7 +2734,10 @@ struct TLConnectionResumeTimingPolicy: Sendable {
         // Keep five seconds for delivering the final module report.
         // A metadata sibling has a credential exchange and hello/config, but
         // no RDMA peer/challenge phase and no data-lane slot.
+        // A write lane has what an auxiliary read lane has: a credential
+        // exchange, then its hello, its config and the attach's wait.
         reportWaitSeconds = 5 + TimeInterval(30 * lanes + 20 * (lanes - 1)
+            + 50 * writers
             + (metadataControl ? 40 : 0))
     }
 
@@ -2825,18 +2933,378 @@ enum RotorFSGroupContainer {
     }
 }
 
+/// The names of the regions of shared memory the Agent creates for RDMA
+/// data lanes and each lane's extension maps.
+///
+/// A sandboxed process may only create or open a shared memory object named
+/// one of its App Groups, a slash and the object's own name, so a build
+/// whose bundle names the shared-memory group (`RotorFSSharedMemoryGroup`)
+/// names a region `<group>/<random>`. A build that names none is unsigned
+/// and not sandboxed, and names a region `/rotorfs-<random>`. Either way the
+/// random part fills the name to the most a name may hold, from an alphabet
+/// of lower-case letters and digits: 12 characters after the group with its
+/// 10-character team prefix, 22 after `/rotorfs-`.
+enum TLLinkRegionName {
+    /// The most bytes a region's name holds before its terminator.
+    static let maximumBytes = Int(TLRegionNameBytes)
+    /// What a name begins with in a build that names no group.
+    static let unsandboxedPrefix = "/rotorfs-"
+    /// The fewest random characters a name ends with: a group that leaves
+    /// room for fewer names no region.
+    static let minimumRandomCharacters = 8
+    private static let alphabet = Array("abcdefghijklmnopqrstuvwxyz0123456789".utf8)
+
+    /// What every region name of a build with `group` begins with.
+    static func prefix(group: String?) -> String {
+        group.map { $0 + "/" } ?? unsandboxedPrefix
+    }
+
+    /// A fresh name for a build with `group`, or nil when the group leaves
+    /// no room for the random part.
+    static func make(
+        group: String? = RotorFSSharedMemoryGroup.identifier()
+    ) -> String? {
+        let prefix = prefix(group: group)
+        let room = maximumBytes - prefix.utf8.count
+        guard room >= minimumRandomCharacters, !prefix.utf8.contains(0) else {
+            return nil
+        }
+        var generator = SystemRandomNumberGenerator()
+        let random = (0..<room).map { _ in
+            alphabet[Int(generator.next(upperBound: UInt(alphabet.count)))]
+        }
+        return prefix + String(decoding: random, as: UTF8.self)
+    }
+
+    /// Whether `name` is one `make` could have returned for `group`.
+    static func isName(_ name: String, group: String?) -> Bool {
+        let prefix = prefix(group: group)
+        guard name.utf8.count == maximumBytes, name.hasPrefix(prefix) else {
+            return false
+        }
+        let random = name.utf8.dropFirst(prefix.utf8.count)
+        return random.count >= minimumRandomCharacters &&
+            random.allSatisfy(alphabet.contains)
+    }
+}
+
+/// The record of the region names a broker's session directory answers for:
+/// the file `r` in it, one name a line.
+///
+/// Rust unlinks a region's name once the lane's extension has attached, or
+/// when the lane's attachment is let go. An Agent that ends between creating
+/// a region and that moment leaves the name behind, and nothing can list the
+/// names of shared memory objects. So a name is recorded here before its
+/// region is created and taken off the record once its lane's relay has
+/// ended, and whoever removes or sweeps the directory unlinks the names it
+/// still records (`TLCredentialBroker.sweepOrphanedSessionDirectories`).
+enum TLLinkRegionRecord {
+    static let fileName = "r"
+    /// The file a record is written to before it takes the record's name
+    /// (`write`). An Agent that ends between the two leaves it behind. It
+    /// is never read: the record beside it is still whole.
+    static let temporaryFileName = fileName + ".new"
+    /// The record is small: a broker holds one region, and two for the
+    /// moment a resume's lane replaces the lane before it.
+    private static let maximumBytes = 4_096
+    private static let lock = NSLock()
+
+    static func path(inDirectory directory: String) -> String {
+        directory + "/" + fileName
+    }
+
+    /// The names the directory's record holds, as this build with `group`
+    /// could have written them; anything else in the file is ignored.
+    static func names(
+        inDirectory directory: String,
+        group: String? = RotorFSSharedMemoryGroup.identifier()
+    ) -> [String] {
+        lock.withLock { read(directory) }.filter {
+            TLLinkRegionName.isName($0, group: group)
+        }
+    }
+
+    /// Adds `name` to the directory's record.
+    static func add(_ name: String, inDirectory directory: String) throws {
+        try lock.withLock {
+            var names = read(directory)
+            if !names.contains(name) { names.append(name) }
+            try write(names, directory)
+        }
+    }
+
+    /// Takes `name` off the directory's record, and the file with its last
+    /// name. A directory that is gone has no record to change.
+    static func remove(_ name: String, inDirectory directory: String) {
+        lock.withLock {
+            let names = read(directory)
+            guard names.contains(name) else { return }
+            try? write(names.filter { $0 != name }, directory)
+        }
+    }
+
+    /// Unlinks every region name the directory's record holds, then the
+    /// record, and answers the names it held. A name whose region is already
+    /// unlinked is no failure: Rust unlinks it first whenever it can.
+    @discardableResult
+    static func unlinkRecordedNames(
+        inDirectory directory: String,
+        group: String? = RotorFSSharedMemoryGroup.identifier()
+    ) -> [String] {
+        let recorded = names(inDirectory: directory, group: group)
+        for name in recorded { _ = name.withCString { shm_unlink($0) } }
+        lock.withLock { _ = Darwin.unlink(path(inDirectory: directory)) }
+        return recorded
+    }
+
+    private static func read(_ directory: String) -> [String] {
+        let path = path(inDirectory: directory)
+        var status = stat()
+        // The record is this user's own regular file, and nothing else is
+        // read as one.
+        guard Darwin.lstat(path, &status) == 0,
+              status.st_uid == geteuid(),
+              (status.st_mode & S_IFMT) == S_IFREG,
+              status.st_size <= off_t(maximumBytes),
+              let data = FileManager.default.contents(atPath: path),
+              let text = String(data: data, encoding: .utf8) else { return [] }
+        return text.split(separator: "\n").map(String.init)
+    }
+
+    private static func write(_ names: [String], _ directory: String) throws {
+        let path = path(inDirectory: directory)
+        guard !names.isEmpty else {
+            _ = Darwin.unlink(path)
+            return
+        }
+        let text = names.joined(separator: "\n") + "\n"
+        // Written whole to a file beside it and renamed, so a record is
+        // never read half written.
+        let temporary = directory + "/" + temporaryFileName
+        let descriptor = Darwin.open(
+            temporary, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+            0o600)
+        guard descriptor >= 0 else {
+            throw TLProductError.system(
+                "Could not record a shared region's name: \(String(cString: strerror(errno)))")
+        }
+        let bytes = Array(text.utf8)
+        let written = bytes.withUnsafeBytes {
+            Darwin.write(descriptor, $0.baseAddress, $0.count)
+        }
+        let saved = errno
+        Darwin.close(descriptor)
+        guard written == bytes.count, Darwin.rename(temporary, path) == 0 else {
+            let failure = written == bytes.count ? errno : saved
+            _ = Darwin.unlink(temporary)
+            throw TLProductError.system(
+                "Could not record a shared region's name: \(String(cString: strerror(failure)))")
+        }
+    }
+}
+
+/// A Rust engine's stop flag, which the engine polls for as long as this
+/// object lives. Only `request` writes it once it is initialized, and
+/// atomically.
+final class TLEngineStopFlag: @unchecked Sendable {
+    private let flag: UnsafeMutablePointer<Int32>
+
+    init() {
+        flag = .allocate(capacity: 1)
+        flag.initialize(to: 0)
+    }
+
+    deinit {
+        flag.deinitialize(count: 1)
+        flag.deallocate()
+    }
+
+    /// The flag as a Rust configuration names it.
+    var pointer: OpaquePointer { OpaquePointer(flag) }
+
+    /// Sets the flag. Safe from any thread, and idempotent.
+    func request() { RotorFSHelperRequestStop(pointer) }
+}
+
+/// How long a broker may take over one credential request, from the moment
+/// it accepts the module's connection.
+///
+/// The module asks for a credential once and waits 10 s for the answer
+/// (`CoreRust/src/control.rs`, `SOCKET_TIMEOUT_SECONDS`). An answer that
+/// comes later finds nobody: the mount or the resume that asked has failed.
+/// What FSKit itself allows a mount is not known, so the module's wait is
+/// not made longer, and the broker's work is bounded instead. A lane's own
+/// connect takes 2 s at most (`TLRouteProbePolicy.connectTimeoutSeconds`),
+/// and its attach to the Agent's link ends by the request's deadline
+/// (`RotorFSLinkConfig.deadline`), whatever it waits for: a link hello's
+/// connect and proof, another folder's attach that makes the same link, or
+/// the link a peer brings when both Macs asked at once. An attach that
+/// reaches the deadline fails with `ETIMEDOUT`, as a lane's connection
+/// fails, and the session resumes it.
+enum TLCredentialAnswerPolicy {
+    /// What a broker's work on one request may take, in seconds: under the
+    /// module's 10 s, with room for the answer to be written and read.
+    static let budgetSeconds: Double = 8
+
+    /// The raw monotonic clock, in seconds: the clock the core's deadlines
+    /// are times of.
+    static func now() -> Double {
+        Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000
+    }
+
+    /// The time of that clock by which a request accepted at `accepted` is
+    /// answered.
+    static func deadline(acceptedAt accepted: Double) -> Double {
+        accepted + budgetSeconds
+    }
+}
+
+/// One RDMA data lane's attachment to the Agent's link, as a broker asks
+/// for it (`RotorFSLinkConfig`): the peer and the route, the share whose
+/// port the link hello goes to, the identity the hello's TLS channel
+/// presents, the name of the lane's region, and the time of the raw
+/// monotonic clock, in seconds, by which the attach's waits end.
+struct TLLinkAttachRequest {
+    let address: String
+    let port: UInt16
+    let device: String
+    /// The fingerprint the session pins: 64 hexadecimal digits.
+    let peerFingerprint: String
+    let localGID: Data
+    let remoteGID: Data
+    let trustID: UUID
+    let shareID: UUID
+    let regionName: String
+    let identity: SecIdentity
+    let deadline: Double
+    /// The attachment is a write lane's (`RotorFSLinkAttachWriter`): its
+    /// channel opens writes only, on the link its folder's read lane on
+    /// the same route is on.
+    let writes: Bool
+}
+
+/// How a session's brokers reach the Agent's links: `attach` is
+/// `RotorFSLinkAttach`, or for a write lane `RotorFSLinkAttachWriter`, over
+/// the Agent's authenticated channels and its
+/// session's stop flag, and answers 0 with the attachment or an errno with
+/// none. It runs on the calling thread and blocks until the request's
+/// deadline at the longest: `ETIMEDOUT` is an attach that reached it.
+struct TLAgentLinks: Sendable {
+    let attach: @Sendable (TLLinkAttachRequest) -> (
+        code: Int32, attachment: RotorFSLinkAttachment
+    )
+
+    /// What a refused attach fails its lane's request with. ENOMEM is the
+    /// port's refusal of the link's queue pair, and nothing else
+    /// (`RotorFSLinkAttach`): other apps hold the queue pairs the port
+    /// gives, and the session answers by connecting the folder over a
+    /// slower route. Any other errno fails as the lane's own connection
+    /// does.
+    static func failure(code: Int32) -> Error {
+        if code == ENOMEM {
+            return RotorFSQueuePairsUnavailable(step: .attach)
+        }
+        return TLPinnedTLSError.connection(
+            "the RDMA link could not be made: " +
+                String(cString: strerror(code == 0 ? EIO : code)))
+    }
+
+    init(
+        _ attach: @escaping @Sendable (TLLinkAttachRequest) -> (
+            code: Int32, attachment: RotorFSLinkAttachment
+        )
+    ) {
+        self.attach = attach
+    }
+}
+
+/// One RDMA data lane's place on the Agent's link: the attachment
+/// `RotorFSLinkAttach` handed out, and what the lane's credential says of
+/// it. `detach` gives the attachment back exactly once, whoever calls it
+/// first, and takes the region's name off its broker's record; the last
+/// owner's release detaches one nobody did.
+final class TLBrokerLinkFolder: @unchecked Sendable {
+    let regionName: String
+    let regionBytes: UInt64
+    let linkID: [UInt8]
+    private let recordDirectory: String
+    private let lock = NSLock()
+    private var folder: OpaquePointer?
+
+    init(
+        attachment: RotorFSLinkAttachment, regionName: String,
+        recordDirectory: String
+    ) {
+        folder = attachment.folder
+        self.regionName = regionName
+        regionBytes = attachment.regionBytes
+        linkID = withUnsafeBytes(of: attachment.linkID) { Array($0) }
+        self.recordDirectory = recordDirectory
+    }
+
+    /// The attachment, for the relay that takes a reference of its own, or
+    /// nil once it was detached. The caller keeps this object through its
+    /// use of the pointer.
+    func withAttachment<Result>(_ body: (OpaquePointer?) -> Result) -> Result {
+        lock.withLock { body(folder) }
+    }
+
+    func detach() {
+        let taken = lock.withLock { () -> OpaquePointer? in
+            defer { folder = nil }
+            return folder
+        }
+        guard let taken else { return }
+        // Waits for the link's thread, and unlinks the region's name if it
+        // still was linked: the record can let it go.
+        RotorFSLinkDetach(taken)
+        TLLinkRegionRecord.remove(regionName, inDirectory: recordDirectory)
+    }
+
+    deinit { detach() }
+}
+
 // Both Dispatch pump closures retain this handle until their Rust calls return.
 final class TLBrokerRelayJob: @unchecked Sendable {
     let core: OpaquePointer
-    init(_ core: OpaquePointer) { self.core = core }
+    /// The lane's place on the Agent's link, for an RDMA data lane's relay,
+    /// which binds it as the server's config passes.
+    private let folder: TLBrokerLinkFolder?
+    init(_ core: OpaquePointer, folder: TLBrokerLinkFolder? = nil) {
+        self.core = core
+        self.folder = folder
+    }
     static func taking(client: Int32, remote: TLPinnedTLSConnection) -> TLBrokerRelayJob {
         var io = Self.io
         return TLBrokerRelayJob(RotorFSRelayCreate(client,
             Unmanaged.passRetained(remote).toOpaque(), &io)!)
     }
+    /// The relay of an RDMA data lane, bound to `folder`
+    /// (`RotorFSRelayCreateBound`), or nil when it cannot be created, which
+    /// consumes neither the client nor the remote. The job owns the folder
+    /// from here: it detaches it when the relay ends.
+    static func taking(
+        client: Int32, remote: TLPinnedTLSConnection, folder: TLBrokerLinkFolder
+    ) -> TLBrokerRelayJob? {
+        var io = Self.io
+        let retained = Unmanaged.passRetained(remote)
+        guard let core = folder.withAttachment({ attachment in
+            RotorFSRelayCreateBound(client, retained.toOpaque(), &io, attachment)
+        }) else {
+            retained.release()
+            return nil
+        }
+        return TLBrokerRelayJob(core, folder: folder)
+    }
     func cancel() { RotorFSRelayCancel(core) }
     func pump(upload: Bool) { RotorFSRelayPump(core, upload) }
-    deinit { RotorFSRelayDestroy(core) }
+    /// Lets the lane's place on the link go once a pump has returned: the
+    /// relay has ended. Idempotent, and nothing for a relay bound to none.
+    func detachLink() { folder?.detach() }
+    deinit {
+        RotorFSRelayDestroy(core)
+        folder?.detach()
+    }
 
     /// The TLS side of the relay. Rust moves the local socket's bytes
     /// itself, waiting for them in poll(2) rather than read(2).
@@ -2859,16 +3327,28 @@ final class TLBrokerRelayJob: @unchecked Sendable {
     }
 }
 
+/// The region an RDMA data lane's credential names: the name of its shared
+/// memory object, its length in bytes and the ID of the Agent's link.
+struct TLBrokerCredentialRegion: Equatable, Sendable {
+    let name: String
+    let bytes: UInt64
+    let linkID: [UInt8]
+}
+
 // Access is serialized by the broker lock. Removing a relay transfers the
 // strong reference to the caller so cancellation never runs under that lock.
 struct TLBrokerRelayState {
     private(set) var current: TLBrokerRelayJob?
     private(set) var lossObservedAtNanoseconds: UInt64?
+    /// A relay was installed at least once: the module asked this broker
+    /// for its lane.
+    private(set) var asked = false
 
     mutating func install(_ relay: TLBrokerRelayJob) {
         precondition(current == nil)
         current = relay
         lossObservedAtNanoseconds = nil
+        asked = true
     }
     mutating func stop() -> TLBrokerRelayJob? {
         let previous = current
@@ -2924,10 +3404,21 @@ final class TLCredentialBroker: @unchecked Sendable {
     /// them for every reconnect the user makes.
     var retainsSessionDirectory = false
     private let readLaneBrokers: [TLCredentialBroker]
+    /// The write lanes' brokers: one for each read lane of an RDMA primary,
+    /// itself among them, in the read lanes' order, each on its read lane's
+    /// route. A credential lists them only when it grants writing, and the
+    /// module then asks each of them.
+    private let writeLaneBrokers: [TLCredentialBroker]
+    /// This broker's lane is a write lane: its place on the link is one
+    /// that opens writes only.
+    private let writesOnly: Bool
     private let metadataBroker: TLCredentialBroker?
     var hasMetadataControl: Bool { metadataBroker != nil }
+    /// How many write lanes the module connects when it may write: one for
+    /// each read lane, or none.
+    var writeLaneCount: Int { writeLaneBrokers.count }
     private var siblingBrokers: [TLCredentialBroker] {
-        readLaneBrokers + (metadataBroker.map { [$0] } ?? [])
+        readLaneBrokers + writeLaneBrokers + (metadataBroker.map { [$0] } ?? [])
     }
     /// The actual selected family, including its primary channel. Resume
     /// waits must use this count rather than the preference or a saved count.
@@ -2937,6 +3428,12 @@ final class TLCredentialBroker: @unchecked Sendable {
         ([selection] + readLaneBrokers.map(\.selection)).compactMap(\.rdmaDevice)
     }
     private let identity: SecIdentity
+    /// How this broker reaches the Agent's links, and whether its lane has
+    /// a place on one: an RDMA data lane's does, the primary's and each
+    /// extra read lane's. The metadata sibling's does not, and neither does
+    /// a TCP lane's.
+    private let links: TLAgentLinks
+    private let attachesLink: Bool
     private let socketDirectory: String
     private var listener: Int32
     private var relayState = TLBrokerRelayState()
@@ -2957,8 +3454,19 @@ final class TLCredentialBroker: @unchecked Sendable {
     var relayIsActive: Bool {
         relayStateLock.lock()
         defer { relayStateLock.unlock() }
+        // A write lane is part of the path once the module asked for it:
+        // a module that mounted read-only connects none, whatever the
+        // credential listed.
+        let members = readLaneBrokers
+            + writeLaneBrokers.filter(\.relayWasAsked)
+            + (metadataBroker.map { [$0] } ?? [])
         return relayState.current != nil &&
-            siblingBrokers.allSatisfy { $0.relayIsActive }
+            members.allSatisfy { $0.relayIsActive }
+    }
+
+    /// Whether the module ever asked this broker for its lane.
+    private var relayWasAsked: Bool {
+        relayStateLock.withLock { relayState.asked }
     }
 
     private var currentRuntimeAccess: TLShareAccess?
@@ -3009,24 +3517,59 @@ final class TLCredentialBroker: @unchecked Sendable {
     /// one on the directory that connection kept. A resuming broker starts
     /// unarmed: it answers every credential request with a rejection until
     /// `rearmForResume()`, which is the press.
-    init(
+    convenience init(
         selection: TLConnectionTransportSelection,
         resumingSessionDirectory sessionDirectory: String? = nil,
         additionalReadLanes: [TLConnectionTransportSelection] = [],
-        includeMetadataControl: Bool = true
+        links: TLAgentLinks
+    ) throws {
+        try self.init(
+            selection: selection, resumingSessionDirectory: sessionDirectory,
+            additionalReadLanes: additionalReadLanes, links: links,
+            member: .primary)
+    }
+
+    /// A broker's place in its family: the primary, an extra read lane's
+    /// sibling, a write lane's sibling, or the metadata sibling.
+    private enum Member {
+        case primary, readLane, writeLane, metadata
+    }
+
+    private init(
+        selection: TLConnectionTransportSelection,
+        resumingSessionDirectory sessionDirectory: String?,
+        additionalReadLanes: [TLConnectionTransportSelection],
+        links: TLAgentLinks, member: Member
     ) throws {
         guard additionalReadLanes.count < 4 else {
             throw TLProductError.invalidConfiguration("Too many read lanes")
         }
         self.selection = selection
+        self.links = links
         readLaneBrokers = try additionalReadLanes.map {
-            try TLCredentialBroker(selection: $0, includeMetadataControl: false)
+            try TLCredentialBroker(
+                selection: $0, resumingSessionDirectory: nil,
+                additionalReadLanes: [], links: links, member: .readLane)
         }
+        writesOnly = member == .writeLane
+        // One write lane for each read lane, the primary among them, on
+        // that lane's route. Each has a relay slot and a place on the link
+        // of its own, as each read lane has.
+        writeLaneBrokers = member == .primary && selection.kind == .rdma
+            ? try ([selection] + additionalReadLanes).map {
+                try TLCredentialBroker(
+                    selection: $0, resumingSessionDirectory: nil,
+                    additionalReadLanes: [], links: links, member: .writeLane)
+            }
+            : []
         // Its own relay slot is essential: another handoff on the primary
         // broker would cancel the live primary control stream in stopRelay().
-        metadataBroker = includeMetadataControl && selection.kind == .rdma
-            ? try TLCredentialBroker(selection: selection,
-                includeMetadataControl: false) : nil
+        metadataBroker = member == .primary && selection.kind == .rdma
+            ? try TLCredentialBroker(
+                selection: selection, resumingSessionDirectory: nil,
+                additionalReadLanes: [], links: links, member: .metadata)
+            : nil
+        attachesLink = member != .metadata && selection.kind == .rdma
         identity = try TLIdentityStore().loadIdentity().secIdentity
         let local = try Self.makeLocalListener(
             resumingSessionDirectory: sessionDirectory)
@@ -3235,6 +3778,14 @@ final class TLCredentialBroker: @unchecked Sendable {
     /// kept anyway while a live listener is on its socket, so a broker
     /// that has bound but not mounted yet keeps the path its module was
     /// given.
+    ///
+    /// The sweep also unlinks the shared region names a directory records
+    /// (`TLLinkRegionRecord`), in every directory with no live listener,
+    /// one a volume still stands on included. A record is taken down when
+    /// its lane's relay ends, so a name still on one with no broker
+    /// listening was left by an Agent that ended first: its region can
+    /// attach nothing, and a mounted volume's extension keeps the region it
+    /// already mapped, whose name Rust unlinked when it attached.
     @discardableResult
     static func sweepOrphanedSessionDirectories(
         inRoot root: String, volumeStands: (String) -> Bool
@@ -3242,7 +3793,7 @@ final class TLCredentialBroker: @unchecked Sendable {
         guard let names = try? FileManager.default
             .contentsOfDirectory(atPath: root) else { return [] }
         var removed: [String] = []
-        for name in names.sorted() where !volumeStands(name) {
+        for name in names.sorted() {
             guard let directory = (try? adoptedSessionDirectory(
                 named: name, inRoot: root)) ??
                 strandedSessionDirectory(named: name, inRoot: root)
@@ -3250,6 +3801,10 @@ final class TLCredentialBroker: @unchecked Sendable {
             // The mount table is the answer for a volume that stands; it
             // is not the answer for a connection that has not mounted yet.
             guard !sessionSocketHasListener(atPath: directory + "/s") else {
+                continue
+            }
+            guard !volumeStands(name) else {
+                TLLinkRegionRecord.unlinkRecordedNames(inDirectory: directory)
                 continue
             }
             // Reported only once the directory is gone: the name goes
@@ -3279,9 +3834,10 @@ final class TLCredentialBroker: @unchecked Sendable {
     /// taken only on what can be proved of it here: this user owns it, it
     /// is a directory rather than a link to one, it carries the 0700 mode
     /// every broker directory is created with, and it holds nothing but
-    /// the socket and the telemetry page a broker leaves — or nothing at
-    /// all. Anything else inside it was put there by something that is
-    /// not a broker, and nothing here can say what, so it stays. The
+    /// the socket, the telemetry page, the record of region names a broker
+    /// leaves and the file a write of that record was cut short in — or
+    /// nothing at all. Anything else inside it was put there by something
+    /// that is not a broker, and nothing here can say what, so it stays. The
     /// caller proves the rest, exactly as it does for a directory of this
     /// build: no mounted volume names it, and the socket in it is dead.
     static func strandedSessionDirectory(
@@ -3299,7 +3855,11 @@ final class TLCredentialBroker: @unchecked Sendable {
               (status.st_mode & 0o777) == 0o700,
               let contents = try? FileManager.default
                 .contentsOfDirectory(atPath: directory),
-              contents.allSatisfy({ $0 == "s" || $0 == "t" })
+              contents.allSatisfy({
+                  $0 == "s" || $0 == "t" ||
+                      $0 == TLLinkRegionRecord.fileName ||
+                      $0 == TLLinkRegionRecord.temporaryFileName
+              })
         else { return nil }
         return directory
     }
@@ -3387,11 +3947,16 @@ final class TLCredentialBroker: @unchecked Sendable {
         }
     }
 
-    /// Takes away the socket, the telemetry page and the directory that
-    /// held them, and answers whether the directory itself is gone. The
-    /// unlinks are not asked about — a page a broker never wrote is
+    /// Takes away the socket, the telemetry page, the record of region
+    /// names and the directory that held them, and answers whether the
+    /// directory itself is gone. A region name the record still holds is
+    /// unlinked with it: the lane it was made for has no broker any more.
+    /// So is the file an Agent that ended in the middle of writing the
+    /// record left beside it, which would otherwise keep the directory for
+    /// as long as its container.
+    /// The unlinks are not asked about — a page a broker never wrote is
     /// nothing to report — but the `rmdir` is the whole of what a sweep
-    /// can claim afterwards, and a directory holding something these two
+    /// can claim afterwards, and a directory holding something these
     /// unlinks did not name refuses it.
     @discardableResult
     private static func removeLocalListenerPaths(
@@ -3400,6 +3965,8 @@ final class TLCredentialBroker: @unchecked Sendable {
         if let path { Darwin.unlink(path) }
         guard let directory else { return false }
         Darwin.unlink(directory + "/t")
+        TLLinkRegionRecord.unlinkRecordedNames(inDirectory: directory)
+        Darwin.unlink(directory + "/" + TLLinkRegionRecord.temporaryFileName)
         return Darwin.rmdir(directory) == 0
     }
 
@@ -3625,6 +4192,10 @@ final class TLCredentialBroker: @unchecked Sendable {
                 throw TLProductError.system(
                     "Credential broker accept failed: \(String(cString: strerror(errno)))")
             }
+            // The module waits for this request's answer from about here,
+            // and not for long (`TLCredentialAnswerPolicy`).
+            let answerDeadline = TLCredentialAnswerPolicy.deadline(
+                acceptedAt: TLCredentialAnswerPolicy.now())
             var clientOwned = true
             defer { if clientOwned { Darwin.close(client) } }
             let requestKind: TLCredentialBrokerRequestLifecycle.Request
@@ -3732,14 +4303,43 @@ final class TLCredentialBroker: @unchecked Sendable {
             guard !stopRequested() else {
                 throw TLPinnedTLSError.connection("connection attempt cancelled")
             }
+            // An RDMA data lane runs through the Agent's link to the peer
+            // over the lane's route: the lane gets its place on it, and its
+            // region, before its credential is written. The attach follows
+            // the lane's own connect, so a link it has to make is bound
+            // soon after it is made. It blocks this thread, the session's,
+            // which is where the session's connects already block, and no
+            // longer than the module waits for the credential.
+            let folder = try attachLink(
+                connection: connection, peerTrust: peerTrust,
+                deadline: answerDeadline)
+            // Whatever ends this request before a relay owns the place gives
+            // it back: a stop, a credential that cannot be built or written,
+            // a relay that cannot be created.
+            var folderTransferred = false
+            defer { if !folderTransferred { folder?.detach() } }
+            guard !stopRequested() else {
+                throw TLPinnedTLSError.connection("connection attempt cancelled")
+            }
             var credentialConnection = connection
             credentialConnection.cachedAccess = Self.credentialAccess(
                 for: requestKind, catalogAccess: connection.cachedAccess)
+            // A credential that grants writing lists the write lanes, and
+            // no other does: a module that may not write connects none.
+            let listsWriteLanes = credentialConnection.cachedAccess == .readWrite
+                && !writeLaneBrokers.isEmpty
             let response = try Self.response(
                 for: credentialConnection, peerTrust: peerTrust,
                 selection: selection,
                 readLaneSockets: readLaneBrokers.map(\.socketPath),
-                metadataSocket: metadataBroker?.socketPath)
+                writeLaneSockets: listsWriteLanes
+                    ? writeLaneBrokers.map(\.socketPath) : [],
+                metadataSocket: metadataBroker?.socketPath,
+                region: folder.map {
+                    TLBrokerCredentialRegion(
+                        name: $0.regionName, bytes: $0.regionBytes,
+                        linkID: $0.linkID)
+                })
             do {
                 try Self.writeExactly(response, to: client)
                 try Self.clearAcceptedSocketTimeouts(client)
@@ -3755,7 +4355,19 @@ final class TLCredentialBroker: @unchecked Sendable {
                 relayStateLock.unlock()
                 throw TLProductError.system("The authenticated control relay is already active.")
             }
-            let job = TLBrokerRelayJob.taking(client: client, remote: remote)
+            let job: TLBrokerRelayJob
+            if let folder {
+                guard let bound = TLBrokerRelayJob.taking(
+                    client: client, remote: remote, folder: folder) else {
+                    relayStateLock.unlock()
+                    throw TLProductError.system(
+                        "The authenticated control relay could not be created.")
+                }
+                job = bound
+                folderTransferred = true
+            } else {
+                job = TLBrokerRelayJob.taking(client: client, remote: remote)
+            }
             relayState.install(job)
             remoteTransferred = true
             currentRuntimeAccess = credentialConnection.cachedAccess
@@ -3769,22 +4381,78 @@ final class TLCredentialBroker: @unchecked Sendable {
         }
     }
 
+    /// Starts the relay's two pumps. A pump that returns has ended the
+    /// relay, by its own direction's end or by a cancel: it stops the other
+    /// one, and an RDMA data lane's place on the Agent's link is given back
+    /// then, by whichever pump returns first, unless `stopRelay` already
+    /// gave it back.
     private func startRelay(job: TLBrokerRelayJob) {
         relayUploadQueue.async { [weak self, job] in
             job.pump(upload: true)
             self?.relayFinished(job)
             job.cancel()
+            job.detachLink()
         }
         relayDownloadQueue.async { [weak self, job] in
             job.pump(upload: false)
             self?.relayFinished(job)
             job.cancel()
+            job.detachLink()
         }
     }
 
+    /// The place of this broker's lane on the Agent's link to the peer over
+    /// the lane's route, with the lane's region (`RotorFSLinkAttach`); nil
+    /// for a lane that has none: a TCP lane and the metadata sibling. The
+    /// region's name is recorded in the session directory before the region
+    /// exists. A link that cannot be made, or a region that cannot be
+    /// created, fails as the lane's own connection does, except a link the
+    /// port has no queue pair for (`TLAgentLinks.failure`). So does an
+    /// attach that is not done by `deadline`, a time of the raw monotonic
+    /// clock.
+    private func attachLink(
+        connection: TLRemoteMountDefinition, peerTrust: TLPeerTrust,
+        deadline: Double
+    ) throws -> TLBrokerLinkFolder? {
+        guard attachesLink else { return nil }
+        guard let device = selection.rdmaDevice,
+              let route = selection.rdmaRoute, route.isValid else {
+            throw TLProductError.invalidConfiguration(
+                "broker credentials require the exact proved RDMA endpoints")
+        }
+        guard let name = TLLinkRegionName.make() else {
+            throw TLProductError.system(
+                "The shared-memory App Group leaves no room for a region's name.")
+        }
+        let request = TLLinkAttachRequest(
+            address: try TLProductStore.validatedAddress(selection.host),
+            port: connection.cachedPort,
+            device: try TLProductStore.validatedRDMADevice(device),
+            peerFingerprint: peerTrust.fingerprint.rawValue,
+            localGID: route.clientGID, remoteGID: route.serverGID,
+            trustID: connection.peerTrustID, shareID: connection.remoteShareID,
+            regionName: name, identity: identity, deadline: deadline,
+            writes: writesOnly)
+        try TLLinkRegionRecord.add(name, inDirectory: socketDirectory)
+        let attached = links.attach(request)
+        guard attached.code == 0, attached.attachment.folder != nil else {
+            TLLinkRegionRecord.remove(name, inDirectory: socketDirectory)
+            throw TLAgentLinks.failure(code: attached.code)
+        }
+        return TLBrokerLinkFolder(
+            attachment: attached.attachment, regionName: name,
+            recordDirectory: socketDirectory)
+    }
+
+    /// Stops the relay this broker holds up, if any. An RDMA data lane's
+    /// place on the Agent's link is given back here, before this returns,
+    /// rather than when the stopped relay's pumps return: the lane that
+    /// replaces it attaches next, and it must not be handed a link that
+    /// the stopped lane, its last channel, is about to retire.
     private func stopRelay() {
         let previous = relayStateLock.withLock { relayState.stop() }
         previous?.cancel()
+        previous?.detachLink()
     }
 
     private func relayFinished(_ completed: TLBrokerRelayJob) {
@@ -3810,7 +4478,9 @@ final class TLCredentialBroker: @unchecked Sendable {
         for connection: TLRemoteMountDefinition, peerTrust: TLPeerTrust,
         selection: TLConnectionTransportSelection,
         readLaneSockets: [String] = [],
-        metadataSocket: String? = nil
+        writeLaneSockets: [String] = [],
+        metadataSocket: String? = nil,
+        region: TLBrokerCredentialRegion? = nil
     ) throws -> Data {
         guard peerTrust.id == connection.peerTrustID,
               peerTrust.state == .active else {
@@ -3865,10 +4535,35 @@ final class TLCredentialBroker: @unchecked Sendable {
               Set(readLaneSockets).count == readLaneSockets.count,
               readLaneSockets.isEmpty || !initialTCP,
               metadataSocket.map({ !initialTCP && !readLaneSockets.contains($0) }) ?? true,
+              // The write lanes: none, or one for each read lane of a
+              // session that writes over RDMA, at paths no other member has.
+              writeLaneSockets.isEmpty
+                || (writeLaneSockets.count == readLaneSockets.count + 1
+                    && !initialTCP && connection.cachedAccess == .readWrite),
+              Set(writeLaneSockets).count == writeLaneSockets.count,
+              writeLaneSockets.allSatisfy({
+                  !readLaneSockets.contains($0) && $0 != metadataSocket
+              }),
               fallbackHost.count < 256,
               rdmaDevice.count < 64,
               !shareName.isEmpty, shareName.count <= 64 else {
             throw TLProductError.invalidConfiguration("unsafe broker credential dimensions")
+        }
+        // The record ends with the region an RDMA data lane shares with the
+        // Agent and the ID of the Agent's link (regionName, regionBytes,
+        // linkID). They stay zero in a credential that names no region: a
+        // TCP lane's and the metadata sibling's.
+        let regionName = Array((region?.name ?? "").utf8)
+        if let region {
+            guard !initialTCP,
+                  !regionName.isEmpty,
+                  regionName.count <= TLLinkRegionName.maximumBytes,
+                  !regionName.contains(0), region.bytes != 0,
+                  region.linkID.count == 16,
+                  region.linkID.contains(where: { $0 != 0 }) else {
+                throw TLProductError.invalidConfiguration(
+                    "unsafe broker credential region")
+            }
         }
         var bytes = [UInt8](repeating: 0, count: responseBytes)
         store(responseMagic, in: &bytes, at: 0)
@@ -3916,6 +4611,23 @@ final class TLCredentialBroker: @unchecked Sendable {
                 throw TLProductError.invalidConfiguration("invalid metadata broker path")
             }
             bytes.replaceSubrange(860..<(860 + encoded.count), with: encoded)
+        }
+        if let region {
+            bytes.replaceSubrange(
+                964..<(964 + regionName.count), with: regionName)
+            store(region.bytes, in: &bytes, at: 996)
+            bytes.replaceSubrange(1004..<1020, with: region.linkID)
+        }
+        // The count of the write lanes, then their socket paths.
+        store(UInt32(writeLaneSockets.count), in: &bytes, at: 1020)
+        for (index, path) in writeLaneSockets.enumerated() {
+            let encoded = Array(path.utf8)
+            guard !encoded.isEmpty, encoded.count < 104,
+                  !encoded.contains(0), path.hasPrefix("/") else {
+                throw TLProductError.invalidConfiguration("invalid write-lane broker path")
+            }
+            let offset = 1024 + index * 104
+            bytes.replaceSubrange(offset..<(offset + encoded.count), with: encoded)
         }
         return Data(bytes)
     }

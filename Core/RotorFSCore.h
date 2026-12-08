@@ -28,17 +28,25 @@
 // exchange record and the read slot, depth and payload geometry, which equal
 // the share values.
 enum {
-    // Protocol 28: a bounded ReadBatch beside compact single-read frames;
+    // Protocol 34: a bounded ReadBatch beside compact single-read frames;
     // reads striped in 4 MiB, so a 16 MiB read covers both lanes evenly;
-    // per-transaction RDMA read/write control on the lane QP; a batch's
-    // successor sent before its predecessor's ACK; operation 16, Changes,
-    // the serving Mac's folder change journal, which names the files that
-    // went away (TLShareChangeGone); an RDMA write that names its file ranges
-    // in a table and sends each message at its own length; a file's creation
-    // that opens the file and answers its read-write handle; and a data
-    // header whose checksum covers the header on every message and its
-    // payload on the messages it flags.
-    TLShareProtocolVersion = 28,
+    // per-transaction RDMA read/write control on the lane QP; a batch's or
+    // stream read's successor sent while the current read is in flight;
+    // operation 16, Changes, the serving Mac's folder change journal, which
+    // names the files that went away (TLShareChangeGone); an RDMA write that
+    // names its file ranges in a table; a file's creation that opens the file
+    // and answers its read-write handle; a data header whose checksum covers
+    // the header on every message and its payload on the messages it flags; a
+    // channel number, which the server's config hands an RDMA lane;
+    // fixed-length cells: every message on an RDMA lane's queue pair is a cell
+    // of one length, TLShareCellBytes (TLShareCellHeader); links: an RDMA lane
+    // is a channel on a link, a queue pair that a link hello made
+    // (TLShareFlagLink) and that the lane's hello names by linkID
+    // (TLShareFlagAttach), with no lane bringing a queue pair of its own;
+    // write lanes (TLShareFlagWriteLane) on writable RDMA sessions, each on
+    // the link of one of its read lanes; and a 24 MiB READ window
+    // (TLRangeWindowMessages = 24, 384 cells).
+    TLShareProtocolVersion = 34,
     TLShareReadBatchMaximum = 12,
     TLShareMaximumReadLanes = 4,
     TLShareReadStripeBytes = 4 * 1024 * 1024,
@@ -79,15 +87,11 @@ enum {
     TLShareRDMAProofVersion = 1,
     TLShareMaximumRDMARoutes = 8,
     TLShareGIDBytes = 16,
+    TLShareLinkIDBytes = 16,
     TLShareRDMAProofNonceBytes = 32,
-    TLShareUplinkMagic = 0x544c5355,      /* 'TLSU' client -> server control */
-    TLShareDownlinkMagic = 0x544c5357,    /* 'TLSW' server -> client write control */
-    TLShareRefusalMagic = 0x544c5358,     /* 'TLSX' refused read, in data receives */
-    TLShareControlFrameBytes = TLShareFrameBytes, /* one TN3205 frame */
-    TLShareUplinkWorkID = TLShareUplinkMagic,     /* wr_id of U and uplink SENDs */
-    TLShareDownlinkWorkID = TLShareDownlinkMagic, /* wr_id of downlink SEND/RECV */
-    /* A server lane polls its uplink this long after each step, then sleeps
-     * on TLS; a client idle for longer than the doorbell interval rings first. */
+    /* A server lane polls its receive queue this long after each step, then
+     * sleeps on TLS; a client idle for longer than the doorbell interval
+     * rings first. */
     TLShareUplinkKeepWarmMilliseconds = 1000,
     TLShareUplinkDoorbellMilliseconds = 500,
 };
@@ -120,7 +124,8 @@ typedef enum : uint32_t {
     TLShareOperationChanges = 16,
     TLShareOperationLookup = 17,
     TLShareOperationReadBatch = 18,
-    // Wakes an RDMA lane's uplink polling; no reply. See TLShareUplinkWire.
+    // Wakes an RDMA lane's server, which sleeps on TLS once it has polled
+    // its receive queue for TLShareUplinkKeepWarmMilliseconds; no reply.
     TLShareOperationDoorbell = 19,
 } TLShareOperation;
 
@@ -136,6 +141,23 @@ enum {
     TLShareFlagStripedRead = 1u << 6,
     // TLS-only metadata sibling of a live RDMA session; never a bulk lane.
     TLShareFlagMetadataOnly = 1u << 7,
+    /* The hello opens a channel on the link its linkID names, a queue pair
+     * a link hello between the two Macs made: on every RDMA lane's hello,
+     * and on no other. */
+    TLShareFlagAttach = 1u << 8,
+    /* A link hello: the hello makes a link, a proved queue pair with no
+     * channel, and asks for no session. Only with TLShareFlagAccessQuery and
+     * TLShareFlagRequireRDMA, no other flag and a zero linkID. Its config
+     * names the new link's ID and channel 0; sessions then open channels on
+     * the link with TLShareFlagAttach. */
+    TLShareFlagLink = 1u << 9,
+    /* A write lane of a live writable RDMA session: a lane that carries
+     * writes only, on the link of one of the session's read lanes. Only with
+     * TLShareFlagReadWrite and TLShareFlagAttach, the session's ID and
+     * secret, and that read lane's GIDs and linkID. reserved is
+     * lanes << 16 | lane as on a striped lane, and counts the session's
+     * write lanes, one for each of its read lanes, from 1. */
+    TLShareFlagWriteLane = 1u << 10,
     TLShareRequestFlagDirectory = 1u << 0,
     TLShareRequestFlagReplace = 1u << 1,
     TLShareRequestFlagOpenRead = 1u << 2,
@@ -209,6 +231,9 @@ typedef struct __attribute__((packed)) {
     uint8_t sessionSecret[TLShareSessionSecretBytes];
     uint8_t clientGID[TLShareGIDBytes];
     uint8_t serverGID[TLShareGIDBytes];
+    /* With TLShareFlagAttach, the ID of the link the hello opens a channel
+     * on, never zero; zero in every other hello, a link hello's too. */
+    uint8_t linkID[TLShareLinkIDBytes];
 } TLShareHelloWire;
 
 typedef struct __attribute__((packed)) {
@@ -229,7 +254,10 @@ enum {
 
 /* A separate, one-use nonce proves this QP. Never put a session resume
  * credential in an unencrypted RDMA frame. All integer fields are network
- * byte order; RDMA frames contain this record followed by zero padding. */
+ * byte order; RDMA frames contain this record followed by zero padding. A
+ * server that opened a channel for a hello with TLShareFlagAttach answers
+ * its config and then this record over TLS, with the role Accepted, the
+ * hello's GIDs and a zero nonce: no queue pair was proved. */
 typedef struct __attribute__((packed)) {
     uint32_t magic;
     uint32_t version;
@@ -250,11 +278,16 @@ typedef struct __attribute__((packed)) {
     uint32_t maximumRetries;
     uint32_t ackEveryBatches;
     uint32_t nameLength;
-    uint64_t totalBytes;
-    uint64_t freeBytes;
+    /* The ID of the link the RDMA lane this connection serves is a channel
+     * on: never zero, and the server's alone. Zero when the connection
+     * serves none. */
+    uint8_t linkID[TLShareLinkIDBytes];
     char shareName[64];
     uint32_t selectedTransport;
-    uint32_t reserved;
+    /* The channel number of the RDMA lane this connection serves: nonzero,
+     * and no other channel of its link has it. 0 when the connection serves
+     * none. */
+    uint32_t channel;
     uint8_t shareID[16];
     uint8_t trustID[TLShareTrustIDBytes];
     uint8_t sessionID[TLShareSessionIDBytes];
@@ -309,13 +342,12 @@ typedef struct __attribute__((packed)) {
     uint32_t reserved;
 } TLShareRequestWire;
 
-/* A batch read names up to TLShareReadBatchMaximum entries in one uplink
- * BATCH frame. Each entry produces one data frame with the batch requestID and
- * its zero-based entry sequence, and one READ_ACK covers the complete (at most
- * 12-frame) window. A BATCH sent while another batch is in flight names it in
- * ackRequestID ("follows"); its first group's frames follow the final group of
- * that batch's pass in progress and precede everything the server does about
- * that pass's READ_ACK. */
+/* A batch read names up to TLShareReadBatchMaximum entries in one BATCH
+ * request (TLShareCellRequest). The server sends the entries in order as DATA
+ * cells under the batch's requestID: each entry starts a new cell and the
+ * sequence counts cells across the batch, and one ACK closes it. A BATCH may
+ * be sent while another batch is in flight; the server sends its cells after
+ * the last cell of that batch's pass in progress. */
 typedef struct __attribute__((packed)) {
     uint64_t handle;
     uint64_t offset;
@@ -323,12 +355,12 @@ typedef struct __attribute__((packed)) {
     uint32_t reserved;
 } TLShareReadBatchEntryWire;
 
-/* One file range of an RDMA write: message 0 of the write is a table of the
- * WRITE frame's count of these, at most TLShareMaximumWriteExtents. The data
+/* One file range of an RDMA write: DATA cell 0 of the write is a table of the
+ * WRITE request's count of these, at most TLShareMaximumWriteExtents. The data
  * that follows is the ranges' bytes back to back in table order, and the
- * frame's length is the sum of their lengths. Each range is at least one byte
- * and ends at a signed file offset, and no two overlap, so a write split over
- * lanes can commit its parts at once. */
+ * request's length is the sum of their lengths. Each range is at least one
+ * byte and ends at a signed file offset, and no two overlap, so a write split
+ * over lanes can commit its parts at once. */
 typedef struct __attribute__((packed)) {
     uint64_t offset;
     uint64_t length;
@@ -399,108 +431,97 @@ typedef struct __attribute__((packed)) {
     uint8_t reserved[20];
 } TLShareDataHeader;
 
-/* RDMA control (share protocol 28). Every lane QP in an RDMA session carries
- * its per-transaction read and write control as fixed-size SEND frames of
- * exactly TLShareControlFrameBytes: the record, then zero padding. The server
- * keeps one standing receive (U) for the next uplink frame whenever that frame
- * can arrive, and never lets a data frame reach U or an uplink frame reach a
- * data receive. The records carry a CRC32 of every byte before the checksum,
- * a per-lane sequence (1 after the RDMA proof, +1 per uplink frame) and
- * increasing request IDs. They are not keyed: like the data, they rely on the
- * cable and the connection's nonce-bound RDMA proof. A lane carries at most
- * two read transactions: the one in flight and one successor batch. */
+/* The fixed-length cell: one RDMA message of the one length a queue pair of
+ * cells carries, so a receive need not know what arrives in it. Every cell is
+ * exactly TLShareCellBytes on the wire: the header, the payload, then
+ * padding, which the sender zeroes. A cell lives in a slab slot of
+ * TLShareCellSlotBytes, 17 frames of the receive ring. A Mac keeps up to
+ * TLShareCellReceiveDepth receives posted, 1,020 frames of the ring's 1,024,
+ * and at most TLShareCellSendDepth SENDs in flight. */
+enum {
+    TLShareCellMagic = 0x544c534c, /* 'TLSL', the first word of every cell */
+    TLShareCellHeaderBytes = 64,
+    TLShareCellPayloadBytes = 64 * 1024,
+    TLShareCellBytes = TLShareCellHeaderBytes + TLShareCellPayloadBytes,
+    TLShareCellSlotBytes = 17 * TLShareFrameBytes,
+    TLShareCellReceiveDepth = 60,
+    TLShareCellSendDepth = 48,
+};
+
+/* REQUEST opens a request and carries its TLShareCellRequest; DATA carries
+ * file bytes, or a write's table of ranges, from the side that has them; ACK
+ * answers DATA from the side that received it; FINAL is the server's end of a
+ * write, with its response record, or of a refused or cancelled request;
+ * CANCEL is the client's end of a request it gives up, a header alone. */
 typedef enum : uint32_t {
-    TLShareUplinkBatch = 1,
-    TLShareUplinkRead = 2,
-    TLShareUplinkWrite = 3,
-    TLShareUplinkReadAck = 4,
-    /* 5 is reserved and invalid. */
-} TLShareUplinkKind;
+    TLShareCellKindRequest = 1,
+    TLShareCellKindData = 2,
+    TLShareCellKindAck = 3,
+    TLShareCellKindFinal = 4,
+    TLShareCellKindCancel = 5,
+} TLShareCellKind;
 
+/* TLShareCellHeader.flags: payloadChecksum covers the payload; the server
+ * refused the request, on a FINAL only. */
+enum {
+    TLShareCellPayloadChecked = 1u << 0,
+    TLShareCellRefused = 1u << 1,
+};
+
+/* TLShareCellRequest.operation. */
 typedef enum : uint32_t {
-    TLShareDownlinkWindowAck = 1,
-    TLShareDownlinkFinal = 2,
-} TLShareDownlinkKind;
+    TLShareCellOperationBatch = 1,
+    TLShareCellOperationRead = 2,
+    TLShareCellOperationWrite = 3,
+} TLShareCellOperation;
 
-enum { TLShareDownlinkRefused = 1u << 0 };
-
-/* Client -> server. BATCH carries count entries and, in ackRequestID, the
- * batch it follows (0 when sent to an idle lane); READ carries handle, offset
- * and length; WRITE carries handle, in count the ranges of its table and in
- * length its data bytes; READ_ACK names the request it acknowledges with the
- * window end (or first bad frame) and status. Every field a kind does not use
- * is zero. */
+/* The first TLShareCellHeaderBytes of every cell. version is
+ * TLShareProtocolVersion and channel the lane's, from its TLShareConfigWire,
+ * never 0. sequence is a DATA cell's index in its request's data and the next
+ * index an ACK wants; offset is the offset of a DATA cell's first payload
+ * byte; status is an ACK's or a FINAL's, 0 or an errno. linkSequence is 1 on
+ * the first cell a Mac sends after the RDMA proof, then one more per cell of
+ * any kind, and 0 follows 0xFFFFFFFF. payloadChecksum is the CRC32 of the
+ * payload when the flags say TLShareCellPayloadChecked, by the rule of
+ * TLShareDataCheckEvery, and checksum the CRC32 of the 60 bytes before it.
+ * Every field a kind does not use is zero. */
 typedef struct __attribute__((packed)) {
     uint32_t magic;
     uint32_t version;
     uint32_t kind;
-    uint32_t count;
-    uint64_t sequence;
-    uint64_t ackRequestID;
-    uint64_t ackNext;
-    uint32_t ackStatus;
-    uint32_t reserved;
+    uint32_t channel;
     uint64_t requestID;
+    uint64_t sequence;
+    uint64_t offset;
+    uint32_t payloadBytes;
+    uint32_t flags;
+    uint32_t status;
+    uint32_t linkSequence;
+    uint32_t payloadChecksum;
+    uint32_t checksum;
+} TLShareCellHeader;
+
+/* A REQUEST cell's payload. BATCH carries count entries, at most
+ * TLShareReadBatchMaximum; READ carries handle, offset and length; WRITE
+ * carries handle, in count the ranges of its table and in length its data
+ * bytes. Every field an operation does not use is zero, and so is every
+ * entry past count. */
+typedef struct __attribute__((packed)) {
+    uint32_t operation;
+    uint32_t count;
     uint64_t handle;
     uint64_t offset;
     uint64_t length;
     TLShareReadBatchEntryWire entries[TLShareReadBatchMaximum];
-    uint32_t reserved2;
-    uint32_t checksum;
-} TLShareUplinkWire;
+} TLShareCellRequest;
 
-/* Server -> client, writes only: a window acknowledgement, or the final
- * result carrying the response record a final TLS Write response carried. */
-typedef struct __attribute__((packed)) {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t kind;
-    uint32_t flags;
-    uint64_t requestID;
-    uint64_t next;
-    uint32_t status;
-    uint32_t reserved;
-    TLShareResponseWire response;
-    uint32_t reserved2;
-    uint32_t checksum;
-} TLShareDownlinkWire;
-
-/* Server -> client in place of a data frame: a refused READ or BATCH fills
- * each receive the client posted for its first group with this header and
- * payloadBytes of zeros, so the frame is exactly the receive's length. Its
- * first 36 bytes line up with TLShareDataHeader; the magic tells them apart. */
-typedef struct __attribute__((packed)) {
-    uint32_t magic;
-    uint32_t version;
-    uint64_t requestID;
-    uint64_t sequence;
-    uint64_t logicalOffset;
-    uint32_t payloadBytes;
-    uint32_t status;
-    uint8_t reserved[20];
-    uint32_t checksum;
-} TLShareRefusalWire;
-
-/* A write is one uplink WRITE frame, then its messages in windows of
- * TLShareWindowMessages: message 0 holds its table of file ranges, and the
- * messages after it the data of those ranges back to back, a payload each and
- * the last one the rest (TLShareWriteExtentWire). Every message is sent at
- * exactly the length of its header and payload, which the frame's count and
- * length decide. The server posts a window's receives, at those lengths, only
- * after it admits the request; Thunderbolt holds each SEND until its receive
- * exists, so posting is both the readiness and the only flow control. Each
- * window but the last ends in a downlink WINDOW_ACK: status 0 with next at
- * the window end advances, EBADMSG with next inside the window resends from
- * it within the retry budget. The last window, a file error or a refusal ends
- * in the downlink FINAL, which carries the response a final Write response
- * carried. A refused write still sends its first window, which the server
- * absorbs. */
+/* A read's DATA cells travel in windows of TLRangeWindowMessages times
+ * TLRangePayloadBytes, 24 MiB or 384 cells, and the client answers each
+ * window with an ACK. A write's first window is its table and
+ * TLShareWindowMessages times TLSharePayloadBytes (12 MiB or 192 cells) of
+ * data, and each window after it 12 MiB more; the server answers each window
+ * but the last with an ACK, and the write with its FINAL. */
 enum { TLShareWindowMessages = TLShareDepth * TLShareAckEveryBatches };
-
-/* The client prepares the next write messages while up to TLShareDepth sends
- * are in flight, so its send ring is two batches deep; a slot is reused only
- * after the send that last used it completed. */
-enum { TLShareWriteSendSlots = 2 * TLShareDepth };
 
 /* ---- The range protocol: the RDMA peer exchange and the read geometry ------ */
 
@@ -511,7 +532,7 @@ enum {
     TLRangeSlotBytes = TLRangeFrameBytes * TLRangeSlotFrames,
     TLRangePayloadBytes = 1024 * 1024,
     TLRangeDepth = 3,
-    TLRangeAckEveryBatches = 4,
+    TLRangeAckEveryBatches = 8,
     TLRangeMaximumRetries = 3,
     TLRangePeerMagic = 0x544c5250,
 };
@@ -531,7 +552,7 @@ enum { TLRangeWindowMessages = TLRangeDepth * TLRangeAckEveryBatches };
 /* ---- The connection broker's protocol -------------------------------------- */
 
 enum {
-    TLConnectionBrokerProtocolVersion = 15,
+    TLConnectionBrokerProtocolVersion = 17,
     // Explicit standing-volume access; the authenticated peer still grants it.
     TLConnectionBrokerReadOnlyIntentMagic = 0x544c494f,
     TLConnectionBrokerReadWriteIntentMagic = 0x544c4957,
@@ -550,6 +571,9 @@ enum {
     TLConnectionBrokerDeviceNameBytes = 64,
     TLConnectionBrokerMaximumReadLanes = 4,
     TLConnectionBrokerSocketPathBytes = 104,
+    // A region's name as a credential carries it: a C string, zero padded,
+    // of at most TLRegionNameBytes bytes before its terminator.
+    TLConnectionBrokerRegionNameBytes = 32,
     TLConnectionBrokerFlagReadWrite = 1u << 0,
     TLConnectionBrokerFlagInitialTCP = 1u << 1,
 };
@@ -618,6 +642,21 @@ typedef struct __attribute__((packed)) {
     char readLaneSockets[TLConnectionBrokerMaximumReadLanes - 1][TLConnectionBrokerSocketPathBytes];
     // One optional metadata-only sibling. It is not a data lane and owns no QP.
     char metadataSocket[TLConnectionBrokerSocketPathBytes];
+    // The region an RDMA lane shares with the Agent, which runs the lane's
+    // cells on its link: the name of its shared memory object, a C string,
+    // zero padded, its length in bytes, and the ID of the link. Every RDMA
+    // lane's credential has one: the extension refuses one whose regionBytes
+    // is zero. A TCP session's credential and the metadata sibling's never
+    // have one, and their name and link ID are zero.
+    char regionName[TLConnectionBrokerRegionNameBytes];
+    uint64_t regionBytes;
+    uint8_t linkID[16];
+    // The session's write lanes: none, or one for each read lane, the primary
+    // among them, in the read lanes' order. Write lane n is on the route of
+    // read lane n. Only a primary's credential for a session that writes over
+    // RDMA lists any.
+    uint32_t writeLaneCount;
+    char writeLaneSockets[TLConnectionBrokerMaximumReadLanes][TLConnectionBrokerSocketPathBytes];
 } TLConnectionBrokerResponseWire;
 
 /* ---- The share server's local control -------------------------------------- */
@@ -645,6 +684,212 @@ typedef struct __attribute__((packed)) {
     char rdmaDevice[TLShareRDMADeviceBytes];
 } TLShareServerControlRequestWire;
 
+/* ---- The shared region ------------------------------------------------------ */
+
+/* The memory one mounted folder's lane shares with the Agent
+ * (CoreRust/src/region.rs): one POSIX shared memory object, which the Agent
+ * creates and the folder's extension maps. It is a head of TLRegionHeadBytes
+ * and then the extension's cache slab, slots of one length that each hold a
+ * cell as a slab holds it: TLRegionSlots slots of TLShareCellSlotBytes, so
+ * TLRegionBytes in all. The head is a ring of TLRegionRingDescriptors
+ * descriptors, by which the extension hands the Agent its requests, and
+ * TLRegionSeats seats, one for each request a lane has open: two reads and
+ * one write. Every integer is in native byte order, and the two processes
+ * read and write each one atomically. Like the protocol sections, this one
+ * declares the region whole, so that Swift's view checks its layout. A name
+ * of a shared memory object is at most TLRegionNameBytes long. */
+enum {
+    TLRegionMagic = 0x544c5247, /* 'TLRG', the first word of a region */
+    TLRegionVersion = 3,
+    TLRegionHeadBytes = 16 * 1024,
+    TLRegionRingDescriptors = 32,
+    TLRegionSeats = 3,
+    /* The slots a seat lists for a read: one for each cell of the longest
+     * read, TLShareBufferBankCount banks. */
+    TLRegionSeatSlots = 384,
+    /* The slots a seat lists for a write's cells that the Agent has not
+     * taken yet. */
+    TLRegionSeatFeed = 128,
+    TLRegionSlots = 2468,
+    TLRegionBytes = TLRegionHeadBytes + TLRegionSlots * TLShareCellSlotBytes,
+    TLRegionNameBytes = 31,
+};
+
+/* TLRegionHead.state, which the Agent writes. Pending: no channel is bound to
+ * the region yet. Attached: the Agent serves the ring. Lost: the link the
+ * folder ran on is retired. Failed: the Agent stopped serving the region,
+ * and error says why: it could bind no channel to it, or the extension broke
+ * the ring's rules or fed its write nothing in time. Detached: the Agent let
+ * the region go. Faulted: the Agent closed the folder's channel, alone, for
+ * a fault of the peer's, and error is its errno: a cell no open request
+ * expects, a read whose passes kept failing their checks, or no cell in
+ * time. The link is up. After Lost, Failed and Detached the lane has lost
+ * its transport; after Faulted it has not, and its session ended for the
+ * fault. */
+typedef enum : uint32_t {
+    TLRegionStatePending = 0,
+    TLRegionStateAttached = 1,
+    TLRegionStateLost = 2,
+    TLRegionStateFailed = 3,
+    TLRegionStateDetached = 4,
+    TLRegionStateFaulted = 5,
+} TLRegionState;
+
+/* TLRegionDescriptor.operation. Open: the seat's request, and for a read its
+ * slots, are written, a is how many slots the seat lists, and b is
+ * CLOCK_UPTIME_RAW in nanoseconds at the push, which the Agent reads only to
+ * time the descriptor's wait in the ring. Feed: the seat's feed lists b more
+ * cells of its write, from the cell whose sequence is a. Cancel: the
+ * extension gives the seat's request up. */
+typedef enum : uint32_t {
+    TLRegionOperationOpen = 1,
+    TLRegionOperationFeed = 2,
+    TLRegionOperationCancel = 3,
+} TLRegionOperation;
+
+/* TLRegionSeat.flags, which the Agent writes. Done: the request ended, and
+ * status holds its errno, 0 for success. Response: response holds a response
+ * record, a write's. Refused: the server refused the request. The Agent sets
+ * Done last, once status, ready or taken and the response are in place. */
+enum {
+    TLRegionSeatDone = 1u << 0,
+    TLRegionSeatResponse = 1u << 1,
+    TLRegionSeatRefused = 1u << 2,
+};
+
+/* One entry of the ring, which the extension writes and the Agent copies out
+ * and checks. id is the request's ID, which the extension draws, ascending
+ * and never 0. */
+typedef struct __attribute__((packed)) {
+    uint32_t operation;
+    uint32_t seat;
+    uint64_t id;
+    uint64_t a;
+    uint64_t b;
+} TLRegionDescriptor;
+
+/* One open request's place in the head. The extension writes request, slots,
+ * feed and sleeping, and the Agent reads them as untrusted input: request is
+ * the record as a REQUEST cell carries it; slots[i] is the slab slot that
+ * the read's DATA cell i is handed over under; feed[i % TLRegionSeatFeed] is the slot that
+ * holds the payload of the write's cell i; sleeping is nonzero while the
+ * extension sleeps on event. The Agent writes the rest, and the extension
+ * reads it: event counts the Agent's changes to this seat and to the head's
+ * state, and is the word the extension waits on; ready is the read's cells
+ * that are verified and handed over under their slots (TLRegionHead.cells),
+ * counted in order; status is the
+ * request's errno once it ended; taken is the write's cells the Agent copied
+ * out of their slots; rewind is the cell a write goes on from after a bad
+ * window, and pass counts those windows; retries counts the passes of a read
+ * the Agent asked for again; flags are the bits above; response is a write's
+ * response record; serving is the ID of the request all of these describe,
+ * and 0 while the seat serves none. When the Agent takes an OPEN it zeroes
+ * the words and the response of the request before, then stores serving,
+ * then counts the change in event, and the extension reads the words of the
+ * request it opened only once serving is that request's ID. The two
+ * processes' words lie on separate 128-byte cache lines. */
+typedef struct __attribute__((packed)) {
+    TLShareCellRequest request;
+    uint16_t slots[TLRegionSeatSlots];
+    uint16_t feed[TLRegionSeatFeed];
+    uint32_t sleeping;
+    uint8_t reservedExtension[60];
+    uint32_t event;
+    uint32_t ready;
+    uint32_t status;
+    uint32_t taken;
+    uint32_t rewind;
+    uint32_t pass;
+    uint32_t retries;
+    uint32_t flags;
+    uint64_t serving;
+    uint8_t reservedWords[24];
+    TLShareResponseWire response;
+    uint8_t reserved[448];
+} TLRegionSeat;
+
+/* The head. The Agent writes magic, version, regionBytes, slotBytes and slots
+ * once, before it hands the region's name out, then channel, state and error;
+ * the extension checks the first five when it maps the region and reads the
+ * rest. tail is the extension's count of the descriptors it wrote into ring,
+ * and head the Agent's count of those it took; a descriptor's place is its
+ * count modulo TLRegionRingDescriptors. waiting is the Agent's: the number of
+ * the wait its link's thread is about to begin, never 0, and 0 while it does
+ * not wait. rung is the extension's: the number of the last wait it rang the
+ * folder's bell for. The Agent stores waiting and then loads tail; the
+ * extension stores tail and then loads waiting, and rings once for each wait
+ * it finds there. cells is the Agent's too, and holds an entry for each slab
+ * slot: where the cell is that the Agent verified for that slot, as a read's
+ * DATA cell. The cell is not in the region. It stays in the slab of the
+ * folder's link, in the slot where it landed, which the extension maps
+ * read-only, and the entry is that slot's number plus one, or 0 for a slot
+ * the Agent handed no cell for. The extension reads the entry of a slot only
+ * for a cell that the seat's ready counts, and until it lists the slot for
+ * another cell. */
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t regionBytes;
+    uint32_t slotBytes;
+    uint32_t slots;
+    uint32_t channel;
+    uint32_t state;
+    uint32_t error;
+    uint32_t waiting;
+    uint8_t reservedAgent[24];
+    uint32_t tail;
+    uint32_t head;
+    uint32_t rung;
+    uint8_t reservedRing[52];
+    TLRegionDescriptor ring[TLRegionRingDescriptors];
+    TLRegionSeat seats[TLRegionSeats];
+    uint16_t cells[TLRegionSlots];
+    uint64_t reserved[519];
+} TLRegionHead;
+
+/* shm_open(2) with its mode as an argument like any other: the descriptor, or
+ * -1 with errno set. Swift cannot call a variadic function, and shm_open's
+ * mode is variadic. No product code calls it: the product core's tests make a
+ * region's name exist with it, and ask whether it does
+ * (Tests/TLProductCoreTests.swift): a test-only export. */
+int RotorFSSharedMemoryOpen(const char *name, int flags, int mode);
+
+/* Names the App Group that this process creates shared memory under, once,
+ * before it makes a link: a link's slab is a shared memory object
+ * (CoreRust/src/slab.rs), and in the sandbox such an object's name starts
+ * with one of the process's App Groups and a slash. 0, or EINVAL for no
+ * group, an empty one, or one that leaves a name fewer than eight characters
+ * of its own, and EALREADY when another group was named before. A process
+ * that names none is not sandboxed. */
+int RotorFSSetSharedMemoryGroup(const char *group);
+
+/* Names the Thunderbolt ports that carry no folder from now on, by their
+ * RDMA devices ("rdma_en5"): `count` terminated names, which replace those
+ * of the call before, and none for every port on. A port that is off has no
+ * route in a route list this process answers with, the share server makes no
+ * queue pair on it, RotorFSLinkProved finds no link on it and none is made
+ * on it. A link that is up on it stays up until RotorFSRetireFolderPorts.
+ * TLActiveThunderboltRDMADevices still lists the port: discovery and pairing
+ * use it as before. 0, or EINVAL for a count with no names, or a null name.
+ * One call at a time. */
+int RotorFSSetFolderPortsOff(const char *const *devices, size_t count);
+
+/* Retires every link that is up on a port that is off, so each folder still
+ * on it is interrupted, and records each such port once, in this process,
+ * as a link that ended (RotorFSLinkLostSince). The Agent calls it after it
+ * handed the folders on the port over to their other links, or stopped
+ * waiting for them. One call at a time, with RotorFSSetFolderPortsOff's,
+ * and never from a link's thread: the call waits for each link it
+ * retires. */
+void RotorFSRetireFolderPorts(void);
+
+/* How many links are up on a port that is off. A link goes when its last
+ * channel is detached, so one whose folders were all handed over is not
+ * counted; one that is held for a channel still to come, or that nothing
+ * was attached to yet, is. Zero after RotorFSRetireFolderPorts. Any
+ * thread. */
+size_t RotorFSFolderPortLinksUp(void);
+
 /* ---- The TLS relay ---------------------------------------------------------- */
 
 typedef struct RotorFSRelay RotorFSRelay;
@@ -669,7 +914,17 @@ typedef struct {
  * thread-safe and idempotent, shuts fd down and cancels the remote outside any
  * state lock, and does NOT close the descriptor. Destroy consumes the unique
  * handle after both pumps return; a stuck native operation must retain its
- * handle. */
+ * handle.
+ *
+ * The upload begins with the hello of the folder's extension
+ * (TLShareHelloWire), which reaches the server over a connection that
+ * presents the Agent's certificate. The relay passes its bytes on as they
+ * come, up to the last byte of the hello's flags, and passes that byte and
+ * what follows only if the flags have neither TLShareFlagLink nor
+ * TLShareFlagAttach: a link hello is the Agent's own to send, and an
+ * attaching hello passes only a relay bound to its attachment
+ * (RotorFSRelayCreateBound). A hello with either stops the relay, as cancel
+ * does, before the server has it whole, and the upload's pump returns. */
 RotorFSRelay *RotorFSRelayCreate(int fd, void *retainedRemote, const RotorFSRelayIO *);
 void RotorFSRelayPump(const RotorFSRelay *, bool upload);
 void RotorFSRelayCancel(const RotorFSRelay *);
@@ -741,7 +996,10 @@ typedef struct {
 } RotorFSBrokerPaths;
 /* A decoded credential. Each string is the response's validated bytes and
  * their length, 0 for a field the credential leaves out: address, host and
- * device are ASCII, the share name and socket paths UTF-8, kept as sent. */
+ * device are ASCII, the share name and socket paths UTF-8, kept as sent. The
+ * region the lane shares with the Agent is the ID of the Agent's link, the
+ * name of the region's shared memory object, terminated and zero padded, and
+ * its length in bytes: all zero for a credential with no region. */
 typedef struct {
     uint8_t address[TLConnectionBrokerAddressBytes];
     uint8_t host[TLConnectionBrokerFallbackHostBytes];
@@ -750,6 +1008,9 @@ typedef struct {
     uint8_t lanes[TLConnectionBrokerMaximumReadLanes - 1][TLConnectionBrokerSocketPathBytes];
     uint8_t metadataSocket[TLConnectionBrokerSocketPathBytes];
     uint8_t trust[16], share[16], client[16], server[16];
+    uint8_t link[16];
+    uint8_t regionName[TLConnectionBrokerRegionNameBytes];
+    uint64_t regionBytes;
     uint32_t nameLength;
     uint32_t laneCount; /* the read lanes beside the primary */
     uint16_t addressLength, hostLength, deviceLength;
@@ -757,6 +1018,9 @@ typedef struct {
     uint16_t metadataSocketLength;
     uint16_t port;
     bool writable, tcp;
+    uint32_t writerCount; /* the write lanes: none, or as many as the read lanes */
+    uint16_t writerLengths[TLConnectionBrokerMaximumReadLanes];
+    uint8_t writers[TLConnectionBrokerMaximumReadLanes][TLConnectionBrokerSocketPathBytes];
 } RotorFSBrokerCredential;
 typedef struct {
     int descriptor; /* owned only on successful credential exchange; otherwise -1 */
@@ -791,82 +1055,6 @@ RotorFSBrokerResult RotorFSBrokerExchange(const RotorFSBrokerPaths *, int pid,
  * which would hold no RDMA entitlement. */
 int TLActiveThunderboltRDMADevices(char *names, size_t nameBytes, int capacity);
 
-/* ---- RDMA resources and endpoints ------------------------------------------- */
-
-/* Rust selects the device and creates, owns and retires every librdma
- * resource of a queue pair (RotorFSCreateEndpoint creates them). Native code
- * reads borrowed aliases only, and stops every borrower before the owner is
- * destroyed. Any alias may be null. The slab's data slots take its first
- * dataBytes; control frames, if any, follow them. */
-typedef struct {
-    void *queuePair, *memoryRegion, *sendQueue, *receiveQueue;
-    void *protectionDomain, *context, *deviceList, *slab, *staging;
-    size_t slabBytes, dataBytes, stagingBytes;
-} RotorFSRDMAResources;
-typedef struct {
-    size_t remaining; /* process-local retired resource groups */
-    int error;
-    unsigned stage; /* 1 QP, 2 MR, 3 send CQ, 4 receive CQ, 5 PD, 6 device */
-} RotorFSRDMARetirement;
-
-typedef struct RotorFSRDMAOwner RotorFSRDMAOwner;
-typedef struct {
-    RotorFSRDMAOwner *owner;
-    RotorFSRDMAResources view; /* borrowed aliases, never retire/free this copy */
-    int error;
-    unsigned stage; /* 0 a group awaiting its reap; 1 slab, 2 staging, 3 PD,
-                      4 MR, 5 send CQ, 6 receive CQ, 7 QP, 8 capacity, 9 INIT */
-    size_t retained;
-    uint32_t sendWR, receiveWR;
-} RotorFSRDMACreated;
-/* Consume the unique owner exactly once after all borrowers stop and aliases
- * are cleared. Null is allowed. Failed destruction moves ownership to retirement.
- * Only tests call this: the volume concurrency suite's made-up verbs and
- * CoreRust/tests/verbs_resources.rs; the reader's cleanup destroys its owner
- * inside Rust. */
-RotorFSRDMARetirement RotorFSDestroyRDMAOwner(RotorFSRDMAOwner *);
-/* The owner's aliases, at an address that stays put until the owner is
- * destroyed; NULL for a NULL owner. Transfer loops read the queue pair, memory
- * region, completion queues and slab here instead of keeping copies. */
-const RotorFSRDMAResources *RotorFSRDMAOwnerView(const RotorFSRDMAOwner *);
-
-/* Rust creates every RDMA endpoint and brings every queue pair up: reader and
- * server lanes, peer proofs and route probes. A setup carries the owner and
- * its view, or the failed step, and the local peer record: the port's LID,
- * GID index 1, the queue pair's number, a random initial packet sequence
- * number and the GID. */
-typedef struct {
-    RotorFSRDMACreated created;
-    TLRangePeerWire peer;
-    const char *name; /* borrowed from the successfully owned device list */
-    int error;
-    unsigned stage; /* 1 prior retirement, 2 device list, 3 selection, 4 configuration, 5 allocation */
-} RotorFSEndpointSetup;
-
-/* An endpoint of the caller's geometry. Only tests call this: the volume
- * concurrency suite's made-up verbs (Tests/RotorFSVolumeVerbs.swift) lay its
- * readers' transports out with it, as CoreRust/tests/verbs_*.rs do theirs; the
- * reader's handshake, the peer proof and the route probe create theirs the
- * same way inside Rust. With a GID, the one active port 1 that carries it
- * at index 1 is selected, and must belong to the named device when a name is
- * given; without one, the one device by the name whose port 1 is active with
- * a valid GID is selected. The slab is zeroed, page-aligned and registered for
- * local write; its data slots take its first dataBytes, at most slabBytes. A
- * nonzero staging buffer is zeroed and page-aligned. Both queues take
- * workRequests and both completion queues take entries; verifyCapacity reads
- * the queue pair's capacity back and requires workRequests. The queue pair is
- * left in INIT. Name and GID are borrowed for the call. A failure reports the
- * step's own errno: librdma's for the device list, the step's for
- * allocation. */
-typedef struct {
-    const char *name;
-    const uint8_t *gid;
-    size_t slabBytes, dataBytes, stagingBytes;
-    uint32_t workRequests, entries;
-    bool verifyCapacity;
-} RotorFSEndpointConfig;
-RotorFSEndpointSetup RotorFSCreateEndpoint(const RotorFSEndpointConfig *);
-
 /* ---- The share reader ------------------------------------------------------- */
 
 /* A reader's session: failure, resume and verifier epochs, all Rust's. The
@@ -887,11 +1075,23 @@ typedef struct { uint8_t bytes[32]; size_t length; bool present; } RotorFSReader
 typedef struct { const uint8_t *bytes; size_t length; } RotorFSReaderText;
 /* A device or share name, up to 64 bytes of UTF-8. */
 typedef struct { uint8_t bytes[64]; size_t length; } RotorFSReaderName;
+/* The region a reader's lane shares with the Agent, as its credential names
+ * it: the name of the region's shared memory object, terminated and zero
+ * padded, its length in bytes, and the ID of the Agent's link. All zero for a
+ * session over TCP, which has no RDMA lane. */
+typedef struct {
+    uint8_t name[TLConnectionBrokerRegionNameBytes];
+    uint64_t bytes;
+    uint8_t link[16];
+} RotorFSReaderRegion;
 /* The RDMA route native holds for a reader: the device it asked for, empty
- * for none, and the client and server GIDs. */
+ * for none, the client and server GIDs, and the region its credential named.
+ * Native keeps the region as the core hands it over and gives it back with
+ * the route. */
 typedef struct {
     RotorFSReaderName device;
     RotorFSReaderBytes client, server;
+    RotorFSReaderRegion region;
 } RotorFSReaderRoute;
 /* A reader's identity and configuration, copied at creation. The broker
  * socket and root are as RotorFSBrokerPaths spells them (a socket path's
@@ -905,7 +1105,11 @@ typedef struct {
     const char *telemetryPath; /* NULL for none */
     int brokerPID;
     uint32_t laneCount, laneIndex;
-    bool trustPresent, sharePresent, brokerPresent, write, tcp;
+    /* writeLane: the reader is a write lane of its parent session. laneCount
+     * then counts the session's write lanes and laneIndex is the lane's
+     * number among them, from 0, which is the number of the read lane whose
+     * link it is on. */
+    bool trustPresent, sharePresent, brokerPresent, write, tcp, writeLane;
 } RotorFSReaderConfig;
 /* A lane reader native made: its owner, +1, and that owner's Rust reader. */
 typedef struct { void *native; RotorFSReader *core; } RotorFSReaderChild;
@@ -915,11 +1119,8 @@ typedef struct { void *native; RotorFSReader *core; } RotorFSReaderChild;
  * own monitor, and release can drop a lane reader's last reference, whose
  * dealloc destroys the lane's core.
  * route/select: the RDMA route native holds, and its replacement by a resumed
- * credential's. device: the requested device's name, which native keeps
- * through endpoint creation. publish: native takes the created owner and
- * publishes its view in RotorFSReaderStorage.transport; take: after cleanup's
- * join it clears the view and hands the owner back, or NULL, for Rust to
- * retire (RotorFSDestroyRDMAOwner). child: a connected lane reader from the
+ * credential's. The reader opens no RDMA device and holds no queue pair: its
+ * lane runs through the Agent's link. child: a connected lane reader from the
  * lane's configuration and route, consuming the descriptor; a NULL owner
  * reports the lane's RotorFSReaderConnect failure. event: a telemetry event,
  * its detail, fixed words and numbers the log carries public, and its text,
@@ -928,9 +1129,6 @@ typedef struct {
     void (*release)(void *);
     RotorFSReaderRoute (*route)(void *native);
     void (*select)(void *native, const RotorFSReaderRoute *);
-    const char *(*device)(void *native);
-    void (*publish)(void *native, const RotorFSEndpointSetup *);
-    RotorFSRDMAOwner *(*take)(void *native);
     RotorFSReaderChild (*child)(void *native, const RotorFSReaderConfig *, const RotorFSReaderRoute *,
         int descriptor, RotorFSReaderFailure *);
     void (*event)(const char *event, const char *detail, const char *text);
@@ -940,16 +1138,11 @@ typedef struct RotorFSMetadataState RotorFSMetadataState;
 typedef struct {
     /* Read only by CoreRust/tests/reader_session and the volume concurrency
      * suite, for the session exports they drive; the extension's reader
-     * borrows the transport slot alone. */
+     * borrows nothing here. */
     RotorFSReaderSession *session;
     /* Read and written only by the volume concurrency suite's fixtures
      * (struct RotorFSMetadataState below). */
     RotorFSMetadataState *metadata;
-    /* The view of the RDMA owner native holds, NULL without one; the reader
-     * posts and polls through it. Native sets it when the handshake publishes
-     * the owner (RotorFSRDMAOwnerView) and clears it when take hands the owner
-     * back. */
-    const RotorFSRDMAResources **transport;
 } RotorFSReaderStorage;
 /* One owner for session, worker/cache, accounting, identity, names and
  * operation records. native is the Objective-C object that owns the reader:
@@ -961,8 +1154,9 @@ typedef struct {
  * poll asks the broker every two seconds; a granted credential goes to the
  * volume made over this reader (RotorFSVolumeCreate), which runs the attempt
  * on its executor, or rebinds on the resume queue when there is none.
- * Destroy follows cancellation, worker join and DMA retirement, including
- * when the final native release occurs on the worker executor. The reader
+ * Destroy follows cancellation, the worker's join and the unmapping of the
+ * lane's region, including when the final native release occurs on the
+ * worker executor. The reader
  * creates its performance page at telemetryPath, counts its completed reads
  * and writes into it, creates a fresh one for each resumed session, and
  * closes it when it is invalidated or destroyed. */
@@ -970,7 +1164,7 @@ RotorFSReader *RotorFSReaderCreate(void *native, const RotorFSReaderConfig *,
     const RotorFSReaderNativeIO *);
 RotorFSReaderStorage RotorFSReaderBorrowStorage(RotorFSReader *);
 /* The share's name as its server spelled it, and the transport's: the RDMA
- * device the endpoint opened, or authenticated_tcp. Empty until the handshake
+ * device the lane's link is on, or authenticated_tcp. Empty until the handshake
  * names them. Only the tests read the transport's. */
 RotorFSReaderName RotorFSReaderShareName(const RotorFSReader *);
 RotorFSReaderName RotorFSReaderDeviceName(const RotorFSReader *);
@@ -983,9 +1177,9 @@ uint32_t RotorFSReaderCaseFormat(const RotorFSReader *);
 /* Cleanup retires a reader whose native initialization failed; the caller
  * excludes every other operation. Invalidate stops a mounted reader for good,
  * from a retained native owner, and enters the reader's monitor. DestroyCore
- * runs only from native dealloc: cleanup joins every CPU user, has native hand
- * the RDMA owner back (RotorFSReaderNativeIO.take) and retires it, then the
- * core's allocations go. None of them retains the native owner, and stream
+ * runs only from native dealloc: cleanup joins every CPU user and lets the
+ * lane's port to the Agent go, which unmaps its region, then the core's
+ * allocations go. None of them retains the native owner, and stream
  * jobs keep only the retain they took at submission: a job may be finishing
  * on its executor, where the join returns at once. All accept NULL. */
 void RotorFSReaderCleanup(RotorFSReader *);
@@ -1005,6 +1199,16 @@ bool RotorFSReaderConnect(RotorFSReader *, int descriptor, RotorFSReaderFailure 
  * The whole family is published or none of it; a failure fails the session
  * terminally. */
 bool RotorFSReaderAdmitLanes(RotorFSReader *, const RotorFSReaderText *sockets, size_t count,
+    RotorFSReaderFailure *);
+/* Admits the session's write lanes at count broker sockets, UTF-8 paths
+ * borrowed for the call, one for each read lane in the read lanes' order,
+ * after RotorFSReaderAdmitLanes: Rust asks the broker for each lane's
+ * credential, checks that it writes and names the route and the link of the
+ * read lane of its number, and has native connect a lane reader over it
+ * (RotorFSReaderNativeIO.child, with writeLane set). All of them are
+ * published or none; a failure fails the session terminally. A count of 0
+ * admits none, for a session that does not write or runs over TCP. */
+bool RotorFSReaderAdmitWriteLanes(RotorFSReader *, const RotorFSReaderText *sockets, size_t count,
     RotorFSReaderFailure *);
 /* Attaches the metadata sibling at the broker socket socket, a UTF-8 path
  * borrowed for the call, empty for none: none for authenticated TCP, required
@@ -1086,8 +1290,8 @@ typedef struct { bool success; RotorFSReaderFailure failure; } RotorFSReaderRead
  * native owner retained through return; internal streaming runs on Rust's
  * serial worker executor, which never takes that monitor, under Rust's worker
  * condition. The payload pointer is a synchronous borrow and never escapes.
- * Rust posts and polls the lane's queue pair directly, through the view in
- * RotorFSReaderStorage.transport. Only the reader session tests and the
+ * An RDMA lane's cells reach it through its port to the Agent, which owns
+ * the queue pair they travel on. Only the reader session tests and the
  * volume suites call it; the volume reads through the core directly. The
  * suites take its declaration from here rather than declaring it in Swift:
  * it returns a C record by value, which only a C declaration receives. */
@@ -1144,6 +1348,10 @@ typedef struct {
      * transaction returned, and the summed time from each such reply's submission
      * to that return: the latency the early reply saved at most. */
     uint64_t verifiedReplies, verifiedReplyLeadNS;
+    /* The extension's waits for a seat's count of changes that did not find it
+     * changed at once, those of them that slept in the kernel after their spin,
+     * and the time those sleeps took (CoreRust/src/region.rs, await_event). */
+    uint64_t eventWaits, eventSleeps, eventSleepNS;
 } RotorFSReadProfileSnapshot;
 
 RotorFSReadProfileSnapshot RotorFSReadProfileReadSnapshot(void);
@@ -1165,6 +1373,48 @@ void RotorFSReadReportOpen(void);
  * report another thread is taking is not waited for. A first report opens the
  * first window and covers nothing. */
 bool RotorFSReadReportTake(bool force, RotorFSReadReport *report);
+
+/* Process-cumulative write diagnostics (CoreRust/src/write_profile.rs); relaxed
+ * loads are not one atomic transaction. Subtract snapshots from the same
+ * process. Times are nanoseconds. These counters change nothing a write does,
+ * nor the performance page or the wire layout. */
+typedef struct {
+    /* The writes the volume admitted into its buffer, and their bytes. */
+    uint64_t writes, writeBytes;
+    /* The writes that waited on FSKit's queue before the volume admitted or
+     * refused them, the time they waited, and the longest wait since the
+     * previous snapshot taken, which starts again from zero with each. */
+    uint64_t waits, waitNS, waitLineMaxNS;
+    /* Those waits by what the write found when its wait began: a buffer with
+     * no room, a read of its file that it conflicts with, or an operation on
+     * the volume or its file, or a hold. */
+    uint64_t waitsFull, waitsReads, waitsFenced;
+    /* The flushes that sent at least one batch, and the time each held the
+     * volume's executor, its waits included. */
+    uint64_t flushes, flushNS;
+    /* The batches sent, their bytes, and those that failed. */
+    uint64_t batches, batchBytes, batchFailures;
+    /* The batches' time on the executor: waiting for a first write's copy,
+     * waiting for the reads in flight to retire, and sending, the open of the
+     * file's handle included. */
+    uint64_t batchCopyWaitNS, batchReadWaitNS, batchSendNS;
+    /* The times a write ended the reads on its lanes before it went out, and
+     * the time that took, which lies within the batches' sending. */
+    uint64_t drains, drainNS;
+} RotorFSWriteProfileSnapshot;
+/* Writes the counters to *snapshot when a line is due, which none is before
+ * the process's first write: when force asks for one, or when a write was
+ * admitted, waited or sent since the latest snapshot taken and a second has
+ * passed since it. Without force, a snapshot another thread is taking is not
+ * waited for. */
+bool RotorFSWriteProfileTake(bool force, RotorFSWriteProfileSnapshot *snapshot);
+
+/* Read warmth (CoreRust/src/read_warmth.rs): while reads of a mounted folder
+ * stream, one thread of the process stays busy, which keeps the processor's
+ * clock up where macOS runs the read path. This lets the process do so, or
+ * not; it may until told otherwise. A read that starts after a change follows
+ * it. */
+void RotorFSReadWarmthAllow(bool allowed);
 
 /* Client read timeline: events as three words each (CLOCK_UPTIME_RAW
  * nanoseconds; kind << 56 | lane << 48 | value; id), oldest first. Drain
@@ -1699,7 +1949,10 @@ int RotorFSPeerProofRun(const RotorFSPeerProofConfig *, char *failure,
  * within timeout milliseconds, retained for Rust, which cancels and
  * releases it: the channel, or NULL with *error set. The probe fetches the
  * server's route list, then proves the routes in order from the exact local
- * device and GID it started on, and writes the first proven one. */
+ * device and GID it started on, and writes the first proven one. A probe that
+ * fails with ENOMEM says one thing: the RDMA device refused one of the
+ * probe's own queue pairs with ENOMEM, because other processes hold those the
+ * port gives. Any other step that fails with ENOMEM answers ENOBUFS. */
 typedef struct {
     const char *address;
     uint16_t port;
@@ -1718,6 +1971,198 @@ int RotorFSRouteProbeRun(const RotorFSRouteProbeConfig *, char *failure,
 
 /* Sets a run's stop flag. Safe from any thread, and idempotent. */
 void RotorFSHelperRequestStop(atomic_int *stop);
+
+/* ---- The Agent's links ------------------------------------------------------ */
+
+/* A Mac that mounts a peer's folders keeps one link to that peer over each
+ * route: one proved queue pair, which the Agent owns, and on which each
+ * folder's lane is a channel (CoreRust/src/link_client.rs). A folder's
+ * extension reaches its channel through a region of shared memory, which the
+ * Agent creates and the extension maps (the shared region, above). The
+ * extension still sends its own hello, with TLShareFlagAttach and the link's
+ * ID, through the Agent's relay, and the server's config names the channel.
+ * The Agent takes the channel's number from that config as it passes the
+ * relay, never from the extension. */
+
+/* One folder's attachment to a link: its region and, once bound, its channel.
+ * RotorFSLinkAttach hands out one reference to it, which RotorFSLinkDetach
+ * takes back. From its making until it is detached, or until its bind fails,
+ * the attachment holds its link: the link does not retire for want of a
+ * channel while it is held, as it otherwise does when its last channel is
+ * detached. */
+typedef struct RotorFSLinkFolder RotorFSLinkFolder;
+
+/* One folder's attachment, as its host asks for it. The link goes to the peer
+ * whose TLS sessions present the certificate peerFingerprint, 64 hex digits
+ * in either case, from this Mac's RDMA device `device` and its GID localGID
+ * there to the peer's GID remoteGID. share and trust name a share of that
+ * peer this Mac's certificate is trusted on, and the trust: the link hello is
+ * sent to that share's port, at address and port. connect opens an
+ * authenticated channel to address and port pinned to peerFingerprint within
+ * timeout milliseconds, retained for Rust, which cancels and releases it: the
+ * channel, or NULL with *error set. It has a route probe's shape, and it is
+ * called only when a link has to be made, at most once per call, on the
+ * calling thread. regionName is the name of the shared memory object the
+ * folder's region is created as, which must not exist: 1 to
+ * TLRegionNameBytes bytes, in the sandbox under the shared-memory App Group.
+ * A link hello's reads end with EINTR once *stop is nonzero, each within 250
+ * ms, and so does each wait of the call; stop may be NULL. deadline is a time
+ * of the raw monotonic clock (CLOCK_MONOTONIC_RAW), in seconds, by which the
+ * call's waits end, with ETIMEDOUT, or zero for none. stop and deadline are
+ * this call's own: they end no other call that waits for the same link. Rust
+ * keeps no pointer of the configuration after the call returns. */
+typedef struct {
+    const char *address;
+    uint16_t port;
+    const char *device;
+    const char *peerFingerprint;
+    uint8_t localGID[16], remoteGID[16], trust[16], share[16];
+    const char *regionName;
+    const RotorFSChannelIO *channelIO;
+    void *context;
+    void *(*connect)(void *context, const char *address, uint16_t port,
+        const char *peerFingerprint, int timeout, int *error);
+    const atomic_int *stop;
+    double deadline;
+} RotorFSLinkConfig;
+
+/* What an attach hands its host: the attachment, the length of the folder's
+ * region, and the ID of the link. The folder's credential carries the
+ * region's name, that length and that ID to the extension, which maps the
+ * region and names the ID in its attaching hello. */
+typedef struct {
+    RotorFSLinkFolder *folder;
+    uint64_t regionBytes;
+    uint8_t linkID[16];
+} RotorFSLinkAttachment;
+
+/* Ensures this Mac's link to the peer over the route, and makes the folder's
+ * attachment to it: 0 with *out filled, or an errno with *out zeroed. A link
+ * that is up is used as it is, with no channel opened. Otherwise the call
+ * makes one: it calls connect, sends a link hello, and runs the route
+ * exchange and the proof on a new queue pair, which takes at most 2 s for the
+ * connect and 2 s for the rest. Any thread may call this, and several at
+ * once: one call at a time makes a link to a peer over a route, and the
+ * others wait for it and take the link it made, or its error. An error that
+ * call's own stop or deadline caused is that call's alone: a call that waited
+ * for it makes the link itself. A call that gave way to the peer's link hello
+ * waits up to 10 s for the link the peer brings. With a deadline, each of
+ * these waits ends by it; a link that is up is taken whatever it says. The
+ * region is created in the state TLRegionStatePending. A link that retired
+ * between the moment the call found it and the moment its attachment held it
+ * is ensured again: one call makes one link at most.
+ *
+ * EINVAL is an incomplete configuration, a fingerprint that is not 64 hex
+ * digits, a GID that is none, or a zero share or trust; ENAMETOOLONG a region
+ * name longer than TLRegionNameBytes; EEXIST a region name that exists. EACCES
+ * is a channel whose TLS peer presents another certificate, and a share that
+ * does not trust this Mac's. ENOMEM is a queue pair the RDMA device refused
+ * with ENOMEM, and nothing else: a Thunderbolt port gives all the processes
+ * of a Mac a few queue pairs between them, and other processes hold them.
+ * The host then connects the folder over a slower route, and says why. Any
+ * other step that fails with ENOMEM answers ENOBUFS: a slab or a region that
+ * could not be allocated, the host's connect, a transfer, the peer's status.
+ * ETIMEDOUT is a wait that reached the deadline, or 10 s with no link from a
+ * peer the call gave way to; EINTR a call whose stop was set. Any other errno
+ * is that of the step that failed. A new link that nothing holds and no folder is bound
+ * to within 10 s retires. */
+int RotorFSLinkAttach(const RotorFSLinkConfig *, RotorFSLinkAttachment *out);
+/* Ensures the link as RotorFSLinkAttach does and makes the attachment of a
+ * folder's write lane to it: the link is the one the folder's read lane on
+ * the same route is on. The attachment's channel opens writes only, so the
+ * link adds no extent of its slab for it, and the relay bound to it
+ * (RotorFSRelayCreateBound) passes the lane's extension the folder's bell
+ * alone, with no slab and no pipe. Everything else is as for
+ * RotorFSLinkAttach. */
+int RotorFSLinkAttachWriter(const RotorFSLinkConfig *, RotorFSLinkAttachment *out);
+
+/* Binds a folder's attachment to the channel that config names: the
+ * TLShareConfigWire the server sent in answer to the attaching hello of the
+ * folder's extension, length bytes, which must be the record's size. The
+ * config must be this build's, with no status, for the RDMA transport, on
+ * the attachment's link, with a channel number. On success the folder's
+ * channel is open on the link, the region reads TLRegionStateAttached, and
+ * its name is unlinked: the extension maps the region before it sends its
+ * hello. On any failure the region reads TLRegionStateFailed with the errno,
+ * its name is unlinked, the attachment holds its link no longer, and it
+ * stays failed with that errno:
+ * the config's status when it has one, EPROTO for a config that is not as
+ * above, or what the link refused the channel with. ESTALE says the server
+ * no longer has the link: the link is then retired, every other folder on it
+ * reads TLRegionStateLost, and the next RotorFSLinkAttach for the peer and
+ * route makes a new link. A bound attachment answers EALREADY and stays
+ * bound, and a detached one ECANCELED; EINVAL is a NULL argument or another
+ * length, and changes nothing.
+ *
+ * Any thread may call this while the caller holds the attachment. It waits
+ * for the link's thread, which applies it between two turns. A relay made
+ * with RotorFSRelayCreateBound makes this call itself. */
+int RotorFSLinkBind(RotorFSLinkFolder *, const uint8_t *config, size_t length);
+
+/* Wakes the thread of the attachment's link, which then polls for its
+ * keep-warm time. Any thread may call this; it never waits. A NULL
+ * attachment is ignored. */
+void RotorFSLinkWake(const RotorFSLinkFolder *);
+
+/* Lets a folder's attachment go, and takes back the reference
+ * RotorFSLinkAttach handed out: the caller uses the pointer no more. A bound
+ * attachment's channel is detached from the link, and the attachment's hold
+ * on the link is given back. The link retires, and its queue pair is
+ * destroyed, when that leaves it with no channel and no attachment that
+ * holds it; a link nothing was ever bound to is left as new, and retires
+ * 10 s after it was made. An attachment that was never bound reads
+ * TLRegionStateDetached. The region's name is unlinked if it still was
+ * linked. The call waits for the link's thread, which drops the channel
+ * before the call returns, so nothing is handed over under the region's
+ * slots afterwards;
+ * the call that retires the link returns once the queue pair is destroyed. Any thread may call it, for each attachment once; a relay the
+ * attachment was given to may still run, and binds nothing afterwards. A
+ * NULL attachment is ignored. */
+void RotorFSLinkDetach(RotorFSLinkFolder *);
+
+/* Whether this Mac has a link up to the peer whose TLS sessions present
+ * peerFingerprint, 64 hex digits in either case, that it made from its RDMA
+ * device `device`: the route is proved, and a probe of it needs no queue
+ * pair of its own. On true the route's GIDs are copied to localGID and
+ * remoteGID, 16 bytes each, where they are not NULL. Any thread may call
+ * this; it never waits. The link may retire at any moment afterwards. */
+bool RotorFSLinkProved(const char *peerFingerprint, const char *device,
+    uint8_t *localGID, uint8_t *remoteGID);
+
+/* RotorFSRelayCreate, for the relay of the connection on which a folder's
+ * extension sends its attaching hello. Everything RotorFSRelayCreate says
+ * holds, but for the hello, whose rule is the one below; failure, which a
+ * NULL attachment is too, consumes nothing. The relay
+ * takes a reference of its own to the attachment, so RotorFSLinkDetach may
+ * come before or after RotorFSRelayDestroy.
+ *
+ * Its upload holds the extension's hello until it has all of it, the size
+ * of TLShareHelloWire, and passes it on, with what follows, only if it is
+ * the attachment's own: one with TLShareFlagAttach, with neither
+ * TLShareFlagLink nor TLShareFlagAccessQuery, whose clientGID, serverGID and
+ * linkID are the two GIDs and the ID of the attachment's link. Any other
+ * hello stops the relay, as cancel does, with nothing passed to the remote,
+ * and both pumps return. So the ESTALE a bind then answers (RotorFSLinkBind)
+ * is the server's word about that link, and about none the extension chose.
+ *
+ * Beyond the hello the relay moves the same bytes, none changed and none
+ * held back. Its download copies its first bytes as they pass, the size of
+ * TLShareConfigWire:
+ * the server's answer to the extension's hello. Once the last of them is
+ * written to the local socket it binds the attachment, as RotorFSLinkBind
+ * does, on the download's thread, and it writes the byte behind the config
+ * only when the bind has returned 0. So the extension reads nothing the
+ * server sent after its config, its Accepted first, before the folder's
+ * channel is open on the link and the region reads TLRegionStateAttached; it
+ * may read the config itself sooner. A bind that fails ends the download as
+ * a failed write does: the pump returns with the config passed on and
+ * nothing behind it.
+ *
+ * Its upload wakes the link's thread, as RotorFSLinkWake does, for each read
+ * of the local socket that brought bytes, before it writes them to the
+ * remote: the extension's doorbell passes there. */
+RotorFSRelay *RotorFSRelayCreateBound(int fd, void *retainedRemote,
+    const RotorFSRelayIO *, const RotorFSLinkFolder *);
 
 /* ---- The link watcher -------------------------------------------------------- */
 
