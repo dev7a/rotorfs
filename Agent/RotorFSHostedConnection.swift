@@ -59,6 +59,9 @@ protocol RotorFSHostedConnectionHandle: AnyObject, Sendable {
     /// handover once the volume drained, or `connection_handover_refused`
     /// and keeps running.
     func requestHandover()
+    /// The RDMA devices the session's lanes run over, once it has chosen
+    /// them; none before, and none for a session over the network.
+    var linkDevices: [String] { get }
     func waitForExit(until deadline: DispatchTime) -> Bool
     /// Joins the ended session and releases its channel. Returns false,
     /// releasing nothing, while it still runs.

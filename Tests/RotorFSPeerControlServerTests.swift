@@ -187,13 +187,24 @@ private final class RotorFSPeerControlServerFixtureListener:
     private let failWhenStarted: Bool
     private let state = RotorFSPeerControlServerTestBox(
         (started: false, cancelled: false))
+    private let announced: RotorFSPeerControlServerTestBox<
+        RotorFSPeerControlListenerAnnouncement>
 
     init(
         failure: @escaping @Sendable (String) -> Void,
-        failWhenStarted: Bool = false
+        failWhenStarted: Bool = false,
+        announcement: RotorFSPeerControlListenerAnnouncement = .announced
     ) {
         self.failure = failure
         self.failWhenStarted = failWhenStarted
+        announced = RotorFSPeerControlServerTestBox(announcement)
+    }
+
+    var announcement: RotorFSPeerControlListenerAnnouncement {
+        announced.get()
+    }
+    func set(_ value: RotorFSPeerControlListenerAnnouncement) {
+        announced.withLock { $0 = value }
     }
 
     func start() {
@@ -216,10 +227,12 @@ private final class RotorFSPeerControlServerListenerRecorder:
     func make(
         _ configuration: RotorFSPeerControlListenerConfiguration,
         failure: @escaping @Sendable (String) -> Void,
-        failWhenStarted: Bool = false
+        failWhenStarted: Bool = false,
+        announcement: RotorFSPeerControlListenerAnnouncement = .announced
     ) -> RotorFSPeerControlServerFixtureListener {
         let listener = RotorFSPeerControlServerFixtureListener(
-            failure: failure, failWhenStarted: failWhenStarted)
+            failure: failure, failWhenStarted: failWhenStarted,
+            announcement: announcement)
         values.withLock {
             $0.configurations.append(configuration)
             $0.listeners.append(listener)
@@ -369,6 +382,8 @@ struct RotorFSPeerControlServerTests {
         try testListenersFollowTrust()
         try testUnreadableThunderboltKeepsStandaloneListeners()
         try testRunLoopBoundsListenerFailureRetries()
+        try testUnannouncedListenersStartAgainWithLocalNetwork()
+        try testRunLoopAnnouncesOnceLocalNetworkIsAllowed()
         try testProofProviderUsesExactHelperBinding()
         try testDurableMutualTrustTransaction()
         try testActivationRecoveryAfterLostReplyAndRuntimeFailure()
@@ -1152,6 +1167,30 @@ struct RotorFSPeerControlServerTests {
             "missing physical MAC, RDMA evidence, or local link scope was accepted")
         try check(evidence(redacted).isEmpty && ports(redacted) == ["en7"],
                   "a redacted hardware address made the port the cable is in read as dead")
+        // A development build's getifaddrs redacts every port; the
+        // reading takes SystemConfiguration's address for it, and the
+        // port stands as evidence again.
+        let running = IFF_UP | IFF_RUNNING
+        let list = RotorFSInterfaceListFixture()
+        list.link("en0", index: 5, address: [0x02, 0, 0, 0, 0, 0], flags: running)
+        list.link("en7", index: 7, address: [0x02, 0, 0, 0, 0, 0], flags: running)
+        list.inet6("en7", "fe80::1", scope: 7, flags: running)
+        func listed(_ hardwareAddresses: [String: String]) -> RotorFSInterfaceSnapshot? {
+            RotorFSInterfaceSnapshot(
+                entries: list.first, hardwareAddresses: { hardwareAddresses },
+                addressFlags: { _, _ in secured })
+        }
+        guard let joined = listed([
+                  "en0": "36:00:00:00:00:10", "en7": "36:00:00:00:00:07",
+              ]),
+              let unjoined = listed([:]) else {
+            throw RotorFSPeerControlServerTestFailure(
+                description: "a consistent interface list was read as no reading")
+        }
+        try check(evidence(joined) == verified && ports(joined) == ["en7"],
+                  "SystemConfiguration's hardware address did not make a redacted port evidence")
+        try check(evidence(unjoined).isEmpty && ports(unjoined) == ["en7"],
+                  "a redacted port with no SystemConfiguration address stood as evidence")
         let secondAddress = changing {
             $0.ipv6Addresses.append(IPv6Address(address: "fe80::2%en7", flags: secured))
         }
@@ -1282,6 +1321,8 @@ struct RotorFSPeerControlServerTests {
                 linkLayerAddresses: [linkLayerAddress])
         }
         func portedDiscovery(
+            portsOff: Set<String> = [],
+            peerPorts: [RotorFSPeerPort]? = nil,
             identity: @escaping @Sendable (UInt32) -> String
         ) -> RotorFSPeerDiscovery {
             RotorFSPeerDiscovery(system: RotorFSPeerDiscoverySystem(
@@ -1313,7 +1354,9 @@ struct RotorFSPeerControlServerTests {
                 },
                 linkClass: { _ in .unknown },
                 standaloneInterfaces: { [port, secondPort, unusablePort] },
-                portLabel: { $0 == "en7" ? "Thunderbolt 4" : "Thunderbolt 3" }))
+                portLabel: { $0 == "en7" ? "Thunderbolt 4" : "Thunderbolt 3" },
+                folderPortsOff: { portsOff },
+                peerPorts: { $0 == peerFingerprint ? peerPorts : nil }))
         }
         let folded = try portedDiscovery(identity: { _ in peerFingerprint })
             .scan().peers.only
@@ -1322,6 +1365,170 @@ struct RotorFSPeerControlServerTests {
                   folded?.linkCount == 2 && folded?.standaloneLinkCount == 2 &&
                   folded?.portLabel == "Thunderbolt 4",
                   "cables to one Mac did not fold into one card on the lowest-numbered usable port")
+        try check(folded?.folderLinkCount == 2,
+                  "with every port on, every link may carry folders")
+        // A port the user turned off for RotorFS is still a link: the Mac
+        // is found and paired on it, and the card is unchanged. It is no
+        // lane and no folder route, so the two counts a folder's route is
+        // chosen by leave it out.
+        let oneOff = try portedDiscovery(
+            portsOff: ["en10"], identity: { _ in peerFingerprint }).scan().peers.only
+        try check(oneOff?.isEnabled == true && oneOff?.bridgeMember == "en7" &&
+                  oneOff?.linkCount == 2 && oneOff?.standaloneLinkCount == 1 &&
+                  oneOff?.folderLinkCount == 1,
+                  "a port that is off for folders was counted as a lane")
+        let allOff = try portedDiscovery(
+            portsOff: ["en7", "en10", "en3"], identity: { _ in peerFingerprint })
+            .scan().peers.only
+        try check(allOff?.isEnabled == true && allOff?.mappingState == .ready &&
+                  allOff?.linkCount == 2 && allOff?.standaloneLinkCount == 0 &&
+                  allOff?.folderLinkCount == 0 && allOff?.portLabel == "Thunderbolt 4",
+                  "a Mac whose every port is off for folders must still be found for pairing, with no folder link")
+        // Each link's two ends. This Mac's end is the port the contact was
+        // found on. The other end is known once that Mac, paired with this
+        // one, has listed its ports: the contact's hardware address is the
+        // far port's own. A Mac that has listed nothing has every port on.
+        try check(folded?.links == [
+            RotorFSPeerLink(localPort: "en7", remotePort: nil, isOffHere: false),
+            RotorFSPeerLink(localPort: "en10", remotePort: nil, isOffHere: false),
+        ],
+                  "a Mac that listed no port had a link's far end named: \(String(describing: folded?.links))")
+        try check(oneOff?.links?.map(\.isOffHere) == [false, true] &&
+                  oneOff?.links?.map(\.carriesFolders) == [true, false],
+                  "a link on a port that is off here must say so")
+        let farLeft = RotorFSPeerPort(
+            receptacle: 1, face: "back", slot: "left",
+            linkLayerAddress: "36:00:00:00:00:07", isOff: false)
+        let farRight = RotorFSPeerPort(
+            receptacle: 4, face: "back", slot: "right",
+            linkLayerAddress: "36:00:00:00:00:0a", isOff: true)
+        let unplugged = RotorFSPeerPort(
+            receptacle: 2, face: "back", slot: "leftmiddle",
+            linkLayerAddress: "36:00:00:00:00:99", isOff: true)
+        let farOff = try portedDiscovery(
+            peerPorts: [farLeft, unplugged, farRight],
+            identity: { _ in peerFingerprint }).scan().peers.only
+        try check(farOff?.isEnabled == true && farOff?.linkCount == 2 &&
+                  farOff?.standaloneLinkCount == 1 &&
+                  farOff?.folderLinkCount == 1 &&
+                  farOff?.links == [
+                      RotorFSPeerLink(
+                          localPort: "en7", remotePort: farLeft, isOffHere: false),
+                      RotorFSPeerLink(
+                          localPort: "en10", remotePort: farRight, isOffHere: false),
+                  ],
+                  "a cable whose far port the other Mac turned off was counted as a lane: \(String(describing: farOff?.links))")
+        // Every far port off: the Mac is still there to pair with, and no
+        // link to it carries a folder.
+        let allFarOff = try portedDiscovery(
+            peerPorts: [
+                RotorFSPeerPort(
+                    receptacle: 1, face: nil, slot: nil,
+                    linkLayerAddress: "36:00:00:00:00:07", isOff: true),
+                farRight,
+            ],
+            identity: { _ in peerFingerprint }).scan().peers.only
+        try check(allFarOff?.isEnabled == true && allFarOff?.linkCount == 2 &&
+                  allFarOff?.folderLinkCount == 0 &&
+                  allFarOff?.links?.allSatisfy { !$0.isOffHere } == true,
+                  "a Mac that turned every port off must still be found, with no folder link")
+        // What a paired Mac is told of this Mac's own ports: each
+        // receptacle, where it is, its hardware address and whether it is
+        // off. An address macOS shows in place of a real one is no address.
+        let described = RotorFSLocalPortLayout.ports(
+            [
+                RotorFSThunderboltPort(
+                    receptacle: 1, interfaceName: "en5", isLinked: true,
+                    position: PortPosition(face: .back, slot: .leftMiddle)),
+                RotorFSThunderboltPort(
+                    receptacle: 2, interfaceName: "en6", isLinked: false),
+                RotorFSThunderboltPort(
+                    receptacle: 3, interfaceName: "en7", isLinked: false),
+            ],
+            addresses: [
+                "en5": "36:A0:02:0C:0D:40", "en6": "02:00:00:00:00:00",
+            ],
+            off: [2])
+        try check(described == [
+            RotorFSPeerPort(
+                receptacle: 1, face: "back", slot: "leftmiddle",
+                linkLayerAddress: "36:a0:02:0c:0d:40", isOff: false),
+            RotorFSPeerPort(
+                receptacle: 2, face: nil, slot: nil,
+                linkLayerAddress: nil, isOff: true),
+            RotorFSPeerPort(
+                receptacle: 3, face: nil, slot: nil,
+                linkLayerAddress: nil, isOff: false),
+        ], "this Mac's ports as a paired Mac is told them: \(described)")
+        try RotorFSPeerControlCodec.validatePorts(described)
+        // What each paired Mac last listed, as the Agent keeps it: the list
+        // of its newest catalog, under its fingerprint in either case; none
+        // once a catalog has none, or one out of its bounds; and nothing of
+        // a Mac that is no longer paired. A list that differs from the last
+        // is told, and one that does not is not.
+        let layouts = RotorFSPeerPortLayouts()
+        let changes = RotorFSPeerControlServerTestBox(0)
+        let wentOff = RotorFSPeerControlServerTestBox(0)
+        layouts.install(changed: { _, off in
+            changes.withLock { $0 += 1 }
+            if off { wentOff.withLock { $0 += 1 } }
+        })
+        func served(_ ports: [RotorFSPeerPort]?) -> RotorFSPeerControlCatalog {
+            RotorFSPeerControlCatalog(
+                revision: 1, observedAt: Date(timeIntervalSince1970: 1),
+                shares: [], ports: ports)
+        }
+        layouts.record(fingerprint: peerFingerprint.uppercased(), catalog: served([farLeft]))
+        try check(layouts.ports(fingerprint: peerFingerprint) == [farLeft] &&
+                  changes.get() == 1,
+                  "a paired Mac's port list must be kept under its fingerprint")
+        layouts.record(fingerprint: peerFingerprint, catalog: served([farLeft]))
+        try check(changes.get() == 1, "the same list again is no change")
+        layouts.record(fingerprint: peerFingerprint, catalog: served([farLeft, farRight]))
+        try check(layouts.ports(fingerprint: peerFingerprint) == [farLeft, farRight] &&
+                  changes.get() == 2,
+                  "a port the other Mac turned off or on must be told")
+        layouts.record(fingerprint: peerFingerprint, catalog: served([farLeft, farLeft]))
+        try check(layouts.ports(fingerprint: peerFingerprint) == nil &&
+                  changes.get() == 3,
+                  "a list out of its bounds must read as nothing known")
+        layouts.record(fingerprint: peerFingerprint, catalog: served([farLeft]))
+        layouts.record(fingerprint: "ab", catalog: served([farRight]))
+        layouts.keep(fingerprints: ["AB"])
+        try check(layouts.ports(fingerprint: peerFingerprint) == nil &&
+                  layouts.ports(fingerprint: "ab") == [farRight],
+                  "a Mac that is no longer paired must be forgotten")
+        layouts.record(fingerprint: "ab", catalog: served(nil))
+        try check(layouts.ports(fingerprint: "ab") == nil,
+                  "a catalog with no list forgets the last one")
+        // A port that went off in a Mac's list is told as that, whether the
+        // list came with its catalog or with a request of its own; one
+        // that came on, or was off already, is not.
+        func listedPort(_ receptacle: Int, off: Bool) -> RotorFSPeerPort {
+            RotorFSPeerPort(
+                receptacle: receptacle, face: nil, slot: nil,
+                linkLayerAddress: nil, isOff: off)
+        }
+        let offBefore = wentOff.get()
+        layouts.record(fingerprint: "cd", ports: [listedPort(1, off: false), listedPort(2, off: true)])
+        try check(wentOff.get() == offBefore,
+                  "a first list says what is off, and not that a port went off")
+        layouts.record(fingerprint: "cd", ports: [listedPort(1, off: true), listedPort(2, off: true)])
+        try check(wentOff.get() == offBefore + 1, "a port that went off must be told")
+        layouts.record(fingerprint: "cd", ports: [listedPort(1, off: false), listedPort(2, off: true)])
+        layouts.record(fingerprint: "cd", ports: nil)
+        layouts.record(fingerprint: "cd", ports: [listedPort(1, off: true), listedPort(2, off: true)])
+        try check(wentOff.get() == offBefore + 1,
+                  "a port that came on, a list withdrawn and the first list after it are no port that went off")
+        // This Mac's own list, for the catalog requests it sends: none
+        // until the Agent installs what reads it, and none out of bounds.
+        try check(layouts.localPorts() == nil, "no list is sent before one can be read")
+        let ownPort = listedPort(1, off: true)
+        let twice = [ownPort, listedPort(1, off: false)]
+        layouts.install(local: { [ownPort] })
+        try check(layouts.localPorts() == [ownPort], "this Mac's list is sent")
+        layouts.install(local: { twice })
+        try check(layouts.localPorts() == nil, "a list out of its bounds is not sent")
         // A trust request names the port its sheet showed, and the scan
         // behind it presents that port's contact instead of the lowest:
         // the card is en10's, with the same count of links and en10's own
@@ -1487,10 +1694,27 @@ struct RotorFSPeerControlServerTests {
                   flags: running | IFF_LOOPBACK)
         list.inet6("rotorfsabsent72", "fe80::4", flags: running | IFF_LOOPBACK)
         list.inet6("rotorfsabsent73", "fe80::5", flags: running)
+        // getifaddrs gives some processes the redacted address for every
+        // port. SystemConfiguration's address stands in for a redacted
+        // one, and for nothing else: not for a real address, and not
+        // where the list gives none.
+        list.link("rotorfsabsent74", index: 74,
+                  address: [0x02, 0, 0, 0, 0, 0], flags: running)
+        list.link("rotorfsabsent75", index: 75,
+                  address: [0x02, 0, 0, 0, 0, 0], flags: running)
         let asked = RotorFSPeerControlServerTestBox([String]())
         let embedded = RotorFSPeerControlServerTestBox<[UInt8]?>(nil)
+        let walks = RotorFSPeerControlServerTestBox(0)
         guard let reading = RotorFSInterfaceSnapshot(
             entries: list.first,
+            hardwareAddresses: {
+                walks.withLock { $0 += 1 }
+                return [
+                    "rotorfsabsent7": "36:00:00:00:00:99",
+                    "rotorfsabsent72": "36:00:00:00:00:72",
+                    "rotorfsabsent74": "36:00:00:00:00:74",
+                ]
+            },
             addressFlags: { name, address in
                 var host = address.pointee.sin6_addr
                 var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
@@ -1540,6 +1764,32 @@ struct RotorFSPeerControlServerTests {
                 ipv6Addresses: [IPv6Address(address: "fe80::5", flags: 0)]),
             "an interface with no link entry acquired an index or a scope")
         try check(
+            reading.interfaces["rotorfsabsent74"] == Interface(
+                index: 74, isUp: true, isRunning: true, flags: UInt32(running),
+                linkLayerAddress: "36:00:00:00:00:74") &&
+                reading.interfaces["rotorfsabsent75"] == Interface(
+                    index: 75, isUp: true, isRunning: true, flags: UInt32(running),
+                    linkLayerAddress: "02:00:00:00:00:00") &&
+                walks.get() == 1,
+            "a redacted hardware address did not take SystemConfiguration's, took one it does not have, or asked for the walk more than once")
+        // A list with no redacted address takes no walk at all.
+        let real = RotorFSInterfaceListFixture()
+        real.link("rotorfsabsent7", index: 70,
+                  address: [0x36, 0, 0, 0, 0, 7], flags: running)
+        real.link("rotorfsabsent72", index: 72, address: nil, flags: running)
+        let realWalks = RotorFSPeerControlServerTestBox(0)
+        let realReading = RotorFSInterfaceSnapshot(
+            entries: real.first,
+            hardwareAddresses: {
+                realWalks.withLock { $0 += 1 }
+                return [:]
+            },
+            addressFlags: { _, _ in 0 })
+        try check(
+            realReading?.interfaces["rotorfsabsent7"]?.linkLayerAddress ==
+                "36:00:00:00:00:07" && realWalks.get() == 0,
+            "a list with no redacted hardware address asked for a SystemConfiguration walk")
+        try check(
             asked.get() == [
                 "fe80:46::1 rotorfsabsent7", "fe80::2 rotorfsabsent7",
                 "2001:db8::7 rotorfsabsent7", "fe80::4 rotorfsabsent72",
@@ -1569,9 +1819,11 @@ struct RotorFSPeerControlServerTests {
         indexed.link("rotorfsabsent8", index: 70, address: nil, flags: running)
         try check(
             RotorFSInterfaceSnapshot(
-                entries: named.first, addressFlags: { _, _ in 0 }) == nil &&
+                entries: named.first, hardwareAddresses: { [:] },
+                addressFlags: { _, _ in 0 }) == nil &&
                 RotorFSInterfaceSnapshot(
-                    entries: indexed.first, addressFlags: { _, _ in 0 }) == nil,
+                    entries: indexed.first, hardwareAddresses: { [:] },
+                    addressFlags: { _, _ in 0 }) == nil,
             "a list that named an interface twice, or gave two interfaces one index, was read as an answer")
 
         // A list of a thousand interfaces, each scoping one address to
@@ -1591,7 +1843,7 @@ struct RotorFSPeerControlServerTests {
         }
         let flagReads = RotorFSPeerControlServerTestBox(0)
         let wideReading = RotorFSInterfaceSnapshot(
-            entries: wide.first,
+            entries: wide.first, hardwareAddresses: { [:] },
             addressFlags: { _, _ in
                 flagReads.withLock { $0 += 1 }
                 return 0
@@ -1639,6 +1891,28 @@ struct RotorFSPeerControlServerTests {
                 Set(printed?.ipv6 ?? []) ==
                     Set(loopback.ipv6Addresses.map(\.address)),
             "the live reading printed an address of lo0 differently from getnameinfo")
+
+        // This binary is one getifaddrs redacts on macOS 27.2, so the live
+        // reading must hold every real address SystemConfiguration names:
+        // the list's own where it gave a real one, SystemConfiguration's
+        // where it gave the redacted one. Only the names are reported.
+        let system = RotorFSInterfaceSnapshot.systemInterfaces().hardwareAddresses
+        guard let listed = RotorFSInterfaceSnapshot.read(hardwareAddresses: { [:] }),
+              let joined = RotorFSInterfaceSnapshot.read() else {
+            throw RotorFSPeerControlServerTestFailure(
+                description: "the live interface list could not be read")
+        }
+        let disagreeing = system.keys.sorted().filter { name in
+            guard let own = listed.interfaces[name]?.linkLayerAddress else {
+                return false
+            }
+            return joined.interfaces[name]?.linkLayerAddress !=
+                (RotorFSPeerLinkLayerAddress.canonical(own) ?? system[name])
+        }
+        try check(
+            !system.isEmpty && disagreeing.isEmpty,
+            "SystemConfiguration named no hardware address, or the live reading " +
+                "did not hold its address for \(disagreeing)")
     }
 
     /// Every address of this Mac as getnameinfo prints it, by interface:
@@ -3587,6 +3861,349 @@ struct RotorFSPeerControlServerTests {
                 !unread.accessPolicy.admitsPeersOffCable(),
             "a failed read changed the last answer, or a service that never read the trusts opened Ethernet and Wi-Fi")
         withExtendedLifetime(storeService) {}
+    }
+
+    /// On macOS 27.2 a listener started while Local Network is off is
+    /// ready and listening, announces nothing, and is not announced when
+    /// the permission is turned on. The server finds the missing record,
+    /// reports the refusal, and starts the listener again once macOS allows
+    /// the network.
+    private static func testUnannouncedListenersStartAgainWithLocalNetwork()
+        throws
+    {
+        typealias Check = RotorFSPeerControlAnnouncementCheck
+        let metadata = try RotorFSPeerControlServerMetadata(
+            displayName: "Studio", hostName: "peer-a.local",
+            identityFingerprint: fingerprint)
+        let en6 = RotorFSPeerControlInterfaceBinding(
+            interfaceName: "en6", localAddress: "fe80::1%en6")
+        let en7 = RotorFSPeerControlInterfaceBinding(
+            interfaceName: "en7", localAddress: "fe80::2%en7")
+        let recorder = RotorFSPeerControlServerListenerRecorder()
+        let interfaces = RotorFSPeerControlServerTestBox([en6, en7])
+        let denied = RotorFSPeerControlServerTestBox(true)
+        let unanswered = RotorFSPeerControlServerTestBox(Set<String>())
+        let made = RotorFSPeerControlServerTestBox(
+            RotorFSPeerControlListenerAnnouncement.pending)
+        let probes = RotorFSPeerControlServerTestBox([String]())
+        let reports = RotorFSPeerControlServerTestBox(
+            (required: [UUID](), restored: [UUID](), names: [String](),
+             order: [String]()))
+        let diagnostics = RotorFSPeerControlServerTestBox([String]())
+        let server = RotorFSPeerControlServer(
+            metadata: metadata, handler: handler(peer: activePeer()),
+            accessPolicy: accessPolicy(peer: activePeer()),
+            system: RotorFSPeerControlServerSystem(
+                interfaces: { interfaces.get() },
+                makeListener: { configuration, _, failure in
+                    recorder.make(
+                        configuration, failure: failure,
+                        announcement: made.get())
+                },
+                localNetworkDenied: { name in
+                    probes.withLock { $0.append(name) }
+                    return unanswered.get().contains(name)
+                        ? nil : denied.get()
+                },
+                localNetworkPermissionRequired: { name, listener in
+                    reports.withLock {
+                        $0.required.append(listener)
+                        $0.names.append(name)
+                        $0.order.append("required")
+                    }
+                },
+                localNetworkPermissionRestored: { _, listener in
+                    reports.withLock {
+                        $0.restored.append(listener)
+                        $0.order.append("restored")
+                    }
+                }),
+            diagnostic: { message in
+                diagnostics.withLock { $0.append(message) }
+            })
+        try server.start()
+        let second: UInt64 = 1_000_000_000
+        var now = 100 * second
+
+        // A registration still has its time: nothing is asked.
+        server.checkAnnouncements(at: now)
+        try check(
+            probes.get().isEmpty && reports.get().required.isEmpty,
+            "a listener whose registration is pending was asked about")
+
+        // Both records are missing and macOS refuses: one question, and
+        // each listener reports the refusal once.
+        recorder.listeners.forEach { $0.set(.missing) }
+        server.checkAnnouncements(at: now)
+        try check(
+            probes.get() == ["en6"] &&
+                reports.get().names == ["en6", "en7"] &&
+                Set(reports.get().required).count == 2 &&
+                reports.get().restored.isEmpty,
+            "missing records under a refusal did not report it once each")
+        server.checkAnnouncements(
+            at: now + Check.waitingIntervalNanoseconds - 1)
+        try check(
+            probes.get().count == 1,
+            "the permission was asked about before the interval passed")
+        now += Check.waitingIntervalNanoseconds
+        server.checkAnnouncements(at: now)
+        try server.refreshListeners()
+        try check(
+            probes.get().count == 2 && reports.get().required.count == 2 &&
+                recorder.listeners.count == 2 &&
+                recorder.listeners.allSatisfy { !$0.cancelled },
+            "a standing refusal reported again or disturbed the listeners")
+
+        // An interface that gives no answer, as one whose cable was just
+        // pulled, is not taken for the permission: the next one is
+        // asked, and where none answers nothing changes.
+        unanswered.withLock { $0 = ["en6"] }
+        now += Check.waitingIntervalNanoseconds
+        server.checkAnnouncements(at: now)
+        try server.refreshListeners()
+        try check(
+            probes.get().suffix(2) == ["en6", "en7"] &&
+                recorder.listeners.count == 2 &&
+                reports.get().restored.isEmpty,
+            "an interface with no answer was not passed over for the next")
+        unanswered.withLock { $0 = ["en6", "en7"] }
+        denied.withLock { $0 = false }
+        now += Check.waitingIntervalNanoseconds
+        server.checkAnnouncements(at: now)
+        try server.refreshListeners()
+        try check(
+            probes.get().count == 6 && recorder.listeners.count == 2 &&
+                reports.get().required.count == 2 &&
+                reports.get().restored.isEmpty,
+            "no answer about Local Network was taken for the permission")
+        unanswered.withLock { $0 = [] }
+
+        // The person turns the permission on. Nothing reports it; the
+        // next question finds it, and the refresh every failed listener
+        // gets replaces both, taking their reports back.
+        denied.withLock { $0 = false }
+        now += Check.waitingIntervalNanoseconds
+        server.checkAnnouncements(at: now)
+        try server.refreshListeners()
+        try check(
+            recorder.listeners.count == 4 &&
+                recorder.listeners[0].cancelled &&
+                recorder.listeners[1].cancelled &&
+                recorder.listeners[2].started &&
+                recorder.listeners[3].started &&
+                recorder.configurations.suffix(2).map(\.interfaceName)
+                    == ["en6", "en7"] &&
+                Set(reports.get().restored) == Set(reports.get().required),
+            "listeners that waited for Local Network were not started again when macOS allowed it")
+        let askedBeforeAnnounced = probes.get().count
+        recorder.listeners.suffix(2).forEach { $0.set(.announced) }
+        now += Check.waitingIntervalNanoseconds
+        server.checkAnnouncements(at: now)
+        try server.refreshListeners()
+        try check(
+            probes.get().count == askedBeforeAnnounced &&
+                recorder.listeners.count == 4 &&
+                reports.get().required.count == 2,
+            "announced listeners were asked about or started again")
+
+        // A record that goes missing later under a refusal reports it,
+        // and takes it back when the record is out again by itself.
+        denied.withLock { $0 = true }
+        recorder.listeners[2].set(.missing)
+        server.checkAnnouncements(at: now)
+        try check(
+            reports.get().required.count == 3 &&
+                reports.get().names.last == "en6",
+            "a record lost to a later refusal was not reported")
+        recorder.listeners[2].set(.announced)
+        server.checkAnnouncements(at: now)
+        try check(
+            reports.get().restored.count == 3 &&
+                reports.get().restored.last == reports.get().required.last &&
+                recorder.listeners.count == 4,
+            "a record that came back did not take its report back")
+
+        // A record missing while macOS allows the network — the person
+        // allowed it between the registration and the question — gets
+        // a new listener at once, and the next one only a minute later
+        // if that does not help.
+        denied.withLock { $0 = false }
+        made.withLock { $0 = .missing }
+        recorder.listeners[3].set(.missing)
+        now += Check.waitingIntervalNanoseconds
+        server.checkAnnouncements(at: now)
+        try server.refreshListeners()
+        try check(
+            recorder.listeners.count == 5 && recorder.listeners[3].cancelled &&
+                recorder.configurations[4].interfaceName == "en7" &&
+                reports.get().required.count == 3,
+            "an unexplained missing record did not get one new listener")
+        server.checkAnnouncements(at: now)
+        try server.refreshListeners()
+        try check(
+            recorder.listeners.count == 5 &&
+                diagnostics.get().filter { $0.contains("en7") }.count == 1,
+            "an unexplained missing record kept replacing its listener")
+        let askedWhenLeft = probes.get().count
+        now += Check.unexplainedIntervalNanoseconds - 1
+        server.checkAnnouncements(at: now)
+        try check(
+            probes.get().count == askedWhenLeft,
+            "a record left unannounced was asked about within the minute")
+        // A refusal that came and went between two questions was seen by
+        // none, so the record that is still missing a minute later gets
+        // a new listener again, and so every minute, with one diagnostic.
+        now += 1
+        server.checkAnnouncements(at: now)
+        try server.refreshListeners()
+        try check(
+            recorder.listeners.count == 6 && recorder.listeners[4].cancelled &&
+                recorder.configurations[5].interfaceName == "en7" &&
+                reports.get().required.count == 3,
+            "a record still missing a minute later did not get a new listener")
+        server.checkAnnouncements(at: now)
+        try server.refreshListeners()
+        now += Check.unexplainedIntervalNanoseconds
+        server.checkAnnouncements(at: now)
+        try server.refreshListeners()
+        try check(
+            recorder.listeners.count == 7 && recorder.listeners[5].cancelled &&
+                diagnostics.get().filter { $0.contains("en7") }.count == 1,
+            "a record that stays missing was not given a listener a minute, or was diagnosed again")
+        // A refusal found by a later question is waited out like any.
+        denied.withLock { $0 = true }
+        server.checkAnnouncements(at: now)
+        denied.withLock { $0 = false }
+        made.withLock { $0 = .announced }
+        now += Check.waitingIntervalNanoseconds
+        server.checkAnnouncements(at: now)
+        try server.refreshListeners()
+        try check(
+            recorder.listeners.count == 8 && recorder.listeners[6].cancelled &&
+                reports.get().required.count == 4 &&
+                reports.get().restored.count == 4,
+            "a refusal found later was not waited out and recovered")
+
+        // A listener that waits and is replaced on its interface, as when
+        // its address changes, hands the wait on: the new listener
+        // reports before the old report is taken back.
+        denied.withLock { $0 = true }
+        made.withLock { $0 = .missing }
+        recorder.listeners[7].set(.missing)
+        now += Check.waitingIntervalNanoseconds
+        server.checkAnnouncements(at: now)
+        try check(
+            reports.get().required.count == 5 &&
+                reports.get().restored.count == 4,
+            "the last refusal was not reported")
+        interfaces.withLock {
+            $0 = [en6, RotorFSPeerControlInterfaceBinding(
+                interfaceName: "en7", localAddress: "fe80::3%en7")]
+        }
+        try server.refreshListeners()
+        try check(
+            recorder.listeners.count == 9 && recorder.listeners[7].cancelled &&
+                recorder.listeners[8].started &&
+                reports.get().required.count == 6 &&
+                reports.get().restored.count == 5 &&
+                reports.get().names.last == "en7" &&
+                reports.get().order.suffix(2) == ["required", "restored"],
+            "a waiting listener replaced on its interface dropped the wait")
+
+        // A refusal that stands is asked about every few seconds for a
+        // minute, and less often after it.
+        let askedBeforeStanding = probes.get().count
+        server.checkAnnouncements(at: now)
+        now += Check.standingRefusalAfterNanoseconds
+        server.checkAnnouncements(at: now)
+        server.checkAnnouncements(
+            at: now + Check.waitingIntervalNanoseconds)
+        try check(
+            probes.get().count == askedBeforeStanding + 2,
+            "a refusal that stood for a minute was still asked about every few seconds")
+        now += Check.standingRefusalIntervalNanoseconds
+        server.checkAnnouncements(at: now)
+        try check(
+            probes.get().count == askedBeforeStanding + 3 &&
+                reports.get().required.count == 6 &&
+                reports.get().restored.count == 5,
+            "a standing refusal was not asked about at its slower interval")
+        server.cancel()
+        try check(
+            reports.get().restored == reports.get().required,
+            "a stopped server left a listener waiting for Local Network")
+    }
+
+    /// The same recovery through the run loop, with no interface change
+    /// and no restart: the loop asks while the record is missing and
+    /// replaces the listener once macOS allows the network.
+    private static func testRunLoopAnnouncesOnceLocalNetworkIsAllowed()
+        throws
+    {
+        let metadata = try RotorFSPeerControlServerMetadata(
+            displayName: "Studio", hostName: "peer-a.local",
+            identityFingerprint: fingerprint)
+        let en6 = RotorFSPeerControlInterfaceBinding(
+            interfaceName: "en6", localAddress: "fe80::1%en6")
+        let recorder = RotorFSPeerControlServerListenerRecorder()
+        let made = RotorFSPeerControlServerTestBox(
+            RotorFSPeerControlListenerAnnouncement.missing)
+        let required = DispatchSemaphore(value: 0)
+        let restored = DispatchSemaphore(value: 0)
+        let stopRequested = RotorFSPeerControlServerTestBox(false)
+        let runFinished = DispatchSemaphore(value: 0)
+        let server = RotorFSPeerControlServer(
+            metadata: metadata, handler: handler(peer: activePeer()),
+            accessPolicy: accessPolicy(peer: activePeer()),
+            system: RotorFSPeerControlServerSystem(
+                interfaces: { [en6] },
+                makeListener: { configuration, _, failure in
+                    recorder.make(
+                        configuration, failure: failure,
+                        announcement: made.get())
+                },
+                localNetworkDenied: { _ in
+                    // The first answer refuses; the permission is on by
+                    // the second.
+                    let denied = made.get() == .missing
+                    made.withLock { $0 = .announced }
+                    return denied
+                },
+                localNetworkPermissionRequired: { _, _ in required.signal() },
+                localNetworkPermissionRestored: { _, _ in restored.signal() }),
+            waitAfterListenerFailure: {})
+        DispatchQueue(
+            label: "RotorFSPeerControlServerTests.announce-loop"
+        ).async {
+            defer { runFinished.signal() }
+            try? server.run(stopRequested: { stopRequested.get() })
+        }
+        defer { stopRequested.withLock { $0 = true } }
+        guard required.wait(timeout: .now() + .seconds(5)) == .success else {
+            throw RotorFSPeerControlServerTestFailure(
+                description: "the run loop did not report a listener whose record Local Network keeps back")
+        }
+        guard restored.wait(timeout: .now() + .seconds(10)) == .success else {
+            throw RotorFSPeerControlServerTestFailure(
+                description: "the run loop did not start the listener again when Local Network was allowed")
+        }
+        // The replacement is made in the pass that retired the old one.
+        let deadline = Date().addingTimeInterval(5)
+        while !(recorder.listeners.count == 2 &&
+                    recorder.listeners[1].started), Date() < deadline {
+            usleep(20_000)
+        }
+        try check(
+            recorder.listeners.count == 2 && recorder.listeners[0].cancelled &&
+                recorder.listeners[1].started &&
+                !recorder.listeners[1].cancelled,
+            "the run loop did not replace the unannounced listener exactly once")
+        stopRequested.withLock { $0 = true }
+        guard runFinished.wait(timeout: .now() + .seconds(3)) == .success else {
+            throw RotorFSPeerControlServerTestFailure(
+                description: "the announcing run loop did not exit")
+        }
     }
 
     private static func testRunLoopBoundsListenerFailureRetries() throws {

@@ -1141,6 +1141,40 @@ enum RotorFSPeerControlTests {
             failed.error == Int32(kDNSServiceErr_Timeout) &&
                 failed.addresses == ["10.0.20.2"],
             "address collection retains its first error and stops later mutations")
+
+        // A browse of one port for a trusted Mac ends its lookup when it
+        // holds the cable's address, a link-local one with its interface,
+        // and the answers that came with it are all in.
+        let cable = RotorFSPeerAddressContext()
+        let more = UInt32(kDNSServiceFlagsMoreComing)
+        try check(!cable.holdsCableAddress, "a lookup with no answer holds no cable address")
+        cable.update(
+            address: "169.254.7.2", flags: add,
+            error: Int32(kDNSServiceErr_NoError))
+        cable.update(
+            address: "fd00::2", flags: add,
+            error: Int32(kDNSServiceErr_NoError))
+        try check(
+            !cable.holdsCableAddress,
+            "an IPv4 or a routable IPv6 address is not the cable's")
+        cable.update(
+            address: "FE80::2%en5", flags: add | more,
+            error: Int32(kDNSServiceErr_NoError))
+        try check(
+            !cable.holdsCableAddress,
+            "the cable's address is not taken while another answer follows it")
+        cable.update(
+            address: "10.0.20.2", flags: add,
+            error: Int32(kDNSServiceErr_NoError))
+        try check(
+            cable.holdsCableAddress,
+            "the cable's address is held once its batch of answers has ended")
+        cable.update(
+            address: "FE80::2%en5", flags: 0,
+            error: Int32(kDNSServiceErr_NoError))
+        try check(
+            !cable.holdsCableAddress,
+            "a withdrawn cable address is no longer held")
     }
 
     private static func testFairDNSServiceResolution() throws {
@@ -1519,6 +1553,81 @@ enum RotorFSPeerControlTests {
             throw RotorFSPeerControlTestFailure(
                 description: "oversized catalog was accepted")
         } catch RotorFSPeerControlContractError.invalidValue { }
+
+        // A paired Mac's list of its Thunderbolt ports is bounded like the
+        // rest of what it sends. A catalog with no list encodes no key for
+        // it, which is the frame a Mac on an earlier version sends and
+        // reads; one with a list comes back as it went.
+        func ported(_ ports: [RotorFSPeerPort]?) -> RotorFSPeerControlEnvelope {
+            var served = catalog()
+            served.ports = ports
+            return RotorFSPeerControlEnvelope(message: .catalogResponse(served))
+        }
+        let bare = try RotorFSPeerControlCodec.encode(ported(nil))
+        try check(
+            !String(decoding: bare, as: UTF8.self).contains("ports"),
+            "a catalog with no port list must be the frame an earlier version sends")
+        let listedEnvelope = ported(somePorts())
+        let listed = try RotorFSPeerControlCodec.encode(listedEnvelope)
+        var listedDecoder = RotorFSPeerControlFrameDecoder()
+        try check(
+            try listedDecoder.append(listed) == [listedEnvelope],
+            "a catalog's port list did not come back as it went")
+        func port(
+            _ receptacle: Int, face: String? = "back", slot: String? = "left",
+            address: String? = nil
+        ) -> RotorFSPeerPort {
+            RotorFSPeerPort(
+                receptacle: receptacle, face: face, slot: slot,
+                linkLayerAddress: address, isOff: false)
+        }
+        let refusedLists: [(String, [RotorFSPeerPort])] = [
+            ("more ports than a Mac has", (0...RotorFSPeerControlConstants
+                .maximumCatalogPorts).map { port($0) }),
+            ("one receptacle twice", [port(1), port(1)]),
+            ("a negative receptacle", [port(-1)]),
+            ("a receptacle past the bound", [port(256)]),
+            ("a face that is not a word", [port(1, face: "Back")]),
+            ("an empty slot", [port(1, slot: "")]),
+            ("a slot that is a sentence", [port(1, slot: "left of the middle one")]),
+            ("an address that is not canonical",
+             [port(1, address: "36:A0:02:0C:0D:40")]),
+            ("the address macOS shows in place of a real one",
+             [port(1, address: "02:00:00:00:00:00")]),
+            ("one address on two ports", [
+                port(1, address: "36:a0:02:0c:0d:40"),
+                port(2, address: "36:a0:02:0c:0d:40"),
+            ]),
+        ]
+        // A list that breaks its bounds is one this Mac cannot use, and it
+        // costs nothing else: the frame that carries it still goes out and
+        // comes in with its folders, the reader takes it for no list, and
+        // a sender leaves it out.
+        for (what, ports) in refusedLists {
+            do {
+                try RotorFSPeerControlCodec.validatePorts(ports)
+                throw RotorFSPeerControlTestFailure(
+                    description: "a port list with \(what) was accepted")
+            } catch RotorFSPeerControlContractError.invalidValue { }
+            let carried = ported(ports)
+            var decoder = RotorFSPeerControlFrameDecoder()
+            guard let arrived = try decoder.append(
+                    RotorFSPeerControlCodec.encode(carried)).only,
+                  case .catalogResponse(let read) = arrived.message else {
+                throw RotorFSPeerControlTestFailure(
+                    description: "a port list with \(what) cost the catalog its frame")
+            }
+            try check(
+                read.shares == catalog().shares && read.validPorts == nil &&
+                    read.sendable == catalog(),
+                "a port list with \(what) must read as no list and leave the folders")
+        }
+        var kept = catalog()
+        kept.ports = somePorts()
+        try check(
+            kept.validPorts == somePorts() && kept.sendable == kept &&
+                catalog().validPorts == nil,
+            "a port list within its bounds is read and sent as it is")
 
         for addresses in [
             [],
@@ -2184,6 +2293,100 @@ enum RotorFSPeerControlTests {
             throw RotorFSPeerControlTestFailure(
                 description: "exact active trust epoch could not browse over Wi-Fi")
         }
+        // This Mac's Thunderbolt ports are for a Mac it is paired with. A
+        // catalog asked for under an active pairing carries them, over
+        // whatever link; one asked for with no pairing named, which the
+        // cable allows before there is one, carries the folders alone.
+        let portedHandler = RotorFSPeerControlServiceHandler(
+            handlers: handlers(
+                peer: trustedPeer(state: .active), ports: somePorts()))
+        let pairedCatalog = portedHandler.response(
+            to: RotorFSPeerControlEnvelope(
+                requestID: transactionID,
+                message: .catalogRequest(
+                    RotorFSPeerControlCatalogRequest(trustID: trustID))),
+            context: authenticatedContext(interfaceName: "en0"))
+        guard case .catalogResponse(let paired) = pairedCatalog.message,
+              paired.ports == somePorts(), paired.shares == catalog().shares else {
+            throw RotorFSPeerControlTestFailure(
+                description: "a paired Mac was not told this Mac's Thunderbolt ports")
+        }
+        let unpairedCatalog = portedHandler.response(
+            to: RotorFSPeerControlEnvelope(
+                requestID: transactionID,
+                message: .catalogRequest(
+                    RotorFSPeerControlCatalogRequest(trustID: nil))),
+            context: authenticatedContext(interfaceName: "bridge0"))
+        guard case .catalogResponse(let unpaired) = unpairedCatalog.message,
+              unpaired.ports == nil, unpaired == catalog() else {
+            throw RotorFSPeerControlTestFailure(
+                description: "a Mac that named no pairing was told this Mac's Thunderbolt ports")
+        }
+
+        // The asking Mac's own ports, in a catalog request: taken under
+        // the pairing it names, not without one, and not when the list
+        // breaks its bounds, in which case the folders are still served.
+        // The request with a list round-trips, and one without a list
+        // encodes no key for it, which is the frame a Mac on an earlier
+        // version sends.
+        final class Told: @unchecked Sendable {
+            private let lock = NSLock()
+            private var lists: [[RotorFSPeerPort]] = []
+            var value: [[RotorFSPeerPort]] { lock.withLock { lists } }
+            func add(_ list: [RotorFSPeerPort]) { lock.withLock { lists.append(list) } }
+        }
+        let told = Told()
+        var listening = handlers(peer: trustedPeer(state: .active))
+        listening.peerPorts = { context, ports in
+            if context.fingerprint == trustedPeer().fingerprint { told.add(ports) }
+        }
+        let listeningHandler = RotorFSPeerControlServiceHandler(handlers: listening)
+        func asked(
+            trust: UUID?, ports: [RotorFSPeerPort]?, interface: String
+        ) -> RotorFSPeerControlMessage {
+            listeningHandler.response(
+                to: RotorFSPeerControlEnvelope(
+                    requestID: transactionID,
+                    message: .catalogRequest(RotorFSPeerControlCatalogRequest(
+                        trustID: trust, ports: ports))),
+                context: authenticatedContext(interfaceName: interface)).message
+        }
+        guard case .catalogResponse = asked(
+                trust: trustID, ports: somePorts(), interface: "en0"),
+              told.value == [somePorts()] else {
+            throw RotorFSPeerControlTestFailure(
+                description: "a paired Mac's own ports were not taken from its catalog request")
+        }
+        guard case .catalogResponse = asked(
+                trust: nil, ports: somePorts(), interface: "bridge0"),
+              case .catalogResponse = asked(
+                trust: trustID, ports: somePorts() + somePorts(), interface: "en0"),
+              case .catalogResponse = asked(
+                trust: trustID, ports: nil, interface: "en0"),
+              told.value.count == 1 else {
+            throw RotorFSPeerControlTestFailure(
+                description: "ports were taken with no pairing named, or out of their bounds, or the folders were not served")
+        }
+        let portedRequest = RotorFSPeerControlEnvelope(
+            requestID: transactionID,
+            message: .catalogRequest(RotorFSPeerControlCatalogRequest(
+                trustID: trustID, ports: somePorts())))
+        let portedFrame = try RotorFSPeerControlCodec.encode(portedRequest)
+        var portedDecoder = RotorFSPeerControlFrameDecoder()
+        guard try portedDecoder.append(portedFrame) == [portedRequest] else {
+            throw RotorFSPeerControlTestFailure(
+                description: "a catalog request with a port list did not round-trip")
+        }
+        let plainFrame = try RotorFSPeerControlCodec.encode(
+            RotorFSPeerControlEnvelope(
+                requestID: transactionID,
+                message: .catalogRequest(
+                    RotorFSPeerControlCatalogRequest(trustID: trustID))))
+        guard String(decoding: plainFrame, as: UTF8.self)
+                .contains("\"ports\"") == false else {
+            throw RotorFSPeerControlTestFailure(
+                description: "a catalog request with no list names one")
+        }
 
         let pendingHandler = RotorFSPeerControlServiceHandler(
             handlers: handlers(
@@ -2331,8 +2534,22 @@ enum RotorFSPeerControlTests {
         }
     }
 
+    private static func somePorts() -> [RotorFSPeerPort] {
+        [
+            RotorFSPeerPort(
+                receptacle: 1, face: "back", slot: "left",
+                linkLayerAddress: "36:a0:02:0c:0d:40", isOff: false),
+            RotorFSPeerPort(
+                receptacle: 2, face: "back", slot: "leftmiddle",
+                linkLayerAddress: "36:a0:02:0c:0d:44", isOff: true),
+            RotorFSPeerPort(
+                receptacle: 5, face: nil, slot: nil,
+                linkLayerAddress: nil, isOff: false),
+        ]
+    }
+
     private static func handlers(
-        peer: RotorFSTrustedPeer? = nil
+        peer: RotorFSTrustedPeer? = nil, ports: [RotorFSPeerPort]? = nil
     ) -> RotorFSPeerControlServiceHandlers {
         RotorFSPeerControlServiceHandlers(
             peerTrust: { trustID, fingerprint in
@@ -2341,7 +2558,11 @@ enum RotorFSPeerControlTests {
                 return peer
             },
             describe: { _ in description() },
-            catalog: { _ in catalog() },
+            catalog: { _ in
+                var served = catalog()
+                served.ports = ports
+                return served
+            },
             prepare: { _, _, _ in RotorFSPeerControlPrepareResult(
                 transaction: transaction(.prepared),
                 peer: trustedPeer(), physicalProof: physicalProof()) },

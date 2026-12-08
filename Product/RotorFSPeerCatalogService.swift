@@ -369,6 +369,8 @@ struct RotorFSPeerCatalogService {
             let description = try client.describe()
             try verifyDescription(description, trustedPeer: wirePeer)
             let catalog = try client.catalog(trustID: trustID)
+            RotorFSPeerPortLayouts.shared.record(
+                fingerprint: peerTrust.fingerprint.rawValue, catalog: catalog)
             let catalogObservedAt = Date()
             guard let connectedRoute = client.connectedTrustedRoute else {
                 throw TLProductError.invalidConfiguration(
@@ -406,6 +408,9 @@ struct RotorFSPeerCatalogService {
                     try verifyDescription(
                         description, trustedPeer: wirePeer)
                     let catalog = try client.catalog(trustID: trustID)
+                    RotorFSPeerPortLayouts.shared.record(
+                        fingerprint: peerTrust.fingerprint.rawValue,
+                        catalog: catalog)
                     let catalogObservedAt = Date()
                     peerTrust = try store.recordAuthenticatedPeerContact(
                         id: trustID, displayName: description.displayName,

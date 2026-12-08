@@ -561,15 +561,53 @@ final class RotorFSPeerControlIngressSession {
     }
 }
 
+/// Whether the DNS-SD record a listener announces is out. macOS reports
+/// a listener ready as soon as its socket listens, and a registration
+/// that Local Network privacy refused only in its own log: the listener
+/// stays ready, announces nothing, and is not registered again when the
+/// permission comes back. The record itself is the only evidence.
+enum RotorFSPeerControlListenerAnnouncement: Equatable, Sendable {
+    /// The listener is not ready yet, or its registration has not had
+    /// `RotorFSPeerControlAnnouncementCheck.registrationGraceNanoseconds`.
+    case pending
+    /// The record is out, or the listener announces none.
+    case announced
+    /// The listener is ready and its record is not out.
+    case missing
+}
+
 protocol RotorFSPeerControlServerListening: AnyObject {
     func start()
     func cancel()
+    var announcement: RotorFSPeerControlListenerAnnouncement { get }
+}
+
+/// How the server looks after a listener whose record is not out. Times
+/// are uptime nanoseconds.
+enum RotorFSPeerControlAnnouncementCheck {
+    /// How long a ready listener's registration is given before its
+    /// record counts as missing.
+    static let registrationGraceNanoseconds: UInt64 = 3_000_000_000
+    /// How often the permission is asked about while a record is missing
+    /// and a refusal explains it, or a listener was just started again.
+    static let waitingIntervalNanoseconds: UInt64 = 3_000_000_000
+    /// How long a refusal is asked about that often, and how often it is
+    /// asked about after that: a person who is turning the permission on
+    /// is answered in seconds, and a Mac left refusing is asked less.
+    static let standingRefusalAfterNanoseconds: UInt64 = 60_000_000_000
+    static let standingRefusalIntervalNanoseconds: UInt64 = 10_000_000_000
+    /// How often a record that is missing while macOS allows the local
+    /// network gets a new listener for its interface.
+    static let unexplainedIntervalNanoseconds: UInt64 = 60_000_000_000
 }
 
 private struct RotorFSPeerControlServerListenerEntry {
     let binding: RotorFSPeerControlInterfaceBinding
     let generation: UUID
     let value: RotorFSPeerControlServerListening
+    /// The Local Network refusal was reported for this listener and not
+    /// yet taken back.
+    var awaitsLocalNetwork = false
 }
 
 private struct RotorFSPeerControlServerListenerFailure: Sendable {
@@ -583,10 +621,18 @@ struct RotorFSPeerControlAcceptedChannel: @unchecked Sendable {
 
 /// Where the peer-control server reports what it cannot return: its
 /// diagnostics, and the one condition that never ends the server on its
-/// own, a denied Local Network permission.
+/// own, a denied Local Network permission. A listener that reported the
+/// denial reports once more when it stops waiting, because macOS allowed
+/// RotorFS or because the listener was taken down. Both reports carry the
+/// interface's name and an identifier of the one listener that waits: a
+/// listener replaced on the same interface is another listener, so the
+/// old one's last report cannot take back the new one's denial. The
+/// server reports the same pair for a listener that is ready and whose
+/// record the denial keeps back, under an identifier of its own.
 struct RotorFSPeerControlServerSink: Sendable {
     let diagnostic: @Sendable (String) -> Void
-    let localNetworkPermissionRequired: @Sendable (String) -> Void
+    let localNetworkPermissionRequired: @Sendable (String, UUID) -> Void
+    let localNetworkPermissionRestored: @Sendable (String, UUID) -> Void
 }
 
 struct RotorFSPeerControlServerSystem: @unchecked Sendable {
@@ -598,6 +644,17 @@ struct RotorFSPeerControlServerSystem: @unchecked Sendable {
         @escaping @Sendable (RotorFSPeerControlAcceptedChannel) -> Void,
         @escaping @Sendable (String) -> Void
     ) throws -> RotorFSPeerControlServerListening
+    /// Whether macOS refuses this process the local network right now,
+    /// asked about the named interface, or nil where that interface gives
+    /// no answer, as one that has gone. It is asked only while a
+    /// listener's record is missing.
+    var localNetworkDenied: @Sendable (String) -> Bool? = { _ in false }
+    /// The two reports of `RotorFSPeerControlServerSink` for a listener
+    /// whose record a denial keeps back.
+    var localNetworkPermissionRequired: @Sendable (String, UUID) -> Void =
+        { _, _ in }
+    var localNetworkPermissionRestored: @Sendable (String, UUID) -> Void =
+        { _, _ in }
 }
 
 private final class RotorFSPeerControlLockedValue<Value>: @unchecked Sendable {
@@ -826,6 +883,16 @@ final class RotorFSPeerControlServer: @unchecked Sendable {
     /// keeps its tag until the listener starts again for another reason.
     /// Confined, as `listeners` is, to the thread that refreshes.
     private var pendingRotation = Set<String>()
+    /// When the permission is next asked about for a missing record;
+    /// since when every answer refused; when each interface's listener
+    /// was last started again for a record that was missing while macOS
+    /// allowed the local network; and the interfaces whose diagnostic
+    /// for that was written. Confined, as `listeners` is, to the thread
+    /// that refreshes.
+    private var nextAnnouncementProbe: UInt64 = 0
+    private var refusedSince: UInt64?
+    private var unexplainedRestarts = [String: UInt64]()
+    private var unannouncedReported = Set<String>()
 
     init(
         metadata: RotorFSPeerControlServerMetadata,
@@ -927,14 +994,35 @@ final class RotorFSPeerControlServer: @unchecked Sendable {
             desired[$0] == nil || listeners[$0]?.binding != desired[$0] ||
                 (rotating.contains($0) && desired[$0]?.admitsPairing == false)
         }.sorted()
+        // A listener that waits for Local Network and is replaced on its
+        // interface hands the wait to the new one, which reports before
+        // the old one's report is taken back: the refusal still stands,
+        // and the guidance must not drop out between the two.
+        var carried = [String: RotorFSPeerControlServerListenerEntry]()
+        defer { carried.values.forEach(takeBack) }
         for name in removedNames {
-            listeners.removeValue(forKey: name)?.value.cancel()
+            guard let entry = listeners.removeValue(forKey: name) else {
+                continue
+            }
+            if entry.awaitsLocalNetwork, desired[name] != nil {
+                entry.value.cancel()
+                carried[name] = entry
+            } else {
+                retire(entry)
+            }
         }
 
         for interface in desiredInterfaces
             where listeners[interface.interfaceName] == nil {
-            guard let listener = try makeListener(
+            guard var listener = try makeListener(
                 interface: interface) else { continue }
+            if let waited = carried.removeValue(
+                forKey: interface.interfaceName) {
+                listener.awaitsLocalNetwork = true
+                system.localNetworkPermissionRequired(
+                    interface.interfaceName, listener.generation)
+                takeBack(waited)
+            }
             listeners[interface.interfaceName] = listener
             listener.value.start()
         }
@@ -946,12 +1034,115 @@ final class RotorFSPeerControlServer: @unchecked Sendable {
         }
     }
 
+    /// Looks after the listeners whose record is not out. A Local Network
+    /// refusal leaves a listener ready, with its socket listening, and
+    /// unannounced, and macOS neither reports the refusal nor registers
+    /// the record once the permission is there, so the other Mac never
+    /// finds this one. While a record is missing the permission is asked
+    /// about every `waitingIntervalNanoseconds`, and less often once a
+    /// refusal has stood for a minute: a refusal is reported for the
+    /// listener, and the first answer that allows the network fails the
+    /// listener, which the next refresh replaces as it does any failed
+    /// one, and the new listener registers its record. A record that is
+    /// missing while the network is allowed, as when the person allowed
+    /// it between the registration and the question or a refusal came
+    /// and went between two questions, gets a new listener for its
+    /// interface at once and then once a minute for as long as the
+    /// record stays missing, so no missed refusal leaves it unannounced.
+    /// One interface answers for all: the first, in name order, that
+    /// gives an answer. Where none does, nothing changes.
+    func checkAnnouncements(at now: UInt64) {
+        guard running.get() else { return }
+        unexplainedRestarts = unexplainedRestarts.filter {
+            listeners[$0.key] != nil
+        }
+        unannouncedReported.formIntersection(listeners.keys)
+        var missing = [String]()
+        for name in listeners.keys.sorted() {
+            guard let entry = listeners[name] else { continue }
+            switch entry.value.announcement {
+            case .pending:
+                continue
+            case .announced:
+                unexplainedRestarts[name] = nil
+                unannouncedReported.remove(name)
+                if entry.awaitsLocalNetwork {
+                    listeners[name]?.awaitsLocalNetwork = false
+                    system.localNetworkPermissionRestored(
+                        name, entry.generation)
+                }
+            case .missing:
+                missing.append(name)
+            }
+        }
+        guard !missing.isEmpty else {
+            refusedSince = nil
+            return
+        }
+        guard nextAnnouncementProbe <= now else { return }
+        typealias Check = RotorFSPeerControlAnnouncementCheck
+        var answer: Bool?
+        for name in missing {
+            answer = system.localNetworkDenied(name)
+            if answer != nil { break }
+        }
+        guard let denied = answer else {
+            nextAnnouncementProbe = now + Check.waitingIntervalNanoseconds
+            return
+        }
+        if denied {
+            for name in missing {
+                guard let entry = listeners[name] else { continue }
+                unannouncedReported.remove(name)
+                guard !entry.awaitsLocalNetwork else { continue }
+                listeners[name]?.awaitsLocalNetwork = true
+                system.localNetworkPermissionRequired(name, entry.generation)
+            }
+            let since = refusedSince ?? now
+            refusedSince = since
+            nextAnnouncementProbe = now + (
+                now - since < Check.standingRefusalAfterNanoseconds
+                    ? Check.waitingIntervalNanoseconds
+                    : Check.standingRefusalIntervalNanoseconds)
+            return
+        }
+        refusedSince = nil
+        var restarted = false
+        var nextRestart = now + Check.unexplainedIntervalNanoseconds
+        for name in missing {
+            guard let entry = listeners[name] else { continue }
+            if entry.awaitsLocalNetwork {
+                recordFailure(
+                    interfaceName: name, generation: entry.generation)
+                restarted = true
+                continue
+            }
+            if let last = unexplainedRestarts[name],
+               now < last + Check.unexplainedIntervalNanoseconds {
+                nextRestart = min(
+                    nextRestart, last + Check.unexplainedIntervalNanoseconds)
+                if unannouncedReported.insert(name).inserted {
+                    diagnostic(
+                        "peer-control listener on \(name) is not announced " +
+                        "although the local network is allowed")
+                }
+                continue
+            }
+            unexplainedRestarts[name] = now
+            recordFailure(interfaceName: name, generation: entry.generation)
+            restarted = true
+        }
+        nextAnnouncementProbe = restarted
+            ? now + Check.waitingIntervalNanoseconds : nextRestart
+    }
+
     /// Serves until `stopRequested`, reading the interfaces again when
     /// SystemConfiguration reports a change, on the follow-ups
     /// `RotorFSPeerControlListenerRefreshSchedule` sets, and after a
-    /// listener fails. A wake between them only asks whether to stop,
-    /// which is all the second-long wait bounds. Where the change reports
-    /// cannot be had, the interfaces are polled instead.
+    /// listener fails. A wake between them only asks whether to stop and
+    /// whether a listener's record is missing, which is all the
+    /// second-long wait bounds. Where the change reports cannot be had,
+    /// the interfaces are polled instead.
     func run(stopRequested: @escaping @Sendable () -> Bool) throws {
         let changed = interfaceChangeReported
         let signal = listenerRefreshSignal
@@ -994,6 +1185,7 @@ final class RotorFSPeerControlServer: @unchecked Sendable {
                     at: DispatchTime.now().uptimeNanoseconds)
                 pendingRotation.formUnion(report.interfaces)
             }
+            checkAnnouncements(at: DispatchTime.now().uptimeNanoseconds)
             let listenerFailed = !listenerFailures.get().isEmpty
             if listenerFailed {
                 waitAfterListenerFailure()
@@ -1024,7 +1216,7 @@ final class RotorFSPeerControlServer: @unchecked Sendable {
             defer { values.removeAll() }
             return Array(values.values)
         }
-        listeners.values.forEach { $0.value.cancel() }
+        listeners.values.forEach(retire)
         listeners.removeAll()
         listenerFailures.withLock { $0.removeAll() }
         channels.forEach { $0.value.cancel() }
@@ -1081,6 +1273,12 @@ final class RotorFSPeerControlServer: @unchecked Sendable {
                 "\(interface.interfaceName): \(error.localizedDescription)")
             return nil
         }
+        // A new listener's record is asked about as soon as it counts as
+        // missing, whatever the last answer set, and a refusal is asked
+        // about often again: an interface that changed may be the person
+        // at work.
+        nextAnnouncementProbe = 0
+        refusedSince = nil
         return RotorFSPeerControlServerListenerEntry(
             binding: interface, generation: generation, value: listener)
     }
@@ -1093,9 +1291,23 @@ final class RotorFSPeerControlServer: @unchecked Sendable {
         for failure in failures {
             guard listeners[failure.interfaceName]?.generation ==
                     failure.generation else { continue }
-            listeners.removeValue(forKey: failure.interfaceName)?
-                .value.cancel()
+            if let entry = listeners.removeValue(
+                forKey: failure.interfaceName) {
+                retire(entry)
+            }
         }
+    }
+
+    /// A listener that is gone no longer waits for the permission.
+    private func retire(_ entry: RotorFSPeerControlServerListenerEntry) {
+        entry.value.cancel()
+        takeBack(entry)
+    }
+
+    private func takeBack(_ entry: RotorFSPeerControlServerListenerEntry) {
+        guard entry.awaitsLocalNetwork else { return }
+        system.localNetworkPermissionRestored(
+            entry.binding.interfaceName, entry.generation)
     }
 
     private static func orderedInterfaces(
@@ -1373,8 +1585,22 @@ private final class RotorFSPeerControlNWListener:
     private let accessPolicy: RotorFSPeerControlServerAccessPolicy
     private let accepted: @Sendable (RotorFSPeerControlAcceptedChannel) -> Void
     private let failed: @Sendable (String) -> Void
-    private let permissionDenied: @Sendable (String) -> Void
+    private let permissionDenied: @Sendable (String, UUID) -> Void
+    private let permissionRestored: @Sendable (String, UUID) -> Void
+    // Names this listener, and no other on the same interface, in the
+    // two permission reports.
+    private let permissionWaitID = UUID()
+    // Whether a denial was reported and not yet taken back. Confined
+    // to `queue`.
     private var reportedLocalNetworkDenial = false
+    // Set once cancel() has taken the denial back, so a state the
+    // listener still delivers afterwards reports none that nothing
+    // would take back. Confined to `queue`.
+    private var stoppedReportingLocalNetwork = false
+    // When the listener became ready, or last lost its only record, in
+    // uptime nanoseconds, and how many records it has out.
+    private let registration = RotorFSPeerControlLockedValue(
+        (since: UInt64?.none, records: 0))
     // Connections between accept and TLS .ready, keyed by identity.
     // The 32-session limiter only applies after authentication, so
     // without this bound a client that stalls its handshakes could
@@ -1391,7 +1617,8 @@ private final class RotorFSPeerControlNWListener:
             RotorFSPeerControlAcceptedChannel
         ) -> Void,
         failed: @escaping @Sendable (String) -> Void,
-        permissionDenied: @escaping @Sendable (String) -> Void
+        permissionDenied: @escaping @Sendable (String, UUID) -> Void,
+        permissionRestored: @escaping @Sendable (String, UUID) -> Void
     ) throws {
         guard configuration.port ==
                 RotorFSPeerControlConstants.controlPort,
@@ -1409,6 +1636,7 @@ private final class RotorFSPeerControlNWListener:
         self.accepted = accepted
         self.failed = failed
         self.permissionDenied = permissionDenied
+        self.permissionRestored = permissionRestored
         self.queue = DispatchQueue(
             label: "com.dev7a.RotorFS.peer-control.\(configuration.interfaceName)",
             qos: .userInitiated)
@@ -1481,17 +1709,45 @@ private final class RotorFSPeerControlNWListener:
                 self.failed(
                     "\(self.interfaceName): \(error.localizedDescription)")
             case .waiting(let error):
-                // A local-network privacy denial parks the Bonjour
-                // registration in .waiting without ever failing; the
-                // listener recovers by itself once access is granted,
-                // so report the denial instead of recycling.
+                // Where a local-network privacy denial parks the
+                // listener in .waiting without failing it, report the
+                // denial. macOS 27 reports .ready instead and refuses
+                // only the registration, which `announcement` shows.
                 if RotorFSLocalNetworkPermission.denies(error),
+                   !self.stoppedReportingLocalNetwork,
                    !self.reportedLocalNetworkDenial {
                     self.reportedLocalNetworkDenial = true
-                    self.permissionDenied(self.interfaceName)
+                    self.permissionDenied(
+                        self.interfaceName, self.permissionWaitID)
+                }
+            case .ready:
+                // The listener no longer waits, so the denial that
+                // was reported no longer holds.
+                self.takeBackLocalNetworkDenial()
+                self.registration.withLock {
+                    if $0.since == nil {
+                        $0.since = DispatchTime.now().uptimeNanoseconds
+                    }
                 }
             default:
                 break
+            }
+        }
+        listener.serviceRegistrationUpdateHandler = { [registration] change in
+            registration.withLock {
+                switch change {
+                case .add:
+                    $0.records += 1
+                case .remove:
+                    $0.records = max(0, $0.records - 1)
+                    // A record that is registered again gets the time
+                    // a first registration gets.
+                    if $0.records == 0, $0.since != nil {
+                        $0.since = DispatchTime.now().uptimeNanoseconds
+                    }
+                @unknown default:
+                    break
+                }
             }
         }
         listener.newConnectionHandler = { [weak self] connection in
@@ -1508,10 +1764,32 @@ private final class RotorFSPeerControlNWListener:
         listener.start(queue: queue)
     }
 
+    var announcement: RotorFSPeerControlListenerAnnouncement {
+        let state = registration.get()
+        guard state.records == 0 else { return .announced }
+        guard let since = state.since,
+              DispatchTime.now().uptimeNanoseconds >= since +
+                RotorFSPeerControlAnnouncementCheck
+                    .registrationGraceNanoseconds else { return .pending }
+        return .missing
+    }
+
     func cancel() {
         listener.newConnectionHandler = nil
         listener.stateUpdateHandler = nil
+        listener.serviceRegistrationUpdateHandler = nil
         listener.cancel()
+        // A listener that is gone no longer waits for the permission.
+        queue.async {
+            self.stoppedReportingLocalNetwork = true
+            self.takeBackLocalNetworkDenial()
+        }
+    }
+
+    private func takeBackLocalNetworkDenial() {
+        guard reportedLocalNetworkDenial else { return }
+        reportedLocalNetworkDenial = false
+        permissionRestored(interfaceName, permissionWaitID)
     }
 
     private func start(_ connection: NWConnection) {
@@ -1597,11 +1875,14 @@ enum RotorFSPeerControlNetworkInventory {
     ) throws -> [
         RotorFSPeerControlInterfaceBinding
     ] {
-        guard let interfaces = RotorFSInterfaceSnapshot.read() else {
+        // The one walk of the pass also gives the reading the hardware
+        // addresses getifaddrs redacts for a development build.
+        let system = RotorFSInterfaceSnapshot.systemInterfaces()
+        guard let interfaces = RotorFSInterfaceSnapshot.read(
+            hardwareAddresses: { system.hardwareAddresses }) else {
             throw RotorFSPeerControlServerError.listener(
                 "network interface address enumeration failed")
         }
-        let system = systemInterfaces()
         // The advertised bridge's own members decide its advertisement;
         // another bridge that cannot be read says nothing about this one.
         let bridgeMembers = RotorFSBridgeMembership.live
@@ -1720,37 +2001,6 @@ enum RotorFSPeerControlNetworkInventory {
         }
     }
 
-    /// One SystemConfiguration walk, answering both questions a pass asks
-    /// of it: each interface's hardware address, and which interfaces are
-    /// Ethernet or Wi-Fi. A walk reads the I/O Registry, so a pass takes
-    /// one.
-    private static func systemInterfaces() -> (
-        hardwareAddresses: [String: String], classifiedNames: Set<String>
-    ) {
-        let interfaces = SCNetworkInterfaceCopyAll()
-        var hardwareAddresses = [String: String]()
-        var classifiedNames = Set<String>()
-        for index in 0..<CFArrayGetCount(interfaces) {
-            let interface = unsafeBitCast(
-                CFArrayGetValueAtIndex(interfaces, index),
-                to: SCNetworkInterface.self)
-            guard let name = SCNetworkInterfaceGetBSDName(interface) as String?
-            else { continue }
-            if let value = SCNetworkInterfaceGetHardwareAddressString(interface),
-               let canonical = RotorFSPeerLinkLayerAddress.canonical(
-                value as String),
-               canonical != "02:00:00:00:00:00" {
-                hardwareAddresses[name] = canonical
-            }
-            if let type = SCNetworkInterfaceGetInterfaceType(interface),
-               CFEqual(type, kSCNetworkInterfaceTypeEthernet) ||
-                CFEqual(type, kSCNetworkInterfaceTypeIEEE80211) {
-                classifiedNames.insert(name)
-            }
-        }
-        return (hardwareAddresses, classifiedNames)
-    }
-
     private static func prefers(
         _ candidate: RotorFSPeerControlNetworkAddressCandidate,
         over current: RotorFSPeerControlNetworkAddressCandidate
@@ -1775,6 +2025,7 @@ extension RotorFSPeerControlServerSystem {
     ) throws -> RotorFSPeerControlServerSystem {
         let identity = RotorFSPeerControlIdentityBox(identity)
         let permissionDenied = sink.localNetworkPermissionRequired
+        let permissionRestored = sink.localNetworkPermissionRestored
         return RotorFSPeerControlServerSystem(
             interfaces: {
                 try RotorFSPeerControlNetworkInventory.eligibleInterfaces(
@@ -1785,8 +2036,15 @@ extension RotorFSPeerControlServerSystem {
                     configuration: configuration,
                     identity: identity.value, accessPolicy: accessPolicy,
                     accepted: accepted, failed: failed,
-                    permissionDenied: permissionDenied)
-            })
+                    permissionDenied: permissionDenied,
+                    permissionRestored: permissionRestored)
+            },
+            localNetworkDenied: { interfaceName in
+                RotorFSPeerDNSServiceBrowser.localNetworkDenied(
+                    interfaceIndex: if_nametoindex(interfaceName))
+            },
+            localNetworkPermissionRequired: permissionDenied,
+            localNetworkPermissionRestored: permissionRestored)
     }
 }
 
@@ -1978,8 +2236,8 @@ final class RotorFSPeerTrustOperationCoordinator: @unchecked Sendable {
     /// A revoked epoch's saved connections go with it. Nothing can be
     /// opened through a tombstone, so a record left behind is only a dead
     /// second row beside the live one once the two Macs trust each other
-    /// again — the duplicate the Map shows by attaching a revoked epoch's
-    /// rows to that Mac's card.
+    /// again — the duplicate the Macs view shows by attaching a revoked
+    /// epoch's rows to that Mac's card.
     ///
     /// `removeConnection` is already the rule: it refuses a connection
     /// whose runtime lease a live session still holds, and one whose
@@ -2551,6 +2809,63 @@ final class RotorFSPeerRevocationMaintainer: @unchecked Sendable {
 /// the request waits for the person at the responder. The other three
 /// answer for a responder with no person to ask: it approves or declines
 /// at once, or holds the request unanswered, exactly as a person would.
+/// This Mac's Thunderbolt ports as a Mac it is paired with is told them
+/// (`RotorFSPeerPort`): which receptacle each is, where it is on the
+/// chassis, its hardware address and whether the user turned it off for
+/// RotorFS.
+enum RotorFSLocalPortLayout {
+    /// The list for `ports`, whose interfaces have the hardware addresses
+    /// `addresses` gives by name, with the receptacles in `off` turned off.
+    /// An address that is not a port's own, such as the one macOS shows a
+    /// process it will not tell, is left out.
+    static func ports(
+        _ ports: [RotorFSThunderboltPort], addresses: [String: String],
+        off: Set<Int>
+    ) -> [RotorFSPeerPort] {
+        ports.prefix(RotorFSPeerControlConstants.maximumCatalogPorts).map { port in
+            RotorFSPeerPort(
+                receptacle: port.receptacle,
+                face: port.position?.face.rawValue,
+                slot: port.position?.slot.rawValue,
+                linkLayerAddress: addresses[port.interfaceName]
+                    .flatMap(RotorFSPeerLinkLayerAddress.canonical),
+                isOff: off.contains(port.receptacle))
+        }
+    }
+
+    /// This Mac's list now, or nil when its ports cannot be read: one
+    /// reading of the registry and the interfaces for each catalog a paired
+    /// Mac asks for, which is once a quarter of a minute a Mac at most.
+    ///
+    /// A port is off in it once the core makes no new use of that port
+    /// (`RotorFSFolderPorts`), and not as soon as the preference says so.
+    /// The other Mac hands its folders over when it reads that a port went
+    /// off, and a handover that came before the core refused the port would
+    /// land on the same cable again.
+    static let live: @Sendable () -> [RotorFSPeerPort]? = {
+        guard let described = RotorFSThunderboltPorts.read() else {
+            return nil
+        }
+        let interfaces = RotorFSInterfaceSnapshot.read()?.interfaces ?? [:]
+        let interfacesOff = RotorFSFolderPorts.shared.interfacesOff
+        return ports(
+            described,
+            addresses: interfaces.compactMapValues(\.linkLayerAddress),
+            off: Set(described.filter { interfacesOff.contains($0.interfaceName) }
+                .map(\.receptacle)))
+    }
+}
+
+extension RotorFSPeerControlCatalog {
+    /// The catalog as it is sent: with its port list where that list keeps
+    /// its bounds, and without it otherwise.
+    var sendable: RotorFSPeerControlCatalog {
+        var catalog = self
+        catalog.ports = validPorts
+        return catalog
+    }
+}
+
 enum RotorFSPeerTrustApprovalPolicy: String, Equatable, Sendable {
     case interactive
     case autoApprove
@@ -2583,6 +2898,9 @@ final class RotorFSPeerControlStoreService: @unchecked Sendable {
     /// volume fence Trust stands behind. The process supplies the reader
     /// the trust verbs use.
     private let mounts: @Sendable (UUID) -> TLMountTable
+    /// This Mac's Thunderbolt ports as a paired Mac is told them, or nil
+    /// where this service is not told them itself.
+    private let portLayout: @Sendable () -> [RotorFSPeerPort]?
     /// When each unanswered request was last asked after. Runtime only:
     /// a responder that restarts has no in-flight requester to remember,
     /// and the first pass after the restart starts the count again.
@@ -2610,11 +2928,13 @@ final class RotorFSPeerControlStoreService: @unchecked Sendable {
         runtimeLifecycle: RotorFSPeerControlRuntimeLifecycle,
         operationCoordinator: RotorFSPeerTrustOperationCoordinator =
             RotorFSPeerTrustOperationCoordinator(),
+        portLayout: @escaping @Sendable () -> [RotorFSPeerPort]? = { nil },
         approvalPolicy: RotorFSPeerTrustApprovalPolicy = .interactive,
         mounts: @escaping @Sendable (UUID) -> TLMountTable = {
             TLMountSafety.findExactMounts(connectionID: $0)
         }
     ) {
+        self.portLayout = portLayout
         self.storage = RotorFSPeerControlStoreBox(store)
         self.metadata = metadata
         self.shareAvailability = shareAvailability
@@ -2791,6 +3111,9 @@ final class RotorFSPeerControlStoreService: @unchecked Sendable {
                         acknowledgement, context: context)
                 }, standalonePairingAllowed: {
                     RotorFSThunderboltInterfaces.matching(context: $0) != nil
+                }, peerPorts: { context, ports in
+                    RotorFSPeerPortLayouts.shared.record(
+                        fingerprint: context.fingerprint, ports: ports)
                 }))
     }
 
@@ -3059,9 +3382,11 @@ final class RotorFSPeerControlStoreService: @unchecked Sendable {
                 available: available,
                 unavailableReason: available ? nil : reason)
         }
+        // A list this Mac could not vouch for is left out: the folders are
+        // what the catalog is for.
         return RotorFSPeerControlCatalog(
             revision: UInt64(shares.count), observedAt: Date(),
-            shares: Array(shares))
+            shares: Array(shares), ports: portLayout()).sendable
     }
 
     private func prepare(
@@ -3564,6 +3889,7 @@ enum RotorFSPeerControlServerEntry {
             bindingResolver: .live,
             runtimeLifecycle: runtimeLifecycle,
             operationCoordinator: operationCoordinator,
+            portLayout: RotorFSLocalPortLayout.live,
             approvalPolicy: approvalPolicy())
         // The answers leave with the server: a verb that arrives after it
         // ended finds none rather than mutating a store nothing serves.
