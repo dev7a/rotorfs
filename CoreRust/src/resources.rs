@@ -1,31 +1,34 @@
 //! The librdma resources one queue pair uses, created and exclusively owned
 //! here: the device list and the context selected from it, a protection
-//! domain, the zeroed slab and the memory region that registers it, an
-//! optional staging buffer, a send and a receive completion queue, and the
-//! queue pair, moved to INIT. Native code and the transfer loops borrow these
-//! handles, through the owner's view, until retirement; no borrower may
-//! survive that boundary.
+//! domain, the zeroed slab and the memory region that registers it, a send
+//! and a receive completion queue, and the queue pair, moved to INIT. The
+//! link, proof and probe that an owner serves borrow these handles until
+//! retirement; no borrower may survive that boundary.
 //! Retirement destroys the queue pair first, since only its destruction proves
 //! the device issues no more DMA into the slab, then each dependency in turn,
-//! and frees the buffers last. A destructor that fails keeps its resource and
+//! and frees the slab last. A destructor that fails keeps its resource and
 //! everything after it in the process-wide retirement list, which a later reap
 //! retries and which refuses new creation with EBUSY while it holds anything.
-use crate::{ibv, protocol};
+use crate::{ibv, protocol, slab::Slab};
 use errno::{errno, set_errno};
 use std::{
     ffi::{CStr, c_char, c_int, c_uint, c_void},
     io::{self, Write},
     mem::{self, MaybeUninit},
+    os::fd::BorrowedFd,
     ptr,
-    sync::Mutex,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 /// The port every queue pair uses, and the index of the GID it routes from.
 pub(crate) const PORT: u8 = 1;
 pub(crate) const GID_INDEX: c_int = 1;
 
-/// One group's handles and buffers: owned by an `Owner`, borrowed through its
-/// view. Any may be null after a partial setup.
+/// One group's handles and its slab: owned by an `Owner`, borrowed as a
+/// creation's view of them. Any may be null after a partial setup.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct Resources {
@@ -37,12 +40,10 @@ pub struct Resources {
     pub(crate) context: *mut ibv::ibv_context,
     pub(crate) devices: *mut *mut ibv::ibv_device,
     pub(crate) slab: *mut c_void,
-    pub(crate) staging: *mut c_void,
-    /// The slab's length, the leading part of it its data slots take (any
-    /// control frames follow them), and the staging buffer's length.
+    /// The slab's length, and the leading part of it its data slots take
+    /// (any control frames follow them).
     pub(crate) slab_bytes: usize,
     pub(crate) data_bytes: usize,
-    pub(crate) staging_bytes: usize,
 }
 #[derive(Default)]
 #[repr(C)]
@@ -51,22 +52,116 @@ pub struct Retirement {
     pub(crate) error: c_int,
     pub(crate) stage: c_uint,
 }
+/// The most extents a group registers after its slab's first part
+/// (`Owner::extend`).
+pub(crate) const EXTENTS: usize = 26;
+/// The key of each extent a group registered, by the extent's number: 0
+/// for one it has not. A queue reads the key of the extent a post lies in
+/// (queue.rs).
+pub(crate) type Keys = [AtomicU32; EXTENTS];
+
+/// One extent's memory region.
+struct Extent(*mut ibv::ibv_mr);
+// SAFETY: a handle librdma created, which its owner alone deregisters.
+unsafe impl Send for Extent {}
+
 /// The unique owner of one group of resources.
 pub struct Owner {
     resources: Resources,
+    /// The group's slab, when it is shared memory (slab.rs): `resources`
+    /// names its mapping, and its length there is the part the group
+    /// registered at its creation. A slab that is none is a posix_memalign
+    /// allocation.
+    shared: Option<Slab>,
+    /// The memory regions of the extents registered since, in the order of
+    /// their numbers. A leaf lock: its holder calls only librdma.
+    extents: Mutex<Vec<Extent>>,
+    keys: Keys,
 }
-// SAFETY: an owner holds its handles exclusively. Native borrowers stop before
+// SAFETY: an owner holds its handles exclusively. Its borrowers stop before
 // retirement takes it, and RETIRED serializes every release.
 unsafe impl Send for Owner {}
 static RETIRED: Mutex<Vec<Owner>> = Mutex::new(Vec::new());
 
 impl Owner {
     /// # Safety
-    /// Each non-null member is a live handle librdma created, or for a buffer
-    /// a posix_memalign allocation, that nothing else owns, and every borrower
-    /// of it has stopped.
+    /// Each non-null member is a live handle librdma created, or for the
+    /// slab a posix_memalign allocation, that nothing else owns, and every
+    /// borrower of it has stopped.
     pub(crate) unsafe fn new(resources: Resources) -> Self {
-        Self { resources }
+        // SAFETY: the caller's.
+        unsafe { Self::with(resources, None) }
+    }
+    /// # Safety
+    /// As `new`, but for the slab, which is `shared`'s mapping when it is
+    /// given.
+    pub(crate) unsafe fn with(resources: Resources, shared: Option<Slab>) -> Self {
+        Self {
+            resources,
+            shared,
+            extents: Mutex::new(Vec::new()),
+            keys: [const { AtomicU32::new(0) }; EXTENTS],
+        }
+    }
+    /// The read-only descriptor of the group's slab, when the slab is
+    /// shared memory: it lives as long as the owner.
+    pub(crate) fn slab_descriptor(&self) -> Option<BorrowedFd<'_>> {
+        self.shared.as_ref().map(Slab::descriptor)
+    }
+    /// The whole length of the group's slab: of the shared memory object,
+    /// or of the allocation.
+    pub(crate) fn reserve(&self) -> usize {
+        self.shared
+            .as_ref()
+            .map_or(self.resources.slab_bytes, Slab::bytes)
+    }
+    /// The keys of the group's extents, which live as long as the owner.
+    pub(crate) fn keys(&self) -> &Keys {
+        &self.keys
+    }
+    /// Registers the group's next extent: `bytes` of the slab, which follow
+    /// what the group registered at its creation and the extents before
+    /// this one, all of them of this length. The extent's number, whose key
+    /// `keys` then holds. ENOSPC for a slab that is not shared memory, for
+    /// an extent that ends past it, and past `EXTENTS` extents; else the
+    /// errno of the registration, EIO when it set none. Only the thread
+    /// that posts on the group's queue pair calls this.
+    pub(crate) fn extend(&self, bytes: usize) -> Result<usize, c_int> {
+        let mut extents = self.extents.lock().unwrap_or_else(PoisonError::into_inner);
+        let number = extents.len();
+        let r = &self.resources;
+        let start = bytes
+            .checked_mul(number)
+            .and_then(|before| before.checked_add(r.slab_bytes));
+        let fits = start
+            .and_then(|start| start.checked_add(bytes))
+            .is_some_and(|end| end <= self.reserve());
+        let (Some(start), true, true, true) = (
+            start,
+            fits,
+            self.shared.is_some(),
+            number < EXTENTS && bytes != 0,
+        ) else {
+            return Err(libc::ENOSPC);
+        };
+        // SAFETY: the group's live PD and a part of its slab that nothing
+        // registered. The owner deregisters the region before the slab's
+        // mapping goes.
+        let region = unsafe {
+            ibv::ibv_reg_mr(
+                r.pd,
+                r.slab.cast::<u8>().add(start).cast(),
+                bytes,
+                ibv::IBV_ACCESS_LOCAL_WRITE as c_int,
+            )
+        };
+        if region.is_null() {
+            return Err(errno_or(libc::EIO));
+        }
+        // SAFETY: the region librdma just returned.
+        self.keys[number].store(unsafe { (*region).lkey }, Ordering::Release);
+        extents.push(Extent(region));
+        Ok(number)
     }
     /// Borrowed aliases for native I/O. They carry no release authority.
     pub(crate) fn view(&self) -> Resources {
@@ -79,6 +174,14 @@ impl Owner {
         // before it fails.
         destroy(&mut r.qp, ibv::ibv_destroy_qp, 1)?;
         destroy(&mut r.mr, ibv::ibv_dereg_mr, 2)?;
+        let extents = self
+            .extents
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        while let Some(extent) = extents.last_mut() {
+            destroy(&mut extent.0, ibv::ibv_dereg_mr, 2)?;
+            extents.pop();
+        }
         destroy(&mut r.send, ibv::ibv_destroy_cq, 3)?;
         destroy(&mut r.receive, ibv::ibv_destroy_cq, 4)?;
         destroy(&mut r.pd, ibv::ibv_dealloc_pd, 5)?;
@@ -89,14 +192,16 @@ impl Owner {
             unsafe { ibv::ibv_free_device_list(r.devices) };
             r.devices = ptr::null_mut();
         }
-        for buffer in [&mut r.slab, &mut r.staging] {
-            if !buffer.is_null() {
-                // SAFETY: the queue pair is destroyed and the memory region
-                // deregistered, so no device or CPU borrower remains; each is
-                // a distinct posix_memalign allocation.
-                unsafe { libc::free(*buffer) };
-                *buffer = ptr::null_mut();
+        if !r.slab.is_null() {
+            // The queue pair is destroyed and the memory region
+            // deregistered, so no device or CPU borrower remains. A shared
+            // slab's mapping goes with it; any other is the owner's
+            // posix_memalign allocation.
+            if self.shared.take().is_none() {
+                // SAFETY: as above.
+                unsafe { libc::free(r.slab) };
             }
+            r.slab = ptr::null_mut();
         }
         Ok(())
     }
@@ -151,8 +256,13 @@ pub extern "C" fn RotorFSReapRDMAResources() -> Retirement {
     result.remaining = retired.len();
     result
 }
+/// Consumes the unique owner, once every borrower stopped. Null is allowed.
+/// A failed destruction moves ownership to retirement. The peer proof and
+/// the route probe retire their endpoints with it, and
+/// CoreRust/tests/verbs_resources.rs calls it through its own declaration.
+///
 /// # Safety
-/// Owner is null or the unique live pointer returned by creation. All native
+/// Owner is null or the unique live pointer returned by creation. All
 /// aliases and CPU borrowers are gone; device operations may still be in flight.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn RotorFSDestroyRDMAOwner(owner: *mut Owner) -> Retirement {
@@ -162,16 +272,6 @@ pub unsafe extern "C" fn RotorFSDestroyRDMAOwner(owner: *mut Owner) -> Retiremen
     // SAFETY: consume exactly once. A failed release moves the owned resource
     // group into retirement, independently of this now-freed allocation.
     retire(unsafe { *Box::from_raw(owner) })
-}
-/// The handles and buffers native transfer loops borrow, at an address that
-/// stays put until the owner is destroyed; null for a null owner.
-///
-/// # Safety
-/// Owner is null or a live pointer returned by creation.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn RotorFSRDMAOwnerView(owner: *const Owner) -> *const Resources {
-    // SAFETY: the caller's live owner, boxed since creation, or null.
-    unsafe { owner.as_ref() }.map_or(ptr::null(), |owner| &owner.resources)
 }
 
 fn errno_or(missing: c_int) -> c_int {
@@ -250,14 +350,16 @@ pub(crate) struct Config<'a> {
     /// The slab's leading bytes the data slots take; control frames, if
     /// any, follow them.
     pub(crate) data_bytes: usize,
-    /// Zero for no staging buffer.
-    pub(crate) staging_bytes: usize,
-    /// The work requests each queue of the queue pair holds.
+    /// The work requests each queue of the queue pair holds: the queue
+    /// pair's capacity is read back, and must be at least this.
     pub(crate) work_requests: u32,
     /// The entries each completion queue holds.
     pub(crate) entries: u32,
-    /// Read the queue pair's capacity back and require `work_requests`.
-    pub(crate) verify_capacity: bool,
+    /// Zero, or the length of the shared memory object the slab is the
+    /// first part of (slab.rs), which another process can map: a link's.
+    /// The rest of the object is room for the extents the group registers
+    /// later (`Owner::extend`).
+    pub(crate) reserve: usize,
 }
 impl Config<'_> {
     fn valid(&self) -> bool {
@@ -266,14 +368,14 @@ impl Config<'_> {
             && self.slab_bytes != 0
             && self.slab_bytes <= isize::MAX as usize
             && self.data_bytes <= self.slab_bytes
-            && self.staging_bytes <= isize::MAX as usize
             && self.work_requests != 0
             && self.entries != 0
             && self.entries <= c_int::MAX as u32
+            && (self.reserve == 0 || self.reserve >= self.slab_bytes)
     }
 }
-/// A creation's result as native code reads it: the owner and its borrowed
-/// aliases with the capacity the queue pair reports, or the failed step.
+/// A creation's result: the owner and its borrowed aliases with the
+/// capacity the queue pair reports, or the failed step.
 #[derive(Default)]
 #[repr(C)]
 pub struct Created {
@@ -284,37 +386,6 @@ pub struct Created {
     pub(crate) retained: usize,
     pub(crate) send_wr: u32,
     pub(crate) receive_wr: u32,
-}
-
-core_layout! {
-    RotorFSRDMAResources(Resources): size 96, align 8 {
-        queuePair = qp: 0,
-        memoryRegion = mr: 8,
-        sendQueue = send: 16,
-        receiveQueue = receive: 24,
-        protectionDomain = pd: 32,
-        context: 40,
-        deviceList = devices: 48,
-        slab: 56,
-        staging: 64,
-        slabBytes = slab_bytes: 72,
-        dataBytes = data_bytes: 80,
-        stagingBytes = staging_bytes: 88,
-    }
-    RotorFSRDMARetirement(Retirement): size 16, align 8 {
-        remaining: 0,
-        error: 8,
-        stage: 12,
-    }
-    RotorFSRDMACreated(Created): size 128, align 8 {
-        owner: 0,
-        view: 8,
-        error: 104,
-        stage: 108,
-        retained: 112,
-        sendWR = send_wr: 120,
-        receiveWR = receive_wr: 124,
-    }
 }
 
 /// A created group and the facts its local peer record carries.
@@ -384,17 +455,20 @@ impl Failure {
     }
 }
 
-/// A group under construction. An early return retires what it acquired.
-struct Acquiring(Resources);
+/// A group under construction, and its slab when that is shared memory. An
+/// early return retires what it acquired.
+struct Acquiring(Resources, Option<Slab>);
 impl Acquiring {
-    fn take(&mut self) -> Resources {
-        mem::take(&mut self.0)
+    /// The group as its owner, which takes it whole.
+    fn take(&mut self) -> Owner {
+        // SAFETY: the group's handles and its slab, acquired here and never
+        // published.
+        unsafe { Owner::with(mem::take(&mut self.0), self.1.take()) }
     }
 }
 impl Drop for Acquiring {
     fn drop(&mut self) {
-        // SAFETY: the group's handles, acquired here and never published.
-        retire(unsafe { Owner::new(self.take()) });
+        retire(self.take());
     }
 }
 
@@ -408,7 +482,7 @@ pub(crate) fn create(config: &Config) -> Result<Acquired, Failure> {
     if !config.valid() {
         return Err(Failure::Invalid);
     }
-    let mut group = Acquiring(Resources::default());
+    let mut group = Acquiring(Resources::default(), None);
     let mut count = 0;
     // SAFETY: an exclusive count output; a list returned belongs to the group.
     group.0.devices = unsafe { ibv::ibv_get_device_list(&mut count) };
@@ -420,11 +494,10 @@ pub(crate) fn create(config: &Config) -> Result<Acquired, Failure> {
     }
     // SAFETY: the group's list holds `count` live devices.
     let (name, lid, gid) = unsafe { select(&mut group.0, count as usize, config) }?;
-    let (send_wr, receive_wr) = match allocate(&mut group.0, config) {
+    let (send_wr, receive_wr) = match allocate(&mut group.0, &mut group.1, config) {
         Ok(capacity) => capacity,
         Err((error, stage)) => {
-            // SAFETY: the partial group, acquired here and never published.
-            let retained = retire(unsafe { Owner::new(group.take()) }).remaining;
+            let retained = retire(group.take()).remaining;
             return Err(Failure::Allocation {
                 error,
                 stage,
@@ -432,8 +505,8 @@ pub(crate) fn create(config: &Config) -> Result<Acquired, Failure> {
             });
         }
     };
-    // SAFETY: the complete group, acquired here; its aliases are published below.
-    let owner = Box::new(unsafe { Owner::new(group.take()) });
+    // The complete group; its aliases are published below.
+    let owner = Box::new(group.take());
     let view = owner.view();
     Ok(Acquired {
         created: Created {
@@ -505,44 +578,44 @@ unsafe fn select(
     selected.filter(|_| matches == 1).ok_or(Failure::Selection)
 }
 
-/// Acquires the buffers, protection domain, memory region, completion queues
-/// and queue pair in dependency order, reads the queue pair's capacity back
-/// when asked, and moves it to INIT. Returns the capacity each queue reports,
+/// Acquires the slab, protection domain, memory region, completion queues
+/// and queue pair in dependency order, reads the queue pair's capacity back,
+/// and moves it to INIT. Returns the capacity each queue reports,
 /// or the errno and stage of the failed step: 0 a group awaiting its reap,
-/// 1 slab, 2 staging, 3 PD, 4 MR, 5 send CQ, 6 receive CQ, 7 QP, 8 capacity,
-/// 9 INIT. A missing or negative errno is ENOMEM for a buffer and EIO for
-/// a verbs step.
-fn allocate(r: &mut Resources, config: &Config) -> Result<(u32, u32), (c_int, c_uint)> {
+/// 1 slab, 3 PD, 4 MR, 5 send CQ, 6 receive CQ, 7 QP, 8 capacity, 9 INIT. No
+/// step reports 2. A missing or negative errno is ENOMEM for the slab and EIO
+/// for a verbs step.
+fn allocate(
+    r: &mut Resources,
+    shared: &mut Option<Slab>,
+    config: &Config,
+) -> Result<(u32, u32), (c_int, c_uint)> {
     // A candidate retired during selection may have failed to close.
     if RotorFSReapRDMAResources().remaining != 0 {
         return Err((libc::EBUSY, 0));
     }
-    // SAFETY: a query with no input.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-    for (buffer, recorded, length, stage) in [
-        (&mut r.slab, &mut r.slab_bytes, config.slab_bytes, 1),
-        (
-            &mut r.staging,
-            &mut r.staging_bytes,
-            config.staging_bytes,
-            2,
-        ),
-    ] {
-        if length == 0 {
-            continue;
-        }
-        let mut allocated = ptr::null_mut();
+    let slab = if config.reserve != 0 {
+        // A new object is zeros, and a registration is what first touches
+        // the pages of the part it registers.
+        let slab = Slab::create(config.reserve)
+            .map_err(|error| (if error > 0 { error } else { libc::ENOMEM }, 1))?;
+        shared.insert(slab).base()
+    } else {
+        // SAFETY: a query with no input.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let mut slab = ptr::null_mut();
         // SAFETY: an exclusive output, the page size (a power of two and a
         // multiple of the pointer size) and a validated nonzero length.
-        let error = unsafe { libc::posix_memalign(&mut allocated, page, length) };
+        let error = unsafe { libc::posix_memalign(&mut slab, page, config.slab_bytes) };
         if error != 0 {
-            return Err((if error > 0 { error } else { libc::ENOMEM }, stage));
+            return Err((if error > 0 { error } else { libc::ENOMEM }, 1));
         }
-        // SAFETY: `length` writable bytes the group now owns.
-        unsafe { ptr::write_bytes(allocated.cast::<u8>(), 0, length) };
-        *buffer = allocated;
-        *recorded = length;
-    }
+        // SAFETY: `slab_bytes` writable bytes the group now owns.
+        unsafe { ptr::write_bytes(slab.cast::<u8>(), 0, config.slab_bytes) };
+        slab
+    };
+    r.slab = slab;
+    r.slab_bytes = config.slab_bytes;
     r.data_bytes = config.data_bytes;
     // SAFETY: the selected context, live and owned by the group.
     r.pd = unsafe { ibv::ibv_alloc_pd(r.context) };
@@ -600,29 +673,26 @@ fn allocate(r: &mut Resources, config: &Config) -> Result<(u32, u32), (c_int, c_
     if r.qp.is_null() {
         return Err((errno_or(libc::EIO), 7));
     }
-    let mut capacity = (attributes.cap.max_send_wr, attributes.cap.max_recv_wr);
-    if config.verify_capacity {
-        let mut current = MaybeUninit::<ibv::ibv_qp_attr>::zeroed();
-        let mut initial = MaybeUninit::<ibv::ibv_qp_init_attr>::zeroed();
-        // SAFETY: the live queue pair and exclusive records.
-        let error = unsafe {
-            ibv::ibv_query_qp(
-                r.qp,
-                current.as_mut_ptr(),
-                ibv::IBV_QP_CAP as c_int,
-                initial.as_mut_ptr(),
-            )
-        };
-        // SAFETY: integer and pointer members, zeroed and then filled by the
-        // query; zero is valid for each.
-        let initial = unsafe { initial.assume_init() };
-        capacity = (initial.cap.max_send_wr, initial.cap.max_recv_wr);
-        if error != 0 {
-            return Err((if error > 0 { error } else { libc::EIO }, 8));
-        }
-        if capacity.0 < config.work_requests || capacity.1 < config.work_requests {
-            return Err((libc::EIO, 8));
-        }
+    let mut current = MaybeUninit::<ibv::ibv_qp_attr>::zeroed();
+    let mut initial = MaybeUninit::<ibv::ibv_qp_init_attr>::zeroed();
+    // SAFETY: the live queue pair and exclusive records.
+    let error = unsafe {
+        ibv::ibv_query_qp(
+            r.qp,
+            current.as_mut_ptr(),
+            ibv::IBV_QP_CAP as c_int,
+            initial.as_mut_ptr(),
+        )
+    };
+    // SAFETY: integer and pointer members, zeroed and then filled by the
+    // query; zero is valid for each.
+    let initial = unsafe { initial.assume_init() };
+    let capacity = (initial.cap.max_send_wr, initial.cap.max_recv_wr);
+    if error != 0 {
+        return Err((if error > 0 { error } else { libc::EIO }, 8));
+    }
+    if capacity.0 < config.work_requests || capacity.1 < config.work_requests {
+        return Err((libc::EIO, 8));
     }
     // SAFETY: an all-integer record, for which zero is valid.
     let mut init = unsafe { MaybeUninit::<ibv::ibv_qp_attr>::zeroed().assume_init() };

@@ -108,46 +108,34 @@ fn full_slot_sends_and_receives() {
     let q = f.queue();
     let key = 0x1234_5678;
     // SAFETY: the fixture's slab and device.
-    unsafe { q.post_sends(31, 3, 3, None) }.unwrap();
+    unsafe { q.post_sends(31, 3, 3) }.unwrap();
     let expected: Vec<_> = (0..3)
         .map(|i| (true, f.slot(3 + i), SLOT as u32, key, 31 + i as u64))
         .collect();
     assert_eq!(requests(), expected);
-    // SAFETY: as above.
-    unsafe { q.post_sends(40, 2, 0, Some(&[65, 4096])) }.unwrap();
-    assert_eq!(
-        requests(),
-        [
-            (true, f.slot(0), 65, key, 40),
-            (true, f.slot(1), 4096, key, 41)
-        ]
-    );
     // SAFETY: as above.
     unsafe { q.post_receives(7, 3) }.unwrap();
     let expected: Vec<_> = (0..3)
         .map(|i| (false, f.slot(i), SLOT as u32, key, 7 + i as u64))
         .collect();
     assert_eq!(requests(), expected);
-    // SAFETY: as above.
-    unsafe { q.post_ring_receive(17, 3, 80) }.unwrap();
-    assert_eq!(requests(), [(false, f.slot(2), 80, key, 17)]);
     for (count, first) in [(0, 0), (1, SLOTS as u32), (2, SLOTS as u32 - 1), (7, 0)] {
         set_errno(Errno(0));
         // SAFETY: as above; nothing is posted.
-        assert!(unsafe { q.post_sends(1, count, first, None) }.is_err());
+        assert!(unsafe { q.post_sends(1, count, first) }.is_err());
         assert_eq!(errno().0, libc::EINVAL);
     }
     assert!(requests().is_empty());
     // Data slots are the whole slab when the data length is zero.
     let whole = Queue { data_bytes: 0, ..q };
     // SAFETY: as above.
-    unsafe { whole.post_sends(1, 1, SLOTS as u32, None) }.unwrap();
+    unsafe { whole.post_sends(1, 1, SLOTS as u32) }.unwrap();
     assert_eq!(requests().len(), 1);
 }
 
 /// A refusal stops the batch at the refused request and leaves the errno it
-/// set; a ring receive's refusal is EIO, and a route post's is librdma's
-/// positive result, or errno, EIO when that is zero.
+/// set; a route post's is librdma's positive result, or errno, EIO when that
+/// is zero.
 #[test]
 fn refused_posts() {
     let mut f = Fixture::new();
@@ -155,14 +143,11 @@ fn refused_posts() {
     script(|s| s.refuse = Some(-1));
     set_errno(Errno(libc::ENOMEM));
     // SAFETY: the fixture's slab and device.
-    assert!(unsafe { q.post_sends(1, 3, 0, None) }.is_err());
+    assert!(unsafe { q.post_sends(1, 3, 0) }.is_err());
     assert_eq!((requests().len(), errno().0), (1, libc::ENOMEM));
     // SAFETY: as above.
     assert!(unsafe { q.post_receives(1, 3) }.is_err());
-    assert_eq!(requests().len(), 1);
-    // SAFETY: as above.
-    assert_eq!(unsafe { q.post_ring_receive(1, 3, 80) }, Err(libc::EIO));
-    assert_eq!((requests().len(), errno().0), (1, libc::EIO));
+    assert_eq!((requests().len(), errno().0), (1, libc::ENOMEM));
     let slot = f.slot(0);
     for (refusal, error, expected) in [
         (Some(libc::ENOSPC), 0, libc::ENOSPC),
@@ -244,63 +229,6 @@ fn completion_fields() {
     assert_eq!(script(|s| s.limits.clone()), [16]);
 }
 
-/// The read loop's send poll takes what one poll returns, never waits, and
-/// accepts each message's SEND once, inside the posted range.
-#[test]
-fn send_polls_are_one_shot() {
-    let mut f = Fixture::new();
-    let q = f.queue();
-    let mut seen = 0;
-    // Nothing completed yet: no bit, no error, no wait.
-    // SAFETY: the fixture's device; this thread is its only consumer.
-    assert_eq!(unsafe { q.poll_sends(40, 3, &mut seen) }, 0);
-    assert_eq!((seen, script(|s| s.limits.clone())), (0, vec![3]));
-    // Two of three, in any order, then the third.
-    script(|s| {
-        s.polls
-            .push_back(vec![(OK, SEND, 42, 0), (OK, SEND, 40, 0)])
-    });
-    // SAFETY: as above.
-    assert_eq!(unsafe { q.poll_sends(40, 3, &mut seen) }, 0);
-    assert_eq!(seen, 5);
-    script(|s| s.polls.push_back(vec![(OK, SEND, 41, 0)]));
-    // SAFETY: as above.
-    assert_eq!(unsafe { q.poll_sends(40, 3, &mut seen) }, 0);
-    assert_eq!(seen, 7);
-    // A repeated, out-of-range, failed or receive completion is EIO.
-    for record in [
-        (OK, SEND, 40, 0),
-        (OK, SEND, 42, 0),
-        (FLUSH, SEND, 41, 0),
-        (OK, RECV, 41, SLOT as u32),
-    ] {
-        let mut seen = 1;
-        script(|s| s.polls.push_back(vec![record]));
-        // SAFETY: as above.
-        assert_eq!(unsafe { q.poll_sends(40, 2, &mut seen) }, libc::EIO);
-    }
-    script(|s| s.fail_poll = true);
-    // SAFETY: as above.
-    assert_eq!(unsafe { q.poll_sends(40, 2, &mut seen) }, libc::EIO);
-    // So is a poll that claims more completions than it had room for: none
-    // of the valid ones it wrote is accepted.
-    let mut seen = 0;
-    script(|s| {
-        s.fail_poll = false;
-        s.polls
-            .push_back((40..43).map(|id| (OK, SEND, id, 0)).collect());
-        s.overclaim = true;
-    });
-    // SAFETY: as above.
-    assert_eq!(unsafe { q.poll_sends(40, 3, &mut seen) }, libc::EIO);
-    assert_eq!(seen, 0);
-    // Only one group, at most TLShareDepth messages, is ever outstanding.
-    for count in [0, protocol::TLShareDepth as u32 + 1] {
-        // SAFETY: as above; nothing is polled.
-        assert_eq!(unsafe { q.poll_sends(40, count, &mut seen) }, libc::EINVAL);
-    }
-}
-
 /// A completion wait ends with EINTR once stopped, checked before every
 /// poll, and with its liveness check's errno, made once per 1024 polls that
 /// find nothing, well before its 10 s deadline.
@@ -357,7 +285,7 @@ fn peer_proof_frames_over_an_endpoint_view() {
     // SAFETY: the fixture's view and slab.
     unsafe {
         q.post_receives(1, 1).unwrap();
-        q.post_sends(2, 1, 1, None).unwrap();
+        q.post_sends(2, 1, 1).unwrap();
     }
     let key = 0x1234_5678;
     assert_eq!(
@@ -376,7 +304,7 @@ fn peer_proof_frames_over_an_endpoint_view() {
         q.poll_completions(1, 1, true, stop, live).unwrap();
         q.poll_completions(2, 1, false, stop, live).unwrap();
         set_errno(Errno(0));
-        assert!(q.post_sends(2, 1, 2, None).is_err());
+        assert!(q.post_sends(2, 1, 2).is_err());
         assert_eq!(errno().0, libc::EINVAL);
         flag.store(1, Ordering::SeqCst);
         assert!(q.poll_completions(2, 1, false, stop, live).is_err());
@@ -398,9 +326,8 @@ fn peer_proof_frames_over_an_endpoint_view() {
 }
 
 /// A fenced lane connection posts nothing: each of the queue's posts is
-/// refused before the provider sees it, with ENOTCONN (EIO for the write
-/// ring's receive, as for any refusal there), and named on stderr as a
-/// fenced lane's.
+/// refused before the provider sees it, with ENOTCONN, and named on stderr
+/// as a fenced lane's.
 #[test]
 fn a_fenced_queue_posts_nothing() {
     let mut f = Fixture::new();
@@ -412,11 +339,10 @@ fn a_fenced_queue_posts_nothing() {
     set_errno(Errno(0));
     // SAFETY: the fixture's slab and device.
     unsafe {
-        assert!(q.post_sends(1, 3, 0, None).is_err());
+        assert!(q.post_sends(1, 3, 0).is_err());
         assert_eq!(errno().0, libc::ENOTCONN);
         assert!(q.post_receives(1, 3).is_err());
         assert_eq!(errno().0, libc::ENOTCONN);
-        assert_eq!(q.post_ring_receive(1, 3, 80), Err(libc::EIO));
         for send in [true, false] {
             assert_eq!(q.post(send, slot, 80, 9), libc::ENOTCONN);
         }
@@ -434,35 +360,30 @@ fn error_completions_failed_polls_stops_and_closed_channels_fence_the_queue() {
         own: &flag,
         process: ptr::null(),
     };
-    for case in 0..6 {
+    for case in 0..5 {
         let mut f = Fixture::new();
         let q = f.queue();
-        let mut seen = 0;
         let (failed, fenced) = match case {
             0 => {
                 script(|s| s.polls.push_back(vec![(FLUSH, SEND, 7, 0)]));
                 // SAFETY: the fixture's device; this thread is its only consumer.
-                (unsafe { q.poll_sends(7, 1, &mut seen) } != 0, true)
+                let result = unsafe { q.poll_completions(7, 1, false, Stop::NONE, || 0) };
+                (result.is_err(), true)
             }
             1 => {
                 script(|s| s.fail_poll = true);
                 // SAFETY: as above.
-                (unsafe { q.poll_sends(7, 1, &mut seen) } != 0, true)
-            }
-            2 => {
-                script(|s| s.polls.push_back(vec![(FLUSH, RECV, 7, 0)]));
-                // SAFETY: as above.
-                let result = unsafe { q.poll_completions(7, 1, true, Stop::NONE, || 0) };
+                let result = unsafe { q.poll_completions(7, 1, false, Stop::NONE, || 0) };
                 (result.is_err(), true)
             }
-            3 => {
+            2 => {
                 flag.store(1, Ordering::SeqCst);
                 // SAFETY: as above.
                 let result = unsafe { q.poll_completions(7, 1, true, stop, || 0) };
                 flag.store(0, Ordering::SeqCst);
                 (result.is_err() && errno().0 == libc::EINTR, true)
             }
-            4 => {
+            3 => {
                 // SAFETY: as above.
                 let result = unsafe { q.poll_completions(7, 1, true, Stop::NONE, || libc::EPIPE) };
                 (result.is_err() && errno().0 == libc::EPIPE, true)
@@ -470,7 +391,8 @@ fn error_completions_failed_polls_stops_and_closed_channels_fence_the_queue() {
             _ => {
                 script(|s| s.polls.push_back(vec![(OK, SEND, 9, 0)]));
                 // SAFETY: as above.
-                (unsafe { q.poll_sends(7, 1, &mut seen) } != 0, false)
+                let result = unsafe { q.poll_completions(7, 1, false, Stop::NONE, || 0) };
+                (result.is_err(), false)
             }
         };
         assert!(failed, "case {case}");
@@ -520,10 +442,9 @@ fn a_lane_connection_whose_peer_interface_ends_posts_nothing() {
     assert!(q.fenced());
     // SAFETY: as above.
     unsafe {
-        assert!(q.post_sends(1, 3, 0, None).is_err());
+        assert!(q.post_sends(1, 3, 0).is_err());
         assert_eq!(errno().0, libc::ENOTCONN);
         assert!(q.post_receives(1, 3).is_err());
-        assert_eq!(q.post_ring_receive(1, 3, 80), Err(libc::EIO));
         for send in [true, false] {
             assert_eq!(q.post(send, slot, 80, 9), libc::ENOTCONN);
         }

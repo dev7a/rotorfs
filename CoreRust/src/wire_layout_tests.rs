@@ -15,7 +15,7 @@
 //! listener.
 use crate::{
     big_endian::{put_u32, put_u64, u32_at, u64_at},
-    broker,
+    broker, cell,
     frame::DataHeader,
     protocol, response,
     server_protocol::Hello,
@@ -23,7 +23,6 @@ use crate::{
 use std::mem::offset_of;
 
 const MIB: u64 = 1024 * 1024;
-const FRAME: usize = protocol::TLShareControlFrameBytes as usize;
 
 fn fill(bytes: &mut [u8], at: usize, length: usize, value: u8) {
     bytes[at..][..length].fill(value);
@@ -38,7 +37,7 @@ fn checksum(bytes: &[u8]) -> u32 {
 
 #[test]
 fn share_version_geometry_and_limits() {
-    assert_eq!(protocol::TLShareProtocolVersion, 28);
+    assert_eq!(protocol::TLShareProtocolVersion, 34);
     assert_eq!(protocol::TLShareReadStripeBytes as u64, 4 * MIB);
     assert_eq!(protocol::TLShareFrameBytes, 4096);
     assert_eq!(protocol::TLShareSlotFrames, 257);
@@ -47,6 +46,8 @@ fn share_version_geometry_and_limits() {
     assert_eq!(protocol::TLShareDepth, 3);
     assert_eq!(protocol::TLShareAckEveryBatches, 4);
     assert_eq!(protocol::TLShareWindowMessages, 12);
+    assert_eq!(protocol::TLRangeAckEveryBatches, 8);
+    assert_eq!(protocol::TLRangeWindowMessages, 24);
     assert_eq!(protocol::TLShareBufferBankCount, 8);
     assert_eq!(protocol::TLShareMaximumReadBytes as u64, 1024 * MIB);
     assert_eq!(protocol::TLShareMaximumWriteBytes as u64, 1024 * MIB);
@@ -61,7 +62,6 @@ fn share_version_geometry_and_limits() {
         )
     };
     assert_eq!(protocol::TLShareMaximumRetries, 3);
-    assert_eq!(protocol::TLShareWriteSendSlots, 2 * protocol::TLShareDepth);
     assert_eq!(protocol::TLShareMaximumWriteExtents, 4096);
 }
 
@@ -113,47 +113,11 @@ fn share_flags_and_transports() {
     assert_eq!(protocol::TLShareTransportTCP, 2);
 }
 
-/// The RDMA control frames: one TN3205 frame each, their records at these
-/// offsets.
+/// The doorbell that wakes an RDMA lane's server, how long the server polls
+/// before it sleeps on TLS, and how long a client is idle before it rings.
 #[test]
-fn control_frame_constants() {
-    assert_eq!(
-        protocol::TLShareControlFrameBytes,
-        protocol::TLShareFrameBytes
-    );
-    assert_eq!(
-        (
-            protocol::TLShareUplinkMagic,
-            protocol::TLShareDownlinkMagic,
-            protocol::TLShareRefusalMagic
-        ),
-        (0x544c5355, 0x544c5357, 0x544c5358)
-    );
-    assert_eq!(
-        (
-            protocol::TLShareUplinkWorkID,
-            protocol::TLShareDownlinkWorkID
-        ),
-        (protocol::TLShareUplinkMagic, protocol::TLShareDownlinkMagic)
-    );
+fn doorbell_constants() {
     assert_eq!(protocol::TLShareOperationDoorbell, 19);
-    assert_eq!(
-        (
-            protocol::TLShareUplinkBatch,
-            protocol::TLShareUplinkRead,
-            protocol::TLShareUplinkWrite,
-            protocol::TLShareUplinkReadAck
-        ),
-        (1, 2, 3, 4)
-    );
-    assert_eq!(
-        (
-            protocol::TLShareDownlinkWindowAck,
-            protocol::TLShareDownlinkFinal,
-            protocol::TLShareDownlinkRefused
-        ),
-        (1, 2, 1)
-    );
     assert_eq!(
         (
             protocol::TLShareUplinkKeepWarmMilliseconds,
@@ -163,42 +127,83 @@ fn control_frame_constants() {
     );
 }
 
+/// The fixed-length cell: its magic, lengths and depths, and its kinds,
+/// flags and operations. Sixty receives of 17 frames are 1,020 of the
+/// receive ring's 1,024.
 #[test]
-fn control_record_offsets() {
+fn cell_constants() {
+    assert_eq!(protocol::TLShareCellMagic, 0x544c534c);
     assert_eq!(
         (
-            offset_of!(protocol::TLShareUplinkWire, kind),
-            offset_of!(protocol::TLShareUplinkWire, count)
+            protocol::TLShareCellHeaderBytes,
+            protocol::TLShareCellPayloadBytes,
+            protocol::TLShareCellBytes,
+            protocol::TLShareCellSlotBytes
         ),
-        (8, 12)
-    );
-    assert_eq!(offset_of!(protocol::TLShareUplinkWire, sequence), 16);
-    assert_eq!(offset_of!(protocol::TLShareUplinkWire, ackRequestID), 24);
-    assert_eq!(offset_of!(protocol::TLShareUplinkWire, ackNext), 32);
-    assert_eq!(offset_of!(protocol::TLShareUplinkWire, ackStatus), 40);
-    assert_eq!(offset_of!(protocol::TLShareUplinkWire, requestID), 48);
-    assert_eq!(offset_of!(protocol::TLShareUplinkWire, handle), 56);
-    assert_eq!(offset_of!(protocol::TLShareUplinkWire, offset), 64);
-    assert_eq!(offset_of!(protocol::TLShareUplinkWire, length), 72);
-    assert_eq!(offset_of!(protocol::TLShareUplinkWire, entries), 80);
-    assert_eq!(offset_of!(protocol::TLShareUplinkWire, reserved2), 368);
-    assert_eq!(offset_of!(protocol::TLShareUplinkWire, checksum), 372);
-    assert_eq!(offset_of!(protocol::TLShareDownlinkWire, requestID), 16);
-    assert_eq!(offset_of!(protocol::TLShareDownlinkWire, next), 24);
-    assert_eq!(offset_of!(protocol::TLShareDownlinkWire, status), 32);
-    assert_eq!(offset_of!(protocol::TLShareDownlinkWire, response), 40);
-    assert_eq!(offset_of!(protocol::TLShareDownlinkWire, checksum), 172);
-    // A refusal's leading fields line up with the data header it replaces.
-    assert_eq!(
-        offset_of!(protocol::TLShareRefusalWire, sequence),
-        offset_of!(protocol::TLShareDataHeader, sequence)
+        (64, 65_536, 65_600, 69_632)
     );
     assert_eq!(
-        offset_of!(protocol::TLShareRefusalWire, logicalOffset),
-        offset_of!(protocol::TLShareDataHeader, logicalOffset)
+        (
+            protocol::TLShareCellReceiveDepth,
+            protocol::TLShareCellSendDepth
+        ),
+        (60, 48)
     );
-    assert_eq!(offset_of!(protocol::TLShareRefusalWire, status), 36);
-    assert_eq!(offset_of!(protocol::TLShareRefusalWire, checksum), 60);
+    assert_eq!(
+        protocol::TLShareCellSlotBytes / protocol::TLShareFrameBytes
+            * protocol::TLShareCellReceiveDepth,
+        1020
+    );
+    assert_eq!(
+        (
+            protocol::TLShareCellKindRequest,
+            protocol::TLShareCellKindData,
+            protocol::TLShareCellKindAck,
+            protocol::TLShareCellKindFinal,
+            protocol::TLShareCellKindCancel
+        ),
+        (1, 2, 3, 4, 5)
+    );
+    assert_eq!(
+        (
+            protocol::TLShareCellPayloadChecked,
+            protocol::TLShareCellRefused
+        ),
+        (1, 2)
+    );
+    assert_eq!(
+        (
+            protocol::TLShareCellOperationBatch,
+            protocol::TLShareCellOperationRead,
+            protocol::TLShareCellOperationWrite
+        ),
+        (1, 2, 3)
+    );
+}
+
+#[test]
+fn cell_record_offsets() {
+    assert_eq!(size_of::<protocol::TLShareCellHeader>(), 64);
+    assert_eq!(offset_of!(protocol::TLShareCellHeader, magic), 0);
+    assert_eq!(offset_of!(protocol::TLShareCellHeader, version), 4);
+    assert_eq!(offset_of!(protocol::TLShareCellHeader, kind), 8);
+    assert_eq!(offset_of!(protocol::TLShareCellHeader, channel), 12);
+    assert_eq!(offset_of!(protocol::TLShareCellHeader, requestID), 16);
+    assert_eq!(offset_of!(protocol::TLShareCellHeader, sequence), 24);
+    assert_eq!(offset_of!(protocol::TLShareCellHeader, offset), 32);
+    assert_eq!(offset_of!(protocol::TLShareCellHeader, payloadBytes), 40);
+    assert_eq!(offset_of!(protocol::TLShareCellHeader, flags), 44);
+    assert_eq!(offset_of!(protocol::TLShareCellHeader, status), 48);
+    assert_eq!(offset_of!(protocol::TLShareCellHeader, linkSequence), 52);
+    assert_eq!(offset_of!(protocol::TLShareCellHeader, payloadChecksum), 56);
+    assert_eq!(offset_of!(protocol::TLShareCellHeader, checksum), 60);
+    assert_eq!(size_of::<protocol::TLShareCellRequest>(), 320);
+    assert_eq!(offset_of!(protocol::TLShareCellRequest, operation), 0);
+    assert_eq!(offset_of!(protocol::TLShareCellRequest, count), 4);
+    assert_eq!(offset_of!(protocol::TLShareCellRequest, handle), 8);
+    assert_eq!(offset_of!(protocol::TLShareCellRequest, offset), 16);
+    assert_eq!(offset_of!(protocol::TLShareCellRequest, length), 24);
+    assert_eq!(offset_of!(protocol::TLShareCellRequest, entries), 32);
 }
 
 #[test]
@@ -212,13 +217,13 @@ fn session_record_offsets() {
     assert_eq!(offset_of!(protocol::TLShareConfigWire, maximumRetries), 24);
     assert_eq!(offset_of!(protocol::TLShareConfigWire, ackEveryBatches), 28);
     assert_eq!(offset_of!(protocol::TLShareConfigWire, nameLength), 32);
-    assert_eq!(offset_of!(protocol::TLShareConfigWire, totalBytes), 36);
+    assert_eq!(offset_of!(protocol::TLShareConfigWire, linkID), 36);
     assert_eq!(offset_of!(protocol::TLShareConfigWire, shareName), 52);
     assert_eq!(
         offset_of!(protocol::TLShareConfigWire, selectedTransport),
         116
     );
-    assert_eq!(offset_of!(protocol::TLShareConfigWire, reserved), 120);
+    assert_eq!(offset_of!(protocol::TLShareConfigWire, channel), 120);
     assert_eq!(size_of::<protocol::TLShareConfigWire>(), 204);
     assert_eq!(offset_of!(protocol::TLShareRequestWire, handle), 24);
     assert_eq!(offset_of!(protocol::TLShareRequestWire, generation), 32);
@@ -242,6 +247,11 @@ fn handshake_record_offsets() {
     assert_eq!(offset_of!(protocol::TLShareHelloWire, sessionSecret), 64);
     assert_eq!(offset_of!(protocol::TLShareHelloWire, clientGID), 96);
     assert_eq!(offset_of!(protocol::TLShareHelloWire, serverGID), 112);
+    assert_eq!(offset_of!(protocol::TLShareHelloWire, linkID), 128);
+    assert_eq!(size_of::<protocol::TLShareHelloWire>(), 144);
+    assert_eq!(protocol::TLShareLinkIDBytes, 16);
+    assert_eq!(protocol::TLShareFlagAttach, 1 << 8);
+    assert_eq!(protocol::TLShareFlagLink, 1 << 9);
     assert_eq!(offset_of!(protocol::TLShareRDMAProofWire, nonce), 16);
     assert_eq!(offset_of!(protocol::TLShareRDMAProofWire, clientGID), 48);
     assert_eq!(offset_of!(protocol::TLShareRDMAProofWire, serverGID), 64);
@@ -285,7 +295,8 @@ fn peer_proof_layout() {
 
 #[test]
 fn broker_constants() {
-    assert_eq!(broker::TLConnectionBrokerProtocolVersion, 15);
+    assert_eq!(broker::TLConnectionBrokerProtocolVersion, 17);
+    assert_eq!(broker::TLConnectionBrokerRegionNameBytes, 32);
     assert_eq!(broker::TLConnectionBrokerHandoverNoticeMagic, 0x544c4348);
     assert_eq!(broker::TLConnectionBrokerReadOnlyIntentMagic, 0x544c494f);
     assert_eq!(broker::TLConnectionBrokerReadWriteIntentMagic, 0x544c4957);
@@ -363,11 +374,34 @@ fn broker_record_offsets() {
         offset_of!(broker::TLConnectionBrokerResponseWire, metadataSocket),
         860
     );
+    // The region an RDMA lane shares with the Agent follows the metadata
+    // socket: its name, its length and the ID of the Agent's link.
     assert_eq!(
-        size_of::<broker::TLConnectionBrokerResponseWire>()
+        offset_of!(broker::TLConnectionBrokerResponseWire, regionName)
             - offset_of!(broker::TLConnectionBrokerResponseWire, metadataSocket),
         104
     );
+    assert_eq!(
+        offset_of!(broker::TLConnectionBrokerResponseWire, regionName),
+        964
+    );
+    assert_eq!(
+        offset_of!(broker::TLConnectionBrokerResponseWire, regionBytes),
+        996
+    );
+    assert_eq!(
+        offset_of!(broker::TLConnectionBrokerResponseWire, linkID),
+        1004
+    );
+    assert_eq!(
+        offset_of!(broker::TLConnectionBrokerResponseWire, writeLaneCount),
+        1020
+    );
+    assert_eq!(
+        offset_of!(broker::TLConnectionBrokerResponseWire, writeLaneSockets),
+        1024
+    );
+    assert_eq!(size_of::<broker::TLConnectionBrokerResponseWire>(), 1440);
 }
 
 /// The records whose fields the Rust code reads at literal offsets: a write
@@ -440,7 +474,108 @@ fn entry_peer_and_control_record_offsets() {
 }
 
 #[test]
-fn uplink_codec_uses_the_header_offsets() {
+fn cell_header_codec_uses_the_header_offsets() {
+    // No kind uses every field, so the header sealed here opens to nothing;
+    // each field has a distinct nonzero value.
+    let every = cell::Header {
+        kind: 0x0101,
+        channel: 0x0202,
+        request: 0x0303,
+        sequence: 0x0404,
+        offset: 0x0505,
+        payload: 0x0606,
+        flags: 0x0707,
+        status: 0x0808,
+        link_sequence: 0x0909,
+        payload_sum: 0x0a0a,
+    };
+    let mut bytes = [0xee; size_of::<protocol::TLShareCellHeader>()];
+    every.seal(0x0b0b, &mut bytes, checksum);
+    let word = |at| u32_at(&bytes, at);
+    assert_eq!(
+        (
+            word(offset_of!(protocol::TLShareCellHeader, magic)),
+            word(offset_of!(protocol::TLShareCellHeader, version))
+        ),
+        (
+            protocol::TLShareCellMagic as u32,
+            protocol::TLShareProtocolVersion as u32
+        )
+    );
+    assert_eq!(
+        (
+            word(offset_of!(protocol::TLShareCellHeader, kind)),
+            word(offset_of!(protocol::TLShareCellHeader, channel))
+        ),
+        (every.kind, every.channel)
+    );
+    assert_eq!(
+        u64_at(&bytes, offset_of!(protocol::TLShareCellHeader, requestID)),
+        every.request
+    );
+    assert_eq!(
+        u64_at(&bytes, offset_of!(protocol::TLShareCellHeader, sequence)),
+        every.sequence
+    );
+    assert_eq!(
+        u64_at(&bytes, offset_of!(protocol::TLShareCellHeader, offset)),
+        every.offset
+    );
+    assert_eq!(
+        (
+            word(offset_of!(protocol::TLShareCellHeader, payloadBytes)),
+            word(offset_of!(protocol::TLShareCellHeader, flags)),
+            word(offset_of!(protocol::TLShareCellHeader, status))
+        ),
+        (every.payload, every.flags, every.status)
+    );
+    // The link sequence is the one the header is sealed with.
+    assert_eq!(
+        (
+            word(offset_of!(protocol::TLShareCellHeader, linkSequence)),
+            word(offset_of!(protocol::TLShareCellHeader, payloadChecksum))
+        ),
+        (0x0b0b, every.payload_sum)
+    );
+    assert_eq!(
+        word(offset_of!(protocol::TLShareCellHeader, checksum)),
+        checksum(&bytes[..offset_of!(protocol::TLShareCellHeader, checksum)])
+    );
+    assert_eq!(cell::Header::decode(&bytes, checksum), None);
+    // A DATA cell and a refused write's FINAL use every field between them.
+    let data = cell::Header::data(
+        0x0202,
+        0x0303,
+        0x0404,
+        0x0505,
+        &[7; 0x0606],
+        false,
+        checksum,
+    );
+    let last = cell::Header {
+        kind: protocol::TLShareCellKindFinal,
+        channel: 0x0202,
+        request: 0x0303,
+        payload: size_of::<protocol::TLShareResponseWire>() as u32,
+        flags: (protocol::TLShareCellPayloadChecked | protocol::TLShareCellRefused) as u32,
+        status: libc::EACCES as u32,
+        payload_sum: 0x0a0a,
+        ..cell::Header::default()
+    };
+    for header in [data, last] {
+        header.seal(0x0b0b, &mut bytes, checksum);
+        assert_eq!(
+            cell::Header::decode(&bytes, checksum),
+            Some(cell::Header {
+                link_sequence: 0x0b0b,
+                ..header
+            })
+        );
+    }
+}
+
+#[test]
+fn cell_request_codec_uses_the_header_offsets() {
     let mut entries =
         [protocol::ReadBatchEntry::default(); protocol::TLShareReadBatchMaximum as usize];
     entries[0] = protocol::ReadBatchEntry {
@@ -448,181 +583,61 @@ fn uplink_codec_uses_the_header_offsets() {
         offset: 0x0202,
         length: 0x0303,
     };
-    let base = protocol::Uplink {
-        sequence: 0x0a0a,
-        ..Default::default()
-    };
-    // Together the three kinds set every field to a distinct nonzero value.
-    let frames = [
-        protocol::Uplink {
-            kind: protocol::TLShareUplinkReadAck,
-            ack_request: 0x0b0b,
-            ack_next: 0x0c0c,
-            ack_status: libc::EBADMSG as u32,
-            ..base
-        },
-        // A BATCH's ack_request names the batch it follows.
-        protocol::Uplink {
-            kind: protocol::TLShareUplinkBatch,
-            ack_request: 0x0b0b,
-            request: 0x0d0d,
+    // Together the two operations set every field to a distinct nonzero
+    // value.
+    let records = [
+        cell::Request {
+            operation: protocol::TLShareCellOperationBatch,
             count: 1,
             entries,
-            ..base
+            ..cell::Request::default()
         },
-        protocol::Uplink {
-            kind: protocol::TLShareUplinkRead,
-            request: 0x0d0d,
+        cell::Request {
+            operation: protocol::TLShareCellOperationRead,
             handle: 0x0e0e,
             offset: 0x0f0f,
             length: 0x1010,
-            ..base
+            ..cell::Request::default()
         },
     ];
-    for u in frames {
-        let mut frame = [0; FRAME];
-        protocol::encode_uplink(&u, &mut frame, checksum);
-        let entry = offset_of!(protocol::TLShareUplinkWire, entries);
+    for r in records {
+        let mut bytes = [0xee; size_of::<protocol::TLShareCellRequest>()];
+        cell::encode_request(&r, &mut bytes);
+        let entry = offset_of!(protocol::TLShareCellRequest, entries);
         assert_eq!(
             (
-                u32_at(&frame, offset_of!(protocol::TLShareUplinkWire, kind)),
-                u32_at(&frame, offset_of!(protocol::TLShareUplinkWire, count))
+                u32_at(&bytes, offset_of!(protocol::TLShareCellRequest, operation)),
+                u32_at(&bytes, offset_of!(protocol::TLShareCellRequest, count))
             ),
-            (u.kind, u.count as u32)
+            (r.operation, r.count)
         );
         assert_eq!(
-            u64_at(&frame, offset_of!(protocol::TLShareUplinkWire, sequence)),
-            u.sequence
+            u64_at(&bytes, offset_of!(protocol::TLShareCellRequest, handle)),
+            r.handle
         );
         assert_eq!(
-            u64_at(
-                &frame,
-                offset_of!(protocol::TLShareUplinkWire, ackRequestID)
-            ),
-            u.ack_request
+            u64_at(&bytes, offset_of!(protocol::TLShareCellRequest, offset)),
+            r.offset
         );
         assert_eq!(
-            u64_at(&frame, offset_of!(protocol::TLShareUplinkWire, ackNext)),
-            u.ack_next
-        );
-        assert_eq!(
-            u32_at(&frame, offset_of!(protocol::TLShareUplinkWire, ackStatus)),
-            u.ack_status
-        );
-        assert_eq!(
-            u64_at(&frame, offset_of!(protocol::TLShareUplinkWire, requestID)),
-            u.request
-        );
-        assert_eq!(
-            u64_at(&frame, offset_of!(protocol::TLShareUplinkWire, handle)),
-            u.handle
-        );
-        assert_eq!(
-            u64_at(&frame, offset_of!(protocol::TLShareUplinkWire, offset)),
-            u.offset
-        );
-        assert_eq!(
-            u64_at(&frame, offset_of!(protocol::TLShareUplinkWire, length)),
-            u.length
+            u64_at(&bytes, offset_of!(protocol::TLShareCellRequest, length)),
+            r.length
         );
         assert_eq!(
             (
-                u64_at(&frame, entry),
-                u64_at(&frame, entry + 8),
-                u32_at(&frame, entry + 16)
+                u64_at(&bytes, entry),
+                u64_at(&bytes, entry + 8),
+                u32_at(&bytes, entry + 16)
             ),
-            if u.count == 0 {
+            if r.count == 0 {
                 (0, 0, 0)
             } else {
                 (0x0101, 0x0202, 0x0303)
             }
         );
-        assert_eq!(
-            u32_at(&frame, offset_of!(protocol::TLShareUplinkWire, reserved2)),
-            0
-        );
-        assert_eq!(
-            u32_at(&frame, offset_of!(protocol::TLShareUplinkWire, checksum)),
-            checksum(&frame[..offset_of!(protocol::TLShareUplinkWire, checksum)])
-        );
-        assert_eq!(protocol::uplink(&frame, checksum), Some(u));
+        assert!(bytes[entry + 20..].iter().all(|&byte| byte == 0));
+        assert_eq!(cell::request(&bytes), Some(r));
     }
-}
-
-#[test]
-fn downlink_codec_uses_the_header_offsets() {
-    const ID: u64 = 0x0707;
-    let window = protocol::Downlink::window(ID, 0x1111, libc::EBADMSG as u32);
-    let mut frame = [0; FRAME];
-    protocol::encode_downlink(&window, &mut frame, checksum);
-    assert_eq!(
-        u64_at(&frame, offset_of!(protocol::TLShareDownlinkWire, requestID)),
-        ID
-    );
-    assert_eq!(
-        u64_at(&frame, offset_of!(protocol::TLShareDownlinkWire, next)),
-        0x1111
-    );
-    assert_eq!(
-        u32_at(&frame, offset_of!(protocol::TLShareDownlinkWire, status)),
-        libc::EBADMSG as u32
-    );
-    assert_eq!(
-        u32_at(&frame, offset_of!(protocol::TLShareDownlinkWire, checksum)),
-        checksum(&frame[..offset_of!(protocol::TLShareDownlinkWire, checksum)])
-    );
-    assert_eq!(protocol::downlink(&frame, ID, checksum), Some(window));
-    // A FINAL carries the response record a TLS Write's final response
-    // carries.
-    let mut response = [0; size_of::<protocol::TLShareResponseWire>()];
-    put_u32(&mut response, 0, protocol::TLShareResponseMagic as u32);
-    put_u32(&mut response, 4, protocol::TLShareProtocolVersion as u32);
-    put_u64(&mut response, 16, ID);
-    put_u64(
-        &mut response,
-        offset_of!(protocol::TLShareResponseWire, handle),
-        0x0909,
-    );
-    put_u64(
-        &mut response,
-        offset_of!(protocol::TLShareResponseWire, generation),
-        0x0a0a,
-    );
-    let last = protocol::Downlink::last(ID, false, response);
-    protocol::encode_downlink(&last, &mut frame, checksum);
-    let at = offset_of!(protocol::TLShareDownlinkWire, response);
-    assert_eq!(frame[at..at + response.len()], response);
-    assert_eq!(protocol::downlink(&frame, ID, checksum), Some(last));
-}
-
-#[test]
-fn refusal_codec_uses_the_header_offsets() {
-    let mut header = [0; size_of::<protocol::TLShareRefusalWire>()];
-    let status = libc::EBADF as u32;
-    protocol::encode_refusal(&mut header, 71, 2, 1 << 40, 4096, status, checksum);
-    assert_eq!(
-        u64_at(&header, offset_of!(protocol::TLShareRefusalWire, sequence)),
-        2
-    );
-    assert_eq!(
-        u64_at(
-            &header,
-            offset_of!(protocol::TLShareRefusalWire, logicalOffset)
-        ),
-        1 << 40
-    );
-    assert_eq!(
-        u32_at(&header, offset_of!(protocol::TLShareRefusalWire, status)),
-        status
-    );
-    assert_eq!(
-        u32_at(&header, offset_of!(protocol::TLShareRefusalWire, checksum)),
-        checksum(&header[..offset_of!(protocol::TLShareRefusalWire, checksum)])
-    );
-    assert_eq!(
-        protocol::refusal(&header, 71, 2, 1 << 40, 4096, checksum),
-        Some(status as i32)
-    );
 }
 
 #[test]
@@ -721,8 +736,25 @@ fn hello_and_route_proof_parsers_use_the_header_offsets() {
     assert_eq!(hello.secret(), [4; 32]);
     assert_eq!(hello.client_gid(), [5; 16]);
     assert_eq!(hello.server_gid(), [6; 16]);
-    assert!(hello.valid(&[1; 16]));
-    assert!(!hello.valid(&[2; 16]));
+    // An RDMA lane's hello opens a channel on a link, which it names: one
+    // without Attach is refused.
+    assert!(!hello.valid(&[1; 16]));
+    assert_eq!((hello.attach(), hello.link()), (false, [0; 16]));
+    let mut attached = hello.clone();
+    put_u32(
+        &mut attached.0,
+        offset_of!(protocol::TLShareHelloWire, requestedFlags),
+        protocol::TLShareFlagAttach as u32,
+    );
+    fill(
+        &mut attached.0,
+        offset_of!(protocol::TLShareHelloWire, linkID),
+        16,
+        7,
+    );
+    assert_eq!((attached.attach(), attached.link()), (true, [7; 16]));
+    assert!(attached.valid(&[1; 16]));
+    assert!(!attached.valid(&[2; 16]));
     let mut proof = [0; 80];
     put_u32(&mut proof, 0, protocol::TLShareRDMAProofMagic as u32);
     put_u32(&mut proof, 4, protocol::TLShareRDMAProofVersion as u32);

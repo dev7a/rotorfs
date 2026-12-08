@@ -67,7 +67,7 @@ private enum RotorFSAppLifecycleTests {
             relaunchedLifecycle.consumeManagementRequest(),
             "a manual relaunch after quitting the UI presents management again")
 
-        // The Map is where a trust request is answered, so a request that
+        // The window is where a trust request is answered, so a request that
         // lands with no window on screen asks for the same one a launch
         // does — even on a login launch, which shows no window of its own.
         let requestLifecycle = RotorFSAppLifecycle()
@@ -78,7 +78,7 @@ private enum RotorFSAppLifecycleTests {
         requestLifecycle.handleTrustRequest()
         check(
             requestLifecycle.consumeManagementRequest(),
-            "a trust request arriving with no Map open asks for the management window")
+            "a trust request arriving with no window open asks for the management window")
         check(
             requestLifecycle.awaitsManagementWindow,
             "a trust request awaits its window")

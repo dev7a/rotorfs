@@ -1,34 +1,24 @@
 import SwiftUI
 
-/// One Mac in the Map's right column: a trusted Mac with the folders it
-/// serves, a trust in progress, or a Mac found on the cable that this Mac
-/// does not trust yet.
+/// What the Macs view's panel holds for another Mac, under the Mac's
+/// name and state line, which the panel draws: a trusted Mac with the
+/// folders it serves, a trust in progress, or a Mac found on the cable
+/// that this Mac does not trust yet.
 struct RotorFSMacCard: View {
     /// What the plate under a new Mac's name asks of the two people.
     static let pairingCodeCaption = "Check that both Macs show this code."
-    /// How long a card says its Mac was paired just now.
-    static let pairedJustNowSeconds: TimeInterval = 60
-    /// How long a card wears the ring after its Mac is paired.
-    static let pairedRingSeconds: TimeInterval = 8
 
     /// The caption over the folders this card's Mac shares.
     private var foldersCaption: String { "Folders on \(card.displayName)" }
 
     let card: RotorFSMacCardPresentation
     @Bindable var store: RotorFSUIStore
-    /// The Mac details popover, anchored to the card's info button.
+    /// The Mac details popover, anchored to Details.
     @State private var showsDetails = false
-    /// True for a few seconds after this Mac is paired: the card wears a
-    /// ring in the cable's colours, so the moment the two Macs join is
-    /// seen on the Map, where the sheet that asked has just closed.
-    @State private var showsPairedRing = false
-    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.rotorFSLinkColors) private var linkColors
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            header
             switch card.kind {
             case .trusted:
                 foldersHeader
@@ -90,167 +80,24 @@ struct RotorFSMacCard: View {
                 // the prominent button.
                 pairButton(fillsCard: true)
             }
-        }
-        .rotorFSCard(isDashed: card.kind == .discovered)
-        .overlay {
-            if showsPairedRing {
-                RoundedRectangle(
-                    cornerRadius: RotorFSCardChrome.cornerRadius,
-                    style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: linkColors.cable,
-                            startPoint: .leading, endPoint: .trailing),
-                        lineWidth: 1.5)
-                    .shadow(color: linkColors.cableMiddle.opacity(0.5), radius: 10)
-                    .transition(.opacity)
-                    .accessibilityHidden(true)
-            }
-        }
-        .animation(
-            reduceMotion ? nil : .easeInOut(duration: 0.6),
-            value: showsPairedRing)
-        // The ring follows the pairing itself, not an event the card would
-        // have to catch: a card built a second after its Mac was paired
-        // still wears it for what is left of the moment.
-        .task(id: card.trustedSince) {
-            guard card.kind == .trusted, let since = card.trustedSince else {
-                return
-            }
-            let age = Date().timeIntervalSince(since)
-            guard age >= 0, age < Self.pairedRingSeconds else { return }
-            showsPairedRing = true
-            try? await Task.sleep(
-                for: .seconds(Self.pairedRingSeconds - age))
-            showsPairedRing = false
+            if card.kind == .trusted { detailsButton }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(card.spokenSummary)
         .accessibilityIdentifier("mac-card-\(card.id)")
     }
 
-    // MARK: Header
-
-    /// The glyph, then a text column whose first line carries the name with
-    /// the card's trailing controls at its edge, and whose second line is
-    /// the subtitle across the whole column.
-    ///
-    /// A subtitle sharing its row with the shield and the "…" would have
-    /// about 130 pt of the card's 264 pt of content — and
-    /// `Not connected · Last seen 8:29 PM` measures 185, so the line a
-    /// reader sees most would wrap and take the header past the glyph's
-    /// own height. The name is one line at any width, so it is the line
-    /// that can afford to share the row; under it the subtitle has the
-    /// column's whole 208 pt (the content less the glyph and the gap after
-    /// it). It stays allowed two lines: `yesterday at 8:29 PM` and a full
-    /// date are past 208 whatever the header does, and they must wrap
-    /// rather than lose the date to a truncation.
-    private var header: some View {
-        headerContent
-            .contentShape(Rectangle())
-            // A click on the Mac's own line selects the Mac, for the Mac
-            // menu; a click on one of its folders selects the folder.
-            .rotorFSSelectable(store.selection == .mac(card.id)) {
-                store.selection = .mac(card.id)
-            }
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel(card.displayName)
-            .rotorFSSelectionTraits(store.selection == .mac(card.id)) {
-                store.selection = .mac(card.id)
-            }
-    }
-
-    private var headerContent: some View {
-        HStack(spacing: 12) {
-            // A Mac that is away fades its picture, never its words.
-            RotorFSMacPicture(
-                modelCode: card.hardwareModel, isDimmed: card.isFaded)
-                .opacity(card.isFaded && contrast != .increased ? 0.7 : 1)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 12) {
-                    Text(card.displayName)
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(card.isFaded ? .secondary : .primary)
-                        .accessibilityAddTraits(.isHeader)
-                        // Two lines rather than a truncation: a Mac's
-                        // default name ends in its model, which is what
-                        // tells two of one person's Macs apart.
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
-                    trailing
-                }
-                RotorFSReportText(sentence: Self.subtitle(for: card), mac: card.displayName,
-                    route: .init(card.route?.title), showsCode: false)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    /// The line under the name: the model's state line, with when the Mac
-    /// was last seen appended for a trusted Mac off the cable; for an
-    /// online trusted Mac, whose state line is nil, the day the trust
-    /// began. The route that reaches the Mac is the link's to name, and
-    /// the details popover spells it out; the card keeps to the day.
-    ///
-    /// Static so the suite can measure the string the header will draw,
-    /// against the width the header gives it, rather than a literal that
-    /// another locale's time format would make false.
-    static func subtitle(
-        for card: RotorFSMacCardPresentation, now: Date = Date()
-    ) -> String {
-        if let line = card.stateLine {
-            guard card.kind == .trusted, let lastSeen = card.lastSeen else {
-                return line
-            }
-            return "\(line) · Last seen \(RotorFSDateText.lastSeenText(lastSeen))"
-        }
-        guard let since = card.trustedSince else { return "Paired" }
-        // The first minute says what has just happened; a date for
-        // something a minute old would be today's, and say nothing.
-        let age = now.timeIntervalSince(since)
-        if age >= 0, age < pairedJustNowSeconds { return "Paired just now" }
-        return "Paired since \(RotorFSDateText.shortDate(since))"
-    }
-
-    @ViewBuilder
-    private var trailing: some View {
-        switch card.kind {
-        case .trusted:
-            Image(systemName: "checkmark.shield.fill")
-                .font(.system(size: 15))
-                .foregroundStyle(card.isOnline ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary))
-                .accessibilityHidden(true)
-            Button {
-                showsDetails.toggle()
-            } label: {
-                Image(systemName: "info.circle")
-                    .font(.system(size: 15))
-                    // A 28 pt target around the 15 pt glyph: the glyph
-                    // alone is under the 20 pt minimum a click needs.
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-            .help("Show details")
+    /// Details at the foot of the panel: when the Macs were paired, the
+    /// pairing code, the fingerprints and Unpair….
+    private var detailsButton: some View {
+        Button("Details\u{2026}") { showsDetails.toggle() }
+            .controlSize(.small)
+            .help("Show the pairing code, fingerprints and Unpair")
             .accessibilityLabel("Details for \(card.displayName)")
             .accessibilityIdentifier("mac-details-button-\(card.id)")
-            .popover(isPresented: $showsDetails, arrowEdge: .bottom) {
+            .popover(isPresented: $showsDetails, arrowEdge: .trailing) {
                 RotorFSMacDetailsPopover(card: card, store: store)
             }
-        case .pending:
-            Image(systemName: (card.trustState ?? .unavailable).systemImage)
-                .font(.system(size: 15))
-                .foregroundStyle(.orange)
-                .accessibilityHidden(true)
-        case .discovered:
-            // Pair… sits on the card's last line so the state line
-            // keeps the header's width.
-            EmptyView()
-        }
     }
 
     /// Pair… on the card of a Mac asking to pair with this one: the decision
@@ -332,11 +179,16 @@ struct RotorFSMacCard: View {
                     }
                 }
                 .controlSize(.small)
-                .disabled(store.windowModalActionReason != nil)
-                .rotorFSHelp(store.windowModalActionReason)
+                // The reason a row's Connect gives, as the tooltip and,
+                // for VoiceOver, in place of what the press would do.
+                .disabled(store.folderConnectDisabledReason != nil)
+                .rotorFSHelp(store.folderConnectDisabledReason)
                 .accessibilityLabel(
                     "Connect all folders on \(card.displayName)")
-                .accessibilityHint("Opens each folder in Finder.")
+                .accessibilityHint(
+                    store.folderConnectDisabledReason
+                        .map(RotorFSReportCode.display)
+                        ?? "Opens each folder in Finder.")
                 .accessibilityIdentifier("connect-all-\(card.id)")
             }
         }
@@ -388,9 +240,9 @@ struct RotorFSMacCard: View {
     /// is what the two people read to each other.
     ///
     /// The sheet's own 34 pt fits here. The widest code the alphabet can
-    /// spell, `WWW · WWW`, measures 239 pt of the card's 264 pt of
-    /// content, so the card takes the view unscaled and the code keeps one
-    /// size across the two surfaces.
+    /// spell, `WWW · WWW`, measures 239 pt of the 244 pt of content the
+    /// narrower panel leaves, so the card takes the view unscaled and the
+    /// code keeps one size across the two surfaces.
     @ViewBuilder
     private var pairingCodePlate: some View {
         if let code = card.pairingCode {
@@ -402,7 +254,7 @@ struct RotorFSMacCard: View {
                     .foregroundStyle(.secondary)
                 RotorFSMapPairingCodeText(code: code)
                     // The sheet is one per window and identifies its code
-                    // by name; a column holds a card per Mac, so the
+                    // by name; the window has a panel per Mac, so the
                     // card's code is identified by that Mac.
                     .accessibilityIdentifier("pairing-code-\(card.id)")
             }
@@ -433,61 +285,59 @@ struct RotorFSMacCard: View {
 
 }
 
-// MARK: - The column
+// MARK: - No other Mac
 
-/// The Map's right column while one Mac or none is on the cable: that
-/// Mac's card, or the waiting card while none has appeared. A card and the
-/// waiting card change places with a fade, so a Mac plugged in is seen to
-/// arrive.
-struct RotorFSMacColumn: View {
-    @Bindable var store: RotorFSUIStore
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        let cards = store.macCards
-        VStack(spacing: 16) {
-            if cards.isEmpty {
-                RotorFSMacColumnPlaceholder(
-                    outage: store.snapshot.macsOutage,
-                    isLooking: store.snapshot.serviceAvailable &&
-                        store.snapshot.physicalPeerScanFailure == nil,
-                    scanFailure: store.snapshot.physicalPeerScanFailure)
-                    .transition(.rotorFSArrival(reduceMotion))
-            }
-            ForEach(cards) { card in
-                RotorFSMacCard(card: card, store: store)
-                    .transition(.rotorFSArrival(reduceMotion))
-            }
-        }
-        .animation(
-            reduceMotion ? nil : .smooth(duration: 0.35),
-            value: cards.map(\.id))
-        .frame(width: RotorFSMapLinkColumn.cardWidth)
-        .accessibilityIdentifier("mac-column")
-    }
-}
-
-/// The dashed card that holds the column's place until a Mac appears.
-struct RotorFSMacColumnPlaceholder: View {
+/// The dashed card under the sidebar's Other Macs while none has appeared.
+struct RotorFSOtherMacsPlaceholder: View {
     /// What the list of trusted Macs — where the cards come from — says of
     /// itself when the Agent could not describe it, from the same model
     /// rule the menu's placeholder row reads. With it nil the card is the
-    /// first-run invitation; with it set the
-    /// column has no ground to say no other Mac is known, so the outage
-    /// takes the invitation's place rather than the two surfaces
-    /// contradicting each other on one snapshot.
+    /// first-run invitation; with it set the list has no ground to say no
+    /// other Mac is known, so the outage takes the invitation's place
+    /// rather than the two surfaces contradicting each other on one
+    /// snapshot.
     var outage: String?
     let isLooking: Bool
     /// Why the last Thunderbolt scan could not report, when it could not.
-    /// Without it a failed scan left the card claiming RotorFS was still
-    /// looking, forever and with no reason anywhere.
+    /// Without it a failed scan would leave the card claiming RotorFS is
+    /// still looking, forever and with no reason anywhere.
     var scanFailure: String?
+    /// macOS has not been told to allow background sharing. Nothing was
+    /// read and nothing failed, so the card neither invites a pairing nor
+    /// reports an outage: a Mac paired for months whose switch was turned
+    /// off lands here too, and This Mac's checklist asks for the step.
+    var awaitsSetup = false
+    /// Set while setup waits on Local Network permission: the scan's
+    /// warning line then gets the checklist item's own button under it,
+    /// since this is the card the person looks at when pairing.
+    var localNetworkStore: RotorFSUIStore?
 
     /// The list is trustworthy, so the card may invite and may say it is
     /// still looking.
-    private var isKnownEmpty: Bool { outage == nil }
+    private var isKnownEmpty: Bool { outage == nil && !awaitsSetup }
 
     var body: some View {
+        VStack(spacing: 12) {
+            words
+            // Outside the combined element, so VoiceOver reaches it as a
+            // button of its own.
+            if scanFailure != nil, let localNetworkStore {
+                RotorFSSetupRemedyButton(
+                    remedy: .openLocalNetworkSettings,
+                    store: localNetworkStore)
+                    .accessibilityIdentifier("mac-column-scan-remedy")
+            }
+        }
+        .padding(EdgeInsets(top: 18, leading: 6, bottom: 10, trailing: 6))
+        .frame(maxWidth: .infinity)
+        // A slot with no Mac in it: dashed, and with no picture, which is
+        // what makes it recede. Its words are what a first run reads, so
+        // they keep their contrast rather than fade. As wide as the
+        // sidebar.
+        .rotorFSCard(isDashed: true)
+    }
+
+    private var words: some View {
         VStack(spacing: 12) {
             Image(systemName: "cable.connector")
                 .font(.system(size: 28, weight: .light))
@@ -497,16 +347,24 @@ struct RotorFSMacColumnPlaceholder: View {
                     .quaternary,
                     in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .accessibilityHidden(true)
-            RotorFSReportText(sentence: outage ?? "Pair another Mac")
+            Group {
+                if awaitsSetup {
+                    Text("Other Macs")
+                } else {
+                    RotorFSReportText(sentence: outage ?? "Pair another Mac")
+                }
+            }
                 .font(.title3.weight(.semibold))
-            Text(isKnownEmpty
+            Text(awaitsSetup
+                ? RotorFSUISnapshot.macsAwaitingSetupLine
+                : isKnownEmpty
                 ? "Join two Macs with a Thunderbolt cable and run RotorFS on both. The other Mac appears here on its own."
                 : "Paired Macs stay paired. This list returns when RotorFS can read it again.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-            if let scanFailure {
+            if let scanFailure, !awaitsSetup {
                 // Primary text behind the warning glyph, as a row's
                 // attention line is: orange text alone is too faint on a
                 // light card.
@@ -535,12 +393,6 @@ struct RotorFSMacColumnPlaceholder: View {
                 .padding(.top, 4)
             }
         }
-        .padding(EdgeInsets(top: 18, leading: 6, bottom: 10, trailing: 6))
-        .frame(maxWidth: .infinity)
-        // A slot with no Mac in it: dashed, and with no picture, which is
-        // what makes it recede. Its words are what a first run reads, so
-        // they keep their contrast rather than fade.
-        .rotorFSCard(isDashed: true)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("mac-column-placeholder")
     }

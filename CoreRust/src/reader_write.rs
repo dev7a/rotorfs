@@ -20,6 +20,8 @@ struct Facts {
     index: u32,
     writable: bool,
     tcp: bool,
+    /// The reader is a write lane: its number 0 is no primary's.
+    write_lane: bool,
 }
 /// A write's outcome as RotorFSReaderWrite returns it: the flags say which
 /// outputs the server's response set, and the attributes are a complete
@@ -73,6 +75,8 @@ impl Runtime<'_> {
             index: state.lane,
             writable: state.writable.load(Ordering::Relaxed),
             tcp: state.tcp,
+            // SAFETY: the same retained reader; its identity never changes.
+            write_lane: unsafe { (*self.core.reader).write_lane() },
         }
     }
     fn error(&self, message: Option<&'static CStr>, code: c_int) -> Option<Failure> {
@@ -82,22 +86,47 @@ impl Runtime<'_> {
         // SAFETY: the retained reader owns its session.
         unsafe { &*self.core.session }
     }
-    /// Whether the family can take a write; the caller holds this lane's monitor.
+    /// Whether the family can take a write; the caller holds this lane's
+    /// monitor. A family that cannot fails as `fail` fails it.
     fn ensure(&self, result: &mut ResultValue) -> bool {
-        match self
-            .session()
-            .ensure_locked(protocol::TLShareOperationWrite)
-        {
+        match self.session().check_locked(protocol::TLShareOperationWrite) {
             Ok(()) => true,
             Err(failure) => {
+                self.fail();
                 result.error = Some(failure);
                 false
             }
         }
     }
+    /// Ends the reads on this write's lanes (read_operations::drain), timed
+    /// for the write profile.
+    ///
+    /// # Safety
+    /// As for `read_operations::drain`: the caller holds the monitor.
+    unsafe fn drain(&self) {
+        let started = std::time::Instant::now();
+        // SAFETY: the caller's monitor, as for the drain itself.
+        unsafe { super::read_operations::drain(self.core.reader) };
+        crate::write_profile::record_drain(crate::read_profile::elapsed_ns(started));
+    }
     /// Fails this lane's session terminally; the caller holds its monitor.
+    ///
+    /// A write lane publishes its failure and retires nothing, as a read
+    /// lane's batch does: its part of a split write holds its own monitor
+    /// and not the primary's, so its cleanup could run beside the
+    /// primary's, which cancels each lane's control. The primary ends the
+    /// family when it accounts the write (`gather`), and learns there
+    /// whether this lane lost its transport.
     fn fail(&self) {
-        self.session().terminal_locked();
+        // SAFETY: the retained reader, whose identity never changes.
+        let reader = unsafe { &*self.core.reader };
+        if reader.write_lane() {
+            // SAFETY: the lane's monitor excludes its control's replacement.
+            let lost = unsafe { reader.transport_failed() };
+            self.session().defer_failure(!lost);
+        } else {
+            self.session().terminal_locked();
+        }
     }
     fn attributes(
         &self,
@@ -105,7 +134,12 @@ impl Runtime<'_> {
     ) -> Option<Response> {
         self.wants_attributes.then_some(Response(*wire))
     }
-    fn write(&self, out: &mut ResultValue) -> bool {
+    /// The checks every write passes before any of it is sent, under the
+    /// lane's monitor: the session and the handle, the buffers and the
+    /// ranges, and the family's lanes. The lane's facts and whether it is
+    /// the primary inside a parallel write of its own; None for an empty
+    /// write, which sends nothing; the refusal otherwise, in `out`.
+    fn admit(&self, out: &mut ResultValue) -> Result<Option<(Facts, bool)>, ()> {
         // SAFETY: retained owner, foreground monitor, copied projections only.
         let (facts, known, failed, parallel) = unsafe {
             (
@@ -128,29 +162,41 @@ impl Runtime<'_> {
                     libc::EROFS
                 },
             );
-            return false;
+            return Err(());
         }
         if self.buffer_error != 0 {
             out.error = self.error(Some(c"invalid write buffers"), self.buffer_error);
-            return false;
+            return Err(());
         }
         if self.length == 0 {
-            return true;
+            return Ok(None);
         }
         if self.length > protocol::TLShareMaximumWriteBytes as u64
             || !protocol::write_extents_valid(self.extents, self.length)
         {
             out.error = self.error(Some(c"invalid remote write range"), libc::EINVAL);
-            return false;
+            return Err(());
         }
         if !self.ensure(out) {
-            return false;
+            return Err(());
         }
+        Ok(Some((facts, parallel)))
+    }
+    /// A write on the lane's own channel, whose monitor the caller holds: a
+    /// session's write when it has no write lane, which ends the reads on
+    /// its lanes first, and a lane's part of a parallel write.
+    fn write(&self, out: &mut ResultValue) -> bool {
+        let (facts, parallel) = match self.admit(out) {
+            Ok(Some(admitted)) => admitted,
+            Ok(None) => return true,
+            Err(()) => return false,
+        };
         if facts.tcp && self.extents.len() > 1 {
             return self.each(out);
         }
         if facts.count > 1
             && facts.index == 0
+            && !facts.write_lane
             && !parallel
             && self.length > protocol::TLSharePayloadBytes as u64
         {
@@ -159,7 +205,7 @@ impl Runtime<'_> {
         let response = if facts.tcp {
             // SAFETY: the primary monitor owns the synchronous TCP cache. A
             // write through any handle may alias its file, so invalidate all.
-            unsafe { super::read_operations::drain(self.core.reader) };
+            unsafe { self.drain() };
             // SAFETY: buffer layout retains all immutable source allocations
             // through this synchronous transaction and all control callbacks.
             unsafe {
@@ -173,42 +219,86 @@ impl Runtime<'_> {
                 )
             }
         } else {
-            if !parallel {
+            // A write lane reads nothing, so it has nothing to end.
+            if !parallel && !facts.write_lane {
                 // SAFETY: operation monitor; all previous stream work joins before rebind.
-                unsafe { super::read_operations::drain(self.core.reader) };
+                unsafe { self.drain() };
                 if !self.ensure(out) {
                     return false;
                 }
             }
             // SAFETY: own drain above, or primary's family drain before parallel submission.
             unsafe { (*self.core.metadata).active.store(0, Ordering::Relaxed) };
-            // SAFETY: immutable layout and backing leases outlive this write.
-            let sources = unsafe { (&*self.buffers).segments() };
+            // SAFETY: the monitor this write holds; the drain joined the
+            // lane's stream worker, and a write lane has none.
+            unsafe { self.carry(self.core.reader) }
+        };
+        self.account(&facts, parallel, response, out)
+    }
+    /// Sends the write's cells through `lane`'s port and takes the server's
+    /// answer: this lane's own port, or the port of the write lane that
+    /// carries a primary's write.
+    ///
+    /// # Safety
+    /// The caller holds `lane`'s monitor, and no read holds a slot of its
+    /// pool.
+    unsafe fn carry(&self, lane: *mut Reader) -> crate::client::ClientResult {
+        // The drain returned every bank's slots to the lane's pool, and no
+        // read left a cell with the lane: the write's cells take theirs
+        // from a full pool. A write lane's pool holds nothing between its
+        // writes.
+        // SAFETY: the lane's monitor, which the caller holds.
+        debug_assert!(unsafe { super::read_operations::drained(lane) });
+        // SAFETY: immutable layout and backing leases outlive this write.
+        let sources = unsafe { (&*self.buffers).segments() };
+        // SAFETY: the lane's monitor, which the caller holds.
+        match unsafe { super::read_operations::pool(lane) } {
+            // A lane without a slab has no slot for a cell.
+            None => crate::client::ClientResult {
+                error: libc::EINVAL,
+                ..crate::client::result()
+            },
             // SAFETY: immutable sources outlive all synchronous transfer callbacks; registered
             // storage remains retained through terminal cleanup if DMA is outstanding.
-            unsafe {
-                let reader = &*self.core.reader;
-                let control = reader.client();
-                let verbs = reader.verbs();
+            Some(pool) => unsafe {
+                let reader = &*lane;
+                // The lane's port, held through the write with the
+                // context whose slab is the port's.
+                let port = reader.port();
+                let verbs = reader.verbs(port.as_deref());
                 let doorbell = || reader.accounting.next();
-                let transport = crate::client_write::WriteContext {
-                    control,
-                    transport: verbs,
-                    uplink: &reader.uplink,
-                    doorbell: &doorbell,
-                    maximum_retries: (*self.core.metadata).retries,
-                };
-                crate::client_write::write(
-                    &transport,
-                    reader.accounting.next(),
-                    self.handle,
-                    self.extents,
-                    sources.as_ptr(),
-                    sources.len(),
-                    self.length as usize,
-                )
-            }
-        };
+                let live = crate::cells::port_io::liveness(&verbs);
+                let lent =
+                    super::read_operations::lend(port.as_deref(), &verbs, &pool, &doorbell, &live);
+                match lent {
+                    // A lane without a port, or without a control to
+                    // ring its doorbell on, writes nothing.
+                    None => crate::client::ClientResult {
+                        error: libc::EINVAL,
+                        ..crate::client::result()
+                    },
+                    Some(transport) => crate::cells::port_write::write(
+                        &transport,
+                        reader.accounting.next(),
+                        self.handle,
+                        self.extents,
+                        sources,
+                        self.length as usize,
+                    ),
+                }
+            },
+        }
+    }
+    /// Accounts the server's answer to a write this reader sent whole, in
+    /// its own ledger, and fails the session for an answer that leaves the
+    /// commit unknown. The caller holds this reader's monitor.
+    fn account(
+        &self,
+        facts: &Facts,
+        parallel: bool,
+        response: crate::client::ClientResult,
+        out: &mut ResultValue,
+    ) -> bool {
         if response.has_partial {
             // SAFETY: validated complete response; ledger serialized by this lane's monitor.
             let partial = unsafe {
@@ -261,6 +351,105 @@ impl Runtime<'_> {
                 .add_write(self.length as usize);
         }
         true
+    }
+    /// A primary's write on its session's write lanes, for a caller that
+    /// holds no monitor. The primary's monitor is held for the write's
+    /// checks and again for its accounting, and not while the cells
+    /// travel: the read lanes, the primary's own among them, read on
+    /// meanwhile.
+    ///
+    /// A write of one payload or less, and every write of a session with
+    /// one write lane, travels on write lane 0, under that lane's monitor.
+    /// A longer one is split over the write lanes, each part under its own
+    /// lane's monitor. A failure that fails the session, another lane's or
+    /// the write's own, takes each lane's monitor after the write let it
+    /// go. A write whose family ended while its cells travelled, with or
+    /// without a resume since, fails with its commit unknown and ends
+    /// nothing more.
+    fn write_on_lanes(&self, out: &mut ResultValue) -> bool {
+        // SAFETY: the caller retains the primary through return.
+        let owner = unsafe { &*self.core.reader };
+        let (facts, lease, before) = {
+            let _held = owner.session.monitor();
+            let facts = match self.admit(out) {
+                Ok(Some((facts, _))) => facts,
+                Ok(None) => return true,
+                Err(()) => return false,
+            };
+            // SAFETY: the monitor owns membership; the snapshot retains
+            // every lane through the write.
+            let lease = unsafe { owner.family() };
+            if lease.writers.is_empty() {
+                // The session lost its write lanes since the caller asked.
+                return self.write(out);
+            }
+            if lease.writers.len() != facts.count as usize {
+                self.fail();
+                out.error = self.error(Some(c"incomplete write lane group"), libc::EIO);
+                return false;
+            }
+            // SAFETY: the ledger is copied before any lane writes.
+            let before = unsafe { reader_get_handle(self.core.reader, self.handle) };
+            (facts, lease, before)
+        };
+        let sent = if facts.count > 1 && self.length > protocol::TLSharePayloadBytes as u64 {
+            let (family, result) = self.split(facts.count, lease.clone(), true);
+            Sent::Split(Box::new(family), result)
+        } else {
+            let carrier = lease.writers[0].reader;
+            // SAFETY: the snapshot retains the write lane, whose monitor
+            // serializes its port's operations.
+            let lane = unsafe { &*carrier };
+            let _carried = lane.session.monitor();
+            // A lane the session's end reached before this write sends
+            // nothing.
+            // SAFETY: the write lane's monitor is held.
+            let ended = unsafe {
+                crate::session::RotorFSSessionFailed(&*lane.session) || !lane.has_control()
+            };
+            Sent::One(if ended {
+                crate::client::ClientResult {
+                    error: libc::EIO,
+                    terminal: true,
+                    ..crate::client::result()
+                }
+            } else {
+                // SAFETY: the write lane's monitor is held, and its pool is
+                // its writes' alone.
+                let response = unsafe { self.carry(carrier) };
+                if response.error != 0 && response.terminal {
+                    // The primary fails the family when it accounts this
+                    // answer, and asks each lane whether it lost its
+                    // transport: the write lane says so while its monitor
+                    // is held, as a split's part does (`fail`).
+                    // SAFETY: the write lane's monitor is held.
+                    let lost = unsafe { lane.transport_failed() };
+                    lane.session.defer_failure(!lost);
+                }
+                response
+            })
+        };
+        let _held = owner.session.monitor();
+        if !owner.is_current(&lease) {
+            // The family the write travelled on is gone, and a session that
+            // resumed since is another: nothing of it is failed for this.
+            if let Sent::Split(family, result) = sent {
+                family.forget(result.lanes);
+            }
+            out.charge = Some(self.charged);
+            // SAFETY: the lanes' jobs have joined; the reservation is kept
+            // once, with no replay and no prefix.
+            unsafe { reader_add_committed(self.core.reader, self.charged) };
+            out.error = self.error(
+                Some(c"share write commit state is ambiguous; the session is closed"),
+                libc::EIO,
+            );
+            return false;
+        }
+        match sent {
+            Sent::One(response) => self.account(&facts, false, response, out),
+            Sent::Split(family, result) => self.gather(*family, result, before, out),
+        }
     }
     /// A TCP session's write of several ranges: one TLS Write per range in
     /// order, each accounted as a write of its own, until one fails. Each
@@ -321,40 +510,57 @@ impl Runtime<'_> {
         unsafe { reader_add_committed(self.core.reader, self.charged) };
         self.fail();
     }
+    /// A write of more than one payload by a primary with more than one
+    /// lane and no write lane: its read lanes split the data, once their
+    /// reads have ended. The caller holds the primary's monitor.
     fn parallel(&self, facts: Facts, out: &mut ResultValue) -> bool {
         // SAFETY: primary monitor; joins all old read workers before starting writes.
-        unsafe { super::read_operations::drain(self.core.reader) };
+        unsafe { self.drain() };
         if !self.ensure(out) {
             return false;
         }
-        // SAFETY: foreground monitor owns membership during this admission.
-        let children = unsafe { (&*self.core.reader).child_count() };
-        if children.checked_add(1) != Some(facts.count as usize) {
+        // SAFETY: the foreground monitor owns membership during this
+        // admission; the family lease retains every lane.
+        let lease = unsafe { (&*self.core.reader).family() };
+        if lease.children.len().checked_add(1) != Some(facts.count as usize) {
             self.fail();
             out.error = self.error(Some(c"incomplete write lane group"), libc::EIO);
             return false;
         }
-        // SAFETY: the family lease retains every lane; the ledger is copied
-        // before jobs.
-        let (lease, before) = unsafe {
-            (
-                (&*self.core.reader).family(),
-                reader_get_handle(self.core.reader, self.handle),
-            )
-        };
+        // SAFETY: the ledger is copied before jobs.
+        let before = unsafe { reader_get_handle(self.core.reader, self.handle) };
+        let (family, result) = self.split(facts.count, lease, false);
+        self.gather(family, result, before, out)
+    }
+    /// Splits the write over `count` lanes of `lease` and waits for every
+    /// part: the session's write lanes when `writers`, each under its own
+    /// monitor, or its read lanes, of which lane 0 is this primary and
+    /// writes on the caller's thread under the monitor the caller holds.
+    fn split(
+        &self,
+        count: u32,
+        lease: super::Family,
+        writers: bool,
+    ) -> (Family<'_>, lanes::WriteResult) {
         let group = crate::dispatch::Group::new();
         let family = Family {
             runtime: self,
             lease,
+            writers,
             group,
             parts: std::array::from_fn(|_| UnsafeCell::new(None)),
             finals: std::array::from_fn(|_| UnsafeCell::new(None)),
             errors: std::array::from_fn(|_| UnsafeCell::new(None)),
         };
-        // SAFETY: flag changes only on primary caller. Nested primary write runs
-        // synchronously on this thread; all auxiliary jobs join before flag reset.
+        // SAFETY: the flag changes only on the primary's caller, which holds
+        // its monitor when its own read lane writes: the nested primary
+        // write then runs synchronously on this thread, and all auxiliary
+        // jobs join before the flag is reset. A write on write lanes nests
+        // none and leaves the flag alone.
         let result = unsafe {
-            (*self.core.state).parallel = true;
+            if !writers {
+                (*self.core.state).parallel = true;
+            }
             // The lanes split the data, so each lane writes the ranges its
             // part fills.
             let result = lanes::write(
@@ -362,19 +568,27 @@ impl Runtime<'_> {
                 |index, start, length, written| lane_write(&family, index, start, length, written),
                 |index, job, context| lane_start(&family, index, job, context),
                 || lane_join(&family),
-                facts.count,
+                count,
                 0,
                 self.length as usize,
             );
-            (*self.core.state).parallel = false;
+            if !writers {
+                (*self.core.state).parallel = false;
+            }
             result
         };
-        for index in 1..result.lanes {
-            // SAFETY: validated family index, all jobs joined, lane ledger now exclusively owned.
-            unsafe {
-                reader_forget(family.lease.reader(index as usize), self.handle);
-            }
-        }
+        (family, result)
+    }
+    /// Accounts a split write whose parts have all returned, in the
+    /// primary's ledger, under the primary's monitor.
+    fn gather(
+        &self,
+        family: Family<'_>,
+        result: lanes::WriteResult,
+        before: Handle,
+        out: &mut ResultValue,
+    ) -> bool {
+        family.forget(result.lanes);
         let first_error = if result.error == 0 {
             None
         } else {
@@ -425,10 +639,19 @@ impl Runtime<'_> {
         true
     }
 }
+/// What a primary's write on its write lanes sent: one lane's answer, or a
+/// split's parts.
+enum Sent<'a> {
+    One(crate::client::ClientResult),
+    Split(Box<Family<'a>>, lanes::WriteResult),
+}
 const MAX_LANES: usize = protocol::TLShareMaximumReadLanes as usize;
 struct Family<'a> {
     runtime: &'a Runtime<'a>,
     lease: super::Family,
+    /// The lanes that write are the session's write lanes, not its read
+    /// lanes.
+    writers: bool,
     /// Auxiliary lane jobs on the user-initiated global queue.
     group: crate::dispatch::Group,
     parts: [UnsafeCell<Option<Box<buffers::Buffers>>>; MAX_LANES],
@@ -436,6 +659,26 @@ struct Family<'a> {
     finals: [UnsafeCell<Option<Response>>; MAX_LANES],
     /// Each lane's failure, written only by that lane's job.
     errors: [UnsafeCell<Option<Failure>>; MAX_LANES],
+}
+impl Family<'_> {
+    /// The reader of the lane that writes part `index`.
+    fn lane(&self, index: u32) -> *mut Reader {
+        if self.writers {
+            self.lease.writers[index as usize].reader
+        } else {
+            self.lease.reader(index as usize)
+        }
+    }
+    /// Drops the handle from the ledger of each of the first `lanes` lanes
+    /// that kept a copy of it for its part: every one but read lane 0,
+    /// which is the primary, whose ledger keeps the handle.
+    fn forget(&self, lanes: u32) {
+        for index in u32::from(!self.writers)..lanes {
+            // SAFETY: a validated family index; all jobs joined, so the
+            // lane's ledger is this caller's.
+            unsafe { reader_forget(self.lane(index), self.runtime.handle) };
+        }
+    }
 }
 fn lane_prepare(family: &Family<'_>, index: u32, start: usize, length: usize) {
     // SAFETY: bounded lane engine, serial preparations before any job submission.
@@ -447,7 +690,7 @@ fn lane_prepare(family: &Family<'_>, index: u32, start: usize, length: usize) {
     unsafe { *family.parts[index as usize].get() = Some(source) };
     // SAFETY: native family owns lane, all ledgers idle until preparations finish.
     unsafe {
-        reader_copy_size(r.core.reader, family.lease.reader(index as usize), r.handle);
+        reader_copy_size(r.core.reader, family.lane(index), r.handle);
     }
 }
 fn lane_write(
@@ -466,11 +709,11 @@ fn lane_write(
             .as_deref()
             .expect("prepared part")
     };
-    let reader = family.lease.reader(index as usize);
-    // SAFETY: the snapshot retains a child, the caller the primary. Lane zero
-    // runs on the caller's thread under the primary's monitor; every other
-    // lane's job takes its own.
-    let _monitor = (index != 0).then(|| unsafe { &*reader }.session.monitor());
+    let reader = family.lane(index);
+    // SAFETY: the snapshot retains a child, the caller the primary. Read lane
+    // zero is the primary, and runs on the caller's thread under its monitor;
+    // every other lane's job, and every write lane's, takes its own.
+    let _monitor = (family.writers || index != 0).then(|| unsafe { &*reader }.session.monitor());
     let extents = protocol::write_extents_part(r.extents, start, length as u64);
     // SAFETY: complete synchronous write borrows buffers until return; source
     // cannot be released by reentrant cleanup because the family owns it.
@@ -527,6 +770,25 @@ pub(crate) unsafe fn execute(
     wants_attributes: bool,
 ) -> ResultValue {
     // SAFETY: retained native owner and segments, monitor held through synchronous call and all joins.
+    let r = unsafe { runtime(reader, buffers, handle, extents, charged, wants_attributes) };
+    let mut result = ResultValue::default();
+    result.success = r.write(&mut result);
+    result
+}
+/// The write of the buffers' bytes into `extents` of `handle` by `reader`.
+///
+/// # Safety
+/// The caller retains the native owner, the layout and its segments through
+/// the write.
+unsafe fn runtime<'a>(
+    reader: *mut Reader,
+    buffers: *const buffers::Buffers,
+    handle: u64,
+    extents: &'a [WriteExtent],
+    charged: u64,
+    wants_attributes: bool,
+) -> Runtime<'a> {
+    // SAFETY: the caller's retained owner.
     let owner = unsafe { &*reader };
     // SAFETY: retained reader owns every operation record for its full lifetime.
     let storage = unsafe { (&*reader).storage() };
@@ -538,7 +800,7 @@ pub(crate) unsafe fn execute(
     };
     // SAFETY: the caller retains this immutable layout and its segments through return.
     let info = unsafe { (&*buffers).info() };
-    let r = Runtime {
+    Runtime {
         core,
         buffers,
         length: info.length,
@@ -547,9 +809,52 @@ pub(crate) unsafe fn execute(
         extents,
         charged,
         wants_attributes,
-    };
+    }
+}
+/// Writes the buffers' bytes into `extents` of `handle`, as `execute` does,
+/// for a caller that holds no monitor of the reader's and whose reads of the
+/// file have retired: the volume's flush.
+///
+/// A session with write lanes first lets the file's read-ahead go, and only
+/// that file's (`read_operations::retire_handle`): the write travels on the
+/// write lanes (`Runtime::write_on_lanes`), which holds the primary's
+/// monitor only for its checks and its accounting, so the read lanes read
+/// on beside it and keep what they hold of every other file. A session
+/// with none takes the primary's monitor for the whole write and ends every
+/// read on its lanes (`read_operations::drain`). A read-ahead that cannot
+/// be let go fails the write before anything of it is sent.
+///
+/// # Safety
+/// As for `execute`, without the monitor, which this takes.
+pub(crate) unsafe fn write(
+    reader: *mut Reader,
+    buffers: *const buffers::Buffers,
+    handle: u64,
+    extents: &[WriteExtent],
+    charged: u64,
+    wants_attributes: bool,
+) -> ResultValue {
+    // SAFETY: the caller retains the owner through return.
+    let owner = unsafe { &*reader };
+    if owner.writer_count() == 0 {
+        let _held = owner.session.monitor();
+        // SAFETY: the monitor is held until every write and join finishes.
+        return unsafe { execute(reader, buffers, handle, extents, charged, wants_attributes) };
+    }
+    let started = std::time::Instant::now();
+    // SAFETY: the caller's reads of the file have retired.
+    let retired = unsafe { super::read_operations::retire_handle(reader, handle) };
+    crate::write_profile::record_drain(crate::read_profile::elapsed_ns(started));
+    if let Err(failure) = retired {
+        return ResultValue {
+            error: Some(failure),
+            ..ResultValue::default()
+        };
+    }
+    // SAFETY: as for `execute`; the write takes its monitors itself.
+    let r = unsafe { runtime(reader, buffers, handle, extents, charged, wants_attributes) };
     let mut result = ResultValue::default();
-    result.success = r.write(&mut result);
+    result.success = r.write_on_lanes(&mut result);
     result
 }
 /// Writes the concatenation of `count` segments into the `ranges` file
@@ -561,8 +866,10 @@ pub(crate) unsafe fn execute(
 /// ranges that do not hold the segments' bytes exactly. The monitor is held
 /// through every lane job's join: lane zero writes on the caller's thread,
 /// and each other lane's job, on the user-initiated global queue, takes that
-/// lane's own monitor. Only the reader session tests call it, through their
-/// own declaration; the volume's flush writes through the core directly.
+/// lane's own monitor, as every write lane's does. A session with write
+/// lanes lets the file's read-ahead go first, as `write` says. Only the
+/// reader session tests call it, through their own declaration; the
+/// volume's flush writes through the core directly.
 ///
 /// # Safety
 /// The caller retains the native owner, `count` readable segment records
@@ -572,7 +879,7 @@ pub(crate) unsafe fn execute(
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn RotorFSReaderWrite(
     reader: *mut Reader,
-    segments: *const crate::client_write::Segment,
+    segments: *const crate::client::Segment,
     count: usize,
     handle: u64,
     extents: *const WriteExtent,
@@ -594,7 +901,7 @@ pub unsafe extern "C" fn RotorFSReaderWrite(
     };
     let layout = records
         .iter()
-        .map(|segment| crate::client_write::Segment {
+        .map(|segment| crate::client::Segment {
             bytes: segment.bytes,
             length: segment.length,
         })
@@ -617,10 +924,9 @@ pub unsafe extern "C" fn RotorFSReaderWrite(
             return outcome;
         }
     };
-    // SAFETY: the caller retains the owner through return.
-    let _held = unsafe { &*reader }.session.monitor();
-    // SAFETY: the monitor is held until every write and join finishes.
-    let result = unsafe { execute(reader, &buffers, handle, extents, charged, wants_attributes) };
+    // SAFETY: the caller retains the owner through return, and runs no read
+    // of the file beside its write.
+    let result = unsafe { write(reader, &buffers, handle, extents, charged, wants_attributes) };
     outcome.success = result.success;
     outcome.has_charge = result.charge.is_some();
     outcome.has_written = result.written.is_some();

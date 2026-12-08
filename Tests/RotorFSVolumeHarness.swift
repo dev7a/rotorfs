@@ -817,6 +817,19 @@ extension ReaderOwner {
         if !admitted { throw RotorFSReaderError(failure, operation: "lane admission").error }
     }
 
+    /// Admits the write lanes at the broker sockets `sockets`, one for each
+    /// read lane, in the read lanes' order.
+    func connectWriteLaneSockets(_ sockets: [String]) throws {
+        let paths = sockets.map { Array($0.utf8) }
+        var failure = RotorFSReaderFailure()
+        let admitted = withExtendedLifetime(self) {
+            lendTexts(paths) {
+                RotorFSReaderAdmitWriteLanes(rustOwner(), $0.baseAddress, $0.count, &failure)
+            }
+        }
+        if !admitted { throw RotorFSReaderError(failure, operation: "write lane admission").error }
+    }
+
     /// Attaches the metadata sibling at the broker socket `socket`; none
     /// for nil or empty.
     func connectMetadataSocket(_ socket: String?) throws {

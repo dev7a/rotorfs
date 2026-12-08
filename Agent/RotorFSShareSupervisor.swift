@@ -124,6 +124,7 @@ private struct RotorFSConnectionRuntimeEvent: Decodable {
     let sessionDirectory: String?
     let shardingPolicy: RotorFSConnectionShardingPolicy?
     let readLanes: Int?
+    let queuePairsUnavailable: Bool?
     let stopReason: RotorFSConnectionStopReason?
     let interruption: RotorFSConnectionInterruption?
 }
@@ -884,6 +885,12 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         var runtimeSessionError: String?
         var performanceSource: RotorFSPerformanceCounterReader.Source?
         var connectionTelemetryPath: String?
+        /// Why the session that runs now is on a slower route than its
+        /// cable: the sentence its ready event earned, until the next ready
+        /// event. It is the status's detail only while the connection runs
+        /// with no detail of its own, so it never stands in for why a
+        /// session ended.
+        var connectionRouteNote: String?
         var state: RotorFSServiceRuntimeState
         var detail: String?
         var desired: Bool
@@ -1086,6 +1093,27 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
     private let automaticFasterLinkEnabled: @Sendable () -> Bool
     private let automaticFasterLinkSchedule:
         RotorFSAutomaticFasterLinkSchedule
+    /// The Thunderbolt ports the user turned off for folders.
+    private let folderPorts: RotorFSFolderPorts
+    /// How long the links of a port that went off wait for the folders on
+    /// them, this Mac's and the other Mac's, to be handed over to their
+    /// other links: longer than a session waits for its volume's answer
+    /// (RotorFSConnectionSession.handoverAnswerSeconds).
+    private let folderPortHandoverSeconds: TimeInterval
+    /// Where the Macs this one is paired with are told its ports changed.
+    private let portNoticeQueue = DispatchQueue(
+        label: "com.dev7a.RotorFS.port-notice", attributes: .concurrent)
+    /// Set when the supervisor shuts down: a notice not yet sent is not.
+    private let portNoticeStop = RotorFSAbandonedFlag()
+    /// The paired Macs a notice is on its way to, by their trust, and
+    /// those owed one more after it.
+    private var portNoticesInFlight = Set<UUID>()
+    private var portNoticesOwed = Set<UUID>()
+    /// The folders asked to hand over for the newest change of the ports.
+    private var folderPortFoldersAsked = Set<ItemKey>()
+    /// Counts the times the ports that are off changed, so the wait of an
+    /// older change retires nothing.
+    private var folderPortGeneration: UInt64 = 0
     /// Counts interface changes. A look that comes due after a newer change
     /// does nothing, and a connection the Agent upgraded on its own is not
     /// upgraded again until the count has moved on.
@@ -1148,10 +1176,24 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
     private var presentationError: String?
     private var identity: RotorFSIdentityStatus?
     private var discoveryAvailable: Bool?
-    private var trustedPeers: [RotorFSTrustedPeer]?
+    private var trustedPeers: [RotorFSTrustedPeer]? {
+        didSet {
+            // What a Mac said of its Thunderbolt ports is kept while it is
+            // paired with this one, and no longer.
+            guard let trustedPeers else { return }
+            RotorFSPeerPortLayouts.shared.keep(fingerprints: Set(
+                trustedPeers.filter { $0.state == .active }.map(\.fingerprint)))
+        }
+    }
     private var peerControlHandle: RotorFSHostedPeerControlHandle?
     private var peerControlState: RotorFSServiceRuntimeState = .stopped
     private var peerControlDetail: String?
+    /// The listeners that wait for Local Network permission in the
+    /// running server, each by the identifier its reports carry: an
+    /// interface's name would let a cancelled listener's last report
+    /// take back the denial of the one that replaced it. The guidance
+    /// stays in the detail while any is left.
+    private var peerControlListenersAwaitingLocalNetwork = Set<UUID>()
     private var peerControlRetryPending = false
     private var peerControlRetryAttempt = 0
     private var peerControlGeneration = 0
@@ -1196,7 +1238,9 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         automaticFasterLinkEnabled: @escaping @Sendable () -> Bool =
             RotorFSShareSupervisor.defaultAutomaticFasterLinkEnabled(),
         automaticFasterLinkSchedule: RotorFSAutomaticFasterLinkSchedule =
-            .standard
+            .standard,
+        folderPorts: RotorFSFolderPorts = .shared,
+        folderPortHandoverSeconds: TimeInterval = 20
     ) {
         self.hostedShareLauncher = hostedShareLauncher
         self.hostedPeerControlLauncher = hostedPeerControlLauncher
@@ -1211,6 +1255,8 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         self.interfaceChangeWatcherFactory = interfaceChangeWatcherFactory
         self.automaticFasterLinkEnabled = automaticFasterLinkEnabled
         self.automaticFasterLinkSchedule = automaticFasterLinkSchedule
+        self.folderPorts = folderPorts
+        self.folderPortHandoverSeconds = folderPortHandoverSeconds
         self.hostedConnectionLauncher = hostedConnectionLauncher ??
             Self.defaultHostedConnectionLauncher()
         self.inventoryProvider = inventoryProvider ??
@@ -1219,6 +1265,36 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             Self.defaultPeerCatalogProvider()
         self.peerTrustProvider = peerTrustProvider ??
             Self.defaultPeerTrustProvider()
+        // A paired Mac that turns a Thunderbolt port on or off says so in
+        // its next catalog. A port that came on there is a link that came
+        // up: the folders that run are looked at for a faster route, as
+        // after an interface change here.
+        // A port that went off there is a link about to be retired: this
+        // Mac's folders from that Mac are handed over first, and their
+        // resume finds no route named on that port.
+        RotorFSPeerPortLayouts.shared.install { [weak self] fingerprint, wentOff in
+            self?.queue.async { [weak self] in
+                guard let self, !self.shuttingDown else { return }
+                RotorFSLog.connection.notice(
+                    "peer_ports event=changed went_off=\(wentOff)")
+                self.scheduleFasterLinkLooksLocked()
+                guard let peer = self.trustedPeers?.first(where: {
+                    $0.state == .active &&
+                        $0.fingerprint.lowercased() == fingerprint
+                }) else { return }
+                // A port that comes on there is used again, whatever a
+                // look upgraded these folders to before.
+                for managed in self.items.values {
+                    guard case .connection(let connection) = managed.item,
+                          connection.peerTrustID == peer.id else { continue }
+                    managed.fasterLinkLastMove = nil
+                }
+                guard wentOff else { return }
+                self.handOverFoldersLocked { _, connection, devices in
+                    connection.peerTrustID == peer.id && !devices.isEmpty
+                }
+            }
+        }
     }
 
     static func defaultHostedShareLauncher() -> RotorFSHostedShareLaunching {
@@ -1367,6 +1443,7 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
 
     private func performReloadPass() -> RotorFSServiceReply {
         queue.sync {
+            folderPortsMayHaveChangedLocked()
             startPeerControlLocked()
             return reloadLocked()
         }
@@ -2668,6 +2745,7 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             verbsStop.set()
             verbsAdmission.unlock()
             shuttingDown = true
+            portNoticeStop.set()
             for managed in items.values {
                 managed.hostedShare?.handle?.requestStop()
             }
@@ -2683,6 +2761,7 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
              [HostedLaunchGate<RotorFSHostedShareHandle>],
              [HostedLaunchGate<RotorFSHostedConnectionHandle>]) = queue.sync {
             shuttingDown = true
+            portNoticeStop.set()
             interfaceChangeWatcher?.cancel()
             interfaceChangeWatcher = nil
             let peerHandle = peerControlHandle
@@ -3832,6 +3911,7 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         let generation = peerControlGeneration
         peerControlState = .starting
         peerControlDetail = nil
+        peerControlListenersAwaitingLocalNetwork = []
         let lifecycle = directRuntimeLifecycle()
         let context = RotorFSHostedPeerControlContext(
             runtimeLifecycle: lifecycle,
@@ -3843,17 +3923,39 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
                 return try RotorFSPeerControlShareAvailability
                     .fromServiceStatus(self.status())
             },
-            localNetworkPermissionRequired: { [weak self] _ in
-                // A denied Local Network permission leaves the listener
-                // waiting forever without ending the server, so the
-                // guidance is shown while it runs.
+            localNetworkPermissionRequired: { [weak self] _, listener in
+                // A denied Local Network permission keeps a listener's
+                // record back without ending the server, so the guidance
+                // is shown while a listener waits for the permission.
                 self?.queue.async { [weak self] in
-                    guard let self, self.peerControlGeneration == generation,
-                          self.peerControlDetail == nil else { return }
+                    guard let self, self.peerControlGeneration == generation
+                    else { return }
+                    self.peerControlListenersAwaitingLocalNetwork
+                        .insert(listener)
+                    guard self.peerControlDetail == nil else { return }
                     RotorFSLog.peerControl.notice(
                         "peer-control listener is waiting for Local Network permission")
                     self.peerControlDetail =
                         RotorFSLocalNetworkPermission.guidance
+                }
+            },
+            localNetworkPermissionRestored: { [weak self] _, listener in
+                // The guidance goes once the last waiting listener has
+                // its permission or is gone. Any other detail is left
+                // alone.
+                self?.queue.async { [weak self] in
+                    guard let self, self.peerControlGeneration == generation
+                    else { return }
+                    self.peerControlListenersAwaitingLocalNetwork
+                        .remove(listener)
+                    guard self.peerControlListenersAwaitingLocalNetwork
+                            .isEmpty,
+                          self.peerControlDetail ==
+                            RotorFSLocalNetworkPermission.guidance
+                    else { return }
+                    RotorFSLog.peerControl.notice(
+                        "peer-control listener has Local Network permission")
+                    self.peerControlDetail = nil
                 }
             },
             trustRequestAnswersChanged: { [weak self] answers in
@@ -5315,7 +5417,20 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             recordObservedPerformanceCheckpointLocked(
                 document, managed: managed, kind: .connection,
                 isFinal: false)
+            // A folder that runs over the network because its Thunderbolt
+            // port had no RDMA queue pair to give says so while it runs:
+            // nothing failed, and the person can free the port. The next
+            // ready event, a resume's, says where that session landed.
             managed.detail = nil
+            if event.queuePairsUnavailable == true,
+               event.runtimeTransport != "rdma" {
+                managed.connectionRouteNote =
+                    RotorFSQueuePairsUnavailable.message
+                RotorFSLog.connection.notice(
+                    "connection \(eventConnection.id.uuidString.lowercased(), privacy: .public) event=rdma_queue_pairs_unavailable")
+            } else {
+                managed.connectionRouteNote = nil
+            }
 
         case "connection_stopped":
             // A stop that leaves the volume mounted is the sandbox's
@@ -6116,6 +6231,12 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
     /// lands where this change leaves it, so where it lands says nothing
     /// about the evidence it began on.
     private func networkInterfacesChangedLocked() {
+        // macOS may have named the ports again: the ports that are off for
+        // folders are read against the new names before anything is looked
+        // for on them.
+        if folderPorts.refresh(interfacesChanged: true) {
+            leaveFolderPortsThatAreOffLocked()
+        }
         scheduleFasterLinkLooksLocked()
         for managed in items.values {
             guard case .connection = managed.item else { continue }
@@ -6138,6 +6259,144 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             scheduleAutomaticReconnectLocked(
                 managed, interruption: interruption,
                 trigger: .interfaceChanged, restart: true)
+        }
+    }
+
+    /// The App polled: the user may have turned a Thunderbolt port on or
+    /// off for RotorFS since the last poll. The core makes no new use of a
+    /// port that went off from the moment it is told, and the folders that
+    /// run over it are handed over to their other links before its links
+    /// are retired (`leaveFolderPortsThatAreOffLocked`); the Macs this one
+    /// is paired with are told, and do the same. A port that came
+    /// on is a link that came up: the folders that run are looked at for a
+    /// faster route, as after an interface change, whatever a look moved
+    /// them to before.
+    private func folderPortsMayHaveChangedLocked() {
+        guard folderPorts.refresh(interfacesChanged: false) else { return }
+        RotorFSLog.connection.notice("folder_ports event=changed")
+        for managed in items.values {
+            guard case .connection = managed.item else { continue }
+            managed.fasterLinkLastMove = nil
+        }
+        scheduleFasterLinkLooksLocked()
+        leaveFolderPortsThatAreOffLocked()
+    }
+
+    /// Hands each running folder `chosen` picks over, as a press of Use
+    /// Faster Link does: its volume holds what apps ask of it, and the
+    /// resume chooses its lanes again, over what may carry a folder now.
+    /// `chosen` reads the item's key, the connection and the RDMA devices
+    /// its lanes run over. One that cannot be handed over now is left as
+    /// it is. Returns the folders asked.
+    @discardableResult
+    private func handOverFoldersLocked(
+        _ chosen: (ItemKey, RotorFSConnectionRecord, [String]) -> Bool
+    ) -> Set<ItemKey> {
+        var asked = Set<ItemKey>()
+        for (key, managed) in items {
+            guard case .connection(let connection) = managed.item,
+                  let handle = managed.hostedConnection?.handle,
+                  chosen(key, connection, handle.linkDevices),
+                  connectionUpgradeRefusalLocked(
+                    managed, connection: connection) == nil
+            else { continue }
+            asked.insert(key)
+            beginConnectionUpgradeLocked(id: connection.id) { _ in }
+        }
+        return asked
+    }
+
+    /// Asks each Mac this one is paired with for its catalog, off the
+    /// supervisor's queue. The request says this Mac's ports
+    /// (RotorFSPeerControlCatalogRequest), so the other Mac hears of a
+    /// port that went off, and hands its folders over, before the port's
+    /// links are retired, and of one that came on at once. One request is
+    /// on its way to a Mac at a time: a change that comes meanwhile is
+    /// told by one more request after it, which reads the ports then. A
+    /// Mac that cannot be reached, or is on an earlier version, hears
+    /// nothing.
+    private func tellPairedMacsOfPortsLocked() {
+        for peer in trustedPeers ?? [] where peer.state == .active {
+            tellPairedMacOfPortsLocked(trustID: peer.id)
+        }
+    }
+
+    private func tellPairedMacOfPortsLocked(trustID: UUID) {
+        guard !shuttingDown else { return }
+        guard portNoticesInFlight.insert(trustID).inserted else {
+            portNoticesOwed.insert(trustID)
+            return
+        }
+        let provider = peerCatalogProvider
+        let stop = portNoticeStop
+        let deadline = DispatchTime.now() + Self.peerVerbTimeout
+        portNoticeQueue.async { [weak self] in
+            _ = try? provider.browse(trustID: trustID, stopRequested: {
+                stop.isSet || DispatchTime.now() >= deadline
+            })
+            self?.queue.async { [weak self] in
+                guard let self else { return }
+                self.portNoticesInFlight.remove(trustID)
+                guard self.portNoticesOwed.remove(trustID) != nil,
+                      self.trustedPeers?.contains(where: {
+                          $0.id == trustID && $0.state == .active
+                      }) == true else { return }
+                self.tellPairedMacOfPortsLocked(trustID: trustID)
+            }
+        }
+    }
+
+    /// The ports that are off changed. The folders of this Mac that run
+    /// over a port that is off are handed over to their other links, and
+    /// the links that are up on such a port are retired once none is up
+    /// any more, or `folderPortHandoverSeconds` after this change. A
+    /// folder still on one then, which could not be handed over or belongs
+    /// to a Mac that did not hand it over, is interrupted as it is when
+    /// its cable goes, which its own session reports.
+    private func leaveFolderPortsThatAreOffLocked() {
+        folderPortGeneration += 1
+        folderPortFoldersAsked.removeAll()
+        tellPairedMacsOfPortsLocked()
+        retireFolderPortsWhenLeftLocked(
+            generation: folderPortGeneration,
+            deadline: .now() + folderPortHandoverSeconds)
+    }
+
+    /// How often the links of a port that went off are looked at while
+    /// folders leave them.
+    private static let folderPortLookSeconds: TimeInterval = 0.5
+
+    /// One look of a change's wait. A folder that could not be asked at
+    /// an earlier look, because it was resuming or had not chosen its
+    /// lanes, is asked at this one; none is asked twice for one change.
+    private func retireFolderPortsWhenLeftLocked(
+        generation: UInt64, deadline: DispatchTime
+    ) {
+        guard generation == folderPortGeneration, !shuttingDown else {
+            return
+        }
+        let devices = folderPorts.devicesOff
+        if !devices.isEmpty {
+            folderPortFoldersAsked.formUnion(
+                handOverFoldersLocked { key, _, used in
+                    !self.folderPortFoldersAsked.contains(key) &&
+                        !devices.isDisjoint(with: used)
+                })
+        }
+        let up = folderPorts.linksUp()
+        guard up != 0, DispatchTime.now() < deadline else {
+            if up != 0 {
+                RotorFSLog.connection.notice(
+                    "folder_ports event=handover_timed_out links=\(up)")
+            }
+            folderPorts.retireLinks()
+            return
+        }
+        queue.asyncAfter(
+            deadline: .now() + Self.folderPortLookSeconds
+        ) { [weak self] in
+            self?.retireFolderPortsWhenLeftLocked(
+                generation: generation, deadline: deadline)
         }
     }
 
@@ -6403,12 +6662,13 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
     }
 
     /// The scan's entry for the Mac `fingerprint` names, where RDMA can
-    /// reach it over the cable now.
+    /// reach it over the cable now, on a port that is on for folders.
     private static func cablePeer(
         _ fingerprint: String, in scan: RotorFSPeerDiscoveryResult?
     ) -> RotorFSPhysicalPeer? {
         scan?.peers.first {
-            $0.isEnabled && $0.identityFingerprint == fingerprint
+            $0.isEnabled && $0.folderLinkCount > 0 &&
+                $0.identityFingerprint == fingerprint
         }
     }
 
@@ -7098,7 +7358,9 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             return RotorFSServiceConnectionStatus(
                 connection: connection, state: managed.state,
                 processIdentifier: managed.activeProcessIdentifier,
-                detail: managed.detail,
+                detail: managed.detail ??
+                    (managed.state == .running
+                        ? managed.connectionRouteNote : nil),
                 // Whether the interruption can still be resumed is
                 // decided here, against the live item, every time a
                 // status is built: the kept broker directory, the

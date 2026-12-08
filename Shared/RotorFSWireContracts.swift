@@ -917,6 +917,42 @@ enum RotorFSMultiLinkConnectionFailure: String, Error, LocalizedError, CaseItera
     }
 }
 
+/// A Thunderbolt port gives all the processes of a Mac a few RDMA queue
+/// pairs between them. While other apps hold them all, RotorFS cannot make
+/// its link over that port, and a folder runs over a slower connection where
+/// one answers. The sentence is the report catalog's, so the failure a
+/// connection ends on, where no other route answers, and the note a running
+/// folder carries are one sentence under one code.
+struct RotorFSQueuePairsUnavailable: Error, LocalizedError, Equatable, Sendable {
+    /// Where the port refused a queue pair: the route probe's own, before a
+    /// route was chosen, or the link's, when a lane attached to it.
+    enum Step: Sendable { case probe, attach }
+
+    let step: Step
+
+    static let message = RotorFSReportCode.rfs434.message
+    /// What a running folder is told: its row offers Use Faster Link.
+    static let recovery = RotorFSReportCode.rfs434.recovery
+    /// What a folder that could not connect at all is told.
+    static let connectRecovery =
+        "Quit the app that uses RDMA on this port, then connect again."
+
+    var errorDescription: String? { Self.message }
+    var recoverySuggestion: String? { Self.connectRecovery }
+
+    /// Whether `detail` is this sentence, as a connection's status carries
+    /// it.
+    static func matches(_ detail: String?) -> Bool {
+        detail?.trimmingCharacters(in: .whitespacesAndNewlines) == message
+    }
+
+    var commandError: RotorFSCommandError {
+        .init(
+            code: "rdma_queue_pairs_unavailable", step: "connection",
+            message: Self.message, recovery: Self.connectRecovery)
+    }
+}
+
 struct RotorFSCommandErrorEnvelope: Codable, Equatable, Sendable {
     let error: RotorFSCommandError
 }
@@ -962,10 +998,15 @@ struct RotorFSPeerTrustPreviousVolumeMounted: LocalizedError, Equatable,
 }
 
 enum RotorFSLocalNetworkPermission {
+    /// The name the permission's list in System Settings has for RotorFS,
+    /// as seen on macOS 27.2: the background service holds the
+    /// permission, and the list shows that bundle's name and not the
+    /// display name the bundle declares.
+    static let listedName = "RotorFSAgent"
     static let diagnosis =
         "macOS is blocking RotorFS from the local network."
     static let action =
-        "Enable RotorFS in System Settings > Privacy & Security "
+        "Turn \(listedName) on in System Settings > Privacy & Security "
         + "> Local Network, then retry."
     static let guidance = "\(diagnosis) \(action)"
 
@@ -976,6 +1017,10 @@ enum RotorFSLocalNetworkPermission {
     static let pendingDiagnosis =
         "RotorFS is waiting for Local Network permission."
     static let pendingAction =
-        "Click Allow when macOS asks, or turn RotorFS on in System Settings "
-        + "> Privacy & Security > Local Network."
+        "Click Allow when macOS asks, or turn \(listedName) on in System "
+        + "Settings > Privacy & Security > Local Network."
+    /// The setup step's sentence for either refusal, a listener's or the
+    /// scan's. It holds while the prompt is up and after a refusal, and
+    /// asks for no retry: RotorFS notices the permission by itself.
+    static let setupDetail = "\(pendingDiagnosis) \(pendingAction)"
 }

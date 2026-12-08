@@ -610,8 +610,8 @@ final class RotorFSTrustNotificationPublisher: NSObject,
     /// both, and the thread is the Mac's, so the banners for every folder
     /// one pulled cable interrupted stack as one group rather than as a
     /// column of look-alikes. This is the surface a person sees first when
-    /// the cable is pulled with the Map closed, so it sends them where the
-    /// row's own verb is: a volume still mounted is resumed by Reconnect,
+    /// the cable is pulled with the window closed, so it sends them where
+    /// the row's own verb is: a volume still mounted is resumed by Reconnect,
     /// and telling them to eject and connect would open a second volume
     /// instead.
     ///
@@ -853,7 +853,7 @@ extension RotorFSConnectionInterruptionNotificationDescriptor:
 }
 
 /// When RotorFS is running on this Mac it announces an arriving trust
-/// request itself: the Map raises the decision sheet, and the menu bar
+/// request itself: the window raises the decision sheet, and the menu bar
 /// wears the shield badge and offers `Trust…` until somebody answers.
 /// The banner is the channel for the Mac whose RotorFS is not running, so
 /// the Agent has to know whether one is there, and the app's own poll is
@@ -912,8 +912,8 @@ final class RotorFSAppPollRecord: @unchecked Sendable {
     enum TrustNotificationChannel: Equatable, Sendable {
         /// Nothing here is going to ask the person: no poll at all, none
         /// inside the window, or one whose process has already quit. No
-        /// RotorFS is running to open the Map onto the decision sheet, so
-        /// the banner is the channel and it goes out now.
+        /// RotorFS is running to open its window onto the decision sheet,
+        /// so the banner is the channel and it goes out now.
         case publishes
         /// A poll inside the window from a process that is still running.
         /// RotorFS is there, and either the reply to that poll carried the

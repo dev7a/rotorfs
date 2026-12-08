@@ -7,14 +7,14 @@ use crate::{
     core::{Options, Reader},
     hooks::POLL_MILLISECONDS,
     peer::{
-        File, assert_peer_closed, expect_request, page, rdma_session, rdma_session_with,
-        remove_scratch, response, scratch, tcp_session,
+        File, Session, assert_peer_closed, expect_request, page, rdma_session, rdma_session_with,
+        released, remove_scratch, response, scratch, tcp_session,
     },
     tcp::{Refill, TcpFiles},
-    verbs::Damage,
+    verbs::{Damage, Final},
 };
-use rotorfs_core::protocol;
-use rotorfs_core::protocol::{Downlink, Request};
+use rotorfs_core::protocol::Request;
+use rotorfs_core::{cell, protocol};
 use std::{
     io::{Read, Write},
     net::Shutdown,
@@ -211,54 +211,105 @@ pub(crate) fn ambiguous_write_fails_terminally() {
 /// What a write whose commit is unknown is failed with.
 const AMBIGUOUS: &str = "share write commit state is ambiguous; the session is closed";
 
-/// An RDMA write whose data SEND fails ends the session, and the code the
-/// caller is handed is the failure's own. The second pass ends the server's
-/// side of the control channel before the SEND fails: a teardown that read
-/// errno after closing would hand the filesystem that loss's ENOTCONN in
-/// place of the write's EIO. The write holds the reader's monitor through
-/// it all, so the control watch the end wakes cannot get in front of it.
-pub(crate) fn rdma_ambiguous_write_fails_terminally() {
+/// An RDMA write whose lane ends under it leaves the write's commit unknown:
+/// the session ends, the code the caller is handed is the failure's own,
+/// and nothing is reported written. Whether the session reports a terminal
+/// end depends on what ended the lane. A FINAL whose response names another
+/// handle is a fault of the server's, which the Agent finds: it closes the
+/// lane's channel alone and says so in the region (faulted, EPROTO), and the
+/// session ends for that fault with one terminal report. The other two are
+/// the loss of the lane's transport, which reports no terminal end: the link
+/// fails when the Agent cannot post one of the write's cells (EIO, whatever
+/// the link retired with), or the server ends its side of the control
+/// channel while the Agent still holds that cell (ECONNRESET, from the
+/// write's own wait). The write holds the reader's monitor through it all,
+/// so the control watch the end wakes cannot get in front of it.
+pub(crate) fn rdma_ambiguous_write_ends_the_session() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum End {
+        Answer,
+        Link,
+        Control,
+    }
     POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
-    for close_first in [false, true] {
+    for end in [End::Answer, End::Link, End::Control] {
         let options = Options::rdma(true);
         let files = vec![File {
             path: b"/file",
             handle: 29,
             size: 0,
         }];
-        let (reader, control) = rdma_session(options, files);
-        let endpoint = reader.endpoint();
+        let Session {
+            reader,
+            control,
+            folder,
+            endpoint,
+            ..
+        } = rdma_session(options, files);
         let opened = reader.open(b"/file", true);
         assert!(opened.failure.is_none() && opened.handle == 29);
         let spy = install(Spy::new(options.connection));
-        let hold = endpoint.hold_send();
+        let hold = (end != End::Answer).then(|| endpoint.hold_send());
+        endpoint.answer_writes(|write, _, _, data| {
+            assert_eq!(data, b"x");
+            let mut answer = [0u8; size_of::<protocol::TLShareResponseWire>()];
+            put_u32(&mut answer, 0, protocol::TLShareResponseMagic as u32);
+            put_u32(&mut answer, 4, protocol::TLShareProtocolVersion as u32);
+            put_u32(&mut answer, 12, protocol::TLShareItemTypeFile as u32);
+            put_u64(&mut answer, 16, write.request);
+            put_u64(&mut answer, 24, write.handle + 1);
+            put_u64(&mut answer, 32, 3);
+            put_u64(&mut answer, 40, write.length);
+            Final {
+                refused: false,
+                response: answer,
+            }
+        });
         let reader = Arc::new(reader);
         let writing = {
             let reader = Arc::clone(&reader);
             thread::spawn(move || reader.write(29, 0, &[b"x"], 0))
         };
-        // The WRITE travels on the lane's uplink, where the server sees it.
+        // The WRITE's REQUEST cell reaches the server ahead of its data.
         assert!(endpoint.written.wait(2.0), "the server took the WRITE");
-        assert!(hold.entered.wait(2.0), "the write posted its data");
-        if close_first {
-            control.shutdown();
-            control.assert_closed();
-        }
-        hold.release.signal();
-        let written = writing.join().unwrap();
+        let written = match (end, hold) {
+            (End::Link, Some(hold)) => {
+                assert!(hold.entered.wait(2.0), "the Agent posts the table");
+                hold.release.signal();
+                writing.join().unwrap()
+            }
+            (End::Control, Some(hold)) => {
+                assert!(hold.entered.wait(2.0), "the Agent posts the table");
+                control.shutdown();
+                let written = writing.join().unwrap();
+                hold.release.signal();
+                written
+            }
+            _ => writing.join().unwrap(),
+        };
         assert!(!written.success);
-        assert_eq!(written.error.map(|(code, _)| code), Some(libc::EIO));
+        let code = match end {
+            End::Answer => libc::EPROTO,
+            End::Link => libc::EIO,
+            End::Control => libc::ECONNRESET,
+        };
+        assert_eq!(
+            written.error,
+            Some((code, Some(AMBIGUOUS.to_owned()))),
+            "{end:?}"
+        );
         assert_eq!(written.written.unwrap_or(0), 0);
         assert!(reader.failed());
-        assert_eq!((spy.terminal(), spy.credentials()), (1, 0));
-        if !close_first {
-            control.assert_closed();
-        }
+        let reports = usize::from(end == End::Answer);
+        assert_eq!((spy.terminal(), spy.credentials()), (reports, 0), "{end:?}");
+        control.assert_closed();
         reader.invalidate();
         assert_eq!(
             (spy.terminal(), spy.credentials(), spy.outcomes()),
-            (1, 0, 0)
+            (reports, 0, 0),
+            "{end:?}"
         );
+        released(&folder);
     }
     POLL_MILLISECONDS.store(20, Ordering::SeqCst);
 }
@@ -361,10 +412,16 @@ pub(crate) fn tcp_data_loss_does_not_report_server_termination() {
     POLL_MILLISECONDS.store(20, Ordering::SeqCst);
 }
 
-/// A READ the server refuses: its refusal fills the READ's first group in
-/// place of data and ends the session with the refusal's errno before any
-/// data is copied, and a damaged refusal, naming another request or with a
-/// wrong checksum, ends it with EPROTO. The handle goes with the session.
+/// A READ the server refuses: its refusal, one FINAL in place of the READ's
+/// first cell, ends the session with the refusal's errno before any data is
+/// copied, and the session reports its end once. A damaged refusal is the
+/// Agent's to find, and ends the read with EIO, as every lane failure ends
+/// a stream read. One that names a request that is not open is a fault of
+/// the server's on the lane's channel: the Agent closes that channel alone,
+/// the region reads faulted, and the session ends for the fault with one
+/// terminal report. One with a wrong header checksum fails the link's own
+/// check: the Agent retires the link, which is the loss of the lane's
+/// transport and reports no terminal end. The handle goes with the session.
 pub(crate) fn refused_read_fails_terminally() {
     POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
     for damage in [Damage::None, Damage::Request, Damage::Checksum] {
@@ -374,8 +431,13 @@ pub(crate) fn refused_read_fails_terminally() {
             handle: 123,
             size: 4 << 20,
         }];
-        let (reader, control) = rdma_session(options, files);
-        let endpoint = reader.endpoint();
+        let Session {
+            reader,
+            control,
+            folder,
+            endpoint,
+            ..
+        } = rdma_session(options, files);
         let opened = reader.open(b"/file", false);
         assert!(opened.failure.is_none());
         let spy = install(Spy::new(options.connection));
@@ -393,11 +455,12 @@ pub(crate) fn refused_read_fails_terminally() {
         let expected = if damage == Damage::None {
             libc::EACCES
         } else {
-            libc::EPROTO
+            libc::EIO
         };
         assert_eq!(refused, Some(expected));
         assert!(reader.failed());
-        assert_eq!((spy.terminal(), spy.credentials()), (1, 0));
+        let reports = usize::from(damage != Damage::Checksum);
+        assert_eq!((spy.terminal(), spy.credentials()), (reports, 0));
         assert_eq!(endpoint.traffic().1, 0, "no data was delivered");
         assert!(output.iter().all(|byte| *byte == 0xa5));
         let next = reader
@@ -408,12 +471,58 @@ pub(crate) fn refused_read_fails_terminally() {
         assert!(output.iter().all(|byte| *byte == 0xa5));
         control.assert_closed();
         reader.invalidate();
+        released(&folder);
     }
     POLL_MILLISECONDS.store(20, Ordering::SeqCst);
 }
 
-/// A write the server refuses after draining its first window fails with
-/// the server's errno, and the session and its lane go on: the next write
+/// A READ whose first cell lands damaged in every pass: the Agent, which
+/// checks the cells, asks for the pass again as often as the protocol
+/// allows, then ends the read with EIO and closes the lane's channel alone.
+/// The passes were the server's and the link is up, so the region reads
+/// faulted: the read answers EIO, and the session ends with one terminal
+/// report. It is not the loss of the lane's transport, which would report
+/// nothing.
+pub(crate) fn rdma_read_past_the_retry_limit_fails_terminally() {
+    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let options = Options::rdma(false);
+    let files = vec![File {
+        path: b"/file",
+        handle: 123,
+        size: 4 << 20,
+    }];
+    let Session {
+        reader,
+        control,
+        folder,
+        endpoint,
+        ..
+    } = rdma_session(options, files);
+    let opened = reader.open(b"/file", false);
+    assert!(opened.failure.is_none());
+    let spy = install(Spy::new(options.connection));
+    let retries = protocol::TLShareMaximumRetries as u32;
+    endpoint.corrupt(1, 0, retries + 1);
+    let mut output = [0xa5u8; 32];
+    let failed = reader
+        .read_into(123, 0, &mut output)
+        .err()
+        .map(|(code, _)| code);
+    assert_eq!(failed, Some(libc::EIO));
+    assert!(output.iter().all(|byte| *byte == 0xa5));
+    assert!(reader.failed());
+    assert_eq!((spy.terminal(), spy.credentials()), (1, 0));
+    // One READ, and a retry ACK for each pass but the last.
+    assert_eq!(endpoint.reads(), (1, retries));
+    control.assert_closed();
+    reader.invalidate();
+    assert_eq!((spy.terminal(), spy.credentials()), (1, 0));
+    released(&folder);
+    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+}
+
+/// A write the server refuses once all of its cells are in fails with the
+/// server's errno, and the session and its lane go on: the next write
 /// commits. The performance page counts only the write that committed.
 pub(crate) fn rdma_write_refusal_keeps_the_session() {
     let (directory, path) = scratch("page");
@@ -423,8 +532,12 @@ pub(crate) fn rdma_write_refusal_keeps_the_session() {
         handle: 123,
         size: 0,
     }];
-    let (reader, control) = rdma_session_with(options, files, Some(&path));
-    let endpoint = reader.endpoint();
+    let Session {
+        reader,
+        control,
+        endpoint,
+        ..
+    } = rdma_session_with(options, files, Some(&path));
     let opened = reader.open(b"/file", true);
     assert!(opened.failure.is_none());
     let spy = install(Spy::new(options.connection));
@@ -433,12 +546,9 @@ pub(crate) fn rdma_write_refusal_keeps_the_session() {
     {
         let passes = Arc::clone(&passes);
         endpoint.answer_writes(move |write, _, sent, data| {
-            // The whole write is one window, its table and data: the answer
-            // follows all of it.
-            assert_eq!(
-                sent,
-                1 + length.div_ceil(protocol::TLSharePayloadBytes as u64)
-            );
+            // The whole write is one window, its table's cell and its data's:
+            // the answer follows all of it.
+            assert_eq!(sent, 1 + cell::cells(length));
             assert!(data.iter().all(|byte| *byte == 0));
             let mut answer = [0u8; size_of::<protocol::TLShareResponseWire>()];
             put_u32(&mut answer, 0, protocol::TLShareResponseMagic as u32);
@@ -447,14 +557,20 @@ pub(crate) fn rdma_write_refusal_keeps_the_session() {
             put_u64(&mut answer, 32, 3);
             if passes.fetch_add(1, Ordering::SeqCst) == 0 {
                 put_u32(&mut answer, 8, libc::EACCES as u32);
-                return Downlink::last(write.request, true, answer);
+                return Final {
+                    refused: true,
+                    response: answer,
+                };
             }
             put_u32(&mut answer, 12, protocol::TLShareItemTypeFile as u32);
             put_u64(&mut answer, 24, write.handle);
             put_u64(&mut answer, 40, write.length);
             put_u64(&mut answer, 48, length);
             put_u64(&mut answer, 56, 8192);
-            Downlink::last(write.request, false, answer)
+            Final {
+                refused: false,
+                response: answer,
+            }
         });
     }
     let payload = vec![0u8; length as usize];
@@ -462,7 +578,9 @@ pub(crate) fn rdma_write_refusal_keeps_the_session() {
     assert!(!refused.success);
     assert_eq!(refused.error.map(|(code, _)| code), Some(libc::EACCES));
     assert!(!reader.failed() && spy.terminal() == 0);
-    assert_eq!(endpoint.writes(), (1, 3));
+    // The table's cell and the data's.
+    let cells = 1 + cell::cells(length) as u32;
+    assert_eq!(endpoint.writes(), (1, cells));
     assert_eq!(
         page(&path).map(|(_, read, written)| (read, written)),
         Some((0, 0))
@@ -473,7 +591,7 @@ pub(crate) fn rdma_write_refusal_keeps_the_session() {
     let attributes = committed.attributes.expect("the write's attributes");
     assert_eq!(u64_at(&attributes, 48), length);
     assert!(!reader.failed() && spy.terminal() == 0);
-    assert_eq!(endpoint.writes(), (2, 6));
+    assert_eq!(endpoint.writes(), (2, 2 * cells));
     assert_eq!(
         page(&path).map(|(_, read, written)| (read, written)),
         Some((0, length))

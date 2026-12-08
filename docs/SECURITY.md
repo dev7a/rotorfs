@@ -180,16 +180,18 @@ gets the banner after all. A request answered or withdrawn in the meantime
 posts no banner. A posted banner leaves Notification Center as soon as its
 request stops awaiting an answer, so a banner never outlives its question.
 
-While a request is pending, the Mac's card in the window offers `Pair…`. So
-does the menu bar item while **Show in menu bar** is on, which is the default.
+While a request is pending, the Mac's panel in the Macs view offers `Pair…`.
+So does the menu bar item while **Show in menu bar** is on, which is the
+default.
 The menu bar item also shows a shield badge, unless it is showing a service
-problem instead. Between them, the card and the menu bar item carry a request
+problem instead. Between them, the panel and the menu bar item carry a request
 the window was closed on, or one that arrived while the app was quit, whether
 or not notifications are on. So the decision does not expire with the banner.
 `Unpair…`, in the Mac's details popover and in the Mac menu, removes a trust
-that is already active. The info button on the Mac's card opens that popover.
+that is already active. Details… in the Mac's panel in the Macs view opens
+that popover.
 
-On a discovered Mac's card and in the pairing sheet, the code covers the
+In a discovered Mac's panel and in the pairing sheet, the code covers the
 fingerprint the other Mac advertised over DNS-SD, which is not pinned yet. The
 decision sheet, the request notification and a paired Mac's details popover
 show the code for the pinned identity. The code is not a secret and not a
@@ -242,6 +244,29 @@ row carries only:
 Neither one ever returns local paths, secrets, mount paths, resume state or
 file content.
 
+After trust, the catalog a Mac serves to a peer that names its active trust
+epoch also lists that Mac's Thunderbolt ports, at most 16. Each port row
+carries only:
+
+- the receptacle's number;
+- the side of the chassis the port is on and its place along it, when the Mac
+  could read them;
+- the port's hardware address, when the Mac could read it;
+- whether the person turned the port off for RotorFS.
+
+A port's pairing record already shows its address to a Mac on its cable. The
+list shows a trusted peer the address of every Thunderbolt port, over
+whichever link the peer asks on, including the ports it has no cable in. A
+catalog asked for without a trust epoch carries no port list, on the cable or
+off it, and no discovery record carries any of it. The peer keeps the list in
+memory while the trust is active, and stores none of it.
+
+A catalog request that names its active trust epoch carries the asking Mac's
+own list in the same form. The answering Mac takes it only under that epoch
+and the fingerprint TLS authenticated, keeps it the same way, and ignores one
+that breaks its bounds. A request with no trust epoch carries none, and one it
+carries all the same is not read.
+
 ## Discovery on the local network
 
 While the Agent runs, from login to logout, each Mac announces
@@ -257,6 +282,17 @@ went in, in the middle of pairing. The Agent therefore browses for
 `_rotorfs._tcp` once when it first starts peer control, for two seconds,
 and macOS asks while the person sets RotorFS up. The browse sends DNS-SD
 queries on every interface, keeps nothing it finds and announces nothing.
+
+A listener whose record macOS has not registered, as while that access is
+off, announces nothing, and macOS does not register the record when the
+access is given later. While any listener is in that state the Agent browses
+for `_rotorfs._tcp` on one such listener's interface alone, the first in name
+order that answers, to learn whether macOS still refuses: every three
+seconds, and every ten once the refusal has stood for a minute. A refused
+browse sends nothing; the browse that is allowed lasts half a second and
+keeps nothing it finds. The Agent then replaces each such listener, whose
+record registers. If a record stays missing while macOS allows the access,
+the Agent browses that way and replaces the listener once a minute.
 
 | Where | When | Instance name | TXT keys |
 | --- | --- | --- | --- |
@@ -406,7 +442,11 @@ the RDMA proof remain what authorize a peer. The same holds for the server's rou
 list. It offers a route probe only the GID of its port on the cable the
 probe's query arrived over. Over a bridge it offers every active port's GID,
 and it offers none where it cannot name the interface. The proof still binds
-the pinned TLS peer, the nonce, both GIDs and the device.
+the pinned TLS peer, the nonce, both GIDs and the device. While the Agent has
+a link up to that peer on that device, a route probe runs no proof of its
+own, which would take another of the port's queue pairs. It keeps its access
+query over pinned TLS and takes the link's two GIDs, which the link's own
+proof bound to a peer with the same pinned certificate.
 
 Connect skips a saved route, instead of trying it, when the route's own RDMA
 device names the port its address is scoped to and that port is not up and
@@ -417,6 +457,14 @@ port from discovery costs it a saved route. The rule skips no route whose
 scope its own RDMA device does not name, such as a bridge or Wi-Fi link-local
 address, since that scope belongs to no cable. It skips no route at all when
 the ports could not be read.
+
+Connect also skips a saved cable route when the same port has since proved a
+cable route to another trusted Mac and the browse Connect has just run on that
+port did not find the route's Mac there. A port holds one cable to one Mac, so
+such a route is from before the cable was moved. This too narrows what Connect
+dials and widens nothing that is authorized. It applies only to a port that
+browse looked at without failing: where the ports could not be read, where a
+port is barred from discovery and where its browse failed, it skips no route.
 
 A Connect saves the direct routes it proved only while the trust still holds
 them as its snapshot did. It compares them by binding: host, control port,
@@ -485,12 +533,16 @@ sweeps the broker root of every session directory that no mounted volume
 names. The sweep applies the same verification, and it takes a directory only
 after the socket in it proves dead. It also sweeps a directory with a name no
 broker uses, but only if it is this user's own directory, not a link standing
-where one was, and holds nothing beyond a broker's socket and telemetry page.
+where one was, and holds nothing beyond a broker's socket, telemetry page and
+record of region names.
 Anything else in it was written by something other than a broker, and it
 stays. A live broker can be between binding its socket and publishing its
 mount, so the sweep connects to each candidate socket first. A listener there is a live
 broker whose module holds that exact path, and the directory stays. Only a
 refused connect, an absent socket, or a path no socket could be is swept.
+The sweep also unlinks the shared memory names that a session directory
+with no live listener still records, in a directory it removes and in one a
+mounted volume keeps ([App Sandbox](#app-sandbox)).
 
 A rebind is authenticated on both sides again. The resuming session performs
 the same pinned handshake and authenticated share resolution as a Connect,
@@ -599,16 +651,22 @@ lanes only where that grant allows writing. Every lane must match the primary
 session's access flags, and auxiliary writes also need a writable primary
 handle.
 
-Each lane repeats pinned TLS and the nonce-bound RDMA endpoint proof to the
-same trust and share, with distinct local devices and both GIDs. Auxiliary
+Each lane repeats pinned TLS to the same trust and share, and runs on a link
+of its own route, with distinct local devices and both GIDs. A nonce-bound
+RDMA endpoint proof made each link, to a peer with the same pinned
+certificate. Auxiliary
 sessions bind the primary session's random identifier and secret on their
 pinned control channel. The secret alone is not authority. The same registry
 generation and active-trust checks gate lane admission and the duplication of
 open descriptors. No auxiliary path reopens a user-supplied filename. When one
 lane ends, the group ends, and every lane is joined before the parent
-generation can retire. When a link goes down while another of the session's
-links stays up, the folder then resumes on the links still up, as
-[Automatic reconnect](#automatic-reconnect) describes.
+generation can retire. A writable session's write lanes are held to the
+same checks, with one difference: a write lane runs on the link of one of
+the session's read lanes, and the server admits it only with that lane's
+two GIDs and link ID, so it adds no route and no endpoint proof of its own.
+A write lane accepts writes only. When a link goes down while another of
+the session's links stays up, the folder then resumes on the links still
+up, as [Automatic reconnect](#automatic-reconnect) describes.
 
 These checks contain file sessions. They do not prevent an Ethernet loop in
 the macOS network stack. The guide
@@ -693,6 +751,72 @@ accepts only a private socket of this user, in a private session directory
 under the container's broker root. It checks the socket's peer against the
 Agent process ID that the mount resource names.
 
+The Agent and the extension share one more thing for each RDMA data lane of
+a mounted folder: a region of POSIX shared memory. The Agent owns the queue
+pair, and the extension hands it read and write requests, and takes file
+data, through the region. The Agent creates the region under a random name
+in the shared-memory App Group ([App Sandbox](#app-sandbox)) and names it in
+the lane's credential, with its length and the ID of the Agent's link. The
+name is unlinked once the lane is attached, so nothing can open the region
+afterwards. The extension maps the whole region writable, so the Agent
+treats every byte of it as untrusted input that may change at any time. It
+copies each request out before it checks it, takes a slot's address only
+from an index it checked, and detaches that folder alone when a check
+fails.
+
+The file data of a read is not in the region. It stays in the slab of the
+Agent's link, in the cells where the RDMA device wrote it, and the region
+names each cell's place. That slab is shared memory too, with no name: the
+Agent passes the extension a read-only descriptor of it over the lane's
+relay, and the kernel refuses a writable mapping of that descriptor. So an
+extension can read every cell that crosses its link, another folder's among
+them, and can write none. The extensions are this product's and run as the
+user who mounted the folders. With the slab's descriptor the Agent passes
+one end of a pipe, which the extension holds for as long as it maps the
+slab: the Agent gives the slots a folder held to another only once its own
+end reads the end of the stream, so not on anything the extension says. A
+region is bound to one channel of the link. The Agent takes that channel's
+number from the config the server sends in answer to the extension's hello,
+as the config passes through the Agent's relay, and never from the
+extension, so an extension cannot name another folder's channel. The server
+still applies every per-request check to that channel's session.
+
+The relay also hands the extension one end of a pair of datagram sockets,
+the lane's bell, with the first byte of the server's Accepted. The
+extension sends a one-byte datagram on it when it hands the Agent a request
+while the Agent's link thread naps or sleeps, which ends that wait. The
+Agent takes nothing from a datagram but that it came, and reads a few at
+most each time. A datagram can also pass descriptors, which macOS installs
+in the process that reads it whatever that read asks for, so each read has
+room for as many as one datagram can pass and closes them all. The
+datagrams of an extension that sends more, with descriptors or without,
+only keep the link's thread from waiting.
+
+One link carries every folder this Mac mounts from a peer over a cable, so
+what one folder's extension can do to the link is bounded too. Each of the
+extension's connections to the peer runs through a relay in the Agent and
+presents the Agent's certificate, and the first bytes it sends are a hello
+the peer's server acts on. The relay vets that hello before the server has
+it whole:
+
+- No relay passes a hello that makes a link. Only the Agent sends one, on a
+  connection of its own. From an extension it would make the peer retire
+  every link it has to this Mac over the route.
+- The relay of an RDMA data lane passes one hello only: the attaching hello
+  of its own lane, which names the link the Agent attached the lane to and
+  that link's route. A hello that names another link or another route
+  would be answered as a link the peer has lost, and the Agent would retire
+  the link under every folder on it. A relay of any other connection
+  passes no attaching hello at all.
+
+A hello a relay refuses ends that relay with nothing the server could act
+on passed to it, and the lane it belonged to fails as one whose connection
+ended. The relay writes one line to the log that names the rule that refused
+the hello, one word of a fixed list, and nothing of the hello: no name, path,
+GID or ID. So the hello a folder's extension sends can end that folder's own
+lane and no other: it cannot make the peer retire the link, and it cannot
+make the Agent retire it.
+
 Since the listener admits only the app, the Agent takes each admitted client's
 poll as the app's. That answer decides only whether the app is running to
 announce an arriving pairing request itself, never what a client may do.
@@ -734,15 +858,31 @@ volume.
 ### App Sandbox
 
 The app, the Agent and the FSKit extension each run in the App Sandbox. Each
-may use the RotorFS App Group container. Beyond that:
+may use the RotorFS App Group container. The Agent and the extension also hold
+a second App Group, `<team>.rotorfs`, which the app does not. The sandbox lets
+a process create or open POSIX shared memory only under a name that starts
+with one of its groups, and this group is short enough to leave room for a
+name. The Agent creates one such object for each RDMA data lane of a mounted
+folder, and the lane's extension maps it
+([Local process authentication](#local-process-authentication)). The Agent
+records each name in the broker's session directory before it creates the
+object, so that a name an Agent left behind can be unlinked. Beyond that:
 
 - The app may read and write a folder the person chooses.
 - The Agent may make and accept network connections, read and write a folder
   the person chooses, keep app-scoped bookmarks, use the RotorFS identity
   Keychain group, mount FSKit volumes, and open the RDMA device's user client,
   `IORDMAFamilyUC`.
-- The extension is the FSKit module. It may make network connections and open
-  the RDMA user clients `IORDMAFamilyUC` and `IORDMACMUserClient`.
+- The extension is the FSKit module. It may make network connections. It
+  holds no IOKit user-client exception and opens no RDMA device: the Agent
+  owns the queue pair of every RDMA lane, and the extension reaches it only
+  through the region the two share. The extension's process runs the link
+  watcher too, which takes an IOKit notification for the RDMA peer
+  interfaces that end and reads their properties from the I/O Registry. It
+  opens no user client and registers no queue pair: it only notes which
+  device lost its peer, and when. The extension also writes its own log
+  lines to the unified log, the watcher's among them, under the rules of
+  [Logs](#logs).
 
 ### Updates
 
@@ -841,26 +981,29 @@ RDMA certificate proof authenticates the physical peer, but it does not
 encrypt later RDMA traffic.
 
 On an RDMA session, each lane's per-transaction read and write control travels
-as fixed-size RDMA SEND frames on the lane's own queue pair, next to the file
-data. These are the read requests and acknowledgments, the write requests, the
+as fixed-size RDMA SEND frames on the queue pair of the link the lane runs
+on, next to the file data. Two Macs keep one such queue pair over a route, in
+their Agents. It carries every folder they share over that route, in both
+directions. These are the read requests and acknowledgments, the write requests, the
 write window acknowledgments and the final write result. Like the data, these
 frames rely on the physical cable and the connection's nonce-bound RDMA proof,
 not on cryptography. Each frame carries a CRC32, a magic and version, and names
-its request. Client-to-server frames also carry a per-lane sequence number. The
-server requires that number to advance by one and each new request identifier
-to increase. A server-to-client frame must name the write the client is waiting
+its lane's channel and its request. Every frame also carries a sequence
+number of its link. The receiver requires that number to advance by one, and
+the server requires each new request identifier of a lane to increase. A
+server-to-client frame must name the write the client is waiting
 on. These checks detect corruption, loss and replay within a connection, but
 they are not keyed. They would not stop a party able to inject frames into the
 queue pair, and RotorFS does not rely on the RDMA provider to check a frame's
 sender.
 
 Such a party could do more than alter data in flight. A forged frame could
-start a read of a file this session has open, or a write to a file it has open
-for writing, on the serving Mac. The server applies every check it applies to
+start a read of a file that a session on that link has open, or a write to a
+file it has open for writing, on the serving Mac. The server applies every check it applies to
 the same request over TLS: registry generation and trust admission, the
 handle's membership in this session's table, a writable handle for writes,
 refusal of mutations on a read-only share, and file bounds. A frame that fails
-validation ends the lane. Anyone who can observe the cable can read the
+validation ends its lane, or the link with every lane on it. Anyone who can observe the cable can read the
 handles, offsets and lengths in these frames, as they can read the file
 payloads. They can also read the attributes that a final write result
 carries: the item type, size and allocated size, the file's item ID (its
@@ -875,8 +1018,9 @@ nonce and both GIDs. The TLS channel remains each session's liveness anchor.
 RotorFS is built for Macs whose users pair and trust each other, joined by a
 Thunderbolt cable they control. Someone who can observe that cable can read
 RDMA file data and the RDMA control frames. Someone who can inject frames
-into a lane's queue pair can alter data in flight and, within the checks
-above, start reads and writes on files that session has open. No setting turns
+into a link's queue pair can alter data in flight and, within the checks
+above, start reads and writes on files that the sessions on that link have
+open. No setting turns
 RDMA off: Connect tries the cable first whenever it is there. Over TCP, peer
 control and file data run inside mutual, pinned TLS 1.3. Someone else on the
 network cannot read or alter them, or pose as a paired Mac. Addresses, ports,
@@ -911,9 +1055,16 @@ backstop over the Swift log lines that goes by name alone: it refuses a line
 that makes public a value whose name marks it as a path, a mount point, a
 name, a host, a URL or endpoint, an address, a fingerprint, a trust or team
 identifier, a secret, a message, or an error, its description or its user
-info. The share server's and the link watcher's lines come from the Rust core
-and carry only fixed stages, errnos, counters, and RDMA device names and
-numbers; review checks them, not the test suite.
+info. The share server's, the link watcher's, the links' and the Agent's
+relay's lines come from the Rust core and carry only fixed stages and words,
+errnos, counters, and RDMA device names and numbers; review checks them, and
+the core's own tests check that a relay's line names one rule and nothing of
+the hello. A link writes its counts at info under the category `link`, at most
+once a second while it is busy: `link_profile`, with the name of its RDMA
+device, the counts and times of its turns, naps, sleeps and wakes, and the
+counts of what held it polling, and `link_client_profile`, with how long
+the requests of the folders this Mac mounts waited for the Agent and for
+the serving Mac, in counts and nanoseconds.
 
 ## Privacy
 
@@ -969,8 +1120,9 @@ RotorFS reads its configuration only from a private directory (mode 0700) and
 a private regular file (mode 0600). A configuration RotorFS cannot read is
 refused and left untouched, and nothing rewrites it on a read path. That
 covers a damaged configuration, one with the wrong mode, and one that a newer
-RotorFS saved. RotorFS then offers **Reset RotorFS…** on This Mac's card, in
-the menu bar item and in **Settings → Status**, and only in that state.
+RotorFS saved. RotorFS then offers **Reset RotorFS…** in the sidebar of the
+Macs view, in the menu bar item and in **Settings → Status**, and only in that
+state.
 
 The reset asks for confirmation first. It refuses while a shared folder or a
 connection is running, and while a RotorFS volume of this user is mounted. It
@@ -990,8 +1142,8 @@ record until someone chooses **Unpair…** for this Mac there.
 
 - Configuration schema 7
 - Service XPC 32
-- Share setup/data 28
-- FSKit broker 15
+- Share setup/data 34
+- FSKit broker 17
 - Local share control 2
 - Peer control 4
 

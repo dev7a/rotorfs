@@ -301,8 +301,8 @@ pub(crate) unsafe extern "C" fn dispatch_sync_f(
 // MARK: Control watch sources
 
 /// A read source a reader's control watch created, as libdispatch holds it:
-/// its descriptor, queue, handler and context, the events delivered and the
-/// errno each cancellation found with the destructor calls made before it.
+/// its descriptor, queue, handler and context, the events delivered and its
+/// cancellations.
 pub(crate) struct WatchSource {
     pub(crate) source: usize,
     pub(crate) descriptor: c_int,
@@ -310,12 +310,9 @@ pub(crate) struct WatchSource {
     pub(crate) handler: Option<Function>,
     pub(crate) context: usize,
     pub(crate) events: usize,
-    pub(crate) cancels: Vec<(c_int, usize)>,
+    pub(crate) cancels: usize,
 }
 pub(crate) static WATCHES: Mutex<Vec<WatchSource>> = Mutex::new(Vec::new());
-/// Destructor calls the made-up verbs have taken, as a cancellation records
-/// them.
-pub(crate) static DESTROYS: AtomicUsize = AtomicUsize::new(0);
 /// The newest watch source created on `queue`.
 pub(crate) fn watch_on(queue: &Queue, read: impl FnOnce(&WatchSource)) {
     let watches = WATCHES.lock().unwrap();
@@ -370,7 +367,7 @@ unsafe extern "C" fn dispatch_source_create(
             handler: None,
             context: 0,
             events: 0,
-            cancels: Vec::new(),
+            cancels: 0,
         });
     }
     source
@@ -404,8 +401,8 @@ unsafe extern "C" fn dispatch_source_set_event_handler_f(source: *mut c_void, ha
     // SAFETY: the caller's source, with a handler that runs the caller's.
     unsafe { real(source, if recorded { watch_event } else { handler }) }
 }
-/// libdispatch's dispatch_source_cancel, recording a watch source's
-/// cancellation with the errno it found.
+/// libdispatch's dispatch_source_cancel, counting a watch source's
+/// cancellation.
 ///
 /// # Safety
 /// dispatch_source_cancel's contract.
@@ -418,7 +415,7 @@ unsafe extern "C" fn dispatch_source_cancel(source: *mut c_void) {
         .iter_mut()
         .find(|watch| watch.source == source.addr())
     {
-        watch.cancels.push((error, DESTROYS.load(Ordering::SeqCst)));
+        watch.cancels += 1;
     }
     static REAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
     // SAFETY: libdispatch's dispatch_source_cancel has this signature.
@@ -539,6 +536,10 @@ unsafe extern "C" fn connect(
     }
     result
 }
+/// The descriptor whose next send moves the sending thread's raw clock a
+/// minute ahead, once the bytes are on their way: a case arms it to let a
+/// deadline its reader set before that send pass.
+pub(crate) static JUMP_AFTER_SEND: AtomicI32 = AtomicI32::new(-1);
 /// Darwin's send; a broker request's returns once the broker handled it.
 ///
 /// # Safety
@@ -551,6 +552,13 @@ unsafe extern "C" fn send(fd: c_int, bytes: *const c_void, count: usize, flags: 
         unsafe { std::mem::transmute(system(&REAL, c"send")) };
     // SAFETY: the caller's arguments, forwarded unchanged.
     let result = unsafe { real(fd, bytes, count, flags) };
+    if fd >= 0
+        && JUMP_AFTER_SEND
+            .compare_exchange(fd, -1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    {
+        JUMPED.store(this_thread(), Ordering::SeqCst);
+    }
     if fd >= 0 && result == count as isize && EXCHANGE_CLIENT.load(Ordering::SeqCst) == fd {
         let saved = errno();
         assert!(HANDLED.wait(10.0), "the broker handled the request");

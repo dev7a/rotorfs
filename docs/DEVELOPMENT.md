@@ -42,6 +42,19 @@ bundle identifiers and the team-prefixed `com.dev7a.RotorFS.ipc` App Group
 and `com.dev7a.RotorFS.identity` Keychain group, and the project's Apple
 Developer team.
 
+The Agent and the FSKit extension hold a second team-prefixed App Group,
+`rotorfs`, after the first. It names the POSIX shared memory the two share:
+in the App Sandbox such a name is a group's identifier, a slash and the
+object's own name, in at most 31 bytes, and the first group's identifier
+alone has 32. With a 10-character team prefix the second has 18, which leaves
+a name 12. The app holds the first group only. The order is fixed, because
+the scripts that name the Agent's Mach service and find the group container
+read the first group from the signed Agent. Each bundle's Info.plist names
+its groups for the code, as `RotorFSIPCApplicationGroup` and
+`RotorFSSharedMemoryGroup`. The release's provisioning profiles list no App
+Group: the team prefix makes a group the team's own, and the signature
+carries it.
+
 A Developer ID release carries provisioning profiles for the Agent
 (`com.dev7a.RotorFS.agent`) and the FSKit extension
 (`com.dev7a.RotorFS.agent.filesystem`). A development build that
@@ -52,7 +65,8 @@ the team.
 A fork that signs its own builds must change these identifiers to ones
 registered to its own team, in the Xcode project, the entitlements, the
 sources and the scripts that check them. `git grep -l com.dev7a.RotorFS`
-lists the files that name them.
+lists the files that name them. The `rotorfs` App Group needs no change,
+because the team prefix already makes it the fork's own.
 
 `script/build_and_run.sh` signs for the team that `ROTORFS_DEVELOPMENT_TEAM`
 names, or else for the team of the Apple Development certificate in the

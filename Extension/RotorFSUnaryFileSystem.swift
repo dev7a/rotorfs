@@ -143,7 +143,8 @@ final class RotorFSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
                 .appendingPathComponent("t"),
             device: credential.rdmaDevice, clientGID: credential.clientGID,
             serverGID: credential.serverGID, write: credential.readWrite && !readOnly,
-            tcp: credential.initialTCP, lanes: UInt32(credential.readLaneSockets.count + 1))
+            tcp: credential.initialTCP, lanes: UInt32(credential.readLaneSockets.count + 1),
+            region: credential.region)
         let reader: RotorFSShareReader
         do throws(RotorFSReaderError) {
             reader = try RotorFSShareReader.connect(setup, control: grant.control.take())
@@ -181,6 +182,14 @@ final class RotorFSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
         }
         guard admitted else {
             throw .reader(RotorFSReaderError(failure, operation: "lane admission"))
+        }
+        // The write lanes, one on each read lane's link. A reader that does
+        // not write connects none, whatever its credential lists.
+        let joined = Self.lend(credential.writeLaneSockets) { sockets in
+            RotorFSReaderAdmitWriteLanes(reader.core, sockets.baseAddress, sockets.count, &failure)
+        }
+        guard joined else {
+            throw .reader(RotorFSReaderError(failure, operation: "write lane admission"))
         }
         let attached = Self.lend(credential.metadataSocket.map { [$0] } ?? []) { sockets in
             RotorFSReaderAttachMetadata(reader.core, sockets.first ?? RotorFSReaderText(), &failure)

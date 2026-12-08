@@ -1,204 +1,126 @@
-//! A connection's lane contexts as LaneContexts::new builds them from its
-//! resources' view and its native projection, over a made-up queue pair
-//! (ibv::fake) whose completion queues never complete anything: the queue
-//! they post on, and the stop flag and channel their waits end with.
+//! What a connection builds for its RDMA lane without its server: a
+//! session's staging, the read context its reads take on a link of a
+//! made-up queue pair (ibv::fake), and the record that answers an
+//! attaching hello. The wire model (cell_wire_tests.rs) runs sessions on
+//! their links, and link_wire_tests.rs the connections that share one.
 use super::*;
-use crate::{
-    ibv::{
-        self,
-        fake::{self, Device},
-    },
-    server_operations,
-};
-use std::{
-    cell::{Cell, RefCell},
-    ffi::{c_char, c_void},
-    sync::atomic::{AtomicI32, Ordering},
-};
+use crate::ibv::fake::{self, Wire};
+use std::{slice, sync::atomic::AtomicI32, time::Duration};
 
-const SLOT: usize = protocol::TLShareSlotBytes as usize;
-const DATA: usize = protocol::TLShareDepth as usize * SLOT;
-const FRAME: usize = protocol::TLShareControlFrameBytes as usize;
+const SLOT: usize = protocol::TLShareCellSlotBytes as usize;
+const RECEIVES: usize = protocol::TLShareCellReceiveDepth as usize;
+const SLOTS: usize = links::SLOTS;
 const STAGING: usize = protocol::TLShareDepth as usize * protocol::TLSharePayloadBytes as usize;
 const KEY: u32 = 0x00c0_ffee;
-thread_local! {
-    /// Each receive posted, as (address, length, key, work ID).
-    static RECEIVES: RefCell<Vec<(*mut u8, u32, u32, u64)>> = const { RefCell::new(Vec::new()) };
-    static POLLS: Cell<u32> = const { Cell::new(0) };
-    /// The channel each check of the operation table's `closed` named, and
-    /// what it answers.
-    static CHECKS: RefCell<Vec<*mut c_void>> = const { RefCell::new(Vec::new()) };
-    static CLOSED: Cell<c_int> = const { Cell::new(0) };
-}
-fn channel() -> *mut c_void {
-    ptr::without_provenance_mut(0x7a11)
-}
-unsafe extern "C" fn post_send(
-    _: *mut ibv::ibv_qp,
-    _: *mut ibv::ibv_send_wr,
-    _: *mut *mut ibv::ibv_send_wr,
-) -> c_int {
-    unreachable!("nothing here sends")
-}
-unsafe extern "C" fn post_recv(
-    _: *mut ibv::ibv_qp,
-    wr: *mut ibv::ibv_recv_wr,
-    _: *mut *mut ibv::ibv_recv_wr,
-) -> c_int {
-    // SAFETY: the request the lane posted.
-    let request = unsafe { fake::receive_of(wr) };
-    RECEIVES.with_borrow_mut(|r| r.push(request));
-    0
-}
-unsafe extern "C" fn poll_cq(_: *mut ibv::ibv_cq, _: c_int, _: *mut ibv::ibv_wc) -> c_int {
-    POLLS.set(POLLS.get() + 1);
-    0
-}
-unsafe extern "C" fn closed(channel: *mut c_void) -> c_int {
-    CHECKS.with_borrow_mut(|c| c.push(channel));
-    CLOSED.get()
-}
-unsafe extern "C" fn tls_read(_: *mut c_void, _: *mut u8, _: usize, _: f64) -> c_int {
-    unreachable!()
-}
-unsafe extern "C" fn tls_write(_: *mut c_void, _: *const u8, _: usize, _: f64) -> c_int {
-    unreachable!()
-}
-unsafe extern "C" fn finish(_: *mut c_void, _: f64) -> c_int {
-    unreachable!()
-}
-unsafe extern "C" fn wait(_: *mut c_void) -> c_int {
-    unreachable!()
-}
-unsafe extern "C" fn readable(_: *mut c_void, _: c_int) -> c_int {
-    unreachable!()
-}
-unsafe extern "C" fn stopped(_: *mut c_void) -> bool {
-    unreachable!()
-}
-unsafe extern "C" fn clock() -> f64 {
-    unreachable!()
-}
-unsafe extern "C" fn read_failure(_: *mut c_void, _: *const c_char, _: c_int, _: u64) {
-    unreachable!()
-}
-unsafe extern "C" fn read_profile(_: *mut c_void, _: u64, _: u32) {
-    unreachable!()
-}
-unsafe extern "C" fn injected_status(_: *mut c_void, _: u32) -> c_int {
-    unreachable!()
-}
-unsafe extern "C" fn fast_reads(_: *mut c_void) -> bool {
-    unreachable!()
-}
-/// The projection's operation table: only its `closed` check is reached.
-static OPERATIONS: server_operations::Io = server_operations::Io {
-    read: tls_read,
-    write: tls_write,
-    finish,
-    wait,
-    readable,
-    closed,
-    stopped,
-    clock,
-    read_failure,
-    read_profile,
-    injected_status,
-    fast_reads,
+/// A link that sleeps as soon as nothing happens, and that silence never
+/// retires.
+const QUIET: links::Timing = links::Timing {
+    warm: 0.,
+    slice: Duration::from_millis(1),
+    stall: 1e9,
+    clock: crate::queue::monotonic,
 };
 
-/// The lane's read and write contexts and its verbs context all post on the
-/// view's queue pair, with its key, over the view's slab and staging; its
-/// waits end with the projection's stop flag, and a write's receive wait with
-/// the projection's channel closing.
+/// A session's staging holds one read group's parts, starts on a page
+/// boundary and is zero.
 #[test]
-fn lanes_post_on_their_view_and_stop_with_their_projection() {
-    let mut device = Device::new(post_send, post_recv, poll_cq, KEY);
-    let mut slab = vec![0_u8; DATA + 2 * FRAME];
-    let mut staging = vec![0_u8; STAGING];
-    let base = slab.as_mut_ptr();
-    let view = resources::Resources {
-        staging: staging.as_mut_ptr().cast(),
-        staging_bytes: STAGING,
-        ..device.view(base, slab.len(), DATA)
+fn a_sessions_staging_is_a_zeroed_group_on_a_page_boundary() {
+    let staging = Staging::new().unwrap();
+    assert_eq!(Staging::LAYOUT.size(), STAGING);
+    assert_eq!(STAGING, 3 << 20);
+    // SAFETY: a query with no input.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    assert_eq!(staging.0.as_ptr() as usize % page, 0);
+    // SAFETY: the staging's own bytes, which nothing writes.
+    let bytes = unsafe { slice::from_raw_parts(staging.0.as_ptr(), STAGING) };
+    assert!(bytes.iter().all(|&b| b == 0));
+}
+
+/// A lane's read context takes the slab its link's pool cuts, the session's
+/// own staging, which lies outside the slab, and the lane's stripe, and it
+/// stops with the projection's stop flag. The read engines take it as it
+/// is.
+#[test]
+fn a_lanes_reads_take_their_links_slab_and_their_own_staging() {
+    let (wire, [mut device, _peer]) = Wire::pair(KEY, RECEIVES + 8);
+    let registry: &'static links::Registry = Box::leak(Box::new(links::Registry::new(QUIET)));
+    let key = links::Key {
+        fingerprint: [b'a'; 64],
+        local: [1; 16],
+        remote: [2; 16],
     };
+    let setup = endpoint::Setup {
+        created: device.created(SLOTS * SLOT),
+        ..endpoint::Setup::default()
+    };
+    let slab = setup.created.view.slab.cast::<u8>();
+    let link = registry
+        .answered(key, [7; 16], setup, Arc::new(Fence::new()), None)
+        .unwrap();
+    let staging = Staging::new().unwrap();
     let stop = AtomicI32::new(0);
     let transport = Transport {
-        native: channel(),
+        native: ptr::null_mut(),
         stop: &stop,
-        operations: &OPERATIONS,
+        operations: ptr::null(),
     };
-    let fence = Fence::new();
-    // SAFETY: the device's live memory region, the static table and the
-    // fence above.
-    let lane = unsafe { LaneContexts::new(&view, &transport, &fence, 4, 2) };
-    let q = lane.queue;
+    let context = read_context(&link, &staging, &transport, 4, 2);
+    // The slab, with the room behind it for the extents of the folders
+    // mounted through the link.
     assert_eq!(
-        (q.qp, q.send, q.receive, q.lkey, q.message_bytes),
-        (view.qp, view.send, view.receive, KEY, SLOT as u32)
+        (context.slab, context.slab_bytes),
+        (slab, link.pool().reserve())
     );
+    assert!(context.slab_bytes >= SLOTS * SLOT);
     assert_eq!(
-        (q.slab, q.slab_bytes, q.data_bytes),
-        (base, slab.len(), DATA)
+        (context.staging, context.staging_bytes),
+        (staging.0.as_ptr(), STAGING)
     );
-    let r = &lane.read;
+    assert_eq!((context.lanes, context.lane), (4, 2));
+    // SAFETY: the live slab and staging above.
+    assert!(unsafe { read::staged(&context) }.is_ok());
+    assert!(!context.stop.requested());
+    stop.store(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(context.stop.requested());
+    // A place on the link is its first channel, and its drop detaches it:
+    // the link's last, so the link retires and its queue pair goes.
+    let place = Place::open(Arc::clone(&link)).unwrap();
+    assert_eq!(place.number, links::first_channel(&key.local, &key.remote));
+    assert_eq!(place.number, 1);
+    assert_eq!(link.retired(), None);
+    drop(place);
+    assert_eq!(link.retired(), Some(libc::ENOTCONN));
+    assert!(registry.find(&key, &[7; 16]).is_none());
+    link.join();
     assert_eq!(
-        (r.queue.qp, r.slab, r.slab_bytes, r.staging, r.staging_bytes),
-        (view.qp, base, slab.len(), staging.as_mut_ptr(), STAGING)
+        device.destroyed(),
+        fake::QUEUE_PAIR | fake::SEND_QUEUE | fake::RECEIVE_QUEUE
     );
+    assert_eq!(wire.posted(0), (0, 0));
+}
+
+/// The record that answers an attaching hello carries the hello's two GIDs
+/// and no nonce: no queue pair was proved, and no proof's check takes the
+/// record for one.
+#[test]
+fn an_attached_channels_answer_carries_no_nonce() {
+    let mut hello = Hello([0; size_of::<protocol::TLShareHelloWire>()]);
+    hello.0[96..112].fill(5);
+    hello.0[112..128].fill(6);
+    let mut proof = [0xff; 80];
+    attached(&hello, &mut proof);
+    put_u32(&mut proof, 8, protocol::TLShareRDMAProofAccepted as u32);
+    let word = |at: usize| u32::from_be_bytes(proof[at..at + 4].try_into().unwrap()) as u64;
+    assert_eq!(word(0), protocol::TLShareRDMAProofMagic as u64);
+    assert_eq!(word(4), protocol::TLShareRDMAProofVersion as u64);
+    assert_eq!((word(8), word(12)), (4, 0));
+    assert_eq!(proof[16..48], [0; 32]);
     assert_eq!(
-        (r.message_bytes, r.depth, r.lanes, r.lane),
-        (SLOT as u32, 3, 4, 2)
+        (&proof[48..64], &proof[64..80]),
+        (&[5; 16][..], &[6; 16][..])
     );
-    let w = &lane.write;
-    assert_eq!(
-        (w.queue.qp, w.slab, w.slab_bytes, w.message_bytes, w.depth),
-        (view.qp, base, slab.len(), SLOT as u32, 3)
-    );
-    assert_eq!(w.timeout_seconds, queue::COMPLETION_TIMEOUT);
-    // The verbs context posts U, the first control frame after the data.
-    let verbs = lane.verbs();
-    // SAFETY: the lane and its slab stay in place through the post.
-    unsafe { server_uplink::post(&verbs) }.unwrap();
-    let u = base.wrapping_add(DATA);
-    assert_eq!(
-        RECEIVES.take(),
-        [(u, FRAME as u32, KEY, protocol::TLShareUplinkWorkID as u64)]
-    );
-    // A write's receive wait ends once the projection's channel reports
-    // itself closed, checked after 1024 polls that found nothing.
-    CLOSED.set(libc::ECONNRESET);
-    // SAFETY: the lane's idle slots; a refused write's receives are posted,
-    // each at its message's length, and waited for, and nothing is written.
-    let result = unsafe { write::absorb(&lane.write, 1, 1, 1) };
-    assert_eq!(result, Err(libc::ECONNRESET));
-    // The table of one range, then its byte.
-    let receives = [
-        (base, 64 + 16, KEY, 0),
-        (base.wrapping_add(SLOT), 64 + 1, KEY, 1),
-    ];
-    assert_eq!(RECEIVES.take(), receives);
-    assert_eq!(POLLS.replace(0), queue::CHECK_POLLS);
-    assert_eq!(CHECKS.take(), [channel()]);
-    // The closed channel fenced the lane, which every context shares: the
-    // next write posts nothing and polls nothing.
-    assert!(fence.is_set() && lane.read.queue.fenced() && lane.write.queue.fenced());
-    CLOSED.set(0);
-    // SAFETY: as above.
-    let result = unsafe { write::absorb(&lane.write, 1, 1, 1) };
-    assert_eq!((result, POLLS.get()), (Err(libc::EIO), 0));
-    assert!(RECEIVES.take().is_empty());
-    // The stop flag ends the lane's waits before any poll, and fences the
-    // lane too.
-    fence.clear();
-    stop.store(1, Ordering::SeqCst);
-    assert!(lane.read.stop.requested() && lane.write.stop.requested());
-    // SAFETY: as above.
-    let result = unsafe { write::absorb(&lane.write, 1, 1, 1) };
-    assert_eq!((result, POLLS.get()), (Err(libc::EINTR), 0));
-    assert_eq!(RECEIVES.take(), receives);
-    assert!(fence.is_set());
-    stop.store(0, Ordering::SeqCst);
-    assert!(!lane.read.stop.requested());
-    assert!(CHECKS.take().is_empty());
+    let accepted = protocol::TLShareRDMAProofAccepted as u32;
+    assert!(!protocol::rdma_proof(
+        &proof, accepted, None, &[5; 16], &[6; 16]
+    ));
 }

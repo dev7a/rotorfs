@@ -35,6 +35,31 @@ enum RotorFSRDMADevices {
         }
     }
 
+    /// Tells the core which Thunderbolt ports carry no folder, by their
+    /// RDMA devices: what `RotorFSFolderPorts` calls when the user's ports
+    /// change. The core then names no route on them and makes no link on
+    /// them. The links that are up on them stay up until
+    /// `retireFolderPorts`.
+    static let setFolderPortsOff: @Sendable ([String]) -> Void = { devices in
+        var names = devices.map { strdup($0) }
+        defer { names.forEach { free($0) } }
+        let failure = names.withUnsafeMutableBufferPointer { buffer in
+            buffer.withMemoryRebound(to: UnsafePointer<CChar>?.self) {
+                RotorFSSetFolderPortsOff($0.baseAddress, $0.count)
+            }
+        }
+        RotorFSLog.rdmaMonitor.notice(
+            "folder_ports_off count=\(devices.count) devices=\(devices.joined(separator: ","), privacy: .public) errno=\(failure)")
+    }
+
+    /// Retires the links that are up on the ports that are off: what
+    /// `RotorFSFolderPorts` calls once the folders on them were handed
+    /// over to their other links, or could not be.
+    static let retireFolderPorts: @Sendable () -> Void = {
+        RotorFSRetireFolderPorts()
+        RotorFSLog.rdmaMonitor.notice("folder_ports_retired")
+    }
+
     /// The names of the Thunderbolt RDMA devices whose port is active, or
     /// nil when the device list cannot be read.
     static let activeThunderbolt: TLRDMADeviceEnumeration.Enumerator = {

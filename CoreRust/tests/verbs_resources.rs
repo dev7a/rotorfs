@@ -1,6 +1,6 @@
 //! The RDMA resource owner over verbs this binary makes up: creation step by
 //! step with the arguments each verbs call receives and the errno each failure
-//! reports, release in dependency order with the buffers freed last,
+//! reports, release in dependency order with the slab freed last,
 //! destructors that fail and keep their group until a reap, and eight threads
 //! retiring and reaping at once. The binary defines librdma's device and
 //! resource calls, posix_memalign and free, so the static linker binds the
@@ -34,14 +34,14 @@ unsafe extern "C" {
     fn RotorFSDestroyRDMAOwner(owner: *mut c_void) -> Retirement;
     fn RotorFSReapRDMAResources() -> Retirement;
 }
-/// `RotorFSRDMARetirement`.
+/// `resources::Retirement`.
 #[repr(C)]
 struct Retirement {
     remaining: usize,
     error: c_int,
     stage: c_uint,
 }
-/// `RotorFSEndpointConfig`.
+/// `endpoint::NativeConfig`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Config {
@@ -49,12 +49,10 @@ struct Config {
     gid: *const u8,
     slab_bytes: usize,
     data_bytes: usize,
-    staging_bytes: usize,
     work_requests: u32,
     entries: u32,
-    verify_capacity: bool,
 }
-/// `RotorFSRDMAResources`.
+/// `resources::Resources`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct View {
@@ -66,12 +64,10 @@ struct View {
     context: *mut c_void,
     devices: *mut c_void,
     slab: *mut c_void,
-    staging: *mut c_void,
     slab_bytes: usize,
     data_bytes: usize,
-    staging_bytes: usize,
 }
-/// `RotorFSEndpointSetup`, with its created record's members inline.
+/// `endpoint::Setup`, with its created record's members inline.
 #[repr(C)]
 struct Setup {
     owner: *mut c_void,
@@ -86,8 +82,8 @@ struct Setup {
     error: c_int,
     stage: c_uint,
 }
-const _: () = assert!(size_of::<Config>() == 56);
-const _: () = assert!(size_of::<Setup>() == 184);
+const _: () = assert!(size_of::<Config>() == 40);
+const _: () = assert!(size_of::<Setup>() == 168);
 
 /// The handles a group holds, in the order the owner releases them.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -514,7 +510,7 @@ unsafe extern "C" fn ibv_query_gid(
 unsafe extern "C" fn ibv_alloc_pd(context: *mut ibv_context) -> *mut ibv_pd {
     world(|w| {
         let group = w.live(context.cast(), Kind::Context);
-        // Creation allocates its buffers just before its PD.
+        // Creation allocates its slab just before its PD.
         let allocated = ALLOCATED.load(Ordering::SeqCst);
         w.groups[group].buffers = (w.claimed..allocated).collect();
         w.claimed = allocated;
@@ -695,25 +691,19 @@ unsafe extern "C" fn ibv_modify_qp(
     })
 }
 
-/// A server lane's geometry: a 4 MiB slab, a 64 KiB staging buffer, 771
-/// work requests on each queue, read back.
+/// A server lane's geometry: a 4 MiB slab and 771 work requests on each
+/// queue, read back.
 fn server() -> Config {
-    geometry(4 << 20, 64 << 10, true)
+    geometry(4 << 20)
 }
-/// A reader's: no staging buffer, and the capacity create_qp grants stands.
-fn reader() -> Config {
-    geometry(4 << 20, 0, false)
-}
-fn geometry(slab_bytes: usize, staging_bytes: usize, verify_capacity: bool) -> Config {
+fn geometry(slab_bytes: usize) -> Config {
     Config {
         name: c"rdma_en7".as_ptr(),
         gid: GID.as_ptr(),
         slab_bytes,
-        data_bytes: slab_bytes - 2 * protocol::TLShareControlFrameBytes as usize,
-        staging_bytes,
+        data_bytes: slab_bytes - 2 * protocol::TLShareFrameBytes as usize,
         work_requests: 771,
         entries: 11,
-        verify_capacity,
     }
 }
 fn create(config: &Config) -> Setup {
@@ -755,8 +745,9 @@ fn released() {
     buffers_freed();
 }
 
-/// Server and reader geometry: each verbs call's arguments, the capacity each
-/// reports, and release in dependency order with the buffers freed last.
+/// A geometry with its capacity read back and one without: each verbs call's
+/// arguments, the capacity each reports, and release in dependency order
+/// with the slab freed last.
 fn creation_and_release_in_order() {
     reset();
     let result = create(&server());
@@ -786,21 +777,16 @@ fn creation_and_release_in_order() {
             .iter()
             .map(|&slot| ADDRESSES[slot].load(Ordering::SeqCst))
             .collect();
-        assert_eq!(buffers, [view.slab as usize, view.staging as usize]);
+        assert_eq!(buffers, [view.slab as usize]);
         assert_eq!((w.queries, w.inits), (1, 1));
     });
-    assert_eq!(view.staging as usize % page(), 0);
-    // SAFETY: the owner's 64 KiB staging buffer, live until it is destroyed.
-    let staging = unsafe { std::slice::from_raw_parts(view.staging.cast::<u8>(), 64 << 10) };
-    assert!(staging.iter().all(|&b| b == 0));
     // The capacity the queue pair reports when asked, not what creation granted.
     assert_eq!((result.send_wr, result.receive_wr), (774, 775));
     assert_eq!(
-        (view.slab_bytes, view.data_bytes, view.staging_bytes),
+        (view.slab_bytes, view.data_bytes),
         (
             4 << 20,
-            (4 << 20) - 2 * protocol::TLShareControlFrameBytes as usize,
-            64 << 10
+            (4 << 20) - 2 * protocol::TLShareFrameBytes as usize
         )
     );
     // The local peer record: this port's LID, GID index 1, the queue pair's
@@ -824,29 +810,17 @@ fn creation_and_release_in_order() {
     let retired = destroy(result.owner);
     assert_eq!((retired.remaining, retired.error), (0, 0));
     assert_eq!(trace(group), RELEASE_ORDER);
-    // The destroying call itself freed both buffers.
+    // The destroying call itself freed the slab.
     buffers_freed();
-    released();
-
-    reset();
-    let result = create(&reader());
-    assert!(!result.owner.is_null() && result.view.staging.is_null());
-    // The capacity creation granted.
-    assert_eq!((result.send_wr, result.receive_wr), (772, 773));
-    world(|w| assert_eq!((w.queries, w.inits), (0, 1)));
-    let group = group_of(result.view.context);
-    world(|w| assert_eq!(w.groups[group].buffers.len(), 1));
-    assert_eq!(destroy(result.owner).remaining, 0);
-    assert_eq!(trace(group), RELEASE_ORDER);
     released();
     assert_eq!(destroy(ptr::null_mut()).remaining, 0);
 }
 /// Each step's failure reports its own errno and stage, and the group
 /// releases what it acquired, in order, with nothing retained.
 fn creation_failures_by_stage() {
-    let cases: [(c_uint, c_int, &str); 9] = [
+    // No step is stage 2.
+    let cases: [(c_uint, c_int, &str); 8] = [
         (1, libc::ENOMEM, "CL"),
-        (2, libc::ENOMEM, "CL"),
         (3, libc::EACCES, "CL"),
         (4, libc::ENOMEM, "PCL"),
         (5, libc::ENOSPC, "MPCL"),
@@ -857,8 +831,8 @@ fn creation_failures_by_stage() {
     ];
     for (stage, error, released_trace) in cases {
         reset();
-        if stage <= 2 {
-            FAIL_BUFFER.store(stage, Ordering::SeqCst);
+        if stage == 1 {
+            FAIL_BUFFER.store(1, Ordering::SeqCst);
             BUFFER_ERROR.store(error, Ordering::SeqCst);
         } else {
             world(|w| (w.fail_step, w.fail_errno) = (stage, error));
@@ -887,7 +861,7 @@ fn creation_failures_by_stage() {
         world(|w| assert_eq!((w.queries, w.inits), (1, 0)));
         released();
     }
-    // A step that leaves no errno reports EIO; a buffer without one, ENOMEM.
+    // A step that leaves no errno reports EIO; the slab without one, ENOMEM.
     reset();
     world(|w| (w.fail_step, w.fail_errno) = (3, 0));
     let result = create(&server());
@@ -904,7 +878,7 @@ fn creation_failures_by_stage() {
     released();
 }
 /// A destructor that fails keeps its handle, everything after it and the
-/// buffers; creation is refused until a reap releases the rest in order.
+/// slab; creation is refused until a reap releases the rest in order.
 fn failed_destructors_keep_the_group() {
     for (index, kind) in DESTROYED.into_iter().enumerate() {
         reset();
@@ -921,8 +895,8 @@ fn failed_destructors_keep_the_group() {
             (1, libc::EBUSY, stage)
         );
         assert_eq!(trace(group), RELEASE_ORDER[..index]);
-        // The retained group still owns both buffers.
-        world(|w| assert!(w.holds_buffers(group) && w.groups[group].buffers.len() == 2));
+        // The retained group still owns its slab.
+        world(|w| assert!(w.holds_buffers(group) && w.groups[group].buffers.len() == 1));
         // The refused creation's own reap fails a second time.
         let lists = world(|w| w.lists);
         let refused = create(&server());
@@ -962,7 +936,7 @@ fn failed_destructors_keep_the_group() {
     released();
 }
 /// A creation whose teardown fails keeps its own errno and stage, retains
-/// the group with its buffers, and holds every later creation at EBUSY.
+/// the group with its slab, and holds every later creation at EBUSY.
 fn failed_rollback_keeps_the_creation_error() {
     reset();
     world(|w| {
@@ -980,13 +954,13 @@ fn failed_rollback_keeps_the_creation_error() {
         (libc::EIO, libc::EIO, 9, 1)
     );
     world(|w| {
-        // The retained group still owns both buffers.
-        assert!(w.holds_buffers(0) && w.groups[0].buffers.len() == 2);
+        // The retained group still owns its slab.
+        assert!(w.holds_buffers(0) && w.groups[0].buffers.len() == 1);
         w.fail_step = 0;
     });
-    let refused = create(&reader());
+    let refused = create(&server());
     assert_eq!((refused.error, refused.stage), (libc::EBUSY, 1));
-    world(|w| assert_eq!((w.lists, PAGE_BUFFERS.load(Ordering::SeqCst)), (1, 2)));
+    world(|w| assert_eq!((w.lists, PAGE_BUFFERS.load(Ordering::SeqCst)), (1, 1)));
     assert_eq!(reap().remaining, 1);
     world(|w| w.groups[0].failures = 0);
     released();
@@ -995,11 +969,10 @@ fn failed_rollback_keeps_the_creation_error() {
 /// An impossible configuration is refused before the device list is read.
 fn validation_before_allocation() {
     reset();
-    let faults: [fn(&mut Config); 10] = [
+    let faults: [fn(&mut Config); 9] = [
         |c| c.slab_bytes = 0,
         |c| c.data_bytes = c.slab_bytes + 1,
         |c| c.slab_bytes = isize::MAX as usize + 1,
-        |c| c.staging_bytes = isize::MAX as usize + 1,
         |c| c.work_requests = 0,
         |c| c.entries = 0,
         |c| c.entries = c_int::MAX as u32 + 1,
@@ -1050,11 +1023,11 @@ fn eight_threads_retire_and_reap() {
             });
         }
         for round in 0..ROUNDS {
-            // Each round's sixteen buffers take the slots afresh.
+            // Each round's eight slabs take the slots afresh.
             clear_buffers();
             world(|w| w.claimed = 0);
             for lane in 0..THREADS {
-                let result = create(&geometry(64 << 10, 4 << 10, true));
+                let result = create(&geometry(64 << 10));
                 assert!(!result.owner.is_null());
                 let group = group_of(result.view.context);
                 let kind = DESTROYED[(round * THREADS + lane) % DESTROYED.len()];
@@ -1073,7 +1046,7 @@ fn eight_threads_retire_and_reap() {
                 world(|w| {
                     let g = &w.groups[group];
                     assert_eq!(g.trace, RELEASE_ORDER);
-                    assert_eq!(g.buffers.len(), 2);
+                    assert_eq!(g.buffers.len(), 1);
                     let kind = g.fail.unwrap();
                     for released in DESTROYED {
                         let calls = g.destroys[released as usize];

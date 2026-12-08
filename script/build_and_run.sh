@@ -115,6 +115,13 @@ if [[ "$CAN_LAUNCH" -eq 1 ]]; then
     echo "signed Agent or filesystem extension is missing the RotorFS IPC App Group" >&2
     exit 1
   fi
+  # The whole string element is matched, so a longer group's name does not
+  # pass for this one.
+  if [[ "$AGENT_SIGNED_ENTITLEMENTS" != *"<string>$TEAM_ID.rotorfs</string>"* ||
+        "$EXTENSION_SIGNED_ENTITLEMENTS" != *"<string>$TEAM_ID.rotorfs</string>"* ]]; then
+    echo "signed Agent or filesystem extension is missing the RotorFS shared-memory App Group" >&2
+    exit 1
+  fi
   if [[ "$EXTENSION_SIGNED_ENTITLEMENTS" == *"$TEAM_ID.com.dev7a.RotorFS.identity"* ]]; then
     echo "signed filesystem extension crossed the RotorFS identity entitlement boundary" >&2
     exit 1
@@ -132,6 +139,16 @@ if [[ "$CAN_LAUNCH" -eq 1 ]]; then
   if [[ "$AGENT_IPC_GROUP" != "$EXPECTED_IPC_GROUP" ||
         "$EXTENSION_IPC_GROUP" != "$EXPECTED_IPC_GROUP" ]]; then
     echo "signed Agent or filesystem extension has the wrong IPC App Group configuration" >&2
+    exit 1
+  fi
+  EXPECTED_SHARED_MEMORY_GROUP="$TEAM_ID.rotorfs"
+  AGENT_SHARED_MEMORY_GROUP="$(/usr/libexec/PlistBuddy -c \
+    'Print :RotorFSSharedMemoryGroup' "$AGENT_APP/Contents/Info.plist")"
+  EXTENSION_SHARED_MEMORY_GROUP="$(/usr/libexec/PlistBuddy -c \
+    'Print :RotorFSSharedMemoryGroup' "$FILESYSTEM_EXTENSION/Contents/Info.plist")"
+  if [[ "$AGENT_SHARED_MEMORY_GROUP" != "$EXPECTED_SHARED_MEMORY_GROUP" ||
+        "$EXTENSION_SHARED_MEMORY_GROUP" != "$EXPECTED_SHARED_MEMORY_GROUP" ]]; then
+    echo "signed Agent or filesystem extension has the wrong shared-memory App Group configuration" >&2
     exit 1
   fi
 else

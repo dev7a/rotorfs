@@ -1,11 +1,21 @@
-//! The link watcher: one per process, in the FSKit extension for its read
-//! lanes and in the Agent for its share server's lane connections and its
-//! route probes' and peer proofs' endpoints. Each lane registers its fence
-//! (fence::Fence) under the name of its local RDMA device, rdma_enN, for as
-//! long as its queue pair lives, and the watcher fences every lane on a
-//! device whose Thunderbolt peer goes away and marks it lost (Fence::lose),
-//! so a client lane's session fails as transport loss. It only stores to
-//! fences, on a queue of its own, off every lane's path.
+//! The link watcher: one per process. In the Agent it serves the links and
+//! the route probes' and peer proofs' endpoints. Each queue pair's owner
+//! registers its fence (fence::Fence) under the name of its local RDMA
+//! device, rdma_enN, for as long as the queue pair lives, and the watcher
+//! fences every queue pair on a device whose Thunderbolt peer goes away and
+//! marks it lost (Fence::lose). It only stores to fences, on a queue of its
+//! own, off every post's path.
+//!
+//! The watcher also notes each device whose peer ended, and when
+//! (`lost_since`), whether or not anything is registered there. The FSKit
+//! extension runs one for that note alone. It owns no queue pair and
+//! registers none: a lane there learns that it lost its transport from the
+//! region it shares with the Agent, and the Agent's note of which link went
+//! is in another process. So a lane's handshake starts the watcher of its
+//! own process (`start`), and a session over more than one link reads the
+//! note to tell a pulled cable, with another left, from any other failure
+//! (Reader::lane_lost), as the Agent's connection session reads the
+//! Agent's (RotorFSLinkLostSince).
 //!
 //! The signal is IOKit's: each cabled Thunderbolt port that carries RDMA has
 //! an AppleThunderboltRDMAPeerInterface, which IOKit terminates when the
@@ -105,17 +115,33 @@ pub(crate) fn watch(device: &[u8], fence: &Arc<Fence>) -> Watched {
 /// one entry a device, so it holds no more than the Mac has ports.
 static ENDED: Mutex<Vec<(Box<[u8]>, u64)>> = Mutex::new(Vec::new());
 
+/// Records that `device`'s link ended now, for `lost_since`.
+fn ended(device: &[u8]) {
+    let at = crate::clock::nanoseconds(libc::CLOCK_UPTIME_RAW);
+    let mut ended = ENDED.lock().unwrap_or_else(PoisonError::into_inner);
+    match ended.iter_mut().find(|(name, _)| **name == *device) {
+        Some(entry) => entry.1 = at,
+        None => ended.push((device.into(), at)),
+    }
+}
+
+/// Records that `device`'s links ended now because the user turned its
+/// port off for folders (inventory.rs): this process's `lost_since` then
+/// answers for it as for a cable that went, so the Agent downgrades a
+/// folder that ran over this link and another to the other at once, as it
+/// does then. It reaches this process alone. The extension's own record,
+/// which decides how long a volume holds what apps ask (reader.rs,
+/// `lane_lost`), and the other Mac's are fed by their watchers, which saw
+/// no cable go. It fences nothing. The lanes watched on the device are not
+/// only links: a pairing's proof is one, and the port still pairs.
+pub(crate) fn turned_off(device: &[u8]) {
+    ended(device);
+}
+
 /// Fences every lane watched on `device`, whose peer has gone, marks each
 /// lost, records when, and returns how many lanes there were.
 pub(crate) fn lost(device: &[u8]) -> usize {
-    let at = crate::clock::nanoseconds(libc::CLOCK_UPTIME_RAW);
-    {
-        let mut ended = ENDED.lock().unwrap_or_else(PoisonError::into_inner);
-        match ended.iter_mut().find(|(name, _)| **name == *device) {
-            Some(entry) => entry.1 = at,
-            None => ended.push((device.into(), at)),
-        }
-    }
+    ended(device);
     let lanes = lanes();
     let mut fenced = 0;
     for lane in lanes.list.iter().filter(|lane| *lane.device == *device) {
@@ -138,7 +164,8 @@ pub(crate) fn lost_since(device: &[u8], since: u64) -> bool {
 }
 
 /// Starts this process's watcher, if nothing has: the Agent's connection
-/// session asks for it before it reads a loss (RotorFSLinkLostSince).
+/// session asks for it before it reads a loss (RotorFSLinkLostSince), as an
+/// RDMA lane's handshake does in the extension (`start`).
 #[unsafe(no_mangle)]
 pub extern "C" fn RotorFSLinkWatchStart() {
     start();
@@ -226,8 +253,11 @@ unsafe extern "C" {
 /// user-interactive QoS, so its store is not queued behind the lanes it
 /// fences. The port, the queue and the notification live as long as the
 /// process. A watcher that cannot start says so once, in the unified log;
-/// the lanes then rely on their own checks (fence::Fence).
-fn start() {
+/// the lanes then rely on their own checks (fence::Fence), and no loss is
+/// noted (`lost_since`). A watch starts it, and so does a process that
+/// registers no fence and reads the note alone: an RDMA lane's handshake in
+/// the extension (handshake.rs).
+pub(crate) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
         if let Err(step) = arm() {

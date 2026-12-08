@@ -11,10 +11,17 @@ struct RotorFSHostedPeerControlContext: Sendable {
     let shareAvailability: @Sendable () throws -> [
         UUID: RotorFSPeerControlShareAvailability
     ]
-    /// A denied Local Network permission parks the Bonjour registration
+    /// A denied Local Network permission keeps the Bonjour record back
     /// without ever failing the listener; the interface name is reported
-    /// so the Agent can show the guidance while the server keeps running.
-    let localNetworkPermissionRequired: @Sendable (String) -> Void
+    /// so the Agent can show the guidance while the server keeps running,
+    /// with an identifier of the one listener that waits.
+    let localNetworkPermissionRequired: @Sendable (String, UUID) -> Void
+    /// The listener on that interface stopped waiting for the
+    /// permission: macOS allowed RotorFS, or the listener was taken
+    /// down. The Agent drops the guidance once no listener waits. The
+    /// identifier is the one that listener's denial carried, so a
+    /// listener replaced on the same interface keeps its own denial.
+    let localNetworkPermissionRestored: @Sendable (String, UUID) -> Void
     /// The running server's answers to trust requests, and nil once it
     /// ends. The Agent's Trust and Don't Trust verbs run through these,
     /// so a person's answer takes the same per-trust operation the

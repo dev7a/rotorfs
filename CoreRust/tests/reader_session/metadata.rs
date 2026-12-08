@@ -10,9 +10,9 @@ use crate::{
     broker::{Spy, install},
     core::{Metadata, Operation, Options, Reader},
     hooks::POLL_MILLISECONDS,
-    lifetime::Family,
     peer::{
-        File, assert_peer_open, expect_request, next_request, rdma_session, response, tcp_session,
+        File, Session, assert_peer_open, expect_request, next_request, rdma_session, response,
+        settle, tcp_session,
     },
     terminal::terminal_failure,
     verbs::seal,
@@ -103,10 +103,10 @@ pub(crate) fn write_admission_preserves_channel() {
 /// and leaves the buffer untouched: an unknown handle, no buffer, an offset
 /// past the end, a range past the end, an offset that overflows and a
 /// length that does (EBADF). The next request is the second the reader
-/// sends. A cached frame whose payload length native storage no longer
+/// sends. A cached cell whose payload length native storage no longer
 /// holds as written is refused before anything is copied or asked: the
 /// session ends (EPROTO) and reports once.
-pub(crate) fn read_admission_and_invalid_frames() {
+pub(crate) fn read_admission_and_invalid_cells() {
     let (reader, mut peer) = tcp_session(Options::tcp(true));
     let observed = peer.as_raw_fd();
     let server = thread::spawn(move || {
@@ -146,25 +146,30 @@ pub(crate) fn read_admission_and_invalid_frames() {
     server.join().unwrap();
 
     POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
-    for invalid in [0, 7, protocol::TLRangePayloadBytes as u32 + 1, u32::MAX] {
+    for invalid in [0, 7, protocol::TLShareCellPayloadBytes as u32 + 1, u32::MAX] {
         let options = Options::rdma(false);
         let files = vec![File {
             path: b"/file",
             handle: 123,
             size: 32,
         }];
-        let (reader, control) = rdma_session(options, files);
-        let endpoint = reader.endpoint();
+        let Session {
+            reader,
+            control,
+            folder,
+            endpoint,
+            ..
+        } = rdma_session(options, files);
         assert_eq!(reader.open(b"/file", false).handle, 123);
         assert!(reader.read(123, 0, 32).is_ok());
-        Family::settle(&[&reader]);
+        settle(&[&reader], &[endpoint]);
         let spy = install(Spy::new(options.connection));
-        // The READ's one frame, as the device left it in the reader's slab.
-        let &(_, slot, _) = endpoint.delivered().last().expect("the READ's frame");
-        // SAFETY: the frame's payload length in a registered slot of the
-        // idle reader, which reads it only within an operation.
-        unsafe { std::ptr::write_unaligned((slot + 32) as *mut [u8; 4], invalid.to_be_bytes()) };
-        let frames = endpoint.frames();
+        // The READ's one DATA cell, where the Agent handed it over: in the
+        // slot of the link's slab that the region names for the slot a
+        // cache bank's table holds. The payload length in its header.
+        let cell = endpoint.delivered().last().expect("the READ's cell").1;
+        folder.rewrite(cell, 40, &invalid.to_be_bytes());
+        let controls = endpoint.controls();
         let mut output = [0xa5u8; 32];
         let refused = reader.read_into(123, 8, &mut output[..1]).err();
         assert_eq!(
@@ -175,7 +180,7 @@ pub(crate) fn read_admission_and_invalid_frames() {
         assert!(reader.failed());
         assert_eq!((spy.terminal(), spy.credentials()), (1, 0));
         assert!(output.iter().all(|byte| *byte == 0xa5));
-        assert_eq!(endpoint.frames(), frames, "nothing was asked");
+        assert_eq!(endpoint.controls(), controls, "nothing was asked");
         control.assert_closed();
         reader.invalidate();
     }

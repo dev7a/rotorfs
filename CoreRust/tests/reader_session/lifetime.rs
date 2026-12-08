@@ -3,21 +3,21 @@
 //! another reader's executor, cleanup of a whole family, and the striped
 //! scheduler's demand-sized ranges.
 use crate::{
+    agent::{Folder, Peer, Route},
     broker::{Credential, Server, Spy, broker, install},
     core::{DEALLOCATED, Options, Reader},
     hooks::{JOIN_QUEUE, JOINED, POLL_MILLISECONDS, STREAM_QUEUE, Signal},
-    peer::{Control, File, Lane, eventually, serve_lane},
-    verbs::{Endpoint, ProofFault},
+    peer::{
+        Control, FIRST, File, Lane, Session, admit, admit_writer, assert_peer_closed, attach,
+        device, eventually, hold_queue, rdma_session, rdma_session_with, released, settle,
+    },
+    verbs::{Damage, Endpoint},
 };
 use rotorfs_core::protocol;
 use std::{
     ffi::CStr,
-    os::{fd::IntoRawFd, unix::net::UnixStream},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
+    os::unix::net::UnixStream,
+    sync::{Arc, atomic::Ordering, mpsc},
     thread,
     time::Duration,
 };
@@ -35,14 +35,25 @@ fn file(size: u64) -> Vec<File> {
 
 /// A striped RDMA family: a primary over the test route, with `count` read
 /// lanes, whose other lanes the broker's LANE0n sockets admit, each over a
-/// route of its own. Each member's control channel is served: the
-/// primary's answers for `files`, a lane's only takes doorbells; each
-/// member's queue pair serves its lane's bytes of `files`.
+/// route of its own. Every member's lane attaches a folder of its own, on a
+/// link over its own route to the family's peer. Each member's control
+/// channel is served: the primary's answers for `files`, a lane's only
+/// takes doorbells; each member's link serves its lane's bytes of `files`.
 pub(crate) struct Family {
     pub(crate) primary: Reader,
     pub(crate) control: Control,
     pub(crate) lanes: Vec<Reader>,
     pub(crate) lane_controls: Vec<Control>,
+    /// The folder the Agent holds for each member, the primary's first.
+    pub(crate) folders: Vec<Folder>,
+    /// The family's write lanes, in its members' order, once `admit_writers`
+    /// admitted them: each one's reader, the folder the Agent holds for it
+    /// and the share server's end of its control channel.
+    pub(crate) writers: Vec<Reader>,
+    pub(crate) writer_folders: Vec<Folder>,
+    pub(crate) writer_peers: Vec<UnixStream>,
+    /// The peer every member's link goes to.
+    pub(crate) peer: Peer,
 }
 impl Family {
     pub(crate) fn new(options: Options, count: u8, files: Vec<File>) -> Self {
@@ -58,21 +69,8 @@ impl Family {
     ) -> Self {
         options.lanes = count.into();
         let (trust, share, writable) = (options.trust, options.share, options.write);
-        let lane = move |index| Lane {
-            index,
-            count,
-            writable,
-            status: 0,
-            fault: ProofFault::None,
-        };
-        let (client, mut peer) = UnixStream::pair().unwrap();
-        let server = thread::spawn(move || {
-            serve_lane(&mut peer, trust, share, lane(0), None);
-            peer
-        });
-        let primary = Reader::connect_with(options, client.into_raw_fd(), telemetry)
-            .expect("the primary connects");
-        let control = Control::serve(server.join().unwrap(), files.clone());
+        let primary = rdma_session_with(options, files.clone(), telemetry);
+        let peer = primary.peer;
         let sockets: Vec<Vec<u8>> = (1..count)
             .map(|index| broker().socket(&format!("LANE0{index}")))
             .collect();
@@ -80,37 +78,108 @@ impl Family {
         let (sent, served) = mpsc::channel();
         spy.respond(move |ask| {
             let index: u8 = ask.socket["LANE0".len()..].parse().expect("a lane socket");
+            // The Agent attaches the lane before it hands over the credential.
+            let folder = attach(peer, trust, share, &Route::lane(index));
             let mut credential = Credential::lane(trust, share, index);
             credential.writable = writable;
+            credential.folder = Some(folder.clone());
             let sent = sent.clone();
-            let server: Server = Box::new(move |mut peer: UnixStream| {
-                serve_lane(&mut peer, trust, share, lane(index), None);
-                sent.send((index, Control::doorbells(peer))).unwrap();
+            let server: Server = Box::new(move |mut stream: UnixStream| {
+                let lane = Lane::of(index, count, writable);
+                admit(&mut stream, trust, share, lane, &folder);
+                sent.send((index, Control::doorbells(stream), folder))
+                    .unwrap();
             });
             Some((credential, Some(server)))
         });
-        primary.admit(&sockets).expect("the lanes are admitted");
-        let mut lane_controls: Vec<(u8, Control)> = (1..count)
+        primary
+            .reader
+            .admit(&sockets)
+            .expect("the lanes are admitted");
+        let mut admitted: Vec<(u8, Control, Folder)> = (1..count)
             .map(|_| served.recv_timeout(Duration::from_secs(2)).unwrap())
             .collect();
-        lane_controls.sort_by_key(|(index, _)| *index);
-        let family = Self {
-            primary,
-            control,
-            lanes: Reader::admitted(count as usize - 1),
-            lane_controls: lane_controls
-                .into_iter()
-                .map(|(_, control)| control)
-                .collect(),
-        };
+        admitted.sort_by_key(|(index, ..)| *index);
+        let mut family = Self::of(primary);
+        family.lanes = Reader::admitted(count as usize - 1);
+        for (_, control, folder) in admitted {
+            family.lane_controls.push(control);
+            family.folders.push(folder);
+        }
         for (lane, endpoint) in family.endpoints().into_iter().enumerate() {
             endpoint.serve_files(&files, count.into(), lane as u32);
         }
         family
     }
-    /// Every member's endpoint, the primary's first.
+    /// The family of a primary alone.
+    pub(crate) fn of(primary: Session) -> Self {
+        Self {
+            primary: primary.reader,
+            control: primary.control,
+            lanes: Vec::new(),
+            lane_controls: Vec::new(),
+            folders: vec![primary.folder],
+            writers: Vec::new(),
+            writer_folders: Vec::new(),
+            writer_peers: Vec::new(),
+            peer: primary.peer,
+        }
+    }
+    /// Admits a write lane beside each member, which the broker's WRITEn
+    /// sockets admit: the Agent attaches each one's folder to its member's
+    /// link, the share server names the link's next channel for it, and
+    /// each link's device takes the family's WRITEs on that channel from
+    /// here. The family's session writes (`options.write`).
+    pub(crate) fn admit_writers(&mut self, options: Options) {
+        let count = self.folders.len() as u8;
+        let (trust, share, peer) = (options.trust, options.share, self.peer);
+        let sockets: Vec<Vec<u8>> = (0..count)
+            .map(|index| broker().socket(&format!("WRITE{index}")))
+            .collect();
+        let spy = install(Spy::new(options.connection));
+        let (sent, served) = mpsc::channel();
+        spy.respond(move |ask| {
+            let index: u8 = ask.socket["WRITE".len()..]
+                .parse()
+                .expect("a write lane socket");
+            assert!(ask.write, "a write lane asks for write access");
+            let folder = Folder::attach_writer(peer, &Route::lane(index), trust, share)
+                .expect("the write lane's folder attaches");
+            let mut credential = if index == 0 {
+                Credential::rdma(trust, share, b"Test")
+            } else {
+                Credential::lane(trust, share, index)
+            };
+            credential.folder = Some(folder.clone());
+            let sent = sent.clone();
+            let server: Server = Box::new(move |mut stream: UnixStream| {
+                let lane = Lane::writer(index, count);
+                admit_writer(&mut stream, trust, share, lane, &folder, FIRST + 2);
+                sent.send((index, stream, folder)).unwrap();
+            });
+            Some((credential, Some(server)))
+        });
+        self.primary
+            .admit_writers(&sockets)
+            .expect("the write lanes are admitted");
+        let mut admitted: Vec<(u8, UnixStream, Folder)> = (0..count)
+            .map(|_| served.recv_timeout(Duration::from_secs(2)).unwrap())
+            .collect();
+        admitted.sort_by_key(|(index, ..)| *index);
+        spy.respond(|_| None);
+        self.writers = Reader::admitted(count as usize);
+        for (member, (_, stream, folder)) in admitted.into_iter().enumerate() {
+            assert_eq!(folder.region().link, self.folders[member].region().link);
+            self.writer_peers.push(stream);
+            self.writer_folders.push(folder);
+        }
+        for endpoint in self.endpoints() {
+            endpoint.attach_writer(FIRST + 2);
+        }
+    }
+    /// The made-up device of every member's link, the primary's first.
     pub(crate) fn endpoints(&self) -> Vec<&'static Endpoint> {
-        self.members().into_iter().map(Reader::endpoint).collect()
+        self.folders.iter().map(device).collect()
     }
     /// The bytes the family's READs asked for and the payload bytes
     /// delivered, over every member.
@@ -126,30 +195,10 @@ impl Family {
     pub(crate) fn members(&self) -> Vec<&Reader> {
         std::iter::once(&self.primary).chain(&self.lanes).collect()
     }
-    /// Waits until no stream of `members` has work in flight: each one's
-    /// stream queue is fenced, and a further round finds nothing new.
-    pub(crate) fn settle(members: &[&Reader]) {
-        let snapshot = || -> Vec<(u32, bool)> {
-            members
-                .iter()
-                .map(|member| {
-                    let endpoint = member.endpoint();
-                    (endpoint.frames(), endpoint.awaiting_ack())
-                })
-                .collect()
-        };
-        let mut last = Vec::new();
-        for _ in 0..100 {
-            for member in members {
-                member.queue(STREAM_QUEUE).fence();
-            }
-            let now = snapshot();
-            if now == last && now.iter().all(|(_, awaiting)| !awaiting) {
-                return;
-            }
-            last = now;
-        }
-        panic!("the streams settled");
+    /// Waits until no member's stream has work in flight and every READ's
+    /// closing ACK arrived.
+    pub(crate) fn settle(&self) {
+        settle(&self.members(), &self.endpoints());
     }
     /// Reads `[from, to)` of handle 123 in 1 MiB pieces, each checked.
     pub(crate) fn read_forward(&self, from: u64, to: u64) {
@@ -161,6 +210,22 @@ impl Family {
             assert!(bytes.iter().all(|byte| *byte == 0));
         }
     }
+    /// Checks what the family leaves once its primary was invalidated:
+    /// every member's control channel closed, and nothing of the Agent's,
+    /// each member's folder let go and its link's queue pair destroyed.
+    pub(crate) fn assert_released(&self) {
+        self.control.assert_closed();
+        for control in &self.lane_controls {
+            control.assert_closed();
+        }
+        for (peer, folder) in self.writer_peers.iter().zip(&self.writer_folders) {
+            assert_peer_closed(peer);
+            folder.assert_released();
+        }
+        for folder in &self.folders {
+            released(folder);
+        }
+    }
 }
 
 /// A producer can fail while a metadata operation or a parallel write waits
@@ -168,6 +233,8 @@ impl Family {
 /// before anything is sent on any lane's channel, whose session is then
 /// ended and reported once. The failure can also come before the operation
 /// starts, when it must not be cleared or answered with a second request.
+/// The producer's failure is its next READ, which the server refuses once
+/// the case lets its answer through.
 pub(crate) fn background_failure_during_drain() {
     POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
     for mode in 0..3 {
@@ -176,28 +243,24 @@ pub(crate) fn background_failure_during_drain() {
         let family = if parallel {
             Family::new(options, 2, file(256 * MIB))
         } else {
-            let (primary, control) = crate::peer::rdma_session(options, file(256 * MIB));
-            Family {
-                primary,
-                control,
-                lanes: Vec::new(),
-                lane_controls: Vec::new(),
-            }
+            Family::of(rdma_session(options, file(256 * MIB)))
         };
         let reader = &family.primary;
         assert_eq!(reader.open(b"/file", true).handle, 123);
         // Dense forward reads establish read-ahead. The producer is the
         // family's last member: a read of its next MiB, its read-ahead
         // settled, then a read of the MiB after, which that read-ahead holds
-        // and whose next speculative READ's post is held.
+        // and whose next speculative READ's answer is held.
         family.read_forward(0, 64 * MIB);
         let producer = family.lanes.last().unwrap_or(reader);
+        let endpoint = *family.endpoints().last().unwrap();
         let next = if parallel { 17 * STRIPE } else { 64 * MIB };
         family.read_forward(next, next + MIB);
-        Family::settle(&family.members());
-        let hold = producer.endpoint().hold_post();
+        family.settle();
+        endpoint.refuse_next(libc::EIO as u32, Damage::None);
+        let hold = endpoint.hold_read(None);
         family.read_forward(next + MIB, next + 2 * MIB);
-        assert!(hold.entered.wait(2.0), "the producer posts its next READ");
+        assert!(hold.entered.wait(2.0), "the producer asked its next READ");
         let spy = install(Spy::new(options.connection));
         let failure = if mode == 2 {
             // The failure comes first: admission under the condition must
@@ -241,14 +304,11 @@ pub(crate) fn background_failure_during_drain() {
         assert!(reader.failed());
         assert_eq!((spy.terminal(), spy.credentials()), (1, 0));
         // No metadata request or write escaped: the channels end with
-        // nothing but doorbells, and no lane's uplink carried a WRITE.
-        family.control.assert_closed();
-        for control in &family.lane_controls {
-            control.assert_closed();
-        }
+        // nothing but doorbells, and no lane's link carried a WRITE.
         for endpoint in family.endpoints() {
             assert_eq!(endpoint.writes(), (0, 0));
         }
+        family.assert_released();
         reader.invalidate();
     }
     POLL_MILLISECONDS.store(20, Ordering::SeqCst);
@@ -256,24 +316,33 @@ pub(crate) fn background_failure_during_drain() {
 
 /// A stream job holds the native owner from its submission through its
 /// return: with the case's last reference gone, the owner lives until the
-/// held stream returns, and its final release then destroys the reader on
-/// the stream's own executor. Being on some reader's executor never skips
-/// the join of another reader's: a metadata operation submitted to one
-/// reader's stream queue waits for the other's held stream, whose failure
-/// then ends it before its request is sent.
+/// stream, whose READ's answer is held, returns, and its final release then
+/// destroys the reader on the stream's own executor. Being on some reader's
+/// executor never skips the join of another reader's: a metadata operation
+/// submitted to one reader's stream queue waits for the other's stream,
+/// whose failure then ends it before its request is sent.
 pub(crate) fn worker_owner_lifetime_and_cross_lane_join() {
     POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
-    let held_reader = |options: Options| {
-        let (reader, control) =
-            crate::peer::rdma_session(options, file(66 * protocol::TLRangePayloadBytes as u64));
+    // A session whose stream has asked its next READ, which the server
+    // refuses once the case lets its answer through.
+    let held_session = |options: Options| {
+        let session = rdma_session(options, file(66 * protocol::TLRangePayloadBytes as u64));
+        let reader = &session.reader;
         assert_eq!(reader.open(b"/file", false).handle, 123);
-        crate::transport::prime(&reader, 123);
-        let hold = reader.endpoint().hold_post();
-        crate::transport::start_read_ahead(&reader, 123);
-        assert!(hold.entered.wait(2.0), "the stream posts its next READ");
-        (reader, control, hold)
+        crate::transport::prime(reader, session.endpoint, 123);
+        session.endpoint.refuse_next(libc::EIO as u32, Damage::None);
+        let hold = session.endpoint.hold_read(None);
+        crate::transport::start_read_ahead(reader, 123);
+        assert!(hold.entered.wait(2.0), "the stream asked its next READ");
+        (session, hold)
     };
-    let (reader, control, hold) = held_reader(Options::rdma(false));
+    let (session, hold) = held_session(Options::rdma(false));
+    let Session {
+        reader,
+        control,
+        folder,
+        ..
+    } = session;
     let weak = reader.weak();
     let deallocated = DEALLOCATED.load(Ordering::SeqCst);
     drop(reader);
@@ -285,20 +354,21 @@ pub(crate) fn worker_owner_lifetime_and_cross_lane_join() {
     assert!(eventually(2.0, || DEALLOCATED.load(Ordering::SeqCst)
         == deallocated + 1));
     control.assert_closed();
+    released(&folder);
 
-    let (other, other_control) = crate::peer::rdma_session(
+    let other = rdma_session(
         Options::rdma(false),
         file(66 * protocol::TLRangePayloadBytes as u64),
     );
     let options = Options::rdma(false);
-    let (reader, control, hold) = held_reader(options);
+    let (session, hold) = held_session(options);
     let spy = install(Spy::new(options.connection));
-    let reader = Arc::new(reader);
+    let reader = Arc::new(session.reader);
     let (sent, received) = mpsc::channel();
     JOIN_QUEUE.store(reader.queue(STREAM_QUEUE).0, Ordering::SeqCst);
     {
         let reader = Arc::clone(&reader);
-        other.queue(STREAM_QUEUE).submit(move || {
+        other.reader.queue(STREAM_QUEUE).submit(move || {
             sent.send(reader.stat(b"").failure).unwrap();
         });
     }
@@ -310,37 +380,36 @@ pub(crate) fn worker_owner_lifetime_and_cross_lane_join() {
     assert_eq!(failure.map(|(code, _)| code), Some(libc::EIO));
     assert!(reader.failed());
     assert_eq!((spy.terminal(), spy.credentials()), (1, 0));
-    control.assert_closed();
+    session.control.assert_closed();
+    released(&session.folder);
     reader.invalidate();
-    other.quiesce();
-    other_control.assert_closed();
+    other.finish();
     POLL_MILLISECONDS.store(20, Ordering::SeqCst);
 }
 
 /// The primary owns its lanes: invalidating it stops every lane's worker
-/// and cancels every lane's channel before it retires any lane, each lane's
-/// transport is retired once, and the lanes go with the family. Each lane
-/// reads ahead with its delivery held: the first lane's is released when
-/// cleanup reaches its join; when the first lane retires its resources, the
-/// second lane's channel has ended and its worker is stopped, so the
-/// delivery it releases then is published nowhere and asks the server for
-/// nothing more.
+/// and cancels every lane's channel before it joins any lane, each lane's
+/// transport is let go once, and the lanes go with the family. Cleanup
+/// joins the first lane's executor first, which a held job occupies. While
+/// it waits there, every lane's channel has ended, and the second lane's
+/// worker is stopped: its stream, which had asked a READ whose answer the
+/// server holds, returns without it, and the answer the server sends then
+/// is published nowhere and asks the server for nothing more. Once cleanup
+/// returns, the Agent lets each lane's folder go and destroys its link's
+/// queue pair, once.
 pub(crate) fn reader_owns_lane_membership() {
     let family = Family::new(Options::rdma(false), 3, file(256 * MIB));
     let reader = &family.primary;
     assert_eq!(reader.open(b"/file", false).handle, 123);
     family.read_forward(0, 64 * MIB);
-    // Stripes 16 and 17 belong to the first and second lane, at 20 MiB of
-    // each: a demand read there fetches that MiB, then the MiB after it
-    // ahead, whose delivery is held.
-    let mut holds = Vec::new();
-    for (lane, stripe) in [(0usize, 16u64), (1, 17)] {
-        let hold = family.lanes[lane].endpoint().hold_read(21 * MIB);
-        family.read_forward(stripe * STRIPE, stripe * STRIPE + MIB);
-        assert!(hold.entered.wait(2.0), "lane {lane} reads ahead");
-        holds.push(hold);
-    }
-    let endpoints: Vec<&'static Endpoint> = family.lanes.iter().map(Reader::endpoint).collect();
+    // Stripe 17 belongs to the second lane, at 20 MiB of it: a demand read
+    // there fetches that MiB, then the MiB after it ahead, whose delivery
+    // is held.
+    let endpoints = family.endpoints();
+    let hold = endpoints[2].hold_read(Some(21 * MIB));
+    family.read_forward(17 * STRIPE, 17 * STRIPE + MIB);
+    assert!(hold.entered.wait(2.0), "the second lane reads ahead");
+    let reads = endpoints[2].reads().0;
     let weak: Vec<_> = family.lanes.iter().map(Reader::weak).collect();
     let first_queue = family.lanes[0].queue(STREAM_QUEUE);
     let second_queue = family.lanes[1].queue(STREAM_QUEUE);
@@ -349,47 +418,11 @@ pub(crate) fn reader_owns_lane_membership() {
         control,
         lanes,
         lane_controls,
+        folders,
+        ..
     } = family;
-    let lane_controls = Arc::new(lane_controls);
     drop(lanes);
-    let checked = Arc::new(AtomicUsize::new(0));
-    {
-        let (lane_controls, checked, second) = (
-            Arc::clone(&lane_controls),
-            Arc::clone(&checked),
-            Arc::clone(&holds[1]),
-        );
-        let frames = endpoints[1].frames();
-        let second_endpoint = endpoints[1];
-        endpoints[0].inspect(move || {
-            if checked.fetch_add(1, Ordering::SeqCst) != 0 {
-                return;
-            }
-            // Every lane's channel ended before the first retirement: each
-            // lane's server reads its end, past the doorbells the lane rang
-            // before, while this check holds the cleanup.
-            for control in lane_controls.iter() {
-                assert!(
-                    eventually(2.0, || control.reached_end()),
-                    "every lane's channel was cancelled"
-                );
-            }
-            // And every lane's worker was stopped: the second lane's
-            // released stream publishes nothing and sends no ACK.
-            second.release.signal();
-            let returned = Arc::new(Signal::new());
-            {
-                let returned = Arc::clone(&returned);
-                second_queue.submit(move || returned.signal());
-            }
-            assert!(returned.wait(2.0), "the second lane's stream returned");
-            assert_eq!(
-                second_endpoint.frames(),
-                frames,
-                "a stopped stream asks nothing"
-            );
-        });
-    }
+    let held = hold_queue(&first_queue);
     JOIN_QUEUE.store(first_queue.0, Ordering::SeqCst);
     let primary = Arc::new(primary);
     let invalidating = {
@@ -397,20 +430,44 @@ pub(crate) fn reader_owns_lane_membership() {
         thread::spawn(move || primary.invalidate())
     };
     assert!(JOINED.wait(2.0), "cleanup joins the first lane's executor");
-    holds[0].release.signal();
-    invalidating.join().unwrap();
-    assert!(checked.load(Ordering::SeqCst) > 0, "the first lane retired");
-    for endpoint in &endpoints {
-        assert_eq!(endpoint.trace(), "QMSRPCL", "each lane retired once");
-        endpoint.inspect(|| {});
+    // Every lane's channel ended before the first join: each lane's server
+    // reads its end, past the doorbells the lane rang before, while the
+    // held job keeps the cleanup.
+    for control in &lane_controls {
+        assert!(
+            eventually(2.0, || control.reached_end()),
+            "every lane's channel was cancelled"
+        );
     }
+    // And every lane's worker was stopped: the second lane's stream returns
+    // with its READ unanswered.
+    let returned = Arc::new(Signal::new());
+    {
+        let returned = Arc::clone(&returned);
+        second_queue.submit(move || returned.signal());
+    }
+    assert!(returned.wait(2.0), "the second lane's stream returned");
+    assert!(!invalidating.is_finished());
+    // The answer it no longer waits for is published nowhere, and the lane
+    // asks for nothing after it.
+    hold.release.signal();
+    held.signal();
+    invalidating.join().unwrap();
+    control.assert_closed();
+    for control in &lane_controls {
+        control.assert_closed();
+    }
+    for folder in &folders {
+        released(folder);
+    }
+    assert_eq!(
+        endpoints[2].reads().0,
+        reads,
+        "a stopped stream asks nothing"
+    );
     // The family released its lanes.
     for lane in &weak {
         assert!(eventually(2.0, || !lane.alive()));
-    }
-    control.assert_closed();
-    for control in lane_controls.iter() {
-        control.assert_closed();
     }
 }
 
@@ -491,10 +548,7 @@ pub(crate) fn striped_bank_scheduler() {
             );
             assert!(closed.failure.is_none());
             reader.quiesce();
-            family.control.assert_closed();
-            for control in &family.lane_controls {
-                control.assert_closed();
-            }
+            family.assert_released();
         }
     }
 }

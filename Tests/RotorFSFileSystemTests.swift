@@ -17,8 +17,9 @@ import Synchronization
 // in this process (RotorFSVolumeBroker.swift); a TCP share's credential
 // carries a channel to a fault proxy in front of the production Rust share
 // server (RotorFSVolumePeer.swift); an RDMA share's primary and read lane
-// run over made-up verbs (RotorFSVolumeVerbs.swift) and its metadata
-// sibling reaches the same proxy. The volumes are the extension's Swift
+// attach to the Agent's links, which the broker makes over made-up verbs
+// (RotorFSVolumeVerbs.swift), and its metadata sibling reaches the same
+// proxy. The volumes are the extension's Swift
 // ones. Naming cases on the command line runs those alone.
 //
 // This compile makes every Swift function dynamically replaceable, and three
@@ -864,7 +865,8 @@ private func syntheticMountTests() {
 
 /// An RDMA share the broker grants mounts of, with one read lane and a
 /// metadata sibling, each at a broker socket of its own. The primary and
-/// the lane run over made-up devices, each on its own route. The primary's
+/// the lane attach to the Agent's links to the share's Mac, each made on the
+/// made-up device of its own route. The primary's
 /// control channel and the sibling reach a proxy for `peer`; the mount's
 /// own metadata, the root and the volume's statistics, goes over the
 /// primary's. The credential and the lanes' configurations name the share
@@ -879,6 +881,8 @@ private final class RDMAShare: @unchecked Sendable {
     let metadataSocket = brokerSocket(named: "METADA")
     let laneClient = gid(0x31)
     let laneServer = gid(0x41)
+    /// The Mac that shares it, which the Agent's links go to.
+    let agentPeer = AgentPeer()
     let devices = [
         EndpointOwner.offered("rdma_test", gid: clientGID, server: serverGID),
         EndpointOwner.offered("rdma_lane1", gid: gid(0x31), server: gid(0x41)),
@@ -907,6 +911,7 @@ private final class RDMAShare: @unchecked Sendable {
         let (readerEnd, peerEnd) = socketPair()
         let credential = makeCredential(
             trust: trust, share: share, name: name, descriptor: readerEnd, initialTCP: false)
+        credential.peer = agentPeer
         credential.rdmaDevice = device
         credential.clientGID = client
         credential.serverGID = server
@@ -948,6 +953,9 @@ private final class RDMAShare: @unchecked Sendable {
                 case metadataSocket:
                     (credential, peerEnd) = self.credential(
                         device: "rdma_test", client: clientGID, server: serverGID)
+                    // A sibling carries no cells: its credential names no
+                    // region.
+                    credential.dataLane = false
                     served = DispatchSemaphore(value: 0)
                     let (trust, share, peer, name) = (trust, share, peer, Data(name.utf8))
                     DispatchQueue.global(qos: .userInitiated).async {
@@ -1014,7 +1022,7 @@ private func rdmaMountTests() {
             check(
                 device.selections.load(ordering: .sequentiallyConsistent) == 1
                     && device.proved.load(ordering: .sequentiallyConsistent),
-                "each route's device is selected and proved once")
+                "each route's link is made on its device, selected and proved once")
         }
         check(share.peer.rootLookups == 1, "the mount stats the root once")
         check(unload(fs) == nil, "the RDMA share unloads")
@@ -1070,6 +1078,7 @@ private enum RotorFSFileSystemTests {
     static func main() {
         checkReplyGetters()
         startBroker()
+        installAgentLinks()
         let cases: [(String, () -> Void)] = [
             ("resourceBoundaryTests", resourceBoundaryTests),
             ("brokerSocketCheckTests", brokerSocketCheckTests),

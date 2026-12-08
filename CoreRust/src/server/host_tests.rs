@@ -922,6 +922,56 @@ fn launched_threads_start_user_initiated() {
     assert_eq!(observed, libc::qos_class_t::QOS_CLASS_USER_INITIATED as u32);
 }
 
+/// The phase line ends with the session's waits, after its other fields:
+/// the takes and their time, the slot waits, and the rests by how each
+/// ended, with the rests a missing signal let run their slice. Each wait
+/// key appears once.
+#[test]
+fn the_phase_line_names_the_wait_fields() {
+    let phases = crate::read_profile::ServerReadSnapshot {
+        advised: 1,
+        takes: 2,
+        take_ns: 3,
+        takes_parked: 4,
+        slot_waits: 5,
+        slot_wait_ns: 6,
+        rests_watched: 7,
+        rest_watched_ns: 8,
+        rests_woken: 9,
+        rest_woken_ns: 10,
+        rests_slice: 11,
+        rest_slice_ns: 12,
+        rest_missed: 13,
+        ..Default::default()
+    };
+    let line = phase_line("ordinary", &phases);
+    assert!(
+        line.ends_with(
+            " helper_parts=0 advised=1 takes=2 take_ns=3 takes_parked=4 \
+             slot_waits=5 slot_wait_ns=6 rests_watched=7 rest_watched_ns=8 \
+             rests_woken=9 rest_woken_ns=10 rests_slice=11 rest_slice_ns=12 \
+             rest_missed=13"
+        ),
+        "{line}"
+    );
+    // Each key once.
+    let keys = [
+        "takes=",
+        "take_ns=",
+        "slot_waits=",
+        "rests_watched=",
+        "rest_watched_ns=",
+        "rests_woken=",
+        "rest_woken_ns=",
+        "rests_slice=",
+        "rest_slice_ns=",
+        "rest_missed=",
+    ];
+    for key in keys {
+        assert_eq!(line.matches(&format!(" {key}")).count(), 1, "{key}");
+    }
+}
+
 /// The read profile's lines name the fields a log reader parses, each field
 /// carrying its own counter, and a lane's RDMA failure names its stage,
 /// errno, request and lane.
@@ -971,6 +1021,18 @@ fn read_profile_and_failure_lines_keep_their_fields() {
         cold_first_post_ns: 20,
         helper_parts: 21,
         advised: 22,
+        takes: 23,
+        take_ns: 24,
+        takes_parked: 25,
+        slot_waits: 26,
+        slot_wait_ns: 27,
+        rests_watched: 28,
+        rest_watched_ns: 29,
+        rests_woken: 30,
+        rest_woken_ns: 31,
+        rests_slice: 32,
+        rest_slice_ns: 33,
+        rest_missed: 34,
     };
     assert_eq!(
         phase_line("batch", &phases),
@@ -980,7 +1042,10 @@ fn read_profile_and_failure_lines_keep_their_fields() {
          prepare_ns=11 post_ns=12 residual_send_poll_ns=13 ack_poll_ns=14 \
          overhead_ns=15 successors=16 successors_ready=17 \
          successors_abandoned=18 boundary_ns=19 cold_first_post_ns=20 \
-         helper_parts=21 advised=22"
+         helper_parts=21 advised=22 takes=23 take_ns=24 takes_parked=25 \
+         slot_waits=26 slot_wait_ns=27 rests_watched=28 rest_watched_ns=29 \
+         rests_woken=30 rest_woken_ns=31 rests_slice=32 rest_slice_ns=33 \
+         rest_missed=34"
     );
     let [calls, ordinary, batch] = profile_lines();
     assert!(calls.starts_with("server_read_profile cumulative=1 successful_calls="));

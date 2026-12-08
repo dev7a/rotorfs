@@ -28,15 +28,31 @@
 //! monitor excludes the channel's other foreground users, and an operation
 //! that owns the channel pauses the lane's worker first
 //! (`worker::exclusive_begin`).
+//!
+//! One read and one write pass descriptors with their bytes (SCM_RIGHTS):
+//! with the first byte behind the server's config, the Agent's relay
+//! passes the slab of a folder's link, the end of the pipe the extension
+//! keeps while it maps that slab, and the folder's bell, or a write lane's
+//! bell alone (`transmit_rights`); the lane's handshake keeps them as it
+//! reads the server's Accepted (`Control::receive_rights`). Every other
+//! read is a recv, which would lose a descriptor it met: macOS leaves it
+//! open in the process, under a number nobody learns. It never meets one:
+//! an AF_UNIX stream's receive stops short of bytes that carry one, and
+//! the handshake reads the config, all that is ahead of it, to its last
+//! byte and no further.
 use rustix::{
     event::{PollFd, PollFlags, Timespec},
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
-    net::{RecvFlags, SendFlags, Shutdown, sockopt},
+    net::{
+        RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
+        SendAncillaryMessage, SendFlags, Shutdown, sockopt,
+    },
 };
 use std::{
     ffi::c_int,
+    io::{IoSlice, IoSliceMut},
     mem::MaybeUninit,
-    os::fd::{BorrowedFd, IntoRawFd},
+    os::fd::{BorrowedFd, IntoRawFd, OwnedFd},
     slice,
     sync::{
         Arc, Mutex,
@@ -182,6 +198,20 @@ pub(crate) unsafe fn receive(
     // SAFETY: the caller's writable, exclusive range, borrowed as storage
     // that may be uninitialized.
     let storage = unsafe { slice::from_raw_parts_mut(bytes.cast::<MaybeUninit<u8>>(), length) };
+    // The count is recv's own, which the caller checks against the length;
+    // rustix takes as initialized only the bytes both cover.
+    receiving(descriptor, wait, drained, || {
+        rustix::net::recv(descriptor, &mut *storage, RecvFlags::DONTWAIT).map(|(_, count)| count)
+    })
+}
+/// The loop of a read of the socket `descriptor` that `receive` describes,
+/// with `recv` as each attempt, which never waits.
+fn receiving(
+    descriptor: BorrowedFd<'_>,
+    wait: Wait,
+    drained: bool,
+    mut recv: impl FnMut() -> rustix::io::Result<usize>,
+) -> Result<usize, c_int> {
     let mut empty = drained;
     loop {
         if empty {
@@ -193,10 +223,8 @@ pub(crate) unsafe fn receive(
                 Err(error) => return Err(error),
             }
         }
-        // The count is recv's own, which the caller checks against the
-        // length; rustix takes as initialized only the bytes both cover.
-        let error = match rustix::net::recv(descriptor, &mut *storage, RecvFlags::DONTWAIT) {
-            Ok((_, count)) => return Ok(count),
+        let error = match recv() {
+            Ok(count) => return Ok(count),
             Err(error) => error.raw_os_error(),
         };
         if error == libc::EINTR {
@@ -208,6 +236,52 @@ pub(crate) unsafe fn receive(
         }
         empty = true;
     }
+}
+/// The descriptors a read that keeps some makes room for. A sender passes
+/// `PASSED` at most; the room for more lets the read close what an odd
+/// sender passed beside them, rather than see the message cut short.
+const RIGHTS: usize = 4;
+/// The most descriptors one message passes: the slab of a folder's link,
+/// the end of the pipe the extension keeps while it maps that slab, and
+/// the folder's bell (relay.rs).
+pub(crate) const PASSED: usize = 3;
+/// `receive` into `bytes`, by recvmsg with room for the descriptors a
+/// message passes (SCM_RIGHTS): the first `PASSED` descriptors of the first
+/// message that passes any are kept in `rights`, in their order, while it
+/// holds none, and every other is closed. A message whose descriptors were
+/// cut short (MSG_CTRUNC) gives none.
+fn receive_passed(
+    descriptor: BorrowedFd<'_>,
+    bytes: &mut [u8],
+    wait: Wait,
+    drained: bool,
+    rights: &mut Vec<OwnedFd>,
+) -> Result<usize, c_int> {
+    receiving(descriptor, wait, drained, || {
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(RIGHTS))];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        let message = rustix::net::recvmsg(
+            descriptor,
+            &mut [IoSliceMut::new(&mut *bytes)],
+            &mut control,
+            RecvFlags::DONTWAIT,
+        )?;
+        let whole = !message.flags.contains(ReturnFlags::CTRUNC);
+        // Only the first message that passes any is kept.
+        let keeping = whole && rights.is_empty();
+        for passed in control.drain() {
+            if let RecvAncillaryMessage::ScmRights(descriptors) = passed {
+                for received in descriptors {
+                    // Dropped, and so closed, unless it is one of those
+                    // kept.
+                    if keeping && rights.len() < PASSED {
+                        rights.push(received);
+                    }
+                }
+            }
+        }
+        Ok(message.bytes)
+    })
 }
 /// Writes up to all of `bytes` to the socket `descriptor` without sleeping
 /// in send(2) (see the module): send with MSG_NOSIGNAL, and while the socket
@@ -234,6 +308,41 @@ pub(crate) fn transmit(
     wait: Wait,
     full: bool,
 ) -> Result<usize, c_int> {
+    transmitting(descriptor, bytes, wait, full, |bytes| {
+        rustix::net::send(descriptor, bytes, NOSIGNAL)
+    })
+}
+/// `transmit`, by sendmsg, with `rights` passed (SCM_RIGHTS) with the bytes
+/// the send moves: once it moved any, `rights` went with the first of
+/// them, and the caller sends the rest with `transmit`. A send that moved
+/// nothing passed nothing.
+pub(crate) fn transmit_rights(
+    descriptor: BorrowedFd<'_>,
+    bytes: &[u8],
+    wait: Wait,
+    full: bool,
+    rights: &[BorrowedFd<'_>],
+) -> Result<usize, c_int> {
+    transmitting(descriptor, bytes, wait, full, |bytes| {
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(PASSED))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        // The space holds a message of `PASSED` descriptors, so no more
+        // fit.
+        if !control.push(SendAncillaryMessage::ScmRights(rights)) {
+            return Err(rustix::io::Errno::INVAL);
+        }
+        rustix::net::sendmsg(descriptor, &[IoSlice::new(bytes)], &mut control, NOSIGNAL)
+    })
+}
+/// The loop of a write to the socket `descriptor` that `transmit`
+/// describes, with `send` as each attempt, which never waits.
+fn transmitting(
+    descriptor: BorrowedFd<'_>,
+    bytes: &[u8],
+    wait: Wait,
+    full: bool,
+    mut send: impl FnMut(&[u8]) -> rustix::io::Result<usize>,
+) -> Result<usize, c_int> {
     let bytes = &bytes[..bytes.len().min(c_int::MAX as usize)];
     let mut waiting = full;
     // The last wake was a hang-up, an error or an invalid descriptor.
@@ -250,7 +359,7 @@ pub(crate) fn transmit(
                 Err(error) => return Err(error),
             }
         }
-        let error = match rustix::net::send(descriptor, bytes, NOSIGNAL) {
+        let error = match send(bytes) {
             Ok(count) => return Ok(count),
             Err(error) => error.raw_os_error(),
         };
@@ -332,8 +441,61 @@ impl Control {
         writing: bool,
         deadline: Option<f64>,
     ) -> c_int {
-        if bytes.is_null()
-            || length == 0
+        if bytes.is_null() {
+            return libc::EINVAL;
+        }
+        self.moving(
+            length,
+            writing,
+            deadline,
+            |socket, completed, wait, short| {
+                let remaining = length - completed;
+                // SAFETY: the remaining range lies within the caller's storage.
+                let at = unsafe { bytes.add(completed) };
+                if writing {
+                    // SAFETY: a write only reads the caller's initialized,
+                    // immutable storage, the remaining range of it.
+                    let rest = unsafe { slice::from_raw_parts(at, remaining) };
+                    transmit(socket, rest, wait, short)
+                } else {
+                    // SAFETY: the caller's writable, exclusive range.
+                    unsafe { receive(socket, at, remaining, wait, short) }
+                }
+            },
+        )
+    }
+    /// `transfer`'s read of all of `bytes`, whose first bytes may come with
+    /// descriptors (SCM_RIGHTS, the module's last paragraph): its code, and
+    /// the first `PASSED` descriptors that came, in their order. Any other
+    /// that came is closed.
+    pub(crate) fn receive_rights(
+        &self,
+        bytes: &mut [u8],
+        deadline: Option<f64>,
+    ) -> (c_int, Vec<OwnedFd>) {
+        let mut rights = Vec::new();
+        let code = self.moving(
+            bytes.len(),
+            false,
+            deadline,
+            |socket, completed, wait, short| {
+                receive_passed(socket, &mut bytes[completed..], wait, short, &mut rights)
+            },
+        );
+        (code, rights)
+    }
+    /// The loop of a transfer of `length` bytes, a write's or a read's,
+    /// until `deadline` or untimed: `step` moves what it can of the bytes
+    /// from `completed` on, waiting as `wait` allows, and `short` says the
+    /// step before it moved fewer than it was offered or asked for.
+    fn moving(
+        &self,
+        length: usize,
+        writing: bool,
+        deadline: Option<f64>,
+        mut step: impl FnMut(BorrowedFd<'_>, usize, Wait, bool) -> Result<usize, c_int>,
+    ) -> c_int {
+        if length == 0
             || length > isize::MAX as usize
             || deadline.is_some_and(|value| !value.is_finite())
         {
@@ -357,18 +519,7 @@ impl Control {
                 self.failed.store(true, Ordering::SeqCst);
                 return libc::ETIMEDOUT;
             }
-            // SAFETY: the remaining range lies within the caller's storage.
-            let at = unsafe { bytes.add(completed) };
-            let moved = if writing {
-                // SAFETY: a write only reads the caller's initialized,
-                // immutable storage, the remaining range of it.
-                let rest = unsafe { slice::from_raw_parts(at, remaining) };
-                transmit(socket.fd(), rest, wait, short)
-            } else {
-                // SAFETY: the caller's writable, exclusive range.
-                unsafe { receive(socket.fd(), at, remaining, wait, short) }
-            };
-            let count = match moved {
+            let count = match step(socket.fd(), completed, wait, short) {
                 Ok(count) => count,
                 Err(error) => {
                     self.failed.store(true, Ordering::SeqCst);

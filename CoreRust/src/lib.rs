@@ -13,11 +13,10 @@ mod buffers;
 mod cache;
 // The reader's memory budgets, for the test binaries that size reads to them.
 pub use cache::{TLRemoteReaderCacheBankCount, TLRemoteReaderRangeBankCount};
+pub mod cell;
+mod cells;
 mod channel;
 mod client;
-mod client_read;
-mod client_read_batch;
-mod client_write;
 mod clock;
 mod control;
 mod crc;
@@ -33,7 +32,9 @@ mod helper;
 pub mod ibv;
 mod inventory;
 mod lanes;
+mod link_client;
 mod link_watch;
+mod links;
 mod metadata_control;
 mod mount;
 mod namespace;
@@ -50,26 +51,27 @@ mod read_advice;
 mod read_profile;
 mod read_report;
 mod read_trace;
+mod read_warmth;
 mod reader;
+mod region;
 mod resources;
 mod response;
 mod route_probe;
 mod setting;
+mod slab;
 mod synthetic;
 mod tcp;
 mod telemetry;
-mod uplink;
 mod verbs;
 mod volume;
 mod watch;
 mod worker;
-mod write;
+mod write_profile;
 
 mod server;
 mod server_operations;
 mod server_protocol;
 mod server_route;
-mod server_uplink;
 mod session;
 
 mod relay;
@@ -94,5 +96,7 @@ mod property;
 mod protocol_properties;
 #[cfg(test)]
 mod protocol_tests;
+#[cfg(test)]
+mod region_tests;
 #[cfg(test)]
 mod wire_layout_tests;

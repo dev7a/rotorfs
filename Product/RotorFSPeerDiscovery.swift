@@ -25,11 +25,22 @@ struct RotorFSThunderboltInventory: Equatable, Sendable {
 
 /// One getifaddrs reading of this Mac's interfaces: each interface's
 /// index, its UP, RUNNING and LOOPBACK flags, its link-layer address, and
-/// its IPv4 and IPv6 addresses. Everything in it comes from the one list
-/// the kernel returned, so no part of it answers for a different moment
-/// than another, and an IPv6 scope names its interface through the index
-/// that same list gave it rather than by asking the system again for each
-/// address.
+/// its IPv4 and IPv6 addresses. Everything but a hardware address comes
+/// from the one list the kernel returned, so no part of it answers for a
+/// different moment than another, and an IPv6 scope names its interface
+/// through the index that same list gave it rather than by asking the
+/// system again for each address.
+///
+/// Where the list redacts a hardware address, a SystemConfiguration walk
+/// gives it instead, because getifaddrs does not give every process the
+/// real ones: on macOS 27.2 it answers `02:00:00:00:00:00` for every port
+/// to a process signed for Apple Development, or to one whose signing
+/// identifier has no dot. SystemConfiguration reads a Thunderbolt port's
+/// real address whatever the signing. Without it, a development build
+/// would have no standalone Thunderbolt port and could not be found over
+/// the cable. A port's hardware address belongs to its hardware, so the
+/// walk does not need to be of the same moment as the list. A process
+/// getifaddrs answers with real addresses takes no walk.
 struct RotorFSInterfaceSnapshot: Equatable, Sendable {
     struct IPv6Address: Equatable, Sendable {
         /// The numeric address, with a `%name` scope where it has one.
@@ -61,7 +72,9 @@ struct RotorFSInterfaceSnapshot: Equatable, Sendable {
         /// different reading, and the bridges are read again.
         var flags: UInt32 = 0
         /// The six-byte link-layer address as `xx:xx:xx:xx:xx:xx`, or nil
-        /// where the interface has none of that length.
+        /// where the interface has none of that length. Where the list's
+        /// is not a real one, SystemConfiguration's for the interface
+        /// stands in when it has one.
         var linkLayerAddress: String?
         var ipv4Addresses: [String] = []
         var ipv6Addresses: [IPv6Address] = []
@@ -69,22 +82,67 @@ struct RotorFSInterfaceSnapshot: Equatable, Sendable {
 
     let interfaces: [String: Interface]
 
-    /// This Mac's interfaces now, or nil where the list could not be read
-    /// or contradicts itself. The IPv6 flags are read on one datagram
-    /// socket for the whole list; a socket that cannot be opened is no
-    /// reading at all, rather than a reading in which no address is
-    /// usable, which would say no port qualifies.
+    /// This Mac's interfaces now, taking a SystemConfiguration walk of its
+    /// own only where the list redacts a hardware address.
     static func read() -> RotorFSInterfaceSnapshot? {
+        read(hardwareAddresses: { systemInterfaces().hardwareAddresses })
+    }
+
+    /// This Mac's interfaces now, or nil where the list could not be read
+    /// or contradicts itself. `hardwareAddresses` gives a
+    /// SystemConfiguration walk's addresses, and is asked only where the
+    /// list redacts one. The IPv6 flags are read on one datagram socket
+    /// for the whole list; a socket that cannot be opened is no reading at
+    /// all, rather than a reading in which no address is usable, which
+    /// would say no port qualifies.
+    static func read(
+        hardwareAddresses: () -> [String: String]
+    ) -> RotorFSInterfaceSnapshot? {
         var first: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&first) == 0 else { return nil }
         defer { freeifaddrs(first) }
         let descriptor = socket(AF_INET6, SOCK_DGRAM, 0)
         guard descriptor >= 0 else { return nil }
         defer { close(descriptor) }
-        return RotorFSInterfaceSnapshot(entries: first) { name, address in
+        return RotorFSInterfaceSnapshot(
+            entries: first, hardwareAddresses: hardwareAddresses
+        ) { name, address in
             addressFlags(
                 descriptor: descriptor, interfaceName: name, address: address)
         }
+    }
+
+    /// One SystemConfiguration walk, answering both questions a listener
+    /// pass asks of it: each interface's hardware address, canonical and
+    /// never the redacted one, by BSD name, and which interfaces are
+    /// Ethernet or Wi-Fi. A walk reads the I/O Registry, so a pass takes
+    /// one, and its addresses stand in for any `read(hardwareAddresses:)`
+    /// finds redacted.
+    static func systemInterfaces() -> (
+        hardwareAddresses: [String: String], classifiedNames: Set<String>
+    ) {
+        let interfaces = SCNetworkInterfaceCopyAll()
+        var hardwareAddresses = [String: String]()
+        var classifiedNames = Set<String>()
+        for index in 0..<CFArrayGetCount(interfaces) {
+            let interface = unsafeBitCast(
+                CFArrayGetValueAtIndex(interfaces, index),
+                to: SCNetworkInterface.self)
+            guard let name = SCNetworkInterfaceGetBSDName(interface) as String?
+            else { continue }
+            if let value = SCNetworkInterfaceGetHardwareAddressString(interface),
+               let canonical = RotorFSPeerLinkLayerAddress.canonical(
+                value as String),
+               canonical != "02:00:00:00:00:00" {
+                hardwareAddresses[name] = canonical
+            }
+            if let type = SCNetworkInterfaceGetInterfaceType(interface),
+               CFEqual(type, kSCNetworkInterfaceTypeEthernet) ||
+                CFEqual(type, kSCNetworkInterfaceTypeIEEE80211) {
+                classifiedNames.insert(name)
+            }
+        }
+        return (hardwareAddresses, classifiedNames)
     }
 
     /// SIOCGIFAFLAG_IN6, the request that reads one IPv6 address's flags.
@@ -127,16 +185,22 @@ struct RotorFSInterfaceSnapshot: Equatable, Sendable {
     /// The reading of one getifaddrs list, walked twice: once for the
     /// link-layer entries, which give every interface its index, and once
     /// for the addresses, whose scopes name interfaces through those
-    /// indices. `addressFlags` reads one IPv6 address's flags and is asked
-    /// once for each. A list that names one interface in two link-layer
-    /// entries, or gives two interfaces one index, contradicts itself and
-    /// is no reading at all.
+    /// indices. A link-layer entry's six-byte address stands where it is a
+    /// real one. Where it is not, the address `hardwareAddresses` gives
+    /// for that interface's name stands in, and the entry's own stays
+    /// where it gives none. `hardwareAddresses` is asked at most once, and
+    /// only for a list that holds such an entry. `addressFlags` reads one
+    /// IPv6 address's flags and is asked once for each. A list that names
+    /// one interface in two link-layer entries, or gives two interfaces
+    /// one index, contradicts itself and is no reading at all.
     init?(
         entries first: UnsafeMutablePointer<ifaddrs>?,
+        hardwareAddresses: () -> [String: String],
         addressFlags: (String, UnsafePointer<sockaddr_in6>) -> UInt32?
     ) {
         var interfaces = [String: Interface]()
         var names = [UInt32: String]()
+        var systemAddresses: [String: String]?
         var cursor = first
         while let entry = cursor {
             cursor = entry.pointee.ifa_next
@@ -150,8 +214,16 @@ struct RotorFSInterfaceSnapshot: Equatable, Sendable {
                     return nil
                 }
             }
+            var linkLayerAddress = link.address
+            if let listed = link.address,
+               RotorFSPeerLinkLayerAddress.canonical(listed) == nil {
+                let system = systemAddresses ?? hardwareAddresses()
+                systemAddresses = system
+                linkLayerAddress = system[name].flatMap(
+                    RotorFSPeerLinkLayerAddress.canonical) ?? listed
+            }
             interfaces[name] = Interface(
-                index: link.index, linkLayerAddress: link.address)
+                index: link.index, linkLayerAddress: linkLayerAddress)
         }
         cursor = first
         while let entry = cursor {
@@ -708,6 +780,15 @@ struct RotorFSPeerDiscoverySystem: Sendable {
     var portLabel: @Sendable (String) -> String? = {
         RotorFSThunderboltInterfaces.portLabel(for: $0)
     }
+    /// The interfaces of the ports the user turned off for folders.
+    var folderPortsOff: @Sendable () -> Set<String> = {
+        RotorFSFolderPorts.shared.interfacesOff
+    }
+    /// The Thunderbolt ports the paired Mac with this fingerprint last said
+    /// it has, or nil when it has said nothing.
+    var peerPorts: @Sendable (String) -> [RotorFSPeerPort]? = {
+        RotorFSPeerPortLayouts.shared.ports(fingerprint: $0)
+    }
 
     static let live = RotorFSPeerDiscoverySystem(
         interfaceIndex: { if_nametoindex($0) },
@@ -817,6 +898,37 @@ struct RotorFSPeerDiscovery: Sendable {
         // one fold is what makes the scan behind the request agree with it.
         // Conflicting identities never become selectable.
         let portLabel = system.portLabel
+        // A port that is off for folders is still a link: the Mac is found
+        // and paired on it. It is no lane and no folder route, so the two
+        // counts a folder's route is chosen by leave it out.
+        let portsOff = system.folderPortsOff()
+        // A cable carries folders only if both Macs have its port on. The
+        // other Mac's end is known once that Mac, paired with this one, has
+        // listed its ports: a standalone contact's hardware address is the
+        // far port's own, and the list says which port that is and whether
+        // it is off. A Mac that has listed nothing is taken to have every
+        // port on, as every Mac on an earlier version is. So is the far
+        // end of a link through the bridge, whose address the bridge may
+        // have made its own: a guess there could turn off a link that
+        // works.
+        let peerPorts = system.peerPorts
+        let link: (RotorFSPhysicalPeer) -> RotorFSPeerLink? = { peer in
+            guard peer.isEnabled, let local = peer.bridgeMember else { return nil }
+            let far = !standalonePeers.contains(peer) ? nil
+                : peer.linkLayerAddress.flatMap { address in
+                    peerPorts(peer.identityFingerprint)?.first {
+                        $0.linkLayerAddress == address
+                    }
+                }
+            return RotorFSPeerLink(
+                localPort: local, remotePort: far,
+                isOffHere: portsOff.contains(local))
+        }
+        let carriesFolders: (RotorFSPhysicalPeer) -> Bool = { peer in
+            // A usable contact that names no port of this Mac is no port
+            // the user turned off.
+            peer.isEnabled && link(peer)?.carriesFolders != false
+        }
         peers = Dictionary(grouping: peers, by: \.discoveryID).values.map { values in
             let selected = values.sorted {
                 if $0.isEnabled != $1.isEnabled { return $0.isEnabled }
@@ -840,11 +952,16 @@ struct RotorFSPeerDiscovery: Sendable {
                     mappingState: .ambiguous, disabledReason: "Conflicting identities use one discovery ID.",
                     hardwareModel: selected.hardwareModel)
             }
+            let links = values.compactMap(link).sorted {
+                Self.portOrder($0.localPort, $1.localPort) == .orderedAscending
+            }
             return Self.folded(
-                selected, linkCount: values.filter(\.isEnabled).count,
+                selected, links: links,
+                linkCount: values.filter(\.isEnabled).count,
                 standaloneLinkCount: values.filter {
-                    $0.isEnabled && standalonePeers.contains($0)
+                    carriesFolders($0) && standalonePeers.contains($0)
                 }.count,
+                folderLinkCount: values.filter(carriesFolders).count,
                 portLabel: selected.isEnabled &&
                     standalonePeers.contains(selected)
                     ? selected.bridgeMember.flatMap(portLabel) : nil)
@@ -1240,8 +1357,8 @@ struct RotorFSPeerDiscovery: Sendable {
     /// The selected contact as the card it becomes: the same Mac, told how
     /// many links it was found on and what the port it presents is called.
     private static func folded(
-        _ peer: RotorFSPhysicalPeer, linkCount: Int,
-        standaloneLinkCount: Int, portLabel: String?
+        _ peer: RotorFSPhysicalPeer, links: [RotorFSPeerLink], linkCount: Int,
+        standaloneLinkCount: Int, folderLinkCount: Int, portLabel: String?
     ) -> RotorFSPhysicalPeer {
         RotorFSPhysicalPeer(
             discoveryID: peer.discoveryID, displayName: peer.displayName,
@@ -1255,7 +1372,8 @@ struct RotorFSPeerDiscovery: Sendable {
             disabledReason: peer.disabledReason,
             hardwareModel: peer.hardwareModel,
             linkCount: linkCount, standaloneLinkCount: standaloneLinkCount,
-            portLabel: portLabel)
+            portLabel: portLabel, folderLinkCount: folderLinkCount,
+            links: links)
     }
 
     private static func physicalPeer(
@@ -1523,6 +1641,8 @@ final class RotorFSPeerAddressContext: @unchecked Sendable {
     private let lock = NSLock()
     private var storage = Set<String>()
     private var errorStorage: Int32?
+    /// The latest answer said another follows it at once.
+    private var moreComing = false
 
     func update(address: String?, flags: UInt32, error: Int32) {
         lock.lock()
@@ -1532,6 +1652,7 @@ final class RotorFSPeerAddressContext: @unchecked Sendable {
             errorStorage = error
             return
         }
+        moreComing = flags & UInt32(kDNSServiceFlagsMoreComing) != 0
         guard let address else { return }
         if flags & UInt32(kDNSServiceFlagsAdd) != 0 {
             if storage.contains(address) || storage.count < 8 {
@@ -1546,6 +1667,20 @@ final class RotorFSPeerAddressContext: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return (storage.sorted(), errorStorage)
+    }
+
+    /// Whether the lookup holds the address a cable route is made of, a
+    /// link-local IPv6 address with its interface, and the answers that
+    /// came with it have all arrived.
+    var holdsCableAddress: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !moreComing && storage.contains {
+            let address = $0.lowercased()
+            return address.contains("%") && ["fe8", "fe9", "fea", "feb"].contains {
+                address.hasPrefix($0)
+            }
+        }
     }
 }
 
@@ -1632,6 +1767,44 @@ enum RotorFSPeerDNSServiceBrowser {
             complete: { context.snapshot().error != nil })
     }
 
+    /// Whether macOS refuses this process the local network right now:
+    /// a browse for `_rotorfs._tcp` on one interface that keeps nothing
+    /// it finds. DNS-SD answers a refused browse at once, so a refusal
+    /// costs one exchange with mDNSResponder; a browse that is allowed
+    /// runs for `seconds`, the window in which the pairing scan's browse
+    /// learns of a refusal too. There is no answer, nil, for an interface
+    /// that has gone, which has index 0, and for a browse that fails any
+    /// other way: neither says what macOS allows.
+    static func localNetworkDenied(
+        interfaceIndex: UInt32, seconds: TimeInterval = 0.5
+    ) -> Bool? {
+        guard interfaceIndex != 0 else { return nil }
+        let denied = DNSServiceErrorType(kDNSServiceErr_PolicyDenied)
+        let context = RotorFSPeerBrowseContext()
+        var reference: DNSServiceRef?
+        let status = DNSServiceBrowse(
+            &reference, 0, interfaceIndex,
+            RotorFSPeerControlConstants.serviceType,
+            RotorFSPeerControlConstants.serviceDomain,
+            rotorFSPeerBrowseCallback,
+            Unmanaged.passUnretained(context).toOpaque())
+        guard status == kDNSServiceErr_NoError, let reference else {
+            return status == denied ? true : nil
+        }
+        defer { DNSServiceRefDeallocate(reference) }
+        do {
+            try process(
+                reference, deadline: Date().addingTimeInterval(seconds),
+                complete: { context.snapshot().error != nil })
+        } catch RotorFSPeerDiscoveryError.localNetworkDenied {
+            return true
+        } catch {
+            return nil
+        }
+        guard let error = context.snapshot().error else { return false }
+        return error == denied ? true : nil
+    }
+
     static func browse(
         interfaceIndex: UInt32, serviceType: String,
         domain: String, timeoutSeconds: TimeInterval,
@@ -1662,10 +1835,23 @@ enum RotorFSPeerDNSServiceBrowser {
         if let error = browseSnapshot.error {
             throw RotorFSPeerDiscoveryError.browseFailure(error)
         }
+        // A trusted Mac looked for on one port is looked for by its
+        // address on that port's cable, and the lookup ends when it has
+        // that. A lookup over every interface, or for pairing, waits its
+        // whole share for the addresses other links may still add.
+        var cableAddressSuffices = false
+        if interfaceIndex != 0, case .trusted = identity {
+            cableAddressSuffices = true
+        }
         return try resolveRecords(
             browseSnapshot.records, requestedInterfaceIndex: interfaceIndex,
             identity: identity, totalDeadline: totalDeadline, now: Date.init,
-            resolve: Self.resolve, lookupAddresses: Self.addresses)
+            resolve: Self.resolve,
+            lookupAddresses: { host, index, deadline in
+                try addresses(
+                    host: host, interfaceIndex: index, deadline: deadline,
+                    cableAddressSuffices: cableAddressSuffices)
+            })
     }
 
     static func resolveRecords(
@@ -1777,7 +1963,8 @@ enum RotorFSPeerDNSServiceBrowser {
     }
 
     private static func addresses(
-        host: String, interfaceIndex: UInt32, deadline: Date
+        host: String, interfaceIndex: UInt32, deadline: Date,
+        cableAddressSuffices: Bool
     ) throws -> [String] {
         let context = RotorFSPeerAddressContext()
         var reference: DNSServiceRef?
@@ -1792,7 +1979,8 @@ enum RotorFSPeerDNSServiceBrowser {
         }
         defer { DNSServiceRefDeallocate(reference) }
         try process(reference, deadline: deadline) {
-            context.snapshot().error != nil
+            context.snapshot().error != nil ||
+                (cableAddressSuffices && context.holdsCableAddress)
         }
         let snapshot = context.snapshot()
         if let error = snapshot.error {

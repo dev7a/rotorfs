@@ -11,24 +11,16 @@ import RotorFSCore
 /// and its watch events and resume polls load it weakly and hold it through
 /// the call (CoreRust/src/native.rs), so it is an Objective-C object. The
 /// core calls back for what the owner keeps (RotorFSReaderNativeIO): the RDMA
-/// route, the queue pair's owner from the handshake's publish until cleanup
-/// takes it back, the lane readers it connects, and telemetry events. The
-/// core makes each callback under its monitor, and cleanup makes one from
+/// route, with the region its lane's credential named, the lane readers it
+/// connects, and telemetry events. An RDMA lane runs through the Agent's
+/// link, which owns the queue pair: the extension opens no RDMA device. The
+/// core makes each callback under its monitor, and cleanup can make one from
 /// this owner's deinit, so every callback only borrows the owner.
 final class RotorFSShareReader: NSObject, @unchecked Sendable {
     /// The Rust reader, which this owner destroys when it goes.
     private(set) var core: OpaquePointer!
     // Guarded by the reader's monitor.
     private var route: RotorFSReaderRoute
-    /// The requested device's name, which the core borrows through endpoint
-    /// creation; nil for none.
-    private var device: UnsafeMutablePointer<CChar>?
-    /// The queue pair's owner, from the handshake's publish until cleanup
-    /// takes it back, and the core's slot for its view, which the core's
-    /// posts and polls borrow. The slot holds the view exactly while this
-    /// owner holds the queue pair's.
-    private var rdma: OpaquePointer?
-    private var view: UnsafeMutablePointer<UnsafePointer<RotorFSRDMAResources>?>!
 
     private init(_ configuration: UnsafePointer<RotorFSReaderConfig>, route: RotorFSReaderRoute) {
         self.route = route
@@ -37,12 +29,10 @@ final class RotorFSShareReader: NSObject, @unchecked Sendable {
         core = withUnsafePointer(to: Self.io) { io in
             RotorFSReaderCreate(Unmanaged.passUnretained(self).toOpaque(), configuration, io)
         }
-        view = RotorFSReaderBorrowStorage(core).transport
     }
 
     deinit {
         RotorFSReaderDestroyCore(core)
-        device?.deallocate()
     }
 
     /// A share's primary reader for `setup`, connected over the control
@@ -104,10 +94,15 @@ final class RotorFSShareReader: NSObject, @unchecked Sendable {
         var tcp: Bool
         /// The read lanes, the primary among them.
         var lanes: UInt32
+        /// The region the primary's first lane shares with the Agent, as its
+        /// credential names it; all zero for none. The core fills the region
+        /// of each lane it admits and of each resumed credential itself.
+        var region = RotorFSReaderRegion()
 
         /// The route the reader first asks for.
         var route: RotorFSReaderRoute {
             var route = RotorFSReaderRoute()
+            route.region = region
             let name = Array(
                 (device ?? "").utf8.prefix(MemoryLayout.size(ofValue: route.device.bytes)))
             withUnsafeMutableBytes(of: &route.device.bytes) { $0.copyBytes(from: name) }
@@ -184,7 +179,8 @@ final class RotorFSShareReader: NSObject, @unchecked Sendable {
     }
 
     /// The route `route` names, as this owner keeps it: a device name that is
-    /// not UTF-8 names no device, and a GID keeps at most 32 bytes.
+    /// not UTF-8 names no device, and a GID keeps at most 32 bytes. The
+    /// route's region is kept as the core handed it over.
     private func select(_ route: RotorFSReaderRoute) {
         var kept = route
         let name = withUnsafeBytes(of: route.device.bytes) {
@@ -194,16 +190,6 @@ final class RotorFSShareReader: NSObject, @unchecked Sendable {
         kept.client = Self.kept(route.client)
         kept.server = Self.kept(route.server)
         self.route = kept
-        device?.deallocate()
-        device = nil
-        if kept.device.length != 0 {
-            let text = UnsafeMutablePointer<CChar>.allocate(capacity: name.count + 1)
-            text.initialize(repeating: 0, count: name.count + 1)
-            name.withUnsafeBytes {
-                UnsafeMutableRawPointer(text).copyMemory(from: $0.baseAddress!, byteCount: $0.count)
-            }
-            device = text
-        }
     }
 
     /// A GID as this owner keeps it: at most 32 bytes when given, and no
@@ -220,20 +206,6 @@ final class RotorFSShareReader: NSObject, @unchecked Sendable {
         release: { owner in Unmanaged<AnyObject>.fromOpaque(owner!).release() },
         route: { owner in borrow(owner) { $0.route } },
         select: { owner, route in borrow(owner) { $0.select(route!.pointee) } },
-        device: { owner in borrow(owner) { UnsafePointer($0.device) } },
-        publish: { owner, setup in
-            borrow(owner) { reader in
-                reader.rdma = setup!.pointee.created.owner
-                reader.view.pointee = RotorFSRDMAOwnerView(reader.rdma)
-            }
-        },
-        take: { owner in
-            borrow(owner) { reader in
-                defer { reader.rdma = nil }
-                reader.view?.pointee = nil
-                return reader.rdma
-            }
-        },
         child: { _, configuration, route, descriptor, failure in
             do throws(RotorFSReaderError) {
                 let lane = try connect(configuration!, route: route!.pointee, descriptor: descriptor)

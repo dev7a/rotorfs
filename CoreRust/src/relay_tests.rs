@@ -1004,3 +1004,125 @@ fn destroy_after_both_pumps_end_on_their_own_cancels_the_remote_before_it_releas
     unsafe { RotorFSRelayDestroy(f.relay) };
     f.end();
 }
+
+/// How many lines of the unified log say that a relay refused a hello by
+/// `rule`. Every line a relay writes about a hello is one of the fixed
+/// lines, at the error level, and so carries nothing of any hello: the
+/// tests' hellos are full of bytes that would show.
+pub(super) fn refusals(rule: &str) -> usize {
+    const RULES: [&str; 6] = [
+        "link_hello",
+        "attach_unbound",
+        "not_attach",
+        "query",
+        "route",
+        "link_id",
+    ];
+    assert!(RULES.contains(&rule));
+    let lines = crate::iokit_hooks::logged("relay_hello_refused");
+    for (kind, line) in &lines {
+        let rule = line.strip_prefix("event=relay_hello_refused rule=");
+        assert!(rule.is_some_and(|rule| RULES.contains(&rule)), "{line}");
+        assert_eq!(*kind, libc::OS_LOG_TYPE_ERROR);
+    }
+    let line = format!("event=relay_hello_refused rule={rule}");
+    lines.iter().filter(|(_, logged)| *logged == line).count()
+}
+
+/// A relay that is not bound to a folder's attachment passes no link hello
+/// and no attaching hello. One it refuses is named once in the log, by the
+/// rule that refused it and nothing else. Its connection to the server presents the
+/// Agent's certificate, and with it the first would make a link, and retire
+/// every link the server has to this Mac, and the second would open a
+/// channel on the Agent's link: only the Agent sends the one, and only a
+/// bound relay passes the other. The relay stops before the last byte of
+/// such a hello's flags has gone, so the server never has the hello whole,
+/// however the extension's writes cut it. Every other hello passes
+/// unchanged, with what follows it.
+#[test]
+fn a_relay_that_is_not_bound_passes_no_link_and_no_attaching_hello() {
+    const HELLO: usize = size_of::<protocol::TLShareHelloWire>();
+    /// The bytes of a hello before the last one of its flags.
+    const AHEAD: usize = 11;
+    let hello = |flags: u64| {
+        let mut bytes: Vec<u8> = (0..HELLO + 100).map(|at| (at % 251) as u8 + 1).collect();
+        bytes[..4].copy_from_slice(&(protocol::TLShareHelloMagic as u32).to_be_bytes());
+        bytes[4..8].copy_from_slice(&(protocol::TLShareProtocolVersion as u32).to_be_bytes());
+        bytes[8..12].copy_from_slice(&(flags as u32).to_be_bytes());
+        bytes
+    };
+    let write = protocol::TLShareFlagReadWrite as u64;
+    let query = protocol::TLShareFlagAccessQuery as u64 | protocol::TLShareFlagRequireRDMA as u64;
+    let cases = [
+        ("a lane's hello", write, None),
+        (
+            "a TCP session's",
+            write | protocol::TLShareFlagBulkTCP as u64,
+            None,
+        ),
+        (
+            "a metadata sibling's",
+            protocol::TLShareFlagMetadataOnly as u64,
+            None,
+        ),
+        (
+            "a link hello",
+            query | protocol::TLShareFlagLink as u64,
+            Some("link_hello"),
+        ),
+        (
+            "an attaching hello",
+            write | protocol::TLShareFlagAttach as u64,
+            Some("attach_unbound"),
+        ),
+        (
+            "a link hello that attaches",
+            query | (protocol::TLShareFlagLink | protocol::TLShareFlagAttach) as u64,
+            Some("link_hello"),
+        ),
+    ];
+    for (name, flags, refused) in cases {
+        let passes = refused.is_none();
+        let stream = hello(flags);
+        // The hello and what follows in one write, and cut before the last
+        // byte of the flags.
+        for cut in [0, AHEAD] {
+            let f = install(TlsState::default());
+            let up = f.spawn(true);
+            if cut != 0 {
+                f.peer().write_all(&stream[..cut]).unwrap();
+                // What comes ahead of the flags' last byte says nothing a
+                // server acts on, and passes as it comes.
+                drop(wait_until(
+                    &f.tls.changed,
+                    f.tls_state(),
+                    "the bytes ahead of the flags",
+                    |s| s.sent == stream[..cut],
+                ));
+            }
+            let logged = refused.map(|rule| (rule, refusals(rule)));
+            f.peer().write_all(&stream[cut..]).unwrap();
+            if passes {
+                f.peer().shutdown(Shutdown::Write).unwrap();
+            }
+            // A refused hello ends the upload by itself, and the relay with
+            // it: the remote is cancelled.
+            up.join(name);
+            let t = f.tls_state();
+            if passes {
+                assert!(t.sent == stream, "{name}, cut at {cut}");
+                assert_eq!(t.cancels, 0, "{name}, cut at {cut}");
+            } else {
+                assert!(t.sent == stream[..cut], "{name}, cut at {cut}");
+                assert_eq!(t.cancels, 1, "{name}, cut at {cut}");
+            }
+            drop(t);
+            // The refusal is in the log when the upload has ended: one line
+            // more that names its rule.
+            if let Some((rule, before)) = logged {
+                assert!(refusals(rule) > before, "{name}, cut at {cut}");
+            }
+            f.finish();
+        }
+    }
+}

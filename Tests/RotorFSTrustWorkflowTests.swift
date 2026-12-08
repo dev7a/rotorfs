@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import RotorFSCore
 
 private struct RotorFSTrustWorkflowTestFailure: Error {
     let description: String
@@ -2029,6 +2030,7 @@ enum RotorFSTrustWorkflowTests {
                 throw TLProductError.system(
                     "This test probes no route.")
             },
+            links: TLAgentLinks { _ in (ENOTSUP, RotorFSLinkAttachment()) },
             diagnostic: { _ in }, discoveryDiagnostic: { _ in })
         // The session's end closes with the session, as the Agent's runtime
         // closes it, so a read that finds nothing finds the channel's end.

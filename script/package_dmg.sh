@@ -461,6 +461,17 @@ require_exact_single_entitlement_value() {
   fi
 }
 
+# The Agent and the FSKit extension carry the IPC group and then the group
+# that names their shared memory, and no other.
+require_agent_application_groups() {
+  local entitlements_plist="$1"
+  local description="$2"
+  if ! rotorfs_signed_entitlements_carry_agent_groups \
+      "$entitlements_plist" "$TEAM_ID"; then
+    fail "$description does not authorize exactly $TEAM_ID.com.dev7a.RotorFS.ipc and then $TEAM_ID.rotorfs in com.apple.security.application-groups."
+  fi
+}
+
 reject_get_task_allow() {
   local entitlements_plist="$1"
   local description="$2"
@@ -503,7 +514,7 @@ validate_distribution_profile() {
   local component="$1"
   local bundle_identifier="$2"
   local requires_fskit="$3"
-  local requires_ipc_group="${4:-false}"
+  local requires_agent_groups="${4:-false}"
   local requires_identity_keychain_group="${5:-false}"
   local signed_entitlements_plist="$6"
   local profile="$component/Contents/embedded.provisionprofile"
@@ -560,11 +571,9 @@ validate_distribution_profile() {
           "$profile_plist" 2>/dev/null || true)" != true ]]; then
     fail "Developer ID profile does not allow the FSKit module capability."
   fi
-  if [[ "$requires_ipc_group" == true ]]; then
-    require_exact_single_entitlement_value \
+  if [[ "$requires_agent_groups" == true ]]; then
+    require_agent_application_groups \
       "$signed_entitlements_plist" \
-      'com.apple.security.application-groups' \
-      "$TEAM_ID.com.dev7a.RotorFS.ipc" \
       "$bundle_identifier signed entitlements"
   else
     require_absent_entitlement \
@@ -629,6 +638,7 @@ FILESYSTEM_EXTENSION="$APP_BUNDLE/Contents/Helpers/RotorFSAgent.app/Contents/Ext
 [[ "$(/bin/ls -A "$APP_BUNDLE/Contents/Helpers")" == RotorFSAgent.app ]] ||
   fail "Developer ID export embeds a helper other than the Agent."
 EXPECTED_AGENT_IPC_GROUP="$TEAM_ID.com.dev7a.RotorFS.ipc"
+EXPECTED_SHARED_MEMORY_GROUP="$TEAM_ID.rotorfs"
 AGENT_BUNDLE_IDENTIFIER="$(/usr/libexec/PlistBuddy -c \
   'Print :CFBundleIdentifier' "$AGENT_APP/Contents/Info.plist")"
 if [[ "$AGENT_BUNDLE_IDENTIFIER" != "com.dev7a.RotorFS.agent" ]]; then
@@ -650,6 +660,16 @@ fi
 if [[ "$AGENT_IPC_APPLICATION_GROUP" != "$EXPECTED_AGENT_IPC_GROUP" ||
       "$EXTENSION_IPC_APPLICATION_GROUP" != "$EXPECTED_AGENT_IPC_GROUP" ]]; then
   fail "The expanded Agent or FSKit Info.plist has the wrong RotorFS IPC App Group."
+fi
+AGENT_SHARED_MEMORY_GROUP="$(/usr/libexec/PlistBuddy -c \
+  'Print :RotorFSSharedMemoryGroup' "$AGENT_APP/Contents/Info.plist" \
+  2>/dev/null || true)"
+EXTENSION_SHARED_MEMORY_GROUP="$(/usr/libexec/PlistBuddy -c \
+  'Print :RotorFSSharedMemoryGroup' \
+  "$FILESYSTEM_EXTENSION/Contents/Info.plist" 2>/dev/null || true)"
+if [[ "$AGENT_SHARED_MEMORY_GROUP" != "$EXPECTED_SHARED_MEMORY_GROUP" ||
+      "$EXTENSION_SHARED_MEMORY_GROUP" != "$EXPECTED_SHARED_MEMORY_GROUP" ]]; then
+  fail "The expanded Agent or FSKit Info.plist has the wrong RotorFS shared-memory App Group."
 fi
 # The App and the Agent both ship the compiled asset catalog: the App for its
 # icon and its menu bar template symbol, the Agent because
@@ -752,17 +772,20 @@ if /usr/libexec/PlistBuddy -c \
     "$AGENT_ENTITLEMENTS_PLIST" >/dev/null 2>&1; then
   fail "the packaged Agent carries more than the one permitted device class"
 fi
-require_exact_single_entitlement_value "$AGENT_ENTITLEMENTS_PLIST" \
-  'com.apple.security.application-groups' \
-  "$TEAM_ID.com.dev7a.RotorFS.ipc" 'Agent'
+require_agent_application_groups "$AGENT_ENTITLEMENTS_PLIST" 'Agent'
 require_exact_single_entitlement_value "$AGENT_ENTITLEMENTS_PLIST" \
   'keychain-access-groups' \
   "$TEAM_ID.com.dev7a.RotorFS.identity" 'Agent'
-require_exact_single_entitlement_value "$EXTENSION_ENTITLEMENTS_PLIST" \
-  'com.apple.security.application-groups' \
-  "$TEAM_ID.com.dev7a.RotorFS.ipc" 'FSKit extension'
+require_agent_application_groups \
+  "$EXTENSION_ENTITLEMENTS_PLIST" 'FSKit extension'
 require_absent_entitlement "$EXTENSION_ENTITLEMENTS_PLIST" \
   'keychain-access-groups' 'FSKit extension'
+# The extension opens no RDMA device: every RDMA lane runs through the
+# Agent's link, which owns the queue pair. So the signed extension must carry
+# no IOKit user-client exception at all.
+require_absent_entitlement "$EXTENSION_ENTITLEMENTS_PLIST" \
+  'com.apple.security.temporary-exception.iokit-user-client-class' \
+  'FSKit extension'
 if [[ "$(/usr/libexec/PlistBuddy \
       -c 'Print :com.apple.developer.fskit.fsmodule' \
       "$EXTENSION_ENTITLEMENTS_PLIST" 2>/dev/null || true)" != true ]]; then

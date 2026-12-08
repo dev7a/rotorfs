@@ -85,8 +85,10 @@ impl History {
             12 * MIB
         } else if e.consumed < 46 * MIB {
             24 * MIB
-        } else {
+        } else if e.consumed < 94 * MIB {
             48 * MIB
+        } else {
+            72 * MIB
         };
         Policy { run: e.run, ahead }
     }
@@ -224,6 +226,10 @@ mod tests {
         assert_eq!(h.observe(1, 129 * MIB, MIB as usize).ahead, 24 * MIB);
         h.consumed(1, p.run, 24 * MIB);
         assert_eq!(h.observe(1, 130 * MIB, MIB as usize).ahead, 48 * MIB);
+        h.consumed(1, p.run, 48 * MIB - 1);
+        assert_eq!(h.observe(1, 131 * MIB, MIB as usize).ahead, 48 * MIB);
+        h.consumed(1, p.run, 1);
+        assert_eq!(h.observe(1, 132 * MIB, MIB as usize).ahead, 72 * MIB);
         assert_eq!(h.observe(1, 0, MIB as usize).ahead, 0);
         h.consumed(1, p.run, u64::MAX); // delayed completion belongs to an older run
         for _ in 0..100 {
@@ -231,5 +237,71 @@ mod tests {
         }
         h.forget(1);
         assert_eq!(h.observe(1, MIB, MIB as usize).ahead, 0);
+    }
+
+    #[test]
+    fn seventy_two_mib_tier_requires_94_mib_consumed_and_preserves_rejections() {
+        let mut h = History::default();
+        let mut p = Policy::default();
+        for part in 0..64u64 {
+            p = h.observe(1, part * MIB, MIB as usize);
+        }
+        assert_eq!(p.ahead, MIB);
+        // Step through every tier boundary up to 94 MiB consumed.
+        let mut offset = 64 * MIB;
+        for (delta, expected) in [
+            (MIB - 1, MIB),
+            (1, 3 * MIB),
+            (3 * MIB - 1, 3 * MIB),
+            (1, 6 * MIB),
+            (6 * MIB - 1, 6 * MIB),
+            (1, 12 * MIB),
+            (12 * MIB - 1, 12 * MIB),
+            (1, 24 * MIB),
+            (24 * MIB - 1, 24 * MIB),
+            (1, 48 * MIB),
+            (48 * MIB - 1, 48 * MIB),
+            (1, 72 * MIB),
+            (256 * MIB, 72 * MIB),
+        ] {
+            h.consumed(1, p.run, delta);
+            let got = h.observe(1, offset, MIB as usize);
+            assert_eq!(got.run, p.run);
+            assert_eq!(got.ahead, expected, "after delta {delta}");
+            offset += MIB;
+        }
+        // A jump beyond REORDER resets the run and drops back to 0 even after
+        // reaching the 72 MiB tier.
+        let jumped = h.observe(1, 512 * MIB, MIB as usize);
+        assert_ne!(jumped.run, p.run);
+        assert_eq!(jumped.ahead, 0);
+        // Reordered 16 MiB windows keep one run and also reach 72 MiB only at
+        // 94 MiB consumed.
+        let mut reordered = History::default();
+        let mut rp = Policy::default();
+        for window in 0..20u64 {
+            for part in [3, 0, 7, 1, 2, 5, 4, 6, 11, 8, 15, 9, 10, 13, 12, 14] {
+                rp = reordered.observe(3, (window * 16 + part) * MIB, MIB as usize);
+            }
+        }
+        assert_eq!(rp.ahead, MIB);
+        reordered.consumed(3, rp.run, 94 * MIB - 1);
+        assert_eq!(
+            reordered.observe(3, 320 * MIB, MIB as usize).ahead,
+            48 * MIB
+        );
+        reordered.consumed(3, rp.run, 1);
+        assert_eq!(
+            reordered.observe(3, 321 * MIB, MIB as usize).ahead,
+            72 * MIB
+        );
+        // Sparse/strided runs still never speculate even with large consumed
+        // credit.
+        let mut sparse = History::default();
+        for index in 0..512u64 {
+            let s = sparse.observe(2, index * 2 * MIB, MIB as usize);
+            assert_eq!(s.ahead, 0);
+            sparse.consumed(2, s.run, 256 * MIB);
+        }
     }
 }

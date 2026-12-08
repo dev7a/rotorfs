@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 // MARK: - Colour
 
-/// The colours the Map draws with, in one place.
+/// The colours the Macs view draws with, in one place.
 ///
 /// The surfaces are not here: a page is the window's own `.background`
 /// and a card the level above it, `.background.secondary`, in both
@@ -48,9 +48,10 @@ enum RotorFSPalette {
     }
 }
 
-/// Where a shared row draws: inside a 300 pt card on the Map, or in the
-/// menu bar extra, which is denser. Both draw their buttons at .small;
-/// only the padding differs.
+/// Where a shared row draws: on a card in the Macs view — This Mac's in
+/// the sidebar or another Mac's in its panel, 244 to 292 pt across — or
+/// in the menu bar extra, which is denser. Both draw their buttons at
+/// .small; only the padding differs.
 enum RotorFSRowStyle: Equatable, Sendable {
     case card
     case menu
@@ -60,38 +61,30 @@ enum RotorFSRowStyle: Equatable, Sendable {
 
 // MARK: - Card chrome
 
-/// The Map's card: 300 pt wide, 20 pt corners, 18 pt sides, dashed for a
-/// Mac that is not trusted yet. A card never fades its words: secondary
-/// text at 70 per cent falls under the contrast minimum, so a Mac that is
-/// pending or away says so with its grey, faded picture, its secondary
-/// name, its rows' grey tiles and its state line.
+/// RotorFS's card: as wide as what it sits on, with 20 pt corners and
+/// 18 pt sides, and dashed for the slot under Other Macs while no other
+/// Mac is listed. A card never fades its words: secondary text at 70 per
+/// cent falls under the contrast minimum.
 ///
 /// A card is told from the page by its fill, as a grouped form's section
 /// is, and by a hairline round it: the fill alone is a step of a few per
 /// cent, which a dim screen or a bright room takes away. The dashed card
 /// draws its dash in the hairline's place, since the dash is what says
-/// the Mac is not trusted yet. The card is also the container shape of
-/// what it holds, so a surface inside it can draw its corners concentric
-/// with the card's.
+/// the slot is empty. The card is also the container shape of what it
+/// holds, so a surface inside it can draw its corners concentric with
+/// the card's.
 struct RotorFSCardChrome: ViewModifier {
     static let cornerRadius: CGFloat = 20
 
     var isDashed = false
     @Environment(\.colorSchemeContrast) private var contrast
-    /// How wide the card draws: the Map's 300 pt column, or nil for a
-    /// page's card, which is as wide as the page it sits on. The fill,
-    /// the corners and the padding are the same either way, so a card is
-    /// one drawing wherever RotorFS puts one.
-    var width: CGFloat? = 300
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(
             cornerRadius: Self.cornerRadius, style: .continuous)
         content
             .padding(EdgeInsets(top: 18, leading: 18, bottom: 16, trailing: 18))
-            .frame(
-                minWidth: width, maxWidth: width ?? .infinity,
-                alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(.background.secondary, in: shape)
             .overlay {
                 if isDashed {
@@ -110,9 +103,33 @@ struct RotorFSCardChrome: ViewModifier {
     }
 }
 
+/// An AppKit tooltip over a control. It takes no clicks: the control
+/// under it stays the target.
+struct RotorFSToolTip: NSViewRepresentable {
+    let text: String
+
+    final class TipView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> TipView {
+        let view = TipView()
+        view.toolTip = text
+        return view
+    }
+
+    func updateNSView(_ view: TipView, context: Context) {
+        // Setting it again registers the tooltip again, which would
+        // drop one the pointer is already waiting for.
+        if view.toolTip != text {
+            view.toolTip = text
+        }
+    }
+}
+
 extension View {
-    func rotorFSCard(isDashed: Bool = false, width: CGFloat? = 300) -> some View {
-        modifier(RotorFSCardChrome(isDashed: isDashed, width: width))
+    func rotorFSCard(isDashed: Bool = false) -> some View {
+        modifier(RotorFSCardChrome(isDashed: isDashed))
     }
 
     /// A row the Folder menu acts on: any click in it selects it, a
@@ -141,8 +158,29 @@ extension View {
     }
 
     /// A tooltip only when there is something to say.
+    ///
+    /// For a control, not a container: macOS shows no SwiftUI tooltip
+    /// over a disabled control, which is when a reason matters most, so
+    /// an AppKit tooltip lies over the control as well. That view takes
+    /// no clicks, but it would hide the tooltips of controls under it,
+    /// so a row uses `help` directly.
     @ViewBuilder
     func rotorFSHelp(_ text: String?) -> some View {
+        if let text {
+            help(RotorFSReportCode.display(text))
+                .overlay(
+                    RotorFSToolTip(text: RotorFSReportCode.display(text))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true))
+        } else {
+            self
+        }
+    }
+
+    /// The tooltip of a row or another container, whose controls keep
+    /// their own tooltips.
+    @ViewBuilder
+    func rotorFSContainerHelp(_ text: String?) -> some View {
         if let text {
             help(RotorFSReportCode.display(text))
         } else {
@@ -180,7 +218,7 @@ struct RotorFSSelectionGround: View {
 
 /// The header above a card's list: a few words in the weight of a
 /// section header, as a grouped form writes one. Not capitals: a row of
-/// them over every list was the loudest type on the card.
+/// them over every list would be the loudest type on the card.
 struct RotorFSCardCaption: View {
     private let text: String
 
@@ -198,7 +236,7 @@ struct RotorFSCardCaption: View {
 }
 
 extension AnyTransition {
-    /// How a card or a row arrives on the Map and leaves it: it fades,
+    /// How a card or a row arrives in the Macs view and leaves it: it fades,
     /// from very slightly small. A user who has asked for less motion
     /// gets it in place.
     static func rotorFSArrival(_ reduceMotion: Bool) -> AnyTransition {
@@ -428,8 +466,8 @@ struct RotorFSCardStatusDot: View {
 /// The shell applies it once, and the state is the store's: this is an alert
 /// of the window's, like Remove Trust and Change Access, so it belongs to
 /// the one predicate that keeps the window to a single flow. Held on the
-/// row it was invisible there, and the menu bar — which stays clickable
-/// while the window is modal — could raise a sheet over it.
+/// row it would be invisible there, and the menu bar — which stays
+/// clickable while the window is modal — could raise a sheet over it.
 struct RotorFSCardConfirmationAlert: ViewModifier {
     @Bindable var store: RotorFSUIStore
 
@@ -530,16 +568,18 @@ struct RotorFSFolderRowView: View {
                 }
                 // The row's longer lines — where the volume is, a quiet
                 // note, what needs attention — run under the words and the
-                // controls, not beside them. Beside them a 300 pt card left
-                // about 120 pt once the icon, the … and the row's own
-                // control had theirs: a path broke mid-name, an offer took
-                // four lines, and the control sat halfway down the row.
-                // They start under the words, as the remedy below does.
+                // controls, not beside them. Beside them, in a Mac's panel,
+                // whose rows are 244 to 292 pt across, they would have
+                // about 100 to 150 pt once the icon, the … and the row's
+                // own control had theirs: a path would break mid-name, an
+                // offer would take four lines, and the control would sit
+                // halfway down the row. They start under the words, as the
+                // remedy below does.
                 // Where the volume is on this Mac is not one of them:
                 // Show in Finder takes a reader there, Copy Path hands it
                 // over, and the row's tooltip says it with the way to
-                // disconnect. A path under every open folder was a line
-                // of type nobody had asked for.
+                // disconnect. A path under every open folder would be a
+                // line of type nobody asked for.
                 RotorFSCardRowDetails(
                     location: nil,
                     note: row.recoveryLine ?? row.availabilityNote ??
@@ -553,11 +593,12 @@ struct RotorFSFolderRowView: View {
             // does, rather than at the trailing edge, where the row's …
             // and its own control already are and where a second button
             // would read as another row verb. It takes a line of its own
-            // rather than a place in the words column, which a 300 pt card
-            // leaves about 120 pt of once the icon, the … and Connect have
-            // had theirs — not enough to say "Open System Settings…"
-            // without an ellipsis of its own. The 32 pt inset is the icon
-            // and its spacing, so the button starts under the words.
+            // rather than a place in the words column, which a Mac's panel
+            // leaves about 100 to 150 pt of once the icon, the … and
+            // Connect have had theirs — in the narrower panel, not enough
+            // to say "Open System Settings…" without an ellipsis of its
+            // own. The 32 pt inset is the icon and its spacing, so the
+            // button starts under the words.
             //
             // From the menu the window opens first, as Forget Connection…
             // does: the File System Extensions remedy can only reach Login
@@ -571,7 +612,7 @@ struct RotorFSFolderRowView: View {
                         "folder-row-remedy-\(row.trustID.uuidString.lowercased())-\(row.shareID.uuidString.lowercased())")
             }
             // Forget Connection… takes the same line for the same reason:
-            // at the trailing edge of a 300 pt card the title was cut to
+            // at the row's trailing edge its title would be cut to
             // "Forget Connec…" inside its own button. Under the sentence
             // that says the folder is gone it has the card's width, and it
             // reads as the answer to that sentence.
@@ -590,7 +631,7 @@ struct RotorFSFolderRowView: View {
         }
         .padding(.vertical, style.verticalPadding)
         .contentShape(Rectangle())
-        .rotorFSHelp(row.interruptionWarning ?? locationHelp)
+        .rotorFSContainerHelp(row.interruptionWarning ?? locationHelp)
         .rotorFSSelectable(
             style == .card && store.selection ==
                 .folder(trustID: row.trustID, shareID: row.shareID)
@@ -634,9 +675,9 @@ struct RotorFSFolderRowView: View {
     }
 
     /// The row's tooltip while nothing is wrong: where the volume is on
-    /// this Mac, then how it is disconnected. The path left the row's
-    /// lines, so this is where a reader who wants it finds it without a
-    /// menu.
+    /// this Mac, then how it is disconnected. The path is not one of the
+    /// row's lines, so this is where a reader who wants it finds it
+    /// without a menu.
     private var locationHelp: String? {
         let lines = [
             locationLine.map { "In Finder at \($0)." },
@@ -656,8 +697,8 @@ struct RotorFSFolderRowView: View {
     /// the dismissals, and the guidelines ask for the same commands in the
     /// main interface. `ellipsis.circle` is the system's "more actions"
     /// glyph, borderless, one step smaller than the card's details button.
-    /// It is always drawn: shown only under the pointer, the row gave no
-    /// sign that it had commands at all.
+    /// It is always drawn: shown only under the pointer, it would leave
+    /// the row with no sign that it has commands at all.
     private var menuButton: some View {
         Menu {
             menuItems
@@ -723,14 +764,15 @@ struct RotorFSFolderRowView: View {
                 .disabled(connectDisabledReason != nil)
                 .rotorFSHelp(connectDisabledReason)
                 .accessibilityLabel("Reconnect \(row.name)")
-                .accessibilityHint("Opens the folder in Finder again.")
+                .accessibilityHint(connectHint(
+                    "Opens the folder in Finder again."))
         } else if row.offersUpgrade {
             // The folder is in Finder and working; the note beside it names
             // the faster link, and Show in Finder stays in the row's menu.
             Button("Use Faster Link", action: upgrade)
                 .controlSize(.small)
-                .disabled(connectDisabledReason != nil)
-                .rotorFSHelp(connectDisabledReason)
+                .disabled(store.windowModalActionReason != nil)
+                .rotorFSHelp(store.windowModalActionReason)
                 .accessibilityLabel("Use a faster link for \(row.name)")
                 .accessibilityHint(
                     "Upgrades the connection to the faster link without ejecting the folder.")
@@ -740,7 +782,7 @@ struct RotorFSFolderRowView: View {
                 .disabled(connectDisabledReason != nil)
                 .rotorFSHelp(connectDisabledReason)
                 .accessibilityLabel("Connect \(row.name)")
-                .accessibilityHint("Opens the folder in Finder.")
+                .accessibilityHint(connectHint("Opens the folder in Finder."))
         } else if row.connectionState.isTransitioning {
             ProgressView()
                 .controlSize(.mini)
@@ -769,6 +811,9 @@ struct RotorFSFolderRowView: View {
         if row.reconnectsOnItsOwn, row.offersReconnect {
             Button("Reconnect Now", action: reconnect)
                 .disabled(connectDisabledReason != nil)
+                .rotorFSHelp(connectDisabledReason)
+                .accessibilityHint(connectHint(
+                    "Opens the folder in Finder again."))
         }
         if row.canDismissInterruption {
             Button("Dismiss Interruption Warning") {
@@ -838,12 +883,23 @@ struct RotorFSFolderRowView: View {
             store.windowModalActionReason != nil
     }
 
-    /// Why Connect is refused right now. Only the window's own asking:
-    /// Connect takes no service-action lock, and `offersConnect` has
-    /// already withdrawn the button when the service is away or an
-    /// inventory has no current truth, so the wider gate above would
-    /// newly kill it during an unrelated change.
-    private var connectDisabledReason: String? { store.windowModalActionReason }
+    /// Why Connect, Reconnect and Reconnect Now are refused right now: the
+    /// window's own asking, or Finder integration that is not on. Not the
+    /// wider gate above: Connect takes no service-action lock, and
+    /// `offersConnect` has already withdrawn the button when the service
+    /// is away or an inventory has no current truth, so that gate would
+    /// newly kill it during an unrelated change. Use Faster Link reads
+    /// the window's asking alone: its folder is already in Finder.
+    private var connectDisabledReason: String? {
+        store.folderConnectDisabledReason
+    }
+
+    /// What VoiceOver says after the button's name: the reason it is
+    /// unavailable while there is one, since a tooltip is not read to
+    /// someone who cannot hover, and what the press does otherwise.
+    private func connectHint(_ enabledHint: String) -> String {
+        connectDisabledReason.map(RotorFSReportCode.display) ?? enabledHint
+    }
 }
 
 // MARK: - A folder this Mac shares

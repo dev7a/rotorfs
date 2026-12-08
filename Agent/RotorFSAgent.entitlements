@@ -15,6 +15,7 @@
     <key>com.apple.security.application-groups</key>
     <array>
         <string>$(AppIdentifierPrefix)com.dev7a.RotorFS.ipc</string>
+        <string>$(AppIdentifierPrefix)rotorfs</string>
     </array>
     <key>keychain-access-groups</key>
     <array>

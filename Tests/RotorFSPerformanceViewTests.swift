@@ -107,15 +107,16 @@ private enum RotorFSPerformanceViewTests {
         weightedModel.consume(RotorFSServicePerformanceSnapshot(
             sampledAtNanoseconds: 8_000_000_000,
             state: .disconnected, counters: [], transports: [], detail: nil))
+        let weightedHistory = weightedModel.projection(seconds: 60).link.points
         let weightedSegments = RotorFSPerformanceHistoryGeometry.segments(
-            points: weightedModel.history,
+            points: weightedHistory,
             value: \.readBytesPerSecond,
             scale: 150,
             windowEndNanoseconds:
                 weightedModel.historyWindowEndNanoseconds,
             size: CGSize(width: 600, height: 100))
         check(
-            weightedModel.history[1].readBytesPerSecond == 150 &&
+            weightedHistory[1].readBytesPerSecond == 150 &&
                 weightedSegments.count == 2 &&
                 weightedSegments[0].count == 2 &&
                 weightedSegments[1].count == 1 &&
@@ -328,7 +329,7 @@ private enum RotorFSPerformanceViewTests {
                 "the chart and the sparkline announce the latest rates the same way")
         }
         check(
-            model.peakBytesPerSecond == 1_000_000_000,
+            model.projection(seconds: 60).link.peak == 1_000_000_000,
             "the peak is the highest rate in the window")
         let peakModel = RotorFSPerformanceModel()
         peakModel.consume(RotorFSServicePerformanceSnapshot(
@@ -354,12 +355,12 @@ private enum RotorFSPerformanceViewTests {
             transports: ["rdma"], detail: nil))
         check(
             peakModel.writeBytesPerSecond == 50 &&
-                peakModel.peakBytesPerSecond == 900,
+                peakModel.projection(seconds: 60).link.peak == 900,
             "the peak outlives the sample that set it while it stays in the window")
         peakModel.markPollingFailure(
             "gone", sampledAtNanoseconds: 70_000_000_000)
         check(
-            peakModel.peakBytesPerSecond == 0,
+            peakModel.projection(seconds: 60).link.peak == 0,
             "the peak leaves with the window")
 
         // The band is a shape rather than two strokes: the samples are
@@ -406,7 +407,7 @@ private enum RotorFSPerformanceViewTests {
                     in: plotted).count == 1,
             "the sparkline plots the chart geometry inside its band — three points in from either edge, the peak line to the baseline — with the same runs and markers")
 
-        // The rest of the artboard's numbers, held here rather than only
+        // The rest of the sparkline's numbers, held here rather than only
         // derived from: every expectation above is written in these
         // constants and so cannot see one of them move.
         check(
@@ -416,7 +417,7 @@ private enum RotorFSPerformanceViewTests {
                 RotorFSSparkline.endDotRadius == 2.5 &&
                 RotorFSSparkline.baselineWidth == 1 &&
                 RotorFSSparkline.areaOpacity == 0.28,
-            "the drawing keeps the artboard's numbers: the plot three points in and four down, a 1.5 pt line, a 2.5 pt dot, a 1 pt hairline and a wash at 0.28")
+            "the drawing keeps its numbers: the plot three points in and four down, a 1.5 pt line, a 2.5 pt dot, a 1 pt hairline and a wash at 0.28")
 
         // The ends of the plot rect, measured on a run of two: the peak
         // touches the peak line and zero lands on the baseline, where the
@@ -530,11 +531,10 @@ private enum RotorFSPerformanceViewTests {
                     "Studio · Unavailable",
             "a resume replaces Not connected and nothing else")
 
-        // One Mac's own minute, from the same points its sparkline is
-        // drawn from: the Analytics row prints these bytes beside that
-        // line, so the two have to describe one window. The aggregate is
-        // larger by what no single Mac owns — here the share two Macs are
-        // reading, which the Agent attributes to neither.
+        // One Mac's own minute, as the Agent projects it: its bytes are the
+        // sum of its own points, so they and its line describe one window.
+        // The aggregate is larger by what no single Mac owns — here the
+        // share two Macs are reading, which the Agent attributes to neither.
         let attributed = RotorFSPerformanceModel()
         let busy = UUID()
         let idle = UUID()
@@ -562,21 +562,20 @@ private enum RotorFSPerformanceViewTests {
                 ],
                 transports: ["rdma"], detail: nil))
         }
-        let busyBytes = attributed.recentBytes(for: busy)
-        let idleBytes = attributed.recentBytes(for: idle)
+        let minute = attributed.projection(seconds: 60)
+        let busyMinute = minute.byTrust[busy]
         check(
-            busyBytes.read == 2_000 && busyBytes.written == 800,
+            busyMinute?.readBytes == 2_000 && busyMinute?.writtenBytes == 800 &&
+                busyMinute?.readBytes ==
+                    busyMinute?.points.reduce(0) { $0 + $1.readBytes },
             "a Mac's minute is the sum of its own history points")
         check(
-            idleBytes.read == 0 && idleBytes.written == 0 &&
-                attributed.history(for: idle).isEmpty,
-            "a Mac with no attributed bytes in the window reads zero")
+            minute.byTrust[idle] == nil,
+            "a Mac with no attributed bytes in the window has no minute of its own")
         check(
-            attributed.recentReadBytes == 22_000 &&
-                attributed.recentWrittenBytes == 4_800 &&
-                attributed.recentReadBytes > busyBytes.read &&
-                attributed.recentWrittenBytes > busyBytes.written,
-            "the aggregate also carries what no single Mac owns, so the rows do not sum to it")
+            minute.link.readBytes == 22_000 &&
+                minute.link.writtenBytes == 4_800,
+            "the aggregate also carries what no single Mac owns, so the Macs' minutes do not sum to it")
         // VoiceOver hears the same breaks the chart draws: one series per
         // run and direction, a lone sample a discrete point, and the
         // plain names when nothing is broken.

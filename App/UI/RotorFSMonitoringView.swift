@@ -9,10 +9,10 @@ import SwiftUI
 /// Folder… every page carries; the toolbar's switcher and the View menu
 /// reach the page itself.
 ///
-/// The page promises no sum. The aggregate is the link's and the BY MAC
-/// rows are what each Mac owns; a folder two or more Macs have open at
-/// once belongs to no one Mac, and the current part of that remainder is
-/// the one row under SHARED BY TWO OR MORE MACS.
+/// The page promises no sum. The aggregate is the link's and the rows
+/// under "By Mac" are what each Mac owns; a folder two or more Macs have
+/// open at once belongs to no one Mac, and the current part of that
+/// remainder is the one row under "Shared by two or more Macs".
 struct RotorFSMonitoringView: View {
     /// What the sessions table lists, as the header over it.
     static let sessionsCaption = "Using this Mac\u{2019}s folders now"
@@ -97,7 +97,7 @@ struct RotorFSMonitoringView: View {
                 // Each gauge fills towards the most its own direction
                 // reached in the range shown, and says so under it. On
                 // the chart's shared axis a write of 200 MB/s beside a
-                // read of 7 GB/s was a dot.
+                // read of 7 GB/s would fill a sliver of its ring.
                 VStack(spacing: 0) {
                     RotorFSMonitoringDial(
                         title: "Read", systemImage: "arrow.down",
@@ -122,7 +122,7 @@ struct RotorFSMonitoringView: View {
             .frame(height: Self.chartHeight)
             rangeFooter
         }
-        .rotorFSCard(width: nil)
+        .rotorFSCard()
     }
 
     /// The parts: a row per Mac, the folders no one Mac owns, and the
@@ -150,7 +150,7 @@ struct RotorFSMonitoringView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .rotorFSCard(width: nil)
+        .rotorFSCard()
     }
 
     /// The most one direction reached in the range shown, which is what
@@ -272,9 +272,9 @@ struct RotorFSMonitoringView: View {
         }
     }
 
-    /// One row per Mac the model attributes bytes to, in the Mac column's
-    /// own order. A disconnected Mac remains while the selected range
-    /// still contains its attributed history.
+    /// One row per Mac the model attributes bytes to, in the order the
+    /// Macs view's Other Macs list has them. A disconnected Mac remains
+    /// while the selected range still contains its attributed history.
     private var macRows: [(card: RotorFSMacCardPresentation, trustID: UUID)] {
         store.macCards.compactMap { card in
             guard card.isTrusted, let trustID = card.trustID,
@@ -417,7 +417,7 @@ struct RotorFSMonitoringView: View {
             RotorFSCardCaption(Self.sessionsCaption)
             table
         }
-        .rotorFSCard(width: nil)
+        .rotorFSCard()
         // A session that ends leaves the selection, so a later session
         // with the same share and Mac does not come back selected. Watched
         // here rather than on the table, which is gone while a state line
@@ -716,9 +716,9 @@ struct RotorFSMonitoringChart: View {
     /// Whether the chart can hold keyboard focus yet: at once where Tab
     /// moves between controls (Keyboard Navigation in System Settings),
     /// and otherwise only once it has been clicked. It is the one
-    /// focusable view on the page, so a window that opened on Monitoring
-    /// gave it the focus, and drew the focus ring round the chart, before
-    /// anyone had touched it.
+    /// focusable view on the page, so without this a window that opens on
+    /// Monitoring would give it the focus, and draw the focus ring round
+    /// the chart, before anyone has touched it.
     @State private var takesFocus = NSApplication.shared.isFullKeyboardAccessEnabled
     @Environment(\.rotorFSLinkColors) private var linkColors
 
@@ -1111,5 +1111,45 @@ struct RotorFSMonitoringChart: View {
             RoundedRectangle(cornerRadius: 8).strokeBorder(.separator)
         }
         .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+    }
+}
+
+// MARK: - Rates
+
+/// One of the two things a link carries. The arrow, its colour, the word
+/// and what VoiceOver says of a rate are one decision wherever RotorFS
+/// prints one.
+enum RotorFSRateSeries: Sendable {
+    case read
+    case write
+
+    var systemImage: String { self == .read ? "arrow.down" : "arrow.up" }
+    func tint(_ colors: RotorFSLinkColors) -> Color {
+        self == .read ? colors.read : colors.write
+    }
+    var title: String { self == .read ? "Read" : "Write" }
+    var spokenPrefix: String { self == .read ? "Reading" : "Writing" }
+}
+
+/// "↓ 5.63 GB/s": the arrow in the series colour, the number in tabular
+/// digits, in the compact form the menu's Mac line uses too. Drawn down
+/// Monitoring's By Mac rows.
+struct RotorFSRatePair: View {
+    let series: RotorFSRateSeries
+    let rate: Double
+    @Environment(\.rotorFSLinkColors) private var colors
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: series.systemImage)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(series.tint(colors))
+                .accessibilityHidden(true)
+            Text(RotorFSPerformanceUnits.compactRate(rate))
+                .font(.callout.monospacedDigit())
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            "\(series.spokenPrefix) \(RotorFSPerformanceUnits.compactRate(rate))")
     }
 }

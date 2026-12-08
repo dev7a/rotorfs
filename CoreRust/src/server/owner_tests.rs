@@ -12,6 +12,8 @@ struct Effects {
     calls: Mutex<Vec<(&'static str, usize)>>,
     ready: Mutex<Vec<bool>>,
     written: Mutex<Vec<Vec<u8>>>,
+    /// Each control result's code, None for a success.
+    results: Mutex<Vec<Option<String>>>,
     join_gate: Mutex<Option<Gate>>,
     metadata_finish_on_join: Mutex<Option<(Reference, usize)>>,
     released: Arc<AtomicUsize>,
@@ -197,8 +199,8 @@ unsafe extern "C" fn transport(_: *mut c_void, _: *mut c_void, _: u32, _: *mut T
 }
 unsafe extern "C" fn free_transport(_: *mut c_void) {}
 /// A connection's projection for a lane over made-up verbs (ibv::fake): its
-/// channel `native` and operation table, and no stop flag. LaneContexts::new
-/// builds the lane's contexts from it, as a connection does.
+/// channel `native` and operation table, and no stop flag. A session's read
+/// context takes its stop flag from it, as a connection's does.
 fn projection(native: *mut c_void, operations: &'static crate::server_operations::Io) -> Transport {
     Transport {
         native,
@@ -229,13 +231,26 @@ unsafe extern "C" fn event(
     ));
 }
 unsafe extern "C" fn result(
-    _: *mut c_void,
+    p: *mut c_void,
     _: *const u8,
-    _: *const std::ffi::c_char,
+    error: *const std::ffi::c_char,
     _: bool,
     _: bool,
     _: bool,
 ) {
+    let code = if error.is_null() {
+        None
+    } else {
+        // SAFETY: the owner's terminated static code.
+        Some(
+            unsafe { CStr::from_ptr(error) }
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        )
+    };
+    // SAFETY: fixture context retained for the whole result effect.
+    unsafe { native(p) }.results.lock().unwrap().push(code);
 }
 unsafe extern "C" fn release(p: *mut c_void) {
     // SAFETY: final release consumes the one fixture allocation after all borrowers.
@@ -255,6 +270,7 @@ fn server_with_page(page: Option<crate::telemetry::Writer>) -> Arc<Server> {
         calls: Mutex::new(Vec::new()),
         ready: Mutex::new(Vec::new()),
         written: Mutex::new(Vec::new()),
+        results: Mutex::new(Vec::new()),
         join_gate: Mutex::new(None),
         metadata_finish_on_join: Mutex::new(None),
         released: Arc::new(AtomicUsize::new(0)),
@@ -274,6 +290,7 @@ fn server_with_page(page: Option<crate::telemetry::Writer>) -> Arc<Server> {
             clock,
             random,
             routes,
+            endpoint: crate::endpoint::create_server,
             transport,
             drop_transport: free_transport,
             session_event: event,
@@ -340,6 +357,19 @@ fn lane_hello(e: &Entry) -> Hello {
     h.0[64..96].copy_from_slice(&e.session.secret);
     h.0[96] = 3;
     h.0[112] = 4;
+    h
+}
+/// The hello of write lane `lane` of `count` of the session of `e`, on the
+/// link of the read lane whose hello is `reader`.
+fn write_lane_hello(e: &Entry, reader: &Hello, lane: u32, count: u32) -> Hello {
+    let mut h = reader.clone();
+    let flags = protocol::TLShareFlagWriteLane
+        | protocol::TLShareFlagReadWrite
+        | protocol::TLShareFlagAttach;
+    h.0[8..12].copy_from_slice(&(flags as u32).to_be_bytes());
+    h.0[12..16].copy_from_slice(&((count << 16) | lane).to_be_bytes());
+    h.0[48..64].copy_from_slice(&e.session.identifier);
+    h.0[64..96].copy_from_slice(&e.session.secret);
     h
 }
 #[test]
@@ -452,11 +482,45 @@ fn failed_join_retains_token_and_fences_reauthorization() {
     effects(&server).join_error.store(0, Ordering::SeqCst);
     assert!(server.join_reference(r, None).is_ok());
 }
+/// An add that names another device for a peer whose session is running is
+/// accepted and leaves its entry as it was. A removal that could not join
+/// the peer's worker leaves the entry denied and busy, and an add for that
+/// peer is refused as busy.
+#[test]
+fn an_add_is_busy_only_for_a_peer_whose_removal_has_not_finished() {
+    let server = server();
+    let r = prepare(&server, false, true);
+    let mut add = [0; 188];
+    add[0..4].copy_from_slice(&(protocol::TLShareServerControlMagic as u32).to_be_bytes());
+    add[4..8].copy_from_slice(&(protocol::TLShareServerControlVersion as u32).to_be_bytes());
+    add[8..12]
+        .copy_from_slice(&(protocol::TLShareServerControlAddTrustedPeer as u32).to_be_bytes());
+    add[27] = 1;
+    add[28..44].copy_from_slice(&server.share);
+    add[44..60].copy_from_slice(&identity().trust);
+    add[60..124].copy_from_slice(&identity().fingerprint);
+    add[124..132].copy_from_slice(b"rdma_en9");
+    server.control(&add);
+    {
+        let mut s = server.lock();
+        let e = s.resolve_mut(r).unwrap();
+        assert!(e.authorized && e.session.resumable && e.device == [0; 64]);
+        e.authorized = false;
+    }
+    server.control(&add);
+    assert_eq!(
+        *effects(&server).results.lock().unwrap(),
+        [None, Some("peer_busy".to_owned())]
+    );
+    assert!(server.lock().resolve(r).is_some_and(|e| !e.authorized));
+}
+/// Every lane a session can have beside its primary, its read lanes and
+/// its write lanes alike.
 #[test]
 fn parent_cancels_every_lane_before_any_join_and_fences_failed_retirement() {
     let server = server();
     let r = prepare(&server, true, true);
-    let mut channels: Vec<Box<TestChannel>> = (1..=3)
+    let mut channels: Vec<Box<TestChannel>> = (1..=LANE_SLOTS)
         .map(|id| {
             Box::new(TestChannel {
                 owner: Arc::as_ptr(&server),
@@ -494,18 +558,12 @@ fn parent_cancels_every_lane_before_any_join_and_fences_failed_retirement() {
         assert!(e.lanes.iter().all(Option::is_some));
     }
     let calls = effects(&server).calls.lock().unwrap().clone();
-    assert_eq!(
-        &calls[..7],
-        &[
-            ("capture", 1),
-            ("capture", 2),
-            ("capture", 3),
-            ("cancel", 1),
-            ("cancel", 2),
-            ("cancel", 3),
-            ("join", 1)
-        ]
-    );
+    let expected: Vec<_> = (1..=LANE_SLOTS)
+        .map(|id| ("capture", id))
+        .chain((1..=LANE_SLOTS).map(|id| ("cancel", id)))
+        .chain([("join", 1)])
+        .collect();
+    assert_eq!(&calls[..expected.len()], &expected[..]);
     assert_eq!(server.join_reference(r, None), Err(libc::EDEADLK));
     effects(&server).join_error.store(0, Ordering::SeqCst);
     assert!(server.stop_lanes(r).is_ok());
@@ -678,6 +736,235 @@ fn auxiliary_admission_rejects_mismatched_routes_flags_lanes_and_credentials() {
             server.start_lane(e, r, Channel(ptr::null_mut()), hello),
             Err(libc::EBUSY)
         );
+    }
+}
+/// A session with one read lane takes one write lane, on its primary's
+/// link: the hello is writable, carries the session's ID and secret, counts
+/// one lane, and has the primary's GIDs and link ID. The session is live,
+/// writable and over RDMA, and the lane's slot is free.
+#[test]
+fn write_lane_admission_binds_the_session_its_link_and_its_slot() {
+    let none = || Channel(ptr::null_mut());
+    let server = server();
+    let r = prepare(&server, false, true);
+    let mut s = server.lock();
+    let e = s.resolve_mut(r).unwrap();
+    e.connected = true;
+    let primary = e.hello.clone();
+    let hello = write_lane_hello(e, &primary, 0, 1);
+    // The trust, the session's ID and its secret.
+    for at in [32, 48, 64] {
+        let mut bad = hello.clone();
+        bad.0[at] ^= 1;
+        assert_eq!(
+            server.start_write_lane(e, r, none(), bad),
+            Err(libc::EACCES),
+            "byte {at}"
+        );
+    }
+    // A hello that does not write.
+    let mut bad = hello.clone();
+    let flags = protocol::TLShareFlagWriteLane | protocol::TLShareFlagAttach;
+    bad.0[8..12].copy_from_slice(&(flags as u32).to_be_bytes());
+    assert_eq!(
+        server.start_write_lane(e, r, none(), bad),
+        Err(libc::EACCES)
+    );
+    // One write lane for the session's one read lane, and no other count
+    // or number.
+    for geometry in [0, 2u32 << 16, (1u32 << 16) | 1, (2u32 << 16) | 1] {
+        let mut bad = hello.clone();
+        bad.0[12..16].copy_from_slice(&geometry.to_be_bytes());
+        assert_eq!(
+            server.start_write_lane(e, r, none(), bad),
+            Err(libc::EACCES),
+            "geometry {geometry:#x}"
+        );
+    }
+    // Another link than its read lane's: either GID, or the link's ID.
+    for at in [96, 112, 128] {
+        let mut bad = hello.clone();
+        bad.0[at] ^= 1;
+        assert_eq!(
+            server.start_write_lane(e, r, none(), bad),
+            Err(libc::EACCES),
+            "byte {at}"
+        );
+    }
+    // A session not yet connected, and one over TCP.
+    e.connected = false;
+    assert_eq!(
+        server.start_write_lane(e, r, none(), hello.clone()),
+        Err(libc::EACCES)
+    );
+    e.connected = true;
+    e.tcp = true;
+    assert_eq!(
+        server.start_write_lane(e, r, none(), hello.clone()),
+        Err(libc::EACCES)
+    );
+    e.tcp = false;
+    // Valid admission reaches the actual native launch; a failed launch
+    // leaves no membership in the row.
+    let slot = write_lane_slot(0);
+    assert_eq!(
+        server.start_write_lane(e, r, none(), hello.clone()),
+        Err(libc::EAGAIN)
+    );
+    assert!(e.lanes.iter().all(Option::is_none));
+    e.lanes[slot] = Some(Lane {
+        channel: none(),
+        hello: hello.clone(),
+        worker: Worker::default(),
+        stopping: false,
+    });
+    assert_eq!(
+        server.start_write_lane(e, r, none(), hello),
+        Err(libc::EBUSY)
+    );
+}
+/// A session that does not write takes no write lane.
+#[test]
+fn a_read_only_session_takes_no_write_lane() {
+    let server = server();
+    let r = prepare(&server, false, false);
+    let mut s = server.lock();
+    let e = s.resolve_mut(r).unwrap();
+    e.connected = true;
+    let primary = e.hello.clone();
+    let hello = write_lane_hello(e, &primary, 0, 1);
+    assert_eq!(
+        server.start_write_lane(e, r, Channel(ptr::null_mut()), hello),
+        Err(libc::EACCES)
+    );
+}
+/// A session with two read lanes takes two write lanes, each on the link
+/// of the read lane of its number: write lane 1 joins once read lane 1 has,
+/// with that lane's GIDs, and while it runs.
+#[test]
+fn a_write_lane_joins_the_read_lane_of_its_number() {
+    let none = || Channel(ptr::null_mut());
+    let server = server();
+    let r = prepare(&server, true, true);
+    let mut s = server.lock();
+    let e = s.resolve_mut(r).unwrap();
+    e.connected = true;
+    let primary = e.hello.clone();
+    // One write lane for each read lane: a count of one is refused.
+    let alone = write_lane_hello(e, &primary, 0, 1);
+    assert_eq!(
+        server.start_write_lane(e, r, none(), alone),
+        Err(libc::EACCES)
+    );
+    let first = write_lane_hello(e, &primary, 0, 2);
+    assert_eq!(
+        server.start_write_lane(e, r, none(), first),
+        Err(libc::EAGAIN)
+    );
+    // Write lane 1 before read lane 1 has joined.
+    let reader = lane_hello(e);
+    let second = write_lane_hello(e, &reader, 1, 2);
+    assert_eq!(
+        server.start_write_lane(e, r, none(), second.clone()),
+        Err(libc::EACCES)
+    );
+    e.lanes[0] = Some(Lane {
+        channel: none(),
+        hello: reader,
+        worker: Worker::default(),
+        stopping: false,
+    });
+    assert_eq!(
+        server.start_write_lane(e, r, none(), second.clone()),
+        Err(libc::EAGAIN)
+    );
+    // Write lane 1 on the primary's link, where write lane 0 belongs.
+    let stray = write_lane_hello(e, &primary, 1, 2);
+    assert_eq!(
+        server.start_write_lane(e, r, none(), stray),
+        Err(libc::EACCES)
+    );
+    // Its read lane is stopping.
+    e.lanes[0].as_mut().unwrap().stopping = true;
+    assert_eq!(
+        server.start_write_lane(e, r, none(), second),
+        Err(libc::EACCES)
+    );
+}
+/// A write lane holds its session's authority as a read lane does, while
+/// the session writes and the lane is not stopping. A failure it reports
+/// ends the session's resume: a session with one read lane is resumable,
+/// and a write that failed on its write lane must not be sent again.
+#[test]
+fn a_write_lane_holds_its_sessions_authority_and_ends_its_resume() {
+    let server = server();
+    let r = prepare(&server, false, true);
+    let slot = write_lane_slot(0);
+    {
+        let mut s = server.lock();
+        let e = s.resolve_mut(r).unwrap();
+        e.connected = true;
+        let primary = e.hello.clone();
+        e.lanes[slot] = Some(Lane {
+            channel: Channel(ptr::null_mut()),
+            hello: write_lane_hello(e, &primary, 0, 1),
+            worker: Worker::default(),
+            stopping: false,
+        });
+        assert!(Server::lane_authorized(e, r, slot));
+        assert!(e.session.resumable);
+    }
+    assert!(server.admitted(Role::Lane(r, slot)));
+    server.no_resume(Role::Lane(r, slot));
+    let mut s = server.lock();
+    let e = s.resolve_mut(r).unwrap();
+    assert!(!e.session.resumable);
+    e.session.writable = false;
+    assert!(!Server::lane_authorized(e, r, slot));
+    e.session.writable = true;
+    assert!(Server::lane_authorized(e, r, slot));
+    e.lanes[slot].as_mut().unwrap().stopping = true;
+    assert!(!Server::lane_authorized(e, r, slot));
+}
+/// A lane and the metadata sibling each run on a thread of their own, so
+/// either can say its session is not to be resumed after the primary left
+/// and the resume grace began. The session ends then, as it does when the
+/// two come in the other order: no expiry finds a session that is not
+/// resumable and has a deadline.
+#[test]
+fn no_resume_after_the_primary_left_ends_the_session() {
+    for (metadata, late) in [(false, false), (false, true), (true, false), (true, true)] {
+        let server = server();
+        let r = prepare(&server, false, true);
+        let role = if metadata {
+            Role::Metadata(r)
+        } else {
+            Role::Lane(r, write_lane_slot(0))
+        };
+        if late {
+            crate::server::connection::disconnected(&server, Role::Primary(r));
+            {
+                let s = server.lock();
+                let e = s.resolve(r).unwrap();
+                assert!(e.session.resumable && e.session.deadline > 0.);
+                assert!(e.session.filesystem.is_some(), "the grace keeps it");
+            }
+            server.no_resume(role);
+        } else {
+            server.no_resume(role);
+            {
+                let s = server.lock();
+                let e = s.resolve(r).unwrap();
+                assert!(!e.session.resumable && e.session.filesystem.is_some());
+            }
+            crate::server::connection::disconnected(&server, Role::Primary(r));
+        }
+        assert!(
+            server.lock().resolve(r).unwrap().session.invalidated(),
+            "metadata {metadata}, late {late}"
+        );
+        server.expire();
+        assert!(server.lock().resolve(r).unwrap().session.invalidated());
     }
 }
 #[test]
@@ -909,14 +1196,15 @@ fn terminal_queries_and_refusals_finish_only_after_successful_complete_writes() 
             effects(&server).written.lock().unwrap().len(),
             if mode == 1 || mode == 2 { 2 } else { 1 }
         );
-        // No reply, admitted or refused, carries the share's size and free
-        // space: they go only in a STAT_FS reply.
+        // No reply, admitted or refused, names a link or a channel: a
+        // query, a TCP session and a refusal serve no RDMA lane.
         let written = effects(&server).written.lock().unwrap();
         let config = written
             .iter()
             .find(|w| w.len() == size_of::<protocol::TLShareConfigWire>())
             .unwrap();
         assert!(config[36..52].iter().all(|b| *b == 0), "mode {mode}");
+        assert_eq!(config[120..124], [0; 4], "mode {mode}");
     }
     for error in [0, libc::EPIPE] {
         let server = server();
@@ -1199,6 +1487,8 @@ fn metadata_tls_grant_echoes_parent_identity_without_creating_rdma_resources() {
     // The config's fields sit at TLShareConfigWire's offsets.
     let field = |at: usize, length: usize| &config[at..][..length];
     let word = |at: usize| u32::from_be_bytes(field(at, 4).try_into().unwrap()) as u64;
+    // The sibling serves no RDMA lane, so its config names no channel.
+    assert_eq!(word(offset_of!(protocol::TLShareConfigWire, channel)), 0);
     assert_eq!(
         word(offset_of!(protocol::TLShareConfigWire, ackEveryBatches)),
         protocol::TLShareAckEveryBatches as u64
@@ -1207,14 +1497,10 @@ fn metadata_tls_grant_echoes_parent_identity_without_creating_rdma_resources() {
         word(offset_of!(protocol::TLShareConfigWire, nameLength)),
         server.name.len() as u64
     );
-    // No space: the share's size and free space go only in a STAT_FS reply.
+    // And no link.
     assert_eq!(
-        field(offset_of!(protocol::TLShareConfigWire, totalBytes), 8),
-        &[0; 8]
-    );
-    assert_eq!(
-        field(offset_of!(protocol::TLShareConfigWire, freeBytes), 8),
-        &[0; 8]
+        field(offset_of!(protocol::TLShareConfigWire, linkID), 16),
+        &[0; 16]
     );
     assert_eq!(
         field(offset_of!(protocol::TLShareConfigWire, shareID), 16),
@@ -1392,11 +1678,8 @@ fn metadata_failure_denies_before_cancel_and_parent_joins_child_before_release()
 #[path = "metadata_tests.rs"]
 mod metadata_operations_tests;
 
-#[path = "uplink_tests.rs"]
-mod uplink_operations_tests;
-
-#[path = "wire_tests.rs"]
-mod wire_model_tests;
+#[path = "cell_wire_tests.rs"]
+mod cell_wire_model_tests;
 
 #[test]
 fn parent_led_metadata_retirement_preserves_single_lane_resume_credentials() {
@@ -1475,6 +1758,7 @@ mod production {
     use super::*;
     use crate::big_endian::{u32_at, u64_at};
     use crate::channel::ChannelIo;
+    use crate::{link_client, links};
     use std::{
         ffi::CString,
         io::{Read, Write},
@@ -1543,8 +1827,11 @@ mod production {
         }
     }
     const SHARE: [u8; 16] = [8; 16];
-    fn hello(trust: [u8; 16], flags: u64) -> [u8; 128] {
-        let mut hello = [0; 128];
+    /// A hello's size: 128 bytes through the server GID, then the link ID.
+    const HELLO: usize = size_of::<protocol::TLShareHelloWire>();
+    const _: () = assert!(HELLO == 144);
+    fn hello(trust: [u8; 16], flags: u64) -> [u8; HELLO] {
+        let mut hello = [0; HELLO];
         hello[0..4].copy_from_slice(&(protocol::TLShareHelloMagic as u32).to_be_bytes());
         hello[4..8].copy_from_slice(&(protocol::TLShareProtocolVersion as u32).to_be_bytes());
         hello[8..12].copy_from_slice(&(flags as u32).to_be_bytes());
@@ -1552,7 +1839,7 @@ mod production {
         hello[32..48].copy_from_slice(&trust);
         hello
     }
-    fn resume(trust: [u8; 16], config: &[u8; 204]) -> [u8; 128] {
+    fn resume(trust: [u8; 16], config: &[u8; 204]) -> [u8; HELLO] {
         let mut hello = hello(
             trust,
             protocol::TLShareFlagBulkTCP as u64 | protocol::TLShareFlagResume as u64,
@@ -1578,7 +1865,7 @@ mod production {
     fn connect(
         server: &Server,
         fingerprint: &[u8; 64],
-        hello: &[u8; 128],
+        hello: &[u8; HELLO],
     ) -> (UnixStream, [u8; 204]) {
         connect_arriving(server, fingerprint, None, hello)
     }
@@ -1587,7 +1874,7 @@ mod production {
         server: &Server,
         fingerprint: &[u8; 64],
         arrival: Option<&'static CStr>,
-        hello: &[u8; 128],
+        hello: &[u8; HELLO],
     ) -> (UnixStream, [u8; 204]) {
         let (ours, theirs) = socket_pair();
         let socket = Socket::new(ours, *fingerprint);
@@ -2304,7 +2591,8 @@ mod production {
             b"",
         );
         assert_eq!(u32_at(&stat, 8), 0);
-        // An active peer's device change is busy.
+        // An add that names another device leaves a peer whose session is
+        // running alone.
         server.control(&control(
             3,
             protocol::TLShareServerControlAddTrustedPeer as u64,
@@ -2312,6 +2600,16 @@ mod production {
             &peers[0].fingerprint,
             b"rdma_en9",
         ));
+        let stat = request(
+            &mut first,
+            protocol::TLShareOperationStat as u64,
+            0,
+            0,
+            0,
+            0,
+            b"",
+        );
+        assert_eq!(u32_at(&stat, 8), 0);
         server.control(&control(
             4,
             protocol::TLShareServerControlRemoveTrustedPeer as u64,
@@ -2396,6 +2694,11 @@ mod production {
         drop(client);
         assert_eq!(read_only.destroy(), 0);
         let output = read_only.events.text();
+        let accepted = format!(
+            "\"requestID\":\"00000000-0000-0000-0000-000000000003\",\"command\":{},\"success\":true",
+            protocol::TLShareServerControlAddTrustedPeer
+        );
+        assert!(output.contains(&accepted), "{accepted}");
         for text in [
             "share_ready",
             "session_connected",
@@ -2405,7 +2708,6 @@ mod production {
             "wrong_share",
             "not_connected",
             "invalid_request",
-            "peer_busy",
             "read_only",
             "read_write",
             "authenticated_tcp",
@@ -2533,20 +2835,34 @@ mod production {
     /// answers the routes of the channel it arrived on, with no session; an
     /// RDMA hello and an RDMA access query on a Mac with no RDMA device are
     /// refused with ENODEV and no session; a TCP session ends at a frame
-    /// that is not a request.
+    /// that is not a request. An RDMA lane's reply names the cell's length
+    /// and the receives each end keeps posted; every other reply names the
+    /// frames TCP carries.
     #[test]
     fn protocol_refusals_and_route_lists() {
+        let geometry = |reply: &[u8]| (u32_at(reply, 16), u32_at(reply, 20));
+        let frames = (
+            protocol::TLShareSlotBytes as u32,
+            protocol::TLShareDepth as u32,
+        );
         // The RDMA hellos create an endpoint on a server thread, where the
         // made-up librdma finds no device; CREATION keeps the endpoint
         // tests' parked owner out of that creation's reap.
         let _creation = crate::endpoint::tests::CREATION
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // How often the server asked for an endpoint, a queue pair's.
+        static ENDPOINTS: AtomicUsize = AtomicUsize::new(0);
+        fn counted(gid: &[u8; 16], proof: bool) -> crate::endpoint::Setup {
+            ENDPOINTS.fetch_add(1, Ordering::SeqCst);
+            (host::IO.endpoint)(gid, proof)
+        }
         let peers = [peer(0)];
         let hosted = Share {
             read_only: true,
             io: Io {
                 routes: arrival_routes,
+                endpoint: counted,
                 ..host::IO
             },
             ..Share::new(host::tests::temporary_root(), &peers)
@@ -2593,6 +2909,7 @@ mod production {
                 (u32_at(&reply, 8), u32_at(&reply, 12), u32_at(&reply, 116)),
                 (0, 0, 0)
             );
+            assert_eq!(geometry(&reply), frames);
             assert_eq!(reply[124..140], SHARE);
             assert_eq!(reply[140..156], trust(0));
             assert!(reply[156..204].iter().all(|b| *b == 0));
@@ -2609,34 +2926,48 @@ mod production {
             assert!(routes[32..].iter().all(|b| *b == 0));
             assert!(ended(&mut client));
         }
-        for query in [false, true] {
-            let mut rdma = hello(
-                trust(0),
-                if query {
-                    protocol::TLShareFlagAccessQuery as u64
-                        | protocol::TLShareFlagRequireRDMA as u64
-                } else {
-                    0
-                },
-            );
+        assert_eq!(ENDPOINTS.load(Ordering::SeqCst), 0);
+        // An RDMA lane's hello that names no link to attach to, plain and
+        // striped: no lane brings a queue pair of its own, so the server
+        // refuses it and creates none. A query that requires RDMA gets the
+        // queue pair of its route proof, which the made-up librdma has no
+        // device for.
+        let striped = protocol::TLShareFlagStripedRead as u64;
+        for (flags, query) in [
+            (0, false),
+            (striped, false),
+            (
+                protocol::TLShareFlagAccessQuery as u64 | protocol::TLShareFlagRequireRDMA as u64,
+                true,
+            ),
+        ] {
+            let mut rdma = hello(trust(0), flags);
+            if flags == striped {
+                rdma[12..16].copy_from_slice(&(2u32 << 16).to_be_bytes());
+            }
             for (gid, last) in [(96, 1), (112, 2)] {
                 rdma[gid] = 0xfe;
                 rdma[gid + 1] = 0x80;
                 rdma[gid + 15] = last;
             }
             let (mut client, reply) = connect(server, fingerprint, &rdma);
+            // Either refusal names no transport and the frames TCP carries:
+            // the lane's is its admission's, as for any hello that has no
+            // shape a client sends.
             assert_eq!(
                 (u32_at(&reply, 8), u32_at(&reply, 116)),
-                (
-                    libc::ENODEV as u32,
-                    if query {
-                        0
-                    } else {
-                        protocol::TLShareTransportRDMA
-                    }
-                ),
+                (if query { libc::ENODEV } else { libc::EACCES } as u32, 0),
                 "query {query}"
             );
+            assert_eq!(
+                ENDPOINTS.load(Ordering::SeqCst),
+                usize::from(query),
+                "query {query}"
+            );
+            // A refused lane has no channel number and no link.
+            assert_eq!(u32_at(&reply, 120), 0, "query {query}");
+            assert!(reply[36..52].iter().all(|b| *b == 0), "query {query}");
+            assert_eq!(geometry(&reply), frames, "query {query}");
             assert!(reply[156..204].iter().all(|b| *b == 0));
             assert!(ended(&mut client));
         }
@@ -2647,6 +2978,7 @@ mod production {
             u32_at(&reply, 116) as u64,
             protocol::TLShareTransportTCP as u64
         );
+        assert_eq!(geometry(&reply), frames);
         client.write_all(&tcp).unwrap();
         assert!(ended(&mut client));
         assert_eq!(hosted.destroy(), 0);
@@ -2831,5 +3163,348 @@ mod production {
         }
         drop(client);
         assert_eq!(hosted.destroy(), 0);
+    }
+
+    // A link hello at the real owner: how it is admitted beside the
+    // sessions of its trust. Each end of the link is the real one, on a
+    // made-up cable (ibv::fake).
+    /// The GIDs of a route no other test's link takes: its client's and its
+    /// server's.
+    const LINK_CLIENT: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x4c, 1];
+    const LINK_SERVER: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x4c, 2];
+    /// Every object of a made-up device that an owner's retirement destroys.
+    const ALL: u32 = crate::ibv::fake::QUEUE_PAIR
+        | crate::ibv::fake::SEND_QUEUE
+        | crate::ibv::fake::RECEIVE_QUEUE;
+    /// A queue pair's resources, for the one thread that creates them.
+    struct Handed(crate::endpoint::Setup);
+    // SAFETY: a queue pair's resources move whole to the connection that
+    // creates its queue pair, and no other thread uses them.
+    unsafe impl Send for Handed {}
+    /// The queue pair the next link hello's connection creates.
+    static SERVED: Mutex<Option<Handed>> = Mutex::new(None);
+    /// Holds every test that hands a queue pair to a server through SERVED.
+    static CABLE: Mutex<()> = Mutex::new(());
+    /// A link hello's queue pair on the route of `gid`: the one its test
+    /// left, which must be a link's and on that route.
+    fn served(gid: &[u8; 16], proof: bool) -> crate::endpoint::Setup {
+        let left = SERVED.lock().unwrap().take();
+        match left {
+            Some(Handed(setup)) if !proof && setup.peer[20..36] == *gid => setup,
+            _ => crate::endpoint::Setup {
+                error: libc::ENODEV,
+                stage: 3,
+                ..crate::endpoint::Setup::default()
+            },
+        }
+    }
+    /// A server's clock an hour ahead of the channels' own: a deadline the
+    /// server sets ends no wait of a test, so a wait ends when its bytes
+    /// came, when its peer closed, or when it was cancelled.
+    unsafe extern "C" fn late() -> f64 {
+        host::seconds() + 3600.
+    }
+    /// The effects of a server whose link hellos create the queue pair
+    /// their test left.
+    fn linking() -> Io {
+        Io {
+            endpoint: served,
+            clock: late,
+            ..host::IO
+        }
+    }
+    /// The queue pair of `device` as its creation hands it out, on the
+    /// route of `gid`: an owner of the device's objects and of a slab of a
+    /// link's slots, and its local peer record.
+    fn queue_pair(device: &mut crate::ibv::fake::Device, gid: &[u8; 16]) -> crate::endpoint::Setup {
+        let slot = protocol::TLShareCellSlotBytes as usize;
+        let mut peer = [0; size_of::<protocol::TLRangePeerWire>()];
+        peer[0..4].copy_from_slice(&(protocol::TLRangePeerMagic as u32).to_be_bytes());
+        peer[4..8].copy_from_slice(&(protocol::TLRangeProtocolVersion as u32).to_be_bytes());
+        peer[8..10].copy_from_slice(&0x1234u16.to_be_bytes());
+        peer[10..12].copy_from_slice(&1u16.to_be_bytes());
+        peer[16..20].copy_from_slice(&0x200u32.to_be_bytes());
+        peer[20..36].copy_from_slice(gid);
+        crate::endpoint::Setup {
+            created: device.created(links::SLOTS * slot),
+            peer,
+            ..crate::endpoint::Setup::default()
+        }
+    }
+    /// A cable: its wire and the device at each end, the client's first.
+    fn cable() -> (
+        Arc<crate::ibv::fake::Wire>,
+        [Box<crate::ibv::fake::Device>; 2],
+    ) {
+        let entries = protocol::TLShareCellReceiveDepth as usize + 8;
+        crate::ibv::fake::Wire::pair(0x5eed, entries)
+    }
+    /// The link hello of `trust` over the tests' route.
+    fn link_hello(trust: [u8; 16]) -> [u8; HELLO] {
+        let flags = protocol::TLShareFlagAccessQuery
+            | protocol::TLShareFlagRequireRDMA
+            | protocol::TLShareFlagLink;
+        let mut hello = hello(trust, flags as u64);
+        hello[96..112].copy_from_slice(&LINK_CLIENT);
+        hello[112..128].copy_from_slice(&LINK_SERVER);
+        hello
+    }
+    /// What a session holds of its trust's entry: whether it is active and
+    /// connected, whether its worker runs, the flags of its hello, its
+    /// generation, its session's ID and whether it has a channel.
+    fn held(server: &Server, trust: [u8; 16]) -> (bool, bool, bool, u32, u64, [u8; 16], bool) {
+        let state = server.lock();
+        let mut entries = state.entries.iter().flatten();
+        let entry = entries.find(|e| e.identity.trust == trust).unwrap();
+        (
+            entry.active,
+            entry.connected,
+            entry.worker.running,
+            entry.hello.flags(),
+            entry.generation,
+            entry.session.identifier,
+            entry.channel.is_some(),
+        )
+    }
+    /// The admissions of `server` whose workers run, and how many of them
+    /// still hold their channel.
+    fn admissions(server: &Server) -> (usize, usize) {
+        let state = server.lock();
+        let running = state.admissions.iter().flatten();
+        let running: Vec<_> = running.filter(|a| a.worker.running).collect();
+        let holding = running.iter().filter(|a| a.channel.is_some()).count();
+        (running.len(), holding)
+    }
+
+    /// A link hello does not depend on the sessions of its trust. Here the
+    /// trust has a TCP session running on the share when its peer's Agent
+    /// makes a link with a link hello to the share's port, through the
+    /// server's own admission. The link is made at both ends, under the ID
+    /// the server drew; the session's entry is as it was, and the session
+    /// serves its next request.
+    ///
+    /// Both ends are in the process's registry, as an Agent's are, so
+    /// RotorFSLinkProved answers for the client's: the route is proved
+    /// from the link's adoption to its retirement, for the peer and the
+    /// device the link was made on.
+    #[test]
+    fn a_link_hello_is_admitted_beside_its_trusts_running_session() {
+        let _cable = CABLE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let directory = Directory::new("link-hello");
+        std::fs::write(directory.0.join("data"), b"a session beside a link hello").unwrap();
+        let peers = [peer(0)];
+        let hosted = Share {
+            io: linking(),
+            ..Share::new(directory.root(), &peers)
+        }
+        .start();
+        let server = hosted.server();
+        let session = protocol::TLShareFlagBulkTCP as u64 | protocol::TLShareFlagReadWrite as u64;
+        let (mut client, first) = connect(server, &peers[0].fingerprint, &hello(trust(0), session));
+        assert_eq!(u32_at(&first, 8), 0);
+        let open = |client: &mut UnixStream| {
+            let opened = request(
+                client,
+                protocol::TLShareOperationOpen as u64,
+                protocol::TLShareRequestFlagOpenRead as u64,
+                0,
+                0,
+                0,
+                b"data",
+            );
+            (u32_at(&opened, 8), u64_at(&opened, 24))
+        };
+        let (status, handle) = open(&mut client);
+        assert!(status == 0 && handle != 0);
+        let before = held(server, trust(0));
+        assert_eq!(
+            (before.0, before.1, before.2, before.3 as u64, before.6),
+            (true, true, true, session, true)
+        );
+
+        // The peer's Agent makes its link: one channel to the share's
+        // port, which the server admits as it admits any channel.
+        let (_wire, mut devices) = cable();
+        *SERVED.lock().unwrap() = Some(Handed(queue_pair(&mut devices[1], &LINK_SERVER)));
+        let presented = [b'd'; 64];
+        let device = c"rdma_en41";
+        let proved = || {
+            let mut gids = [[0; 16]; 2];
+            let [local, remote] = &mut gids;
+            let fingerprint = CString::new(presented).unwrap();
+            // SAFETY: terminated strings, and 16 writable bytes for each
+            // GID, or none.
+            let proved = unsafe {
+                let proved = link_client::RotorFSLinkProved(
+                    fingerprint.as_ptr(),
+                    device.as_ptr(),
+                    local.as_mut_ptr(),
+                    remote.as_mut_ptr(),
+                );
+                let bare = link_client::RotorFSLinkProved(
+                    fingerprint.as_ptr(),
+                    device.as_ptr(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+                assert_eq!(proved, bare);
+                proved
+            };
+            (proved, gids)
+        };
+        assert_eq!(proved(), (false, [[0; 16]; 2]));
+        let serving = links::process();
+        let stop = AtomicI32::new(0);
+        let dialed = std::cell::Cell::new(0);
+        let dial = |_: f64| {
+            dialed.set(dialed.get() + 1);
+            let (ours, theirs) = socket_pair();
+            admit(server, Socket::new(ours, peers[0].fingerprint))?;
+            Ok(crate::helper::tests::Socket::new(theirs, &presented, b"").into_channel())
+        };
+        let made = queue_pair(&mut devices[0], &LINK_CLIENT);
+        let link = {
+            // This thread's raw clock stands still while it makes the
+            // link, so no step of its hello reaches its deadline.
+            let _clock = crate::clock_hooks::arm(|| 500., None);
+            link_client::ensure(
+                serving,
+                &link_client::Peer {
+                    fingerprint: &presented,
+                    device,
+                    local: LINK_CLIENT,
+                    remote: LINK_SERVER,
+                    share: SHARE,
+                    trust: trust(0),
+                },
+                &link_client::Host {
+                    io: ChannelIo::complete(&crate::helper::tests::SOCKETS).unwrap(),
+                    stop: &stop,
+                    deadline: f64::INFINITY,
+                    connect: &dial,
+                },
+                |_, _| made,
+            )
+        }
+        .expect("a link beside the session");
+        assert_eq!(dialed.get(), 1);
+        let key = links::Key {
+            fingerprint: peers[0].fingerprint,
+            local: LINK_SERVER,
+            remote: LINK_CLIENT,
+        };
+        let other = serving.up(&key).expect("the server's end");
+        assert_eq!(link.id(), other.id());
+        assert_ne!(link.id(), &[0; 16]);
+        assert_eq!(proved(), (true, [LINK_CLIENT, LINK_SERVER]));
+
+        // The session is as it was, and goes on.
+        assert_eq!(held(server, trust(0)), before);
+        let (status, again) = open(&mut client);
+        assert!(status == 0 && again != 0 && again != handle);
+        // The link hello's admission ends with its connection, and holds
+        // no place afterwards.
+        let deadline = host::seconds() + 60.;
+        while admissions(server).0 != 0 {
+            assert!(
+                host::seconds() < deadline,
+                "the link hello's admission ended"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(held(server, trust(0)), before);
+
+        for (end, handle) in [(0, &link), (1, &other)] {
+            handle.retire(libc::ECANCELED);
+            handle.join();
+            assert_eq!(devices[end].destroyed(), ALL);
+        }
+        assert!(serving.up(&key).is_none());
+        assert_eq!(proved(), (false, [[0; 16]; 2]));
+        let (status, _) = open(&mut client);
+        assert_eq!(status, 0);
+        drop(client);
+        assert_eq!(hosted.destroy(), 0);
+    }
+
+    /// A link hello's connection keeps its admission's place until it
+    /// ends, so the admission's limits count it as they count any channel
+    /// whose hello has not been taken, and it holds nothing of its trust's
+    /// entry. Here its client answers the server's config with nothing:
+    /// the connection waits for the route exchange. A stop of the server
+    /// cancels its channel, which is still the admission's, and the server
+    /// destroys the queue pair the connection created.
+    #[test]
+    fn a_link_hello_keeps_its_admissions_place_until_it_ends() {
+        let _cable = CABLE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let peers = [peer(0)];
+        let hosted = Share {
+            io: linking(),
+            ..Share::new(host::tests::temporary_root(), &peers)
+        }
+        .start();
+        let server = hosted.server();
+        let (_wire, mut devices) = cable();
+        *SERVED.lock().unwrap() = Some(Handed(queue_pair(&mut devices[1], &LINK_SERVER)));
+        let fingerprint = &peers[0].fingerprint;
+        let (mut client, config) = connect(server, fingerprint, &link_hello(trust(0)));
+        assert_eq!((u32_at(&config, 8), u32_at(&config, 120)), (0, 0));
+        assert_eq!(
+            u32_at(&config, 116) as u64,
+            protocol::TLShareTransportRDMA as u64
+        );
+        assert_ne!(config[36..52], [0; 16]);
+        assert!(SERVED.lock().unwrap().is_none());
+        // The server's peer record: the connection now waits for the
+        // client's, which never comes.
+        let mut record = [0; size_of::<protocol::TLSharePeerWire>()];
+        client.read_exact(&mut record).unwrap();
+        assert_eq!(record[20..36], LINK_SERVER);
+        // The connection runs on its admission's thread, which keeps its
+        // channel, and the entry has no worker, no channel and no session.
+        assert_eq!(admissions(server), (1, 1));
+        let entry = held(server, trust(0));
+        assert_eq!(
+            (entry.0, entry.1, entry.2, entry.6),
+            (false, false, false, false)
+        );
+        assert_eq!(entry.5, [0; 16]);
+        // Its place is one of its fingerprint's.
+        let limit = crate::server::TLShareServerMaximumAdmissionsPerFingerprint as usize;
+        let mut idle = Vec::new();
+        for _ in 1..limit {
+            let (ours, theirs) = socket_pair();
+            admit(server, Socket::new(ours, *fingerprint)).unwrap();
+            idle.push(UnixStream::from(theirs));
+        }
+        let (ours, _) = socket_pair();
+        assert_eq!(
+            admit(server, Socket::new(ours, *fingerprint)),
+            Err(libc::EBUSY)
+        );
+        assert_eq!(admissions(server), (limit, limit));
+        // The server's deadlines are an hour away: only the stop's cancel
+        // ends the connection's wait.
+        let started = host::seconds();
+        assert_eq!(hosted.destroy(), 0);
+        assert!(host::seconds() - started < 60.);
+        // The connection wrote nothing behind its peer record.
+        assert!(ended(&mut client));
+        for mut client in idle {
+            assert!(ended(&mut client));
+        }
+        assert_eq!(devices[1].destroyed(), ALL);
+        assert_eq!(devices[0].destroyed(), 0);
+        let key = links::Key {
+            fingerprint: *fingerprint,
+            local: LINK_SERVER,
+            remote: LINK_CLIENT,
+        };
+        assert!(links::process().up(&key).is_none());
+        assert!(!links::process().answers(&key));
     }
 }

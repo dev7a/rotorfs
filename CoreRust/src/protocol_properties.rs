@@ -6,26 +6,30 @@
 //! and sealed again, since random bytes never pass the checksum.
 use crate::{
     big_endian::{put_u32, put_u64, u32_at, u64_at},
+    cell::{self, Header as CellHeader, Request as CellRequest},
     crc::checksum as crc,
-    frame::DataHeader,
-    protocol::{self, Downlink, ReadBatchEntry, Request, Uplink},
+    frame::{DataHeader, required},
+    protocol::{self, ReadBatchEntry, Request},
 };
 use proptest::{prelude::*, sample::Index};
 
-const FRAME: usize = protocol::TLShareControlFrameBytes as usize;
-const UPLINK: usize = size_of::<protocol::TLShareUplinkWire>();
-const DOWNLINK: usize = size_of::<protocol::TLShareDownlinkWire>();
 const RESPONSE: usize = size_of::<protocol::TLShareResponseWire>();
-const REFUSAL: usize = size_of::<protocol::TLShareRefusalWire>();
 const HEADER: usize = size_of::<protocol::TLShareDataHeader>();
 const BATCH: usize = protocol::TLShareReadBatchMaximum as usize;
-/// Where a batch's entries start in an uplink, and each entry's size.
-const ENTRIES: usize = 80;
+/// A batch entry's size.
 const ENTRY: usize = 24;
 const VERSION: u32 = protocol::TLShareProtocolVersion as u32;
 const PAYLOAD: u64 = protocol::TLSharePayloadBytes as u64;
 const SIGNED: u64 = i64::MAX as u64;
 const EBADMSG: u32 = libc::EBADMSG as u32;
+const CELL_HEADER: usize = size_of::<protocol::TLShareCellHeader>();
+const CELL_REQUEST: usize = size_of::<protocol::TLShareCellRequest>();
+/// A full cell's payload.
+const CELL: u64 = protocol::TLShareCellPayloadBytes as u64;
+/// Where a request record's entries start.
+const CELL_ENTRIES: usize = 32;
+const CHECKED: u32 = protocol::TLShareCellPayloadChecked as u32;
+const REFUSED: u32 = protocol::TLShareCellRefused as u32;
 
 /// Seals the record of `bytes` that ends at `end` again: the CRC-32 of the
 /// bytes before its last four, in them.
@@ -112,7 +116,7 @@ impl RequestFields {
     /// The request the share takes these fields for on a primary lane, or
     /// on an auxiliary lane, which carries nothing but doorbells: a nonzero
     /// request ID, an operation from Stat to Doorbell but ReadBatch, which
-    /// travels only on the RDMA uplink, paths of at most
+    /// travels only on the RDMA queue pair, paths of at most
     /// TLShareMaximumPathBytes, and for a doorbell every other field zero.
     fn taken(&self, auxiliary: bool) -> Option<Request> {
         let doorbell = self.operation == protocol::TLShareOperationDoorbell;
@@ -261,428 +265,6 @@ fn valid_entry() -> impl Strategy<Value = ReadBatchEntry> {
             length,
         })
 }
-/// A valid uplink of each kind, as encode_uplink writes it and uplink
-/// returns it: the fields its kind does not use zero, and no entries past
-/// its count.
-fn valid_uplink() -> impl Strategy<Value = Uplink> {
-    let nonzero = || any::<u64>().prop_map(|value| value.max(1));
-    let batch = (
-        any::<u64>(),
-        zero_or_any(),
-        nonzero(),
-        prop::collection::vec(valid_entry(), 1..=BATCH),
-    )
-        .prop_map(|(sequence, ack_request, request, list)| {
-            let mut entries = [ReadBatchEntry::default(); BATCH];
-            entries[..list.len()].copy_from_slice(&list);
-            Uplink {
-                kind: protocol::TLShareUplinkBatch,
-                sequence,
-                ack_request,
-                request,
-                count: list.len(),
-                entries,
-                ..Uplink::default()
-            }
-        });
-    let read = protocol::TLShareMaximumReadBytes as u64;
-    let transfer = (
-        any::<u64>(),
-        nonzero(),
-        nonzero(),
-        prop_oneof![Just(1), Just(read), 1..=read],
-    )
-        .prop_flat_map(|(sequence, request, handle, length)| {
-            (
-                Just((sequence, request, handle, length)),
-                prop_oneof![Just(SIGNED - length), 0..=SIGNED - length],
-            )
-        })
-        .prop_map(|((sequence, request, handle, length), offset)| Uplink {
-            kind: protocol::TLShareUplinkRead,
-            sequence,
-            request,
-            handle,
-            offset,
-            length,
-            ..Uplink::default()
-        });
-    let most = protocol::TLShareMaximumWriteBytes as u64;
-    let extents = protocol::TLShareMaximumWriteExtents as usize;
-    let write = (
-        any::<u64>(),
-        nonzero(),
-        nonzero(),
-        prop_oneof![Just(1), Just(extents), 1..=extents],
-        prop_oneof![Just(1), Just(most), 1..=most],
-    )
-        .prop_map(|(sequence, request, handle, count, length)| Uplink {
-            kind: protocol::TLShareUplinkWrite,
-            sequence,
-            request,
-            handle,
-            count,
-            length,
-            ..Uplink::default()
-        });
-    let acknowledgement = (
-        any::<u64>(),
-        nonzero(),
-        any::<u64>(),
-        prop::sample::select(vec![0, EBADMSG]),
-    )
-        .prop_map(|(sequence, ack_request, ack_next, ack_status)| Uplink {
-            kind: protocol::TLShareUplinkReadAck,
-            sequence,
-            ack_request,
-            ack_next,
-            ack_status,
-            ..Uplink::default()
-        });
-    prop_oneof![1 => batch, 1 => transfer, 1 => write, 1 => acknowledgement]
-}
-/// One field of an uplink set to a value its rules care about.
-#[derive(Clone, Copy, Debug)]
-enum UplinkChange {
-    Kind(u32),
-    Count(usize),
-    AckRequest(u64),
-    AckNext(u64),
-    AckStatus(u32),
-    Request(u64),
-    Handle(u64),
-    Range(u64, u64),
-    EntryHandle(Index, u64),
-    EntryRange(Index, u64, u32),
-}
-fn uplink_change() -> impl Strategy<Value = UplinkChange> {
-    let read = protocol::TLShareMaximumReadBytes as u64;
-    prop_oneof![
-        1 => prop_oneof![0..=6_u32, any::<u32>()].prop_map(UplinkChange::Kind),
-        1 => prop_oneof![
-            0..=13_usize,
-            Just(protocol::TLShareMaximumWriteExtents as usize),
-            Just(protocol::TLShareMaximumWriteExtents as usize + 1),
-            Just(usize::MAX),
-        ]
-        .prop_map(UplinkChange::Count),
-        1 => zero_or_any().prop_map(UplinkChange::AckRequest),
-        1 => zero_or_any().prop_map(UplinkChange::AckNext),
-        1 => prop_oneof![Just(0), Just(EBADMSG), any::<u32>()].prop_map(UplinkChange::AckStatus),
-        1 => zero_or_any().prop_map(UplinkChange::Request),
-        1 => zero_or_any().prop_map(UplinkChange::Handle),
-        3 => range(read).prop_map(|(offset, length)| UplinkChange::Range(offset, length)),
-        1 => (any::<Index>(), zero_or_any())
-            .prop_map(|(at, handle)| UplinkChange::EntryHandle(at, handle)),
-        3 => (any::<Index>(), range(PAYLOAD)).prop_map(|(at, (offset, length))| {
-            UplinkChange::EntryRange(at, offset, length as u32)
-        }),
-    ]
-}
-impl UplinkChange {
-    fn apply(self, u: &mut Uplink) {
-        match self {
-            UplinkChange::Kind(kind) => u.kind = kind,
-            UplinkChange::Count(count) => u.count = count,
-            UplinkChange::AckRequest(value) => u.ack_request = value,
-            UplinkChange::AckNext(value) => u.ack_next = value,
-            UplinkChange::AckStatus(value) => u.ack_status = value,
-            UplinkChange::Request(value) => u.request = value,
-            UplinkChange::Handle(value) => u.handle = value,
-            UplinkChange::Range(offset, length) => (u.offset, u.length) = (offset, length),
-            UplinkChange::EntryHandle(at, handle) => u.entries[at.index(BATCH)].handle = handle,
-            UplinkChange::EntryRange(at, offset, length) => {
-                let entry = &mut u.entries[at.index(BATCH)];
-                (entry.offset, entry.length) = (offset, length);
-            }
-        }
-    }
-}
-/// Whether the share takes `u`, by its kind's rules: a BATCH of 1 to
-/// TLShareReadBatchMaximum entries, each a nonzero handle and 1 byte to a
-/// payload whose end is a signed offset, with a request and no range, no
-/// next or status to acknowledge; a READ of no entries and nothing to
-/// acknowledge, with a request and a nonzero handle's range of 1 byte to 1
-/// GiB; a WRITE of a table of 1 to TLShareMaximumWriteExtents ranges and
-/// nothing to acknowledge, with a request, a nonzero handle, no offset and
-/// 1 byte to 1 GiB of data; a READ_ACK of no entries, no request and no
-/// range that acknowledges a request with status 0 or EBADMSG. The sequence
-/// is the server's to check.
-fn uplink_taken(u: &Uplink) -> bool {
-    let entry = |e: &ReadBatchEntry| {
-        e.handle != 0
-            && (1..=PAYLOAD).contains(&u64::from(e.length))
-            && e.offset <= SIGNED - u64::from(e.length)
-    };
-    let transfer = |maximum: u64| {
-        u.count == 0
-            && u.ack_request == 0
-            && u.ack_next == 0
-            && u.ack_status == 0
-            && u.request != 0
-            && u.handle != 0
-            && (1..=maximum).contains(&u.length)
-            && u.offset <= SIGNED - u.length
-    };
-    let no_range = u.handle == 0 && u.offset == 0 && u.length == 0;
-    match u.kind {
-        protocol::TLShareUplinkBatch => {
-            (1..=BATCH).contains(&u.count)
-                && u.entries[..u.count].iter().all(entry)
-                && u.ack_next == 0
-                && u.ack_status == 0
-                && u.request != 0
-                && no_range
-        }
-        protocol::TLShareUplinkRead => transfer(protocol::TLShareMaximumReadBytes as u64),
-        protocol::TLShareUplinkWrite => {
-            (1..=protocol::TLShareMaximumWriteExtents as usize).contains(&u.count)
-                && u.ack_request == 0
-                && u.ack_next == 0
-                && u.ack_status == 0
-                && u.request != 0
-                && u.handle != 0
-                && u.offset == 0
-                && (1..=protocol::TLShareMaximumWriteBytes as u64).contains(&u.length)
-        }
-        protocol::TLShareUplinkReadAck => {
-            u.count == 0
-                && u.ack_request != 0
-                && (u.ack_status == 0 || u.ack_status == EBADMSG)
-                && u.request == 0
-                && no_range
-        }
-        _ => false,
-    }
-}
-/// `u` as the share reads it back from a frame: no entries past a BATCH's
-/// count, and none for any other kind.
-fn canonical(u: &Uplink) -> Uplink {
-    let mut entries = [ReadBatchEntry::default(); BATCH];
-    let count = if u.kind == protocol::TLShareUplinkBatch {
-        u.count.min(BATCH)
-    } else {
-        0
-    };
-    entries[..count].copy_from_slice(&u.entries[..count]);
-    Uplink { entries, ..*u }
-}
-fn sealed_uplink(u: &Uplink) -> [u8; FRAME] {
-    let mut frame = [0; FRAME];
-    protocol::encode_uplink(u, &mut frame, crc);
-    frame
-}
-/// What the share makes of a frame whose checksum is right and whose
-/// padding is zero, read field by field: its magic and version, the two
-/// reserved words zero, a count of at most TLShareReadBatchMaximum, each
-/// counted entry's reserved word zero and the slots past the count zero,
-/// and then the kind's rules.
-fn uplink_read(frame: &[u8; FRAME]) -> Option<Uplink> {
-    if u32_at(frame, 0) != protocol::TLShareUplinkMagic as u32
-        || u32_at(frame, 4) != VERSION
-        || u32_at(frame, 44) != 0
-        || u32_at(frame, UPLINK - 8) != 0
-    {
-        return None;
-    }
-    let count = u32_at(frame, 12) as usize;
-    let kind = u32_at(frame, 8);
-    // Only a BATCH has entries in the frame; a WRITE's count names its table.
-    let entries = if kind == protocol::TLShareUplinkBatch {
-        count
-    } else {
-        0
-    };
-    let mut u = Uplink {
-        kind: u32_at(frame, 8),
-        count,
-        sequence: u64_at(frame, 16),
-        ack_request: u64_at(frame, 24),
-        ack_next: u64_at(frame, 32),
-        ack_status: u32_at(frame, 40),
-        request: u64_at(frame, 48),
-        handle: u64_at(frame, 56),
-        offset: u64_at(frame, 64),
-        length: u64_at(frame, 72),
-        entries: [ReadBatchEntry::default(); BATCH],
-    };
-    for (index, slot) in frame[ENTRIES..ENTRIES + BATCH * ENTRY]
-        .chunks(ENTRY)
-        .enumerate()
-    {
-        if index < entries {
-            if u32_at(slot, 20) != 0 {
-                return None;
-            }
-            u.entries[index] = ReadBatchEntry {
-                handle: u64_at(slot, 0),
-                offset: u64_at(slot, 8),
-                length: u32_at(slot, 16),
-            };
-        } else if slot.iter().any(|&byte| byte != 0) {
-            return None;
-        }
-    }
-    (entries <= BATCH && uplink_taken(&u)).then_some(u)
-}
-
-/// A FINAL's response record: its magic and version, `status`, the
-/// request, the handle and the transferred bytes at their offsets, and
-/// `fill` elsewhere.
-fn response(status: u32, request: u64, handle: u64, transferred: u64, fill: u8) -> [u8; RESPONSE] {
-    let mut r = [fill; RESPONSE];
-    put_u32(&mut r, 0, protocol::TLShareResponseMagic as u32);
-    put_u32(&mut r, 4, VERSION);
-    put_u32(&mut r, 8, status);
-    put_u64(&mut r, 16, request);
-    put_u64(&mut r, 24, handle);
-    put_u64(&mut r, 40, transferred);
-    r
-}
-fn valid_downlink() -> impl Strategy<Value = Downlink> {
-    let window = (
-        any::<u64>(),
-        any::<u64>(),
-        prop::sample::select(vec![0, EBADMSG]),
-    )
-        .prop_map(|(request, next, status)| Downlink::window(request, next, status));
-    let status = prop_oneof![
-        Just(0_u32),
-        Just(1),
-        Just(i32::MAX as u32),
-        0..=i32::MAX as u32
-    ];
-    let last = (
-        any::<u64>(),
-        status,
-        any::<u64>(),
-        any::<u64>(),
-        any::<u8>(),
-    )
-        .prop_map(|(request, status, handle, transferred, fill)| {
-            Downlink::last(
-                request,
-                false,
-                response(status, request, handle, transferred, fill),
-            )
-        });
-    let refused =
-        (any::<u64>(), 1..=i32::MAX as u32, any::<u8>()).prop_map(|(request, status, fill)| {
-            Downlink::last(request, true, response(status, request, 0, 0, fill))
-        });
-    prop_oneof![window, last, refused]
-}
-/// One field of a downlink, or of a FINAL's response, set to a value its
-/// rules care about.
-#[derive(Clone, Copy, Debug)]
-enum DownlinkChange {
-    Kind(u32),
-    Flags(u32),
-    Request(u64),
-    Next(u64),
-    Status(u32),
-    /// The status of the frame and of its response, alike.
-    Echoed(u32),
-    /// A word or a long of the response, at its offset.
-    ResponseWord(usize, u32),
-    ResponseLong(usize, u64),
-    ResponseByte(Index, u8),
-}
-fn downlink_change() -> impl Strategy<Value = DownlinkChange> {
-    let status = || {
-        prop_oneof![
-            Just(0_u32),
-            Just(EBADMSG),
-            Just(i32::MAX as u32),
-            Just(1 << 31),
-            any::<u32>()
-        ]
-    };
-    prop_oneof![
-        prop_oneof![0..=3_u32, any::<u32>()].prop_map(DownlinkChange::Kind),
-        prop_oneof![0..=2_u32, any::<u32>()].prop_map(DownlinkChange::Flags),
-        zero_or_any().prop_map(DownlinkChange::Request),
-        zero_or_any().prop_map(DownlinkChange::Next),
-        status().prop_map(DownlinkChange::Status),
-        status().prop_map(DownlinkChange::Echoed),
-        (prop::sample::select(vec![0_usize, 4, 8]), any::<u32>())
-            .prop_map(|(at, value)| DownlinkChange::ResponseWord(at, value)),
-        (prop::sample::select(vec![16_usize, 24, 40]), zero_or_any())
-            .prop_map(|(at, value)| DownlinkChange::ResponseLong(at, value)),
-        (any::<Index>(), any::<u8>())
-            .prop_map(|(at, value)| DownlinkChange::ResponseByte(at, value)),
-    ]
-}
-impl DownlinkChange {
-    fn apply(self, d: &mut Downlink) {
-        match self {
-            DownlinkChange::Kind(kind) => d.kind = kind,
-            DownlinkChange::Flags(flags) => d.flags = flags,
-            DownlinkChange::Request(request) => d.request = request,
-            DownlinkChange::Next(next) => d.next = next,
-            DownlinkChange::Status(status) => d.status = status,
-            DownlinkChange::Echoed(status) => {
-                d.status = status;
-                put_u32(&mut d.response, 8, status);
-            }
-            DownlinkChange::ResponseWord(at, value) => put_u32(&mut d.response, at, value),
-            DownlinkChange::ResponseLong(at, value) => put_u64(&mut d.response, at, value),
-            DownlinkChange::ResponseByte(at, value) => d.response[at.index(RESPONSE)] = value,
-        }
-    }
-}
-/// Whether the client takes `d` as the answer to the write `request`: a
-/// WINDOW_ACK without flags or response, with status 0 or EBADMSG; or a
-/// FINAL, plain or refused, with no next message, a status no larger than
-/// i32::MAX, and a response with its magic and version for the same
-/// request and status, where a refusal has a nonzero status and no handle
-/// or transferred bytes.
-fn downlink_taken(d: &Downlink, request: u64) -> bool {
-    let r = &d.response;
-    let refused = d.flags == protocol::TLShareDownlinkRefused as u32;
-    d.request == request
-        && match d.kind {
-            protocol::TLShareDownlinkWindowAck => {
-                d.flags == 0 && (d.status == 0 || d.status == EBADMSG) && r.iter().all(|&b| b == 0)
-            }
-            protocol::TLShareDownlinkFinal => {
-                (d.flags == 0 || refused)
-                    && d.next == 0
-                    && d.status <= i32::MAX as u32
-                    && u32_at(r, 0) == protocol::TLShareResponseMagic as u32
-                    && u32_at(r, 4) == VERSION
-                    && u32_at(r, 8) == d.status
-                    && u64_at(r, 16) == request
-                    && (!refused || (d.status != 0 && u64_at(r, 24) == 0 && u64_at(r, 40) == 0))
-            }
-            _ => false,
-        }
-}
-fn sealed_downlink(d: &Downlink) -> [u8; FRAME] {
-    let mut frame = [0; FRAME];
-    protocol::encode_downlink(d, &mut frame, crc);
-    frame
-}
-/// What the client makes of a frame whose checksum is right and whose
-/// padding is zero, read field by field: its magic and version, the two
-/// reserved words zero, and then the kind's rules.
-fn downlink_read(frame: &[u8; FRAME], request: u64) -> Option<Downlink> {
-    let d = Downlink {
-        kind: u32_at(frame, 8),
-        flags: u32_at(frame, 12),
-        request: u64_at(frame, 16),
-        next: u64_at(frame, 24),
-        status: u32_at(frame, 32),
-        response: frame[40..40 + RESPONSE].try_into().unwrap(),
-    };
-    (u32_at(frame, 0) == protocol::TLShareDownlinkMagic as u32
-        && u32_at(frame, 4) == VERSION
-        && u32_at(frame, 36) == 0
-        && u32_at(frame, DOWNLINK - 8) == 0
-        && downlink_taken(&d, request))
-    .then_some(d)
-}
-
 /// Bytes that make names: letters, dots, both bytes of 'é', a byte that is
 /// never UTF-8, and NUL.
 fn name_byte() -> impl Strategy<Value = u8> {
@@ -748,6 +330,373 @@ fn proof_of(role: u32, nonce: &[u8; 32], client: &[u8; 16], server: &[u8; 16]) -
     proof
 }
 
+/// A valid cell header of each kind on any channel but 0, as a sender builds
+/// it: the fields its kind does not use zero, and its payload checked where
+/// the rule draws it or the sender chose to, never when it is empty.
+fn valid_cell_header() -> impl Strategy<Value = CellHeader> {
+    let request = Just(CellHeader {
+        kind: protocol::TLShareCellKindRequest,
+        payload: CELL_REQUEST as u32,
+        ..CellHeader::default()
+    });
+    let data = (
+        any::<u64>(),
+        any::<u64>(),
+        prop_oneof![Just(1), Just(CELL - 1), Just(CELL), 1..=CELL],
+    )
+        .prop_map(|(sequence, offset, payload)| CellHeader {
+            kind: protocol::TLShareCellKindData,
+            sequence,
+            offset,
+            payload: payload as u32,
+            ..CellHeader::default()
+        });
+    let acknowledgement =
+        (any::<u64>(), prop::sample::select(vec![0, EBADMSG])).prop_map(|(sequence, status)| {
+            CellHeader {
+                kind: protocol::TLShareCellKindAck,
+                sequence,
+                status,
+                ..CellHeader::default()
+            }
+        });
+    let errno = || prop_oneof![Just(1_u32), Just(i32::MAX as u32), 1..=i32::MAX as u32];
+    let last = (
+        prop::sample::select(vec![0, RESPONSE as u32]),
+        prop_oneof![
+            prop_oneof![Just(0), errno()].prop_map(|status| (0, status)),
+            errno().prop_map(|status| (REFUSED, status)),
+        ],
+    )
+        .prop_map(|(payload, (flags, status))| CellHeader {
+            kind: protocol::TLShareCellKindFinal,
+            payload,
+            flags,
+            status,
+            ..CellHeader::default()
+        });
+    let cancel = Just(CellHeader {
+        kind: protocol::TLShareCellKindCancel,
+        ..CellHeader::default()
+    });
+    (
+        prop_oneof![Just(1), Just(u32::MAX), 1..=u32::MAX],
+        any::<u64>(),
+        prop_oneof![1 => request, 2 => data, 1 => acknowledgement, 1 => last, 1 => cancel],
+        any::<bool>(),
+        any::<u32>(),
+    )
+        .prop_map(|(channel, request, h, always, sum)| {
+            let checked = h.payload != 0 && (always || required(request, h.sequence, h.payload));
+            CellHeader {
+                channel,
+                request,
+                flags: h.flags | if checked { CHECKED } else { 0 },
+                payload_sum: if checked { sum } else { 0 },
+                ..h
+            }
+        })
+}
+/// One field of a cell header set to a value its rules care about.
+#[derive(Clone, Copy, Debug)]
+enum CellChange {
+    Kind(u32),
+    Channel(u32),
+    Sequence(u64),
+    Offset(u64),
+    Payload(u32),
+    Flags(u32),
+    Status(u32),
+    PayloadSum(u32),
+}
+fn cell_change() -> impl Strategy<Value = CellChange> {
+    let full = CELL as u32;
+    prop_oneof![
+        prop_oneof![0..=6_u32, any::<u32>()].prop_map(CellChange::Kind),
+        prop_oneof![Just(0), any::<u32>()].prop_map(CellChange::Channel),
+        zero_or_any().prop_map(CellChange::Sequence),
+        zero_or_any().prop_map(CellChange::Offset),
+        prop_oneof![
+            Just(0),
+            Just(1),
+            Just(RESPONSE as u32),
+            Just(CELL_REQUEST as u32),
+            Just(full),
+            Just(full + 1),
+            0..=full,
+            any::<u32>(),
+        ]
+        .prop_map(CellChange::Payload),
+        prop_oneof![0..=7_u32, any::<u32>()].prop_map(CellChange::Flags),
+        prop_oneof![
+            Just(0),
+            Just(EBADMSG),
+            Just(i32::MAX as u32),
+            Just(1 << 31),
+            any::<u32>(),
+        ]
+        .prop_map(CellChange::Status),
+        prop_oneof![Just(0), any::<u32>()].prop_map(CellChange::PayloadSum),
+    ]
+}
+impl CellChange {
+    fn apply(self, h: &mut CellHeader) {
+        match self {
+            CellChange::Kind(kind) => h.kind = kind,
+            CellChange::Channel(channel) => h.channel = channel,
+            CellChange::Sequence(value) => h.sequence = value,
+            CellChange::Offset(value) => h.offset = value,
+            CellChange::Payload(value) => h.payload = value,
+            CellChange::Flags(value) => h.flags = value,
+            CellChange::Status(value) => h.status = value,
+            CellChange::PayloadSum(value) => h.payload_sum = value,
+        }
+    }
+}
+/// Whether a receiver takes the header `h`, by its channel, which is not 0,
+/// its flags, which are PayloadChecked, Refused or both, its payload check
+/// and its kind's rules. An empty payload has no check and no sum; any
+/// other is checked where the rule draws it, and carries no sum unchecked.
+/// A REQUEST is one request record, with no sequence, offset or status; a
+/// DATA cell 1 byte to a full payload, with no status; an ACK no payload
+/// and no offset, with status 0 or EBADMSG; a FINAL no payload or one
+/// response record, no sequence or offset and a status of at most
+/// i32::MAX, which is not 0 when it says Refused, as only a FINAL can; a
+/// CANCEL no payload, sequence, offset or status. The link sequence and the
+/// channel's number are the link's to check.
+fn cell_header_taken(h: &CellHeader) -> bool {
+    let checked = h.flags & CHECKED != 0;
+    let refused = h.flags & REFUSED != 0;
+    let payload = u64::from(h.payload);
+    let sum = match (payload, checked) {
+        (0, _) => !checked && h.payload_sum == 0,
+        (_, true) => true,
+        (_, false) => h.payload_sum == 0 && !required(h.request, h.sequence, h.payload),
+    };
+    let placed = h.sequence == 0 && h.offset == 0;
+    h.channel != 0
+        && h.flags & !(CHECKED | REFUSED) == 0
+        && sum
+        && match h.kind {
+            protocol::TLShareCellKindRequest => {
+                placed && h.status == 0 && !refused && payload == CELL_REQUEST as u64
+            }
+            protocol::TLShareCellKindData => {
+                h.status == 0 && !refused && (1..=CELL).contains(&payload)
+            }
+            protocol::TLShareCellKindAck => {
+                h.offset == 0 && (h.status == 0 || h.status == EBADMSG) && !refused && payload == 0
+            }
+            protocol::TLShareCellKindFinal => {
+                placed
+                    && (payload == 0 || payload == RESPONSE as u64)
+                    && h.status <= i32::MAX as u32
+                    && (!refused || h.status != 0)
+            }
+            protocol::TLShareCellKindCancel => placed && h.status == 0 && !refused && payload == 0,
+            _ => false,
+        }
+}
+fn sealed_cell_header(h: &CellHeader, link_sequence: u32) -> [u8; CELL_HEADER] {
+    let mut bytes = [0; CELL_HEADER];
+    h.seal(link_sequence, &mut bytes, crc);
+    bytes
+}
+/// What a receiver makes of a header whose checksum is right, read field by
+/// field: its magic and version, and then its rules.
+fn cell_header_read(bytes: &[u8; CELL_HEADER]) -> Option<CellHeader> {
+    let h = CellHeader {
+        kind: u32_at(bytes, 8),
+        channel: u32_at(bytes, 12),
+        request: u64_at(bytes, 16),
+        sequence: u64_at(bytes, 24),
+        offset: u64_at(bytes, 32),
+        payload: u32_at(bytes, 40),
+        flags: u32_at(bytes, 44),
+        status: u32_at(bytes, 48),
+        link_sequence: u32_at(bytes, 52),
+        payload_sum: u32_at(bytes, 56),
+    };
+    (u32_at(bytes, 0) == protocol::TLShareCellMagic as u32
+        && u32_at(bytes, 4) == VERSION
+        && cell_header_taken(&h))
+    .then_some(h)
+}
+
+/// A valid request record of each operation, as encode_request writes it
+/// and request returns it: the fields its operation does not use zero, and
+/// no entries past a BATCH's count.
+fn valid_cell_request() -> impl Strategy<Value = CellRequest> {
+    let nonzero = || any::<u64>().prop_map(|value| value.max(1));
+    let batch = prop::collection::vec(valid_entry(), 1..=BATCH).prop_map(|list| {
+        let mut entries = [ReadBatchEntry::default(); BATCH];
+        entries[..list.len()].copy_from_slice(&list);
+        CellRequest {
+            operation: protocol::TLShareCellOperationBatch,
+            count: list.len() as u32,
+            entries,
+            ..CellRequest::default()
+        }
+    });
+    let most = protocol::TLShareMaximumReadBytes as u64;
+    let read = (nonzero(), prop_oneof![Just(1), Just(most), 1..=most])
+        .prop_flat_map(|(handle, length)| {
+            (
+                Just((handle, length)),
+                prop_oneof![Just(SIGNED - length), 0..=SIGNED - length],
+            )
+        })
+        .prop_map(|((handle, length), offset)| CellRequest {
+            operation: protocol::TLShareCellOperationRead,
+            handle,
+            offset,
+            length,
+            ..CellRequest::default()
+        });
+    let most = protocol::TLShareMaximumWriteBytes as u64;
+    let extents = protocol::TLShareMaximumWriteExtents as u32;
+    let write = (
+        nonzero(),
+        prop_oneof![Just(1), Just(extents), 1..=extents],
+        prop_oneof![Just(1), Just(most), 1..=most],
+    )
+        .prop_map(|(handle, count, length)| CellRequest {
+            operation: protocol::TLShareCellOperationWrite,
+            count,
+            handle,
+            length,
+            ..CellRequest::default()
+        });
+    prop_oneof![batch, read, write]
+}
+/// One field of a request record set to a value its rules care about.
+#[derive(Clone, Copy, Debug)]
+enum CellRequestChange {
+    Operation(u32),
+    Count(u32),
+    Handle(u64),
+    Range(u64, u64),
+    EntryHandle(Index, u64),
+    EntryRange(Index, u64, u32),
+}
+fn cell_request_change() -> impl Strategy<Value = CellRequestChange> {
+    let read = protocol::TLShareMaximumReadBytes as u64;
+    let extents = protocol::TLShareMaximumWriteExtents as u32;
+    prop_oneof![
+        1 => prop_oneof![0..=4_u32, any::<u32>()].prop_map(CellRequestChange::Operation),
+        1 => prop_oneof![0..=13_u32, Just(extents), Just(extents + 1), Just(u32::MAX)]
+            .prop_map(CellRequestChange::Count),
+        1 => zero_or_any().prop_map(CellRequestChange::Handle),
+        3 => range(read).prop_map(|(offset, length)| CellRequestChange::Range(offset, length)),
+        1 => (any::<Index>(), zero_or_any())
+            .prop_map(|(at, handle)| CellRequestChange::EntryHandle(at, handle)),
+        3 => (any::<Index>(), range(PAYLOAD)).prop_map(|(at, (offset, length))| {
+            CellRequestChange::EntryRange(at, offset, length as u32)
+        }),
+    ]
+}
+impl CellRequestChange {
+    fn apply(self, r: &mut CellRequest) {
+        match self {
+            CellRequestChange::Operation(operation) => r.operation = operation,
+            CellRequestChange::Count(count) => r.count = count,
+            CellRequestChange::Handle(value) => r.handle = value,
+            CellRequestChange::Range(offset, length) => (r.offset, r.length) = (offset, length),
+            CellRequestChange::EntryHandle(at, handle) => {
+                r.entries[at.index(BATCH)].handle = handle
+            }
+            CellRequestChange::EntryRange(at, offset, length) => {
+                let entry = &mut r.entries[at.index(BATCH)];
+                (entry.offset, entry.length) = (offset, length);
+            }
+        }
+    }
+}
+/// Whether the share takes the record `r`, by its operation's rules: a
+/// BATCH of 1 to TLShareReadBatchMaximum entries, each a nonzero handle and
+/// 1 byte to a payload whose end is a signed offset, with no handle or
+/// range of its own; a READ of no entries, a nonzero handle's range of 1
+/// byte to 1 GiB whose end is a signed offset; a WRITE of a table of 1 to
+/// TLShareMaximumWriteExtents ranges, with a nonzero handle, no offset and
+/// 1 byte to 1 GiB of data.
+fn cell_request_taken(r: &CellRequest) -> bool {
+    let entry = |e: &ReadBatchEntry| {
+        e.handle != 0
+            && (1..=PAYLOAD).contains(&u64::from(e.length))
+            && e.offset <= SIGNED - u64::from(e.length)
+    };
+    let count = r.count as usize;
+    match r.operation {
+        protocol::TLShareCellOperationBatch => {
+            (1..=BATCH).contains(&count)
+                && r.entries[..count].iter().all(entry)
+                && r.handle == 0
+                && r.offset == 0
+                && r.length == 0
+        }
+        protocol::TLShareCellOperationRead => {
+            count == 0
+                && r.handle != 0
+                && (1..=protocol::TLShareMaximumReadBytes as u64).contains(&r.length)
+                && r.offset <= SIGNED - r.length
+        }
+        protocol::TLShareCellOperationWrite => {
+            (1..=protocol::TLShareMaximumWriteExtents as usize).contains(&count)
+                && r.handle != 0
+                && r.offset == 0
+                && (1..=protocol::TLShareMaximumWriteBytes as u64).contains(&r.length)
+        }
+        _ => false,
+    }
+}
+/// `r` as the share reads it back from a record: no entries past a BATCH's
+/// count, and none for any other operation.
+fn canonical_request(r: &CellRequest) -> CellRequest {
+    let mut entries = [ReadBatchEntry::default(); BATCH];
+    let count = r.entries().len();
+    entries[..count].copy_from_slice(&r.entries[..count]);
+    CellRequest { entries, ..*r }
+}
+fn sealed_cell_request(r: &CellRequest) -> [u8; CELL_REQUEST] {
+    let mut bytes = [0; CELL_REQUEST];
+    cell::encode_request(r, &mut bytes);
+    bytes
+}
+/// What the share makes of a record, read field by field: a BATCH's count
+/// of at most TLShareReadBatchMaximum, each counted entry's reserved word
+/// zero and the slots past the count zero, and then the operation's rules.
+fn cell_request_read(bytes: &[u8; CELL_REQUEST]) -> Option<CellRequest> {
+    let mut r = CellRequest {
+        operation: u32_at(bytes, 0),
+        count: u32_at(bytes, 4),
+        handle: u64_at(bytes, 8),
+        offset: u64_at(bytes, 16),
+        length: u64_at(bytes, 24),
+        entries: [ReadBatchEntry::default(); BATCH],
+    };
+    // Only a BATCH has entries in the record; a WRITE's count names its table.
+    let entries = if r.operation == protocol::TLShareCellOperationBatch {
+        r.count as usize
+    } else {
+        0
+    };
+    for (index, slot) in bytes[CELL_ENTRIES..].chunks(ENTRY).enumerate() {
+        if index < entries {
+            if u32_at(slot, 20) != 0 {
+                return None;
+            }
+            r.entries[index] = ReadBatchEntry {
+                handle: u64_at(slot, 0),
+                offset: u64_at(slot, 8),
+                length: u32_at(slot, 16),
+            };
+        } else if slot.iter().any(|&byte| byte != 0) {
+            return None;
+        }
+    }
+    (entries <= BATCH && cell_request_taken(&r)).then_some(r)
+}
+
 crate::property::properties! {
     cases = 1024;
 
@@ -767,206 +716,6 @@ crate::property::properties! {
             let longer = [&bytes[..], &vec![0; extra]].concat();
             prop_assert_eq!(protocol::request(&longer, auxiliary), None);
         }
-    }
-
-    /// A valid uplink of each kind opens to itself, with zero padding after
-    /// its record.
-    #[test]
-    fn valid_uplinks_round_trip(u in valid_uplink()) {
-        let frame = sealed_uplink(&u);
-        prop_assert!(frame[UPLINK..].iter().all(|&b| b == 0));
-        prop_assert_eq!(protocol::uplink(&frame, crc), Some(u));
-    }
-
-    /// An uplink with fields changed opens exactly when its kind's rules
-    /// take it, to the value with no entries past its count.
-    #[test]
-    fn uplinks_follow_their_kind_rules(
-        u in valid_uplink(),
-        changes in prop::collection::vec(uplink_change(), 0..4),
-    ) {
-        let mut u = u;
-        for change in changes {
-            change.apply(&mut u);
-        }
-        prop_assert_eq!(
-            protocol::uplink(&sealed_uplink(&u), crc),
-            uplink_taken(&u).then(|| canonical(&u))
-        );
-    }
-
-    /// Bytes written anywhere in a sealed uplink's record, sealed again,
-    /// give what the record's rules read from them; a flipped bit, nonzero
-    /// padding and any other length give nothing.
-    #[test]
-    fn uplink_frames_open_only_as_their_bytes_say(
-        u in valid_uplink(),
-        writes in prop::collection::vec(
-            (0..UPLINK - 4, prop_oneof![Just(0_u8), Just(1), any::<u8>()]),
-            1..4,
-        ),
-        bit in 0..FRAME * 8,
-        pad in UPLINK..FRAME,
-        cut in any::<Index>(),
-        extra in 1..=8_usize,
-    ) {
-        let frame = sealed_uplink(&u);
-        let mut flipped = frame;
-        flipped[bit / 8] ^= 1 << (bit % 8);
-        prop_assert_eq!(protocol::uplink(&flipped, crc), None);
-        let mut padded = frame;
-        padded[pad] = 1;
-        prop_assert_eq!(protocol::uplink(&padded, crc), None);
-        prop_assert_eq!(protocol::uplink(&frame[..cut.index(FRAME)], crc), None);
-        prop_assert_eq!(protocol::uplink(&[&frame[..], &vec![0; extra]].concat(), crc), None);
-        let mut written = frame;
-        for (at, value) in writes {
-            written[at] = value;
-        }
-        reseal(&mut written, UPLINK);
-        prop_assert_eq!(protocol::uplink(&written, crc), uplink_read(&written));
-    }
-
-    /// Any record bytes under the uplink magic and version, with the
-    /// reserved words zero and sealed, give what the record's rules read
-    /// from them, and never a panic.
-    #[test]
-    fn sealed_uplink_records_of_any_bytes_open_as_their_bytes_say(
-        record in prop::collection::vec(any::<u8>(), UPLINK - 12),
-        count in prop_oneof![0..=13_u32, any::<u32>()],
-    ) {
-        let mut frame = [0; FRAME];
-        put_u32(&mut frame, 0, protocol::TLShareUplinkMagic as u32);
-        put_u32(&mut frame, 4, VERSION);
-        frame[8..UPLINK - 4].copy_from_slice(&record);
-        put_u32(&mut frame, 12, count);
-        put_u32(&mut frame, 44, 0);
-        put_u32(&mut frame, UPLINK - 8, 0);
-        reseal(&mut frame, UPLINK);
-        prop_assert_eq!(protocol::uplink(&frame, crc), uplink_read(&frame));
-    }
-
-    /// A valid downlink opens to itself for its own request and to nothing
-    /// for any other.
-    #[test]
-    fn valid_downlinks_round_trip(d in valid_downlink(), other in any::<u64>()) {
-        let frame = sealed_downlink(&d);
-        prop_assert!(frame[DOWNLINK..].iter().all(|&b| b == 0));
-        prop_assert_eq!(protocol::downlink(&frame, d.request, crc), Some(d));
-        if other != d.request {
-            prop_assert_eq!(protocol::downlink(&frame, other, crc), None);
-        }
-    }
-
-    /// A downlink with fields changed opens exactly when its kind's rules
-    /// take it for the request.
-    #[test]
-    fn downlinks_follow_their_kind_rules(
-        d in valid_downlink(),
-        changes in prop::collection::vec(downlink_change(), 0..4),
-    ) {
-        let mut d = d;
-        let request = d.request;
-        for change in changes {
-            change.apply(&mut d);
-        }
-        prop_assert_eq!(
-            protocol::downlink(&sealed_downlink(&d), request, crc),
-            downlink_taken(&d, request).then_some(d)
-        );
-    }
-
-    /// Bytes written anywhere in a sealed downlink's record, sealed again,
-    /// give what the record's rules read from them; a flipped bit, nonzero
-    /// padding and any other length give nothing.
-    #[test]
-    fn downlink_frames_open_only_as_their_bytes_say(
-        d in valid_downlink(),
-        writes in prop::collection::vec(
-            (0..DOWNLINK - 4, prop_oneof![Just(0_u8), Just(1), any::<u8>()]),
-            1..4,
-        ),
-        bit in 0..FRAME * 8,
-        pad in DOWNLINK..FRAME,
-        cut in any::<Index>(),
-        extra in 1..=8_usize,
-    ) {
-        let frame = sealed_downlink(&d);
-        let mut flipped = frame;
-        flipped[bit / 8] ^= 1 << (bit % 8);
-        prop_assert_eq!(protocol::downlink(&flipped, d.request, crc), None);
-        let mut padded = frame;
-        padded[pad] = 1;
-        prop_assert_eq!(protocol::downlink(&padded, d.request, crc), None);
-        prop_assert_eq!(protocol::downlink(&frame[..cut.index(FRAME)], d.request, crc), None);
-        prop_assert_eq!(
-            protocol::downlink(&[&frame[..], &vec![0; extra]].concat(), d.request, crc),
-            None
-        );
-        let mut written = frame;
-        for (at, value) in writes {
-            written[at] = value;
-        }
-        reseal(&mut written, DOWNLINK);
-        prop_assert_eq!(
-            protocol::downlink(&written, d.request, crc),
-            downlink_read(&written, d.request)
-        );
-    }
-
-    /// A refusal opens to its status for the receive it was sent into, with
-    /// whatever payload follows its header, and to nothing for another
-    /// request, sequence, offset or length, a status of 0 or past i32::MAX,
-    /// another magic or version or a nonzero reserved byte under a matching
-    /// checksum, a flipped bit or a shorter header.
-    #[test]
-    fn refusals_open_only_for_their_receive(
-        fields in (any::<u64>(), any::<u64>(), any::<u64>(), any::<u32>()),
-        status in prop_oneof![Just(1_u32), Just(i32::MAX as u32), 1..=i32::MAX as u32],
-        bad in prop_oneof![Just(0_u32), Just(1 << 31), (1 << 31)..=u32::MAX],
-        other in (0..4_usize, 1..=u64::MAX),
-        identity in (prop::sample::select(vec![0_usize, 4]), 1..=u32::MAX),
-        reserved in (40..REFUSAL - 4, 1..=u8::MAX),
-        bit in 0..REFUSAL * 8,
-        cut in any::<Index>(),
-        payload in prop::collection::vec(any::<u8>(), 0..64),
-    ) {
-        let (request, sequence, offset, length) = fields;
-        let encoded = |status| {
-            let mut header = [0; REFUSAL];
-            protocol::encode_refusal(&mut header, request, sequence, offset, length, status, crc);
-            header
-        };
-        let header = encoded(status);
-        let open = |header: &[u8]| {
-            protocol::refusal(header, request, sequence, offset, length, crc)
-        };
-        prop_assert_eq!(open(&header), Some(status as i32));
-        prop_assert_eq!(open(&[&header[..], &payload].concat()), Some(status as i32));
-        prop_assert_eq!(open(&encoded(bad)), None);
-        let mut expected = (request, sequence, offset, length);
-        match other.0 {
-            0 => expected.0 ^= other.1,
-            1 => expected.1 ^= other.1,
-            2 => expected.2 ^= other.1,
-            _ => expected.3 ^= (other.1 as u32).max(1),
-        }
-        prop_assert_eq!(
-            protocol::refusal(&header, expected.0, expected.1, expected.2, expected.3, crc),
-            None
-        );
-        let mut changed = header;
-        put_u32(&mut changed, identity.0, u32_at(&header, identity.0) ^ identity.1);
-        reseal(&mut changed, REFUSAL);
-        prop_assert_eq!(open(&changed), None);
-        let mut changed = header;
-        changed[reserved.0] = reserved.1;
-        reseal(&mut changed, REFUSAL);
-        prop_assert_eq!(open(&changed), None);
-        let mut flipped = header;
-        flipped[bit / 8] ^= 1 << (bit % 8);
-        prop_assert_eq!(open(&flipped), None);
-        prop_assert_eq!(open(&header[..cut.index(REFUSAL)]), None);
     }
 
     /// A data header decodes to the fields it was encoded from, matches
@@ -1001,6 +750,235 @@ crate::property::properties! {
         expected[other.0] ^= other.1;
         prop_assert!(!header.matches(expected[0], expected[1], expected[2], expected[3] as usize));
         prop_assert!(DataHeader::decode(&bytes[..cut.index(HEADER)]).is_none());
+    }
+
+    /// A valid cell header of each kind opens to itself and the link
+    /// sequence it was sealed with, from its 64 bytes or from the cell they
+    /// start, and never from fewer.
+    #[test]
+    fn valid_cell_headers_round_trip(
+        h in valid_cell_header(),
+        link_sequence in prop_oneof![Just(0), Just(1), Just(u32::MAX), any::<u32>()],
+        rest in prop::collection::vec(any::<u8>(), 0..64),
+        cut in any::<Index>(),
+    ) {
+        let bytes = sealed_cell_header(&h, link_sequence);
+        let sealed = CellHeader { link_sequence, ..h };
+        prop_assert_eq!(CellHeader::decode(&bytes, crc), Some(sealed));
+        prop_assert_eq!(CellHeader::decode(&[&bytes[..], &rest].concat(), crc), Some(sealed));
+        prop_assert_eq!(CellHeader::decode(&bytes[..cut.index(CELL_HEADER)], crc), None);
+    }
+
+    /// A cell header with fields changed opens exactly when its kind's
+    /// rules take it.
+    #[test]
+    fn cell_headers_follow_their_kind_rules(
+        h in valid_cell_header(),
+        changes in prop::collection::vec(cell_change(), 0..4),
+        link_sequence in any::<u32>(),
+    ) {
+        let mut h = CellHeader { link_sequence, ..h };
+        for change in changes {
+            change.apply(&mut h);
+        }
+        prop_assert_eq!(
+            CellHeader::decode(&sealed_cell_header(&h, link_sequence), crc),
+            cell_header_taken(&h).then_some(h)
+        );
+    }
+
+    /// Bytes written anywhere in a sealed cell header, sealed again, give
+    /// what the header's rules read from them; a flipped bit gives nothing.
+    #[test]
+    fn cell_headers_open_only_as_their_bytes_say(
+        h in valid_cell_header(),
+        link_sequence in any::<u32>(),
+        writes in prop::collection::vec(
+            (0..CELL_HEADER - 4, prop_oneof![Just(0_u8), Just(1), any::<u8>()]),
+            1..4,
+        ),
+        bit in 0..CELL_HEADER * 8,
+    ) {
+        let bytes = sealed_cell_header(&h, link_sequence);
+        let mut flipped = bytes;
+        flipped[bit / 8] ^= 1 << (bit % 8);
+        prop_assert_eq!(CellHeader::decode(&flipped, crc), None);
+        let mut written = bytes;
+        for (at, value) in writes {
+            written[at] = value;
+        }
+        reseal(&mut written, CELL_HEADER);
+        prop_assert_eq!(CellHeader::decode(&written, crc), cell_header_read(&written));
+    }
+
+    /// A DATA header over a payload under a full cell is flagged whatever
+    /// the sender asks, with the payload's CRC-32, and its rules take it. A
+    /// payload is intact for a header at the header's length only: unchanged
+    /// when the header flags it, and under any change when it does not.
+    #[test]
+    fn cell_payloads_are_intact_as_their_headers_say(
+        fields in (1..=u32::MAX, any::<u64>(), any::<u64>(), any::<u64>()),
+        payload in prop::collection::vec(any::<u8>(), 1..256),
+        always in any::<bool>(),
+        change in (any::<Index>(), 1..=u8::MAX),
+    ) {
+        let (channel, request, sequence, offset) = fields;
+        let h = CellHeader::data(channel, request, sequence, offset, &payload, always, crc);
+        prop_assert_eq!(
+            h,
+            CellHeader {
+                kind: protocol::TLShareCellKindData,
+                channel,
+                request,
+                sequence,
+                offset,
+                payload: payload.len() as u32,
+                flags: CHECKED,
+                payload_sum: crc(&payload),
+                ..CellHeader::default()
+            }
+        );
+        prop_assert!(cell_header_taken(&h));
+        prop_assert!(h.intact(&payload, crc));
+        prop_assert!(!h.intact(&payload[1..], crc));
+        prop_assert!(!h.intact(&[&payload[..], &[0]].concat(), crc));
+        let mut changed = payload.clone();
+        changed[change.0.index(payload.len())] ^= change.1;
+        prop_assert!(!h.intact(&changed, crc));
+        let unchecked = CellHeader { flags: 0, payload_sum: 0, ..h };
+        prop_assert!(unchecked.intact(&changed, crc));
+        prop_assert!(!unchecked.intact(&changed[1..], crc));
+    }
+
+    /// A valid request record of each operation opens to itself, and a
+    /// record of any other length to nothing.
+    #[test]
+    fn valid_cell_requests_round_trip(
+        r in valid_cell_request(),
+        cut in any::<Index>(),
+        extra in 1..=8_usize,
+    ) {
+        let bytes = sealed_cell_request(&r);
+        prop_assert_eq!(cell::request(&bytes), Some(r));
+        prop_assert_eq!(cell::request(&bytes[..cut.index(CELL_REQUEST)]), None);
+        prop_assert_eq!(cell::request(&[&bytes[..], &vec![0; extra]].concat()), None);
+    }
+
+    /// A request record with fields changed opens exactly when its
+    /// operation's rules take it, to the value with no entries past its
+    /// count.
+    #[test]
+    fn cell_requests_follow_their_operations_rules(
+        r in valid_cell_request(),
+        changes in prop::collection::vec(cell_request_change(), 0..4),
+    ) {
+        let mut r = r;
+        for change in changes {
+            change.apply(&mut r);
+        }
+        prop_assert_eq!(
+            cell::request(&sealed_cell_request(&r)),
+            cell_request_taken(&r).then(|| canonical_request(&r))
+        );
+    }
+
+    /// Bytes written anywhere in a request record give what the record's
+    /// rules read from them, and never a panic.
+    #[test]
+    fn cell_request_records_open_only_as_their_bytes_say(
+        r in valid_cell_request(),
+        writes in prop::collection::vec(
+            (0..CELL_REQUEST, prop_oneof![Just(0_u8), Just(1), any::<u8>()]),
+            1..4,
+        ),
+        count in prop_oneof![0..=13_u32, any::<u32>()],
+    ) {
+        let mut written = sealed_cell_request(&r);
+        for (at, value) in writes {
+            written[at] = value;
+        }
+        prop_assert_eq!(cell::request(&written), cell_request_read(&written));
+        put_u32(&mut written, 4, count);
+        prop_assert_eq!(cell::request(&written), cell_request_read(&written));
+    }
+
+    /// A read's cells tile its range in order: full payloads from its
+    /// offset and the rest in the last, one cell for each started 64 KiB,
+    /// and none after.
+    #[test]
+    fn a_reads_cells_tile_its_range(
+        length in prop_oneof![Just(1), Just(CELL), Just(CELL + 1), 1..=24 * PAYLOAD],
+        offset in zero_or_any(),
+        past in any::<u64>(),
+    ) {
+        let offset = offset.min(SIGNED - length);
+        let count = length.div_ceil(CELL);
+        prop_assert_eq!(cell::cells(length), count);
+        let mut next = offset;
+        for sequence in 0..count {
+            let bytes = (offset + length - next).min(CELL) as u32;
+            prop_assert_eq!(cell::read_cell(offset, length, sequence), Some((next, bytes)));
+            next += u64::from(bytes);
+        }
+        prop_assert_eq!(next, offset + length);
+        prop_assert_eq!(cell::read_cell(offset, length, count), None);
+        prop_assert_eq!(cell::read_cell(offset, length, count.saturating_add(past)), None);
+    }
+
+    /// A write's first cell is its table, 16 bytes a range, and the cells
+    /// after it tile its data in order from offset 0, and none after.
+    #[test]
+    fn a_writes_cells_are_its_table_then_its_data(
+        count in prop_oneof![
+            Just(1),
+            Just(protocol::TLShareMaximumWriteExtents as usize),
+            1..=protocol::TLShareMaximumWriteExtents as usize,
+        ],
+        length in prop_oneof![Just(1), Just(CELL), Just(CELL + 1), 1..=12 * PAYLOAD],
+        past in any::<u64>(),
+    ) {
+        prop_assert_eq!(cell::write_cell(count, length, 0), Some((0, count as u32 * 16)));
+        let cells = length.div_ceil(CELL);
+        let mut next = 0;
+        for sequence in 1..=cells {
+            let bytes = (length - next).min(CELL) as u32;
+            prop_assert_eq!(cell::write_cell(count, length, sequence), Some((next, bytes)));
+            next += u64::from(bytes);
+        }
+        prop_assert_eq!(next, length);
+        prop_assert_eq!(cell::write_cell(count, length, cells + 1), None);
+        prop_assert_eq!(
+            cell::write_cell(count, length, (cells + 1).saturating_add(past)),
+            None
+        );
+    }
+
+    /// A batch's cells are its entries' in order: each entry starts a new
+    /// cell and tiles its own range, the sequence counts across them all,
+    /// and none follows the last entry's.
+    #[test]
+    fn a_batchs_cells_tile_each_entry_in_order(
+        entries in prop::collection::vec(valid_entry(), 1..=BATCH),
+        past in any::<u64>(),
+    ) {
+        let mut sequence = 0;
+        for (index, entry) in entries.iter().enumerate() {
+            let length = u64::from(entry.length);
+            let mut done = 0;
+            while done < length {
+                let bytes = (length - done).min(CELL) as u32;
+                prop_assert_eq!(
+                    cell::batch_cell(&entries, sequence),
+                    Some((index, entry.offset + done, bytes))
+                );
+                done += u64::from(bytes);
+                sequence += 1;
+            }
+        }
+        let total: u64 = entries.iter().map(|entry| cell::cells(u64::from(entry.length))).sum();
+        prop_assert_eq!(sequence, total);
+        prop_assert_eq!(cell::batch_cell(&entries, total), None);
+        prop_assert_eq!(cell::batch_cell(&entries, total.saturating_add(past)), None);
     }
 
     /// A path is taken exactly when it is at most TLShareMaximumPathBytes

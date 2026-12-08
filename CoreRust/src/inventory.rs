@@ -5,12 +5,155 @@
 //! librdma's device list, query port 1 of each device they open, and retire
 //! every context they open through the resource owner, which keeps a
 //! context whose close fails until a later reap closes it.
-use crate::{ibv, protocol, resources::Context};
+//!
+//! It also holds the ports the user turned off for folders
+//! (RotorFSSetFolderPortsOff). A port that is off has no route in the route
+//! list, the share server makes no queue pair on it, and no link is found on
+//! it; the device inventory still lists it, because discovery and pairing
+//! use it as before. The links that were up on it retire in a call of their
+//! own (RotorFSRetireFolderPorts), after the Agent handed their folders over.
+use crate::{ibv, link_watch, links, protocol, resources::Context};
 use errno::{Errno, errno, set_errno};
 use std::{
-    ffi::{CStr, c_char, c_int},
+    ffi::{CStr, CString, c_char, c_int},
     ptr,
+    sync::{Mutex, MutexGuard, PoisonError},
 };
+
+/// The RDMA devices, "rdma_enN", of the ports that carry no folder.
+static OFF: Mutex<Vec<CString>> = Mutex::new(Vec::new());
+fn ports_off() -> MutexGuard<'static, Vec<CString>> {
+    OFF.lock().unwrap_or_else(PoisonError::into_inner)
+}
+/// The ports that are off are the process's: the unit tests that turn one
+/// off, each on devices no other test names, hold this while they do,
+/// because a call replaces the ports of the call before.
+#[cfg(test)]
+pub(crate) static TEST_PORTS: Mutex<()> = Mutex::new(());
+
+/// The ports that are off whose links `RotorFSRetireFolderPorts` has
+/// retired since they went off.
+static RETIRED: Mutex<Vec<CString>> = Mutex::new(Vec::new());
+
+/// Whether the port of the RDMA device `device` is off for folders.
+pub(crate) fn off(device: &[u8]) -> bool {
+    ports_off().iter().any(|name| name.to_bytes() == device)
+}
+/// Whether `gid` is the route of a port that is off for folders: the GID at
+/// index 1 of a device whose port is off. A device that cannot be opened
+/// proves nothing about its GID, and no queue pair can be made on it either.
+pub(crate) fn route_off(gid: &[u8; 16]) -> bool {
+    // The common case reads no device list: every port is on.
+    if ports_off().is_empty() {
+        return false;
+    }
+    let Some(devices) = Devices::get() else {
+        return false;
+    };
+    let mut found = false;
+    for device in devices.iter() {
+        // SAFETY: a live device of the list; its name lives as long as the
+        // list, and librdma's names are NUL-terminated.
+        let name = unsafe { ibv::ibv_get_device_name(device) };
+        // SAFETY: as above.
+        let name = (!name.is_null()).then(|| unsafe { CStr::from_ptr(name) }.to_bytes());
+        if !name.is_some_and(off) {
+            continue;
+        }
+        // SAFETY: a live device of the list.
+        let Some(context) = (unsafe { Context::open(device) }) else {
+            continue;
+        };
+        found = context.gid().is_some_and(|route| route == *gid);
+        drop(context);
+        if found {
+            break;
+        }
+    }
+    drop(devices);
+    found
+}
+
+/// Names the ports that carry no folder from now on, by their RDMA devices:
+/// `count` terminated names, replacing the names of the call before. From
+/// this call on no route is named on them, no link is made on them and the
+/// share server makes no queue pair on them. A link that is up on one stays
+/// up, so the Agent can hand each folder on it over to the other links
+/// first, until `RotorFSRetireFolderPorts`. Returns 0, or EINVAL for no
+/// names with a count, or for a null name. The Agent calls it when it
+/// starts and each time the user changes a port (Core/RotorFSCore.h), one
+/// call at a time.
+///
+/// # Safety
+/// `devices` is null with a zero `count`, or readable for `count` pointers
+/// to terminated names.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn RotorFSSetFolderPortsOff(
+    devices: *const *const c_char,
+    count: usize,
+) -> c_int {
+    if devices.is_null() && count != 0 {
+        return libc::EINVAL;
+    }
+    let mut names = Vec::with_capacity(count);
+    for index in 0..count {
+        // SAFETY: the caller's `count` readable pointers.
+        let name = unsafe { *devices.add(index) };
+        if name.is_null() {
+            return libc::EINVAL;
+        }
+        // SAFETY: the caller's terminated name.
+        names.push(unsafe { CStr::from_ptr(name) }.to_owned());
+    }
+    // A port that came on is retired anew when it next goes off.
+    RETIRED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|name| names.contains(name));
+    *ports_off() = names;
+    0
+}
+
+/// Retires, with ENETDOWN, every link that is up on a port that is off
+/// (`RotorFSSetFolderPortsOff`), and records each port retired for the
+/// first time since it went off as a link that ended, in this process
+/// (`link_watch::turned_off`). The set was in force before, so nothing
+/// makes a link again on the same port. The Agent calls it once the
+/// folders it could hand over have left the port, or stopped waiting for
+/// them: one call at a time, with the set's calls, and never from a link's
+/// thread, because it waits for each link it retires.
+#[unsafe(no_mangle)]
+pub extern "C" fn RotorFSRetireFolderPorts() {
+    let off = ports_off().clone();
+    let fresh: Vec<_> = {
+        let mut retired = RETIRED.lock().unwrap_or_else(PoisonError::into_inner);
+        // A port that came on again is retired anew when it next goes off.
+        retired.retain(|name| off.contains(name));
+        let fresh: Vec<_> = off
+            .iter()
+            .filter(|name| !retired.contains(name))
+            .cloned()
+            .collect();
+        retired.extend(fresh.iter().cloned());
+        fresh
+    };
+    for name in &fresh {
+        link_watch::turned_off(name.to_bytes());
+    }
+    for name in &off {
+        links::process().retire_device(name, libc::ENETDOWN);
+    }
+}
+
+/// How many links are up on a port that is off (`RotorFSSetFolderPortsOff`):
+/// those whose folders have not left them. A link does not outlive its
+/// channels, so the Agent retires the ports' links once this reads zero,
+/// or stops waiting. Any thread may call it.
+#[unsafe(no_mangle)]
+pub extern "C" fn RotorFSFolderPortLinksUp() -> usize {
+    let off = ports_off().clone();
+    off.iter().map(|name| links::process().up_on(name)).sum()
+}
 
 const ROUTES: usize = protocol::TLShareMaximumRDMARoutes as usize;
 const ROUTE_LIST: usize = size_of::<protocol::TLShareRDMARouteListWire>();
@@ -153,7 +296,7 @@ fn bridge(name: &[u8]) -> bool {
 /// its port 1 is active, the one port on that cable; every active port's for
 /// a bridge ("bridgeN"), which does not say which member carried the query;
 /// and none for a null `arrival`, an interface the host could not name
-/// (carries). GIDs are in ascending byte order and without duplicates; a
+/// (carries). A port that is off for folders has no GID in any list. GIDs are in ascending byte order and without duplicates; a
 /// device that cannot be opened or queried is left out. Returns 0, or -1 with
 /// errno: EINVAL for no list or for an active GID that is not a route GID,
 /// librdma's when the device list cannot be read, E2BIG for more than
@@ -190,7 +333,7 @@ pub unsafe extern "C" fn RotorFSCopyRDMARouteList(arrival: *const c_char, list: 
         let name = unsafe { ibv::ibv_get_device_name(device) };
         // SAFETY: as above.
         let name = (!name.is_null()).then(|| unsafe { CStr::from_ptr(name) }.to_bytes());
-        if !carries(arrival, name.unwrap_or_default()) {
+        if !carries(arrival, name.unwrap_or_default()) || off(name.unwrap_or_default()) {
             continue;
         }
         // SAFETY: a live device of the list.

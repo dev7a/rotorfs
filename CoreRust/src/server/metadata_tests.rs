@@ -129,18 +129,18 @@ fn run(server: &Server, role: Role, fs: &filesystem::Session, script: &mut Scrip
         native: ptr::from_mut(script).cast(),
         io: &operations,
         read: ptr::null(),
-        write: ptr::null(),
-        verbs: ptr::null(),
         timeout: 10.,
         writable: true,
         bulk_tcp: true,
         auxiliary: false,
         lanes: 0,
         lane: 0,
+        write_lanes: 0,
+        channel: 0,
     };
     // SAFETY: every callback and resource stays live through this synchronous
     // production loop.
-    unsafe { server_operations::run(&context, fs, server, role) }
+    unsafe { server_operations::run(&context, fs, server, role, None) }
 }
 fn request(operation: u64, flags: u64, handle: u64, length: u64, path: &[u8]) -> Vec<u8> {
     let mut bytes = vec![0; 72];

@@ -144,12 +144,16 @@ private enum RotorFSUITests {
         scanning.physicalPeerDiscoveryDetail = "The RDMA device is unavailable."
         check(
             scanning.physicalPeerScanFailure == "The RDMA device is unavailable.",
-            "a scan that could not run has a sentence for the column that would otherwise keep looking")
+            "a scan that could not run has a sentence for the Other Macs list that would otherwise keep looking")
         scanning.physicalPeerInventoryAvailable = true
         scanning.physicalPeerDiscoveryDetail = "Scanned 1 peer."
         check(
             scanning.physicalPeerScanFailure == nil,
             "a scan that succeeded reports no failure")
+        check(
+            !scanning.physicalPeerScanDeniedLocalNetwork &&
+                !scanning.awaitsLocalNetworkPermission,
+            "a snapshot no scan has been refused in waits on no Local Network permission")
 
         check(
             RotorFSTransport.rdma.title == "Thunderbolt RDMA" &&
@@ -160,10 +164,10 @@ private enum RotorFSUITests {
             "transports name their protocol in full and their route in short")
 
         // The transport is the protocol; the link is what this Mac
-        // reaches the other over, and it is what the Map names. A link
-        // nothing named has no name of its own, so the transport's short
-        // title is its name — one name per link, in one place, rather
-        // than a fallback beside each reader.
+        // reaches the other over, and it is what the Macs view names. A
+        // link nothing named has no name of its own, so the transport's
+        // short title is its name — one name per link, in one place,
+        // rather than a fallback beside each reader.
         check(
             RotorFSLinkClass.thunderbolt.routeTitle == "Thunderbolt" &&
                 RotorFSLinkClass.ethernet.routeTitle == "Ethernet" &&
@@ -248,7 +252,7 @@ private enum RotorFSUITests {
             accessChange.otherAccess == .readWrite &&
                 accessChange.alertTitle == "Change “Projects” to Read & write?" &&
                 accessChange.alertActionTitle == "Change to Read & Write",
-            "the Map's Change Access alert offers the access the share does not have")
+            "the Change Access alert in the Macs view offers the access the share does not have")
 
         let preparedTrust = RotorFSTrustedMacPresentation(
             id: uuid(38), displayName: "MacBook",
@@ -810,11 +814,11 @@ private enum RotorFSUITests {
             "with the pairing gone the same endings keep the unexpected form, its advice to pair again and its report code")
 
         testShareRecoveryPresentation()
-        testMapProjection()
-        testLiveConnectionNamesItsMac()
+        testMacsViewProjection()
+        testLiveConnectionBeyondOneMac()
         testShareUse()
         testRequestStandsForItsMac()
-        testMapSecondOrderStates()
+        testMacsViewSecondOrderStates()
         testOffCableConnectAndReconnect()
         testRestartPresentation()
         testSetupChecklist()
@@ -825,6 +829,7 @@ private enum RotorFSUITests {
         testRouteValue()
         testMonitoringNamesItsLink()
         testFasterLinkPlural()
+        testQueuePairsNote()
         testUpgradeOffer()
         testSessionsAndSharedFolders()
 
@@ -875,7 +880,8 @@ private enum RotorFSUITests {
         access: RotorFSAccess? = nil,
         interruption: RotorFSConnectionInterruption? = nil,
         readLanes: Int? = nil, multiLink: Bool? = nil,
-        movingToFasterLink: Bool = false, awaitsFasterLinkLook: Bool = false
+        movingToFasterLink: Bool = false, awaitsFasterLinkLook: Bool = false,
+        detail: String? = nil
     ) -> RotorFSMountPresentation {
         RotorFSMountPresentation(
             id: uuid(value), peerTrustID: trustID, remoteShareID: share.id,
@@ -886,7 +892,7 @@ private enum RotorFSUITests {
             state: state, mounted: mounted,
             transport: transport ?? (mounted ? .rdma : nil),
             routeClass: routeClass, trust: trust,
-            detail: nil, interruption: interruption,
+            detail: detail, interruption: interruption,
             readLanes: readLanes, multiLink: multiLink,
             movingToFasterLink: movingToFasterLink,
             awaitsFasterLinkLook: awaitsFasterLinkLook)
@@ -895,8 +901,8 @@ private enum RotorFSUITests {
     /// RotorFS reaches a trusted Mac over the cable or over
     /// authenticated TCP, so a Mac that is only on the network is
     /// connectable and a folder whose session ended under a volume that
-    /// is still mounted is resumable. This is the whole of what the Map
-    /// offers for both, and the whole of what it withholds.
+    /// is still mounted is resumable. This is the whole of what the
+    /// Macs view offers for both, and the whole of what it withholds.
     private static func testOffCableConnectAndReconnect() {
         let projects = RotorFSRemoteSharePresentation(
             id: uuid(103), name: "Projects", port: 19_821,
@@ -1234,9 +1240,9 @@ private enum RotorFSUITests {
     /// RotorFS's own, not an unexpected disconnect, so the row says so in
     /// both its forms while the volume stands and after the eject; what it
     /// cannot prove, and a trust that is gone, keep the sentences they
-    /// always had. The row reads its sentence from the one writer in
-    /// `RotorFSReportCode`, and the Map counts these volumes as waiting on
-    /// an eject.
+    /// have without a restart. The row reads its sentence from the one
+    /// writer in `RotorFSReportCode`, and the Macs view counts these
+    /// volumes as waiting on an eject.
     private static func testRestartPresentation() {
         let fixture = routeFixture()
         let projects = fixture.projects
@@ -1565,7 +1571,7 @@ private enum RotorFSUITests {
               "a genuinely stranded volume retains its eject recovery")
     }
 
-    private static func testMapProjection() {
+    private static func testMacsViewProjection() {
         check(
             RotorFSRunState.starting.connectionTitle == "Connecting…" &&
                 RotorFSRunState.running.connectionTitle == "Connected" &&
@@ -2155,9 +2161,10 @@ private enum RotorFSUITests {
             "a Mac reached over the network reports the network whatever the scan says of the cable, since its folder travels the network")
         // The cable is there and this folder is not on it. The row states
         // the fact and offers Use Faster Link, which upgrades the running
-        // folder's connection to the cable; the Mac's details say the same of the folder. It needs both halves — a
-        // current scan with the Mac on the link, and a live route over
-        // the network — so it is not there while the scan is stale.
+        // folder's connection to the cable; the Mac's details say the same
+        // of the folder. It needs both halves — a current scan with the
+        // Mac on the link, and a live route over the network — so it is
+        // not there while the scan is stale.
         let cableBesideNetwork = networkCurrent.macCards()[0]
         let networkRow = cableBesideNetwork.folders.first {
             $0.shareID == projects.id
@@ -2181,6 +2188,102 @@ private enum RotorFSUITests {
                     $0.fasterLinkLine == nil
                 },
             "a folder open over the network while a current scan has its Mac on the cable says the cable is available, and says it nowhere else")
+        // The same cable on a Thunderbolt port the user turned off for
+        // RotorFS: the Mac is still found on it, and the folder stays on
+        // the network by the user's own choice. The row says where that
+        // choice is, quietly, and offers no Use Faster Link, which would
+        // find nothing faster.
+        var portsOff = networkCurrent
+        portsOff.physicalPeers = portsOff.physicalPeers.map { peer in
+            RotorFSPhysicalPeerPresentation(
+                id: peer.id, displayName: peer.displayName,
+                address: peer.address, fingerprint: peer.fingerprint,
+                controlPort: peer.controlPort,
+                bridgeMember: peer.bridgeMember, rdmaDevice: peer.rdmaDevice,
+                mappingState: peer.mappingState,
+                disabledReason: peer.disabledReason,
+                trustedPeerID: peer.trustedPeerID,
+                hardwareModel: peer.hardwareModel,
+                lastSeenAt: peer.lastSeenAt, portLabel: peer.portLabel,
+                linkCount: peer.linkCount, standaloneLinkCount: 0,
+                folderLinkCount: 0)
+        }
+        let portsOffRow = portsOff.macCards()[0].folders.first {
+            $0.shareID == projects.id
+        }
+        check(
+            portsOff.isOnLink(fingerprint: studioFingerprint) &&
+                portsOff.portsAreOff(to: networkMount, of: studio) &&
+                !portsOff.cableIsAvailable(to: networkMount, of: studio) &&
+                !networkCurrent.portsAreOff(to: networkMount, of: studio) &&
+                portsOffRow?.portsAreOff == true &&
+                portsOffRow?.cableIsAvailable == false &&
+                portsOffRow?.fasterLinkLine == RotorFSMacFolderRow.portsOffLine &&
+                portsOffRow?.offersUpgrade == false &&
+                portsOffRow?.attentionLine == nil &&
+                portsOffRow?.statusLine == "Read & write" &&
+                portsOff.macCards()[0].route?.title == "Network",
+            "a folder on the network because its Mac's cables are on ports that are off for RotorFS says so and offers no upgrade: \(portsOffRow?.fasterLinkLine ?? "nil")")
+        // The port that is off is the other Mac's: this Mac's Settings
+        // have nothing to change, so the row says whose do.
+        var farPortsOff = portsOff
+        farPortsOff.physicalPeers = farPortsOff.physicalPeers.map { peer in
+            RotorFSPhysicalPeerPresentation(
+                id: peer.id, displayName: peer.displayName,
+                address: peer.address, fingerprint: peer.fingerprint,
+                controlPort: peer.controlPort,
+                bridgeMember: peer.bridgeMember, rdmaDevice: peer.rdmaDevice,
+                mappingState: peer.mappingState,
+                disabledReason: peer.disabledReason,
+                trustedPeerID: peer.trustedPeerID,
+                hardwareModel: peer.hardwareModel,
+                lastSeenAt: peer.lastSeenAt, portLabel: peer.portLabel,
+                linkCount: peer.linkCount, standaloneLinkCount: 0,
+                folderLinkCount: 0,
+                links: [RotorFSPeerLink(
+                    localPort: "en5",
+                    remotePort: RotorFSPeerPort(
+                        receptacle: 1, face: "back", slot: "left",
+                        linkLayerAddress: "36:00:00:00:00:07", isOff: true),
+                    isOffHere: false)])
+        }
+        let farPortsOffRow = farPortsOff.macCards()[0].folders.first {
+            $0.shareID == projects.id
+        }
+        check(
+            farPortsOffRow?.portsAreOff == true &&
+                farPortsOffRow?.portsAreOffOnOtherMac == true &&
+                farPortsOffRow?.fasterLinkLine ==
+                    RotorFSMacFolderRow.portsOffOnOtherMacLine &&
+                farPortsOffRow?.offersUpgrade == false &&
+                portsOffRow?.portsAreOffOnOtherMac == false,
+            "a folder kept off the cable by the other Mac's port says whose port it is: \(farPortsOffRow?.fasterLinkLine ?? "nil")")
+        // A Mac the scan has on the cable with no usable link at all, such
+        // as one whose RDMA device is not up, has no link the ports could
+        // have turned off: the cable reads as available, as it does with
+        // every port on, and no row says the ports are off.
+        var noUsableLink = networkCurrent
+        noUsableLink.physicalPeers = noUsableLink.physicalPeers.map { peer in
+            RotorFSPhysicalPeerPresentation(
+                id: peer.id, displayName: peer.displayName,
+                address: peer.address, fingerprint: peer.fingerprint,
+                controlPort: peer.controlPort,
+                bridgeMember: peer.bridgeMember, rdmaDevice: peer.rdmaDevice,
+                mappingState: peer.mappingState,
+                disabledReason: peer.disabledReason,
+                trustedPeerID: peer.trustedPeerID,
+                hardwareModel: peer.hardwareModel,
+                lastSeenAt: peer.lastSeenAt, portLabel: peer.portLabel,
+                linkCount: 0, standaloneLinkCount: 0, folderLinkCount: 0)
+        }
+        check(
+            !noUsableLink.portsAreOff(to: networkMount, of: studio) &&
+                noUsableLink.cableIsAvailable(to: networkMount, of: studio) ==
+                    networkCurrent.cableIsAvailable(to: networkMount, of: studio) &&
+                noUsableLink.macCards()[0].folders.allSatisfy {
+                    $0.fasterLinkLine != RotorFSMacFolderRow.portsOffLine
+                },
+            "a Mac with no usable link on the cable was said to be on a port that is off")
         // A connection inventory the Agent could not present is not a live
         // route either, whatever the scan says: the route above names the
         // cable from the scan alone there, the card has withdrawn every
@@ -2255,7 +2358,7 @@ private enum RotorFSUITests {
             "a network route is named by the link it proved, the best-ranked link speaks where two disagree, and a cable the folders do not travel renames neither")
         // Ethernet reaching a Mac whose folder runs over Wi-Fi is the
         // cable's statement one rank down, and it rests on the one wired
-        // proof the Map receives: the newest route hint, which the
+        // proof the Macs view receives: the newest route hint, which the
         // background browse rewrites every fifteen seconds over a walk
         // that tries wired routes first. So a Mac whose last authenticated
         // contact ran over Ethernet says so; one whose last contact ran
@@ -2327,6 +2430,47 @@ private enum RotorFSUITests {
                         "Ethernet is available.", naming: "Projects") &&
                 neverAuthenticated.macCards()[0].fasterLinkLine == nil,
             "a wired route hint no browse has replaced in three intervals stops being called available, and a Mac with no authenticated route never was")
+        // A Mac on Ethernet or Wi-Fi with no folder open is online while
+        // a route to it has just answered on that link, and is named by
+        // the link. Nothing scans the network as the scan scans the cable,
+        // so the newest route hint is the whole of the evidence: one that
+        // has aged, one that never was, and one for the cable, which the
+        // scan answers for, put no Mac online.
+        func idle(_ snapshot: RotorFSUISnapshot) -> RotorFSUISnapshot {
+            var idle = snapshot
+            idle.mounts = []
+            return idle
+        }
+        let idleWired = idle(freshWiredProof)
+        var idleWiFi = idleWired
+        idleWiFi.trustedMacs = [trustedStudio(
+            catalog: catalog, lastAuthenticatedLinkClass: .wifi)]
+        var idleCable = idleWired
+        idleCable.trustedMacs = [trustedStudio(
+            catalog: catalog, lastAuthenticatedLinkClass: .thunderbolt)]
+        let idleNever = idle(neverAuthenticated)
+        check(
+            idleWired.isOnline(ethernetStudio) &&
+                idleWired.networkProof(ethernetStudio) == .ethernet &&
+                idleWired.route(ethernetStudio)?.title == "Ethernet" &&
+                idleWired.route(ethernetStudio)?.link == .ethernet &&
+                idleWired.route(ethernetStudio)?.openFolders == 0 &&
+                idleWired.macCards()[0].isOnline &&
+                idleWired.macCards()[0].route?.title == "Ethernet" &&
+                idleWiFi.macCards()[0].isOnline &&
+                idleWiFi.macCards()[0].route?.title == "Wi-Fi",
+            "a Mac with no folder open is online while a route to it has just answered over the network, and is named by that link")
+        check(
+            !idleWired.isOnline(ethernetStudio, countingNetworkProof: false),
+            "the network answer is the one arm the background browse can leave out, as it does with the network look off")
+        check(
+            !idle(staleWiredProof).isOnline(ethernetStudio) &&
+                idle(staleWiredProof).route(ethernetStudio) == nil &&
+                !idle(staleWiredProof).macCards()[0].isOnline &&
+                !idleNever.isOnline(idleNever.trustedMacs[0]) &&
+                !idleCable.isOnline(idleCable.trustedMacs[0]) &&
+                idleCable.networkProof(idleCable.trustedMacs[0]) == nil,
+            "a route hint that has aged, one that never was and one for the cable put no Mac online")
         // The folder's own route has to be Wi-Fi by its own proof: a route
         // whose link nothing named reads Network, and Ethernet cannot be
         // called faster than a link nobody named. A folder already on
@@ -2369,7 +2513,7 @@ private enum RotorFSUITests {
         // A folder newly opened over the cable beside one still running
         // over Ethernet: the current scan that has the Mac on the cable
         // makes that RDMA volume the cable's own traffic, and the cable
-        // names the Mac first, as it always has.
+        // names the Mac first, as it does wherever a route uses it.
         var cableBesideEthernet = overBothOnCable
         cableBesideEthernet.mounts.append(mount(
             69, share: projects, state: .running, mounted: true,
@@ -2463,7 +2607,7 @@ private enum RotorFSUITests {
             check(classed.route(studio)?.title == title &&
                     cards[0].route?.link == link &&
                     classed.route(studio)?.folderLinks.isEmpty == true,
-                  "an inbound-only \(title) session names the Map's route without counting a mounted folder")
+                  "an inbound-only \(title) session names the route in the Macs view without counting a mounted folder")
             classed.shares.append(servedShare(transport: .authenticatedTCP,
                                               linkClass: .ethernet))
             check(classed.route(studio)?.link == .ethernet,
@@ -2911,8 +3055,8 @@ private enum RotorFSUITests {
         live.mountInventoryAvailable = true
         live.mounts = [projectsMount]
         check(live.hasLiveConnection, "a running connection is live")
-        // A lost Agent keeps the rows it last described, so the link would
-        // otherwise go on drawing rates over a connection that is gone.
+        // A lost Agent keeps the rows it last described, so without the
+        // stale gate a connection that is gone would still read as live.
         live.mountInventoryStale = true
         check(!live.hasLiveConnection,
               "a running connection RotorFS can no longer describe is not live")
@@ -2938,8 +3082,8 @@ private enum RotorFSUITests {
 
         // A refresh that failed keeps the rows it last read and marks them
         // stale. Last known is not now: neither the running connection nor
-        // the inbound session may hold the Activity surfaces open while
-        // RotorFS cannot say the connection still exists.
+        // the inbound session may keep the aggregate live while RotorFS
+        // cannot say the connection still exists.
         var stale = live
         stale.mounts = [projectsMount]
         stale.shares = [liveSession]
@@ -2963,13 +3107,6 @@ private enum RotorFSUITests {
             "the snapshot carries this Mac's name only once the store sets it")
     }
 
-    /// A Map with more than one Mac card draws a link segment per card,
-    /// and a segment says its own Mac is live rather than the link. The
-    /// rule is the aggregate's, narrowed: the same two gates on current
-    /// truth, and the same two halves — this Mac's running connection to
-    /// that Mac, and that Mac's session on a folder this Mac shares — and,
-    /// before either half, the card's own `isOnline(_:)`, so no segment
-    /// draws rates beside a card reading `Not connected`.
     /// Who a share's switch would cut off: the question the share row's
     /// quiet line and the Stop Sharing alert both answer from. The rule
     /// that matters most is the last one a reader would think of: a
@@ -3021,7 +3158,8 @@ private enum RotorFSUITests {
               "a running share with no session is used by nobody, and its row says nothing")
         // Two sessions from one Mac are one Mac, and a Mac reading a
         // folder it could write to has nothing unsaved to lose: the
-        // session's own access decides, as SESSIONS prints it.
+        // session's own access decides, as the sessions table's Access
+        // column prints it.
         let reader = snapshot.use(of: share(sessions: [
             session(uuid(41), studioFingerprint, .readOnly),
             session(uuid(41), studioFingerprint, .readOnly),
@@ -3045,8 +3183,9 @@ private enum RotorFSUITests {
               "one Mac that can write is named, with what stopping may cost it")
 
         // Sessions RotorFS cannot vouch for are not an empty list. The row
-        // stays quiet, since SESSIONS already says they are unavailable,
-        // but the switch must still ask.
+        // stays quiet, since the sessions table, captioned "Using this
+        // Mac's folders now", already says they are unavailable, but the
+        // switch must still ask.
         let stale = share(sessions: [
             session(uuid(41), studioFingerprint, .readOnly),
         ]).withStaleRuntimeSessions(nil)
@@ -3121,75 +3260,23 @@ private enum RotorFSUITests {
               "a pending card with folder rows keeps its own row, which those rows need over them")
     }
 
-    private static func testLiveConnectionNamesItsMac() {
-        let otherTrust = uuid(42)
+    /// The cases where something is live that no one Mac owns, and where
+    /// a running volume is not live: a folder two Macs read, a mount under
+    /// a missing or revoked trust, and an RDMA volume over a cable a
+    /// current scan denies.
+    private static func testLiveConnectionBeyondOneMac() {
         let otherFingerprint = String(repeating: "c", count: 64)
         let projects = RotorFSRemoteSharePresentation(
             id: uuid(101), name: "Projects", port: 19_821,
             access: .readWrite, desiredState: .running,
             available: true, detail: nil)
-        let archive = RotorFSRemoteSharePresentation(
-            id: uuid(103), name: "Archive", port: 19_824,
-            access: .readOnly, desiredState: .running,
-            available: true, detail: nil)
-        let projectsMount = mount(
-            60, share: projects, state: .running, mounted: true)
-        let archiveMount = mount(
-            61, share: archive, state: .stopped, mounted: false)
-        var live = RotorFSUISnapshot()
-        live.mountInventoryAvailable = true
-        // A segment belongs to a card and a card comes from a trust
-        // record, so both Macs carry one: what these cases prove is the
-        // narrowing by trust, not that RotorFS has never heard of the
-        // other Mac.
-        live.trustedMacs = [
-            trustedStudio(catalog: nil),
-            trustedStudio(
-                id: otherTrust, fingerprint: otherFingerprint, catalog: nil),
-        ]
-        live.mounts = [projectsMount]
-        check(
-            live.hasLiveConnection(with: projectsMount.peerTrustID) &&
-                !live.hasLiveConnection(with: otherTrust),
-            "a running connection makes its own Mac live and no other")
-        live.mountInventoryStale = true
-        check(
-            !live.hasLiveConnection(with: projectsMount.peerTrustID) &&
-                !live.hasLiveConnection &&
-                !live.hasLiveConnection(with: otherTrust),
-            "a connection RotorFS can no longer describe is nobody's live segment")
-        live.mountInventoryStale = false
-        live.mounts = [archiveMount]
-        check(
-            !live.hasLiveConnection(with: archiveMount.peerTrustID),
-            "a stopped connection is not live for its own Mac either")
-
-        let liveSession = RotorFSSharePresentation(
-            id: uuid(30), name: "Projects", path: "/Users/tester/Projects",
-            port: 19_820, access: .readOnly, desiredState: .running,
-            state: .running, trustedMacs: 1, detail: nil,
-            runtimeSessionsAvailable: true,
-            runtimeSessions: [RotorFSRuntimeSessionPresentation(
-                shareID: uuid(30), trustID: uuid(41),
-                clientFingerprint: studioFingerprint, access: .readOnly,
-                transport: .rdma)])
-        live.mounts = []
-        live.shares = [liveSession]
-        check(
-            live.hasLiveConnection(with: uuid(41)) &&
-                !live.hasLiveConnection(with: otherTrust),
-            "a Mac reading a folder this Mac shares is live on its own segment")
-        live.shares = [liveSession.withStaleRuntimeSessions(nil)]
-        check(
-            !live.hasLiveConnection(with: uuid(41)),
-            "a session carried forward through a status RotorFS could not read lights no segment")
 
         // Two Macs reading one folder: the Agent attributes that share's
-        // counter to neither of them, so a segment that went live on it
-        // would draw a solid cable at zero under a blank minute for both.
-        // The folder is open, and Activity says so; no one cable is
-        // carrying it.
-        let sharedByTwo = RotorFSSharePresentation(
+        // counter to neither of them, but the folder is open, and the
+        // aggregate says so.
+        var sharedByTwo = RotorFSUISnapshot()
+        sharedByTwo.mountInventoryAvailable = true
+        sharedByTwo.shares = [RotorFSSharePresentation(
             id: uuid(30), name: "Projects", path: "/Users/tester/Projects",
             port: 19_820, access: .readOnly, desiredState: .running,
             state: .running, trustedMacs: 2, detail: nil,
@@ -3200,35 +3287,26 @@ private enum RotorFSUITests {
                     clientFingerprint: studioFingerprint,
                     access: .readOnly, transport: .rdma),
                 RotorFSRuntimeSessionPresentation(
-                    shareID: uuid(30), trustID: otherTrust,
+                    shareID: uuid(30), trustID: uuid(42),
                     clientFingerprint: otherFingerprint,
-                    access: .readOnly, transport: .rdma)])
-        live.shares = [sharedByTwo]
-        check(
-            live.hasLiveConnection &&
-                !live.hasLiveConnection(with: uuid(41)) &&
-                !live.hasLiveConnection(with: otherTrust),
-            "a folder two Macs are reading is nobody's segment and stays in the aggregate")
+                    access: .readOnly, transport: .rdma)])]
+        check(sharedByTwo.hasLiveConnection,
+              "a folder two Macs are reading keeps the aggregate live")
 
-        // Traffic no card claims — a revoked or missing trust record — is
-        // the one case the aggregate and every segment disagree about, and
-        // they are both right: Activity has something to show, and no
-        // card's cable is carrying it.
+        // Traffic no card claims — a revoked or missing trust record —
+        // still moves bytes, so it keeps the aggregate live.
         var orphan = RotorFSUISnapshot()
         orphan.mountInventoryAvailable = true
         orphan.mounts = [mount(
             62, share: projects, trustID: uuid(77), state: .running,
             mounted: true)]
-        check(
-            orphan.hasLiveConnection &&
-                !orphan.hasLiveConnection(with: uuid(41)) &&
-                !orphan.hasLiveConnection(with: uuid(77)),
-            "traffic no card claims keeps Activity enabled and lights no segment at all")
+        check(orphan.hasLiveConnection,
+              "traffic no card claims keeps the aggregate live")
         // The scan speaks only about a Mac it can name. A revoked record
         // still names its Mac's fingerprint, so a current scan that has
         // that Mac off the cable denies its unreaped volume like any
         // other; a connection whose record status does not list at all is
-        // denied by nothing, and keeps Activity.
+        // denied by nothing, and keeps the aggregate live.
         var revokedOrphan = orphan
         revokedOrphan.physicalPeerInventoryAvailable = true
         revokedOrphan.trustInventoryAvailable = true
@@ -3244,14 +3322,11 @@ private enum RotorFSUITests {
                 namelessOrphan.hasLiveConnection,
             "a current scan denies a revoked trust's unreaped volume and says nothing about a connection whose record it cannot name")
 
-        // A current scan settles the cable, which is why a segment asks
-        // whether its own card is online before it draws anything. An RDMA
-        // volume the Agent has not reaped yet still reports running, and
-        // `countsAsLiveConnection(_:)` already refuses that volume the
-        // card, so the card beside the segment reads `Not connected`; the
-        // segment has to say the same rather than draw rates over a cable
-        // the scan denies — and so must the aggregate under it, which is
-        // the single link and the Activity gate.
+        // A current scan settles the cable. An RDMA volume the Agent has
+        // not reaped yet still reports running, and
+        // `countsAsLiveConnection(_:)` refuses it the card, so the card
+        // reads `Not connected`; the aggregate, which asks the same rule,
+        // says the same.
         var unplugged = RotorFSUISnapshot()
         unplugged.mountInventoryAvailable = true
         unplugged.trustInventoryAvailable = true
@@ -3266,9 +3341,8 @@ private enum RotorFSUITests {
                 unpluggedCards.count == 1 && !unpluggedCards[0].isOnline &&
                 unpluggedCards[0].stateLine == "Not connected" &&
                 !unplugged.countsAsLiveConnection(unplugged.mounts[0]) &&
-                !unplugged.hasLiveConnection(with: uuid(41)) &&
                 !unplugged.hasLiveConnection,
-            "an unreaped RDMA volume lights no segment, no single link and no Activity while a current scan has its Mac off the cable")
+            "an unreaped RDMA volume leaves its card Not connected and the aggregate not live while a current scan has its Mac off the cable")
         // The one card's own folder is still in Finder and still has to be
         // ejected: what the scan denies is the route, not the volume.
         check(
@@ -3289,10 +3363,9 @@ private enum RotorFSUITests {
         unpluggedStaleScan.physicalPeerInventoryStale = true
         check(
             plugged.macCards()[0].isOnline &&
-                plugged.hasLiveConnection(with: uuid(41)) &&
                 plugged.hasLiveConnection &&
                 unpluggedStaleScan.hasLiveConnection,
-            "the same connection is its own Mac's live segment again once a scan has that Mac back on the cable, and a scan that could not run denies nothing")
+            "the same connection is live again once a scan has its Mac back on the cable, and a scan that could not run denies nothing")
     }
 
     /// The row and card states the first matrix does not reach: a folder
@@ -3300,7 +3373,7 @@ private enum RotorFSUITests {
     /// without the service that performs them, a Mac with more than one
     /// revoked epoch, a trust inventory that could not be read, and an
     /// unfinished trust.
-    private static func testMapSecondOrderStates() {
+    private static func testMacsViewSecondOrderStates() {
         let projects = RotorFSRemoteSharePresentation(
             id: uuid(101), name: "Projects", port: 19_821,
             access: .readWrite, desiredState: .running,
@@ -3400,8 +3473,8 @@ private enum RotorFSUITests {
 
         var offlineWithError = snapshot
         offlineWithError.physicalPeers = []
-        // As in testMapProjection, the remedy rides this fixture so a row
-        // can be seen withholding it along with the line.
+        // As in testMacsViewProjection, the remedy rides this fixture so a
+        // row can be seen withholding it along with the line.
         let refused = RotorFSActionErrorPresentation(
             code: "peer_unavailable", step: "peer_connect_share",
             message: "The Mac did not answer.", recovery: "Retry.",
@@ -3553,8 +3626,8 @@ private enum RotorFSUITests {
 
     /// This Mac's card offers to turn notifications on, and the offer is
     /// not a fourth setup item: it stands on the answer macOS has not
-    /// given yet, and leaves the headline, the item count and the approval
-    /// banner exactly as they were.
+    /// given yet, and leaves the headline, the item count and the card's
+    /// mode exactly as they were.
     private static func testNotificationOffer() {
         var snapshot = RotorFSUISnapshot()
         check(
@@ -3593,18 +3666,23 @@ private enum RotorFSUITests {
                 unanswered.headline == answered.headline &&
                 unanswered.mode == answered.mode &&
                 unanswered.remainingCount == answered.remainingCount &&
-                unanswered.banner == nil && answered.banner == nil &&
+                unanswered.mode == .ready &&
                 snapshot.offersNotificationAuthorization,
-            "the offer is not a setup item: it cannot hold the headline back or raise the approval banner")
+            "the offer is not a setup item: it cannot hold the headline back or keep the checklist up")
     }
 
     private static func testSetupChecklist() {
         var snapshot = RotorFSUISnapshot()
+        // Before the service has answered for the first time nothing is
+        // known, and a checklist drawn from unknowns would open every
+        // launch on an orange Setup: the card waits instead.
         let checking = snapshot.setupChecklist()
         check(
-            checking.mode == .checklist && !checking.allDone &&
-                checking.remainingCount == 3 && checking.headline == "Setup" &&
-                checking.caption == "Setup" && checking.banner == nil &&
+            checking.mode == .checking && !checking.allDone &&
+                checking.remainingCount == 3 &&
+                checking.headline == "Checking…" &&
+                !checking.headlineNeedsUser && !checking.headlineIsUpdating &&
+                checking.blockingItem == nil &&
                 checking.items.map(\.kind) == [
                     .backgroundSharing, .finderIntegration, .identity,
                 ] &&
@@ -3612,26 +3690,70 @@ private enum RotorFSUITests {
                     $0.state == .pending && $0.detail == "Checking…" &&
                         $0.remedy == nil
                 },
-            "a fresh snapshot is a three-item checklist with nothing to press")
+            "a fresh snapshot is still checking: three pending items, no orange dot and nothing to press")
+        // Finder integration can answer before the service does. What it
+        // says is not shown until the service has answered too: the
+        // pairings have not been read, so the checklist would greet a Mac
+        // in use for months as a first run.
+        var extensionFirst = snapshot
+        extensionFirst.fileSystemExtension = .requiresApproval
+        let extensionFirstChecklist = extensionFirst.setupChecklist()
+        check(
+            extensionFirstChecklist.mode == .checking &&
+                extensionFirstChecklist.headline == "Checking…" &&
+                !extensionFirstChecklist.headlineNeedsUser &&
+                extensionFirstChecklist.items[1].state == .needsApproval,
+            "an approval Finder integration reports before the service has answered waits for that answer")
 
         snapshot.registrationNeedsApproval = true
         snapshot.serviceHealth = .actionRequired("Allow RotorFS in Login Items.")
-        let loginItems = snapshot.setupChecklist().items[0]
+        let loginItemsChecklist = snapshot.setupChecklist()
+        let loginItems = loginItemsChecklist.items[0]
         check(
             loginItems.state == .needsApproval &&
-                loginItems.detail == "Not allowed yet" &&
+                loginItems.detail ==
+                    "Not allowed yet. In System Settings, scroll to Background App Activity and turn on RotorFS." &&
                 loginItems.remedy == .openLoginItemsSettings &&
                 loginItems.remedy?.title == "Open System Settings…" &&
-                loginItems.title == "Background sharing",
-            "background sharing waiting on Login Items needs approval")
+                loginItems.title == "Background sharing" &&
+                loginItemsChecklist.mode == .checklist &&
+                loginItemsChecklist.headline == "Setup" &&
+                loginItemsChecklist.caption == "Setup" &&
+                loginItemsChecklist.headlineNeedsUser &&
+                loginItemsChecklist.blockingItem?.kind == .backgroundSharing &&
+                loginItemsChecklist.items[1...].allSatisfy {
+                    $0.state == .pending && $0.remedy == nil &&
+                        $0.detail == "Waiting for Background sharing"
+                },
+            "background sharing waiting on Login Items needs approval and says where the switch is, and the two items read after it say they wait on it")
+        // What Finder integration has answered outranks the waiting line,
+        // and an identity that is done stays done.
+        var answeredWhileWaiting = snapshot
+        answeredWhileWaiting.fileSystemExtension = .requiresApproval
+        answeredWhileWaiting.identity = RotorFSIdentityPresentation(
+            state: .notConfigured, fingerprint: nil, detail: nil)
+        let answeredItems = answeredWhileWaiting.setupChecklist().items
+        answeredWhileWaiting.identity = RotorFSIdentityPresentation(
+            state: .configured, fingerprint: localFingerprint, detail: nil)
+        check(
+            answeredItems[1].state == .needsApproval &&
+                answeredItems[1].detail ==
+                    "Not allowed yet. Turn on RotorFS in File System Extensions." &&
+                answeredItems[2].state == .pending &&
+                answeredItems[2].detail == "Waiting for Background sharing" &&
+                answeredWhileWaiting.setupChecklist().items[2].state == .done,
+            "only an item still pending waits on Background sharing: an answer Finder integration has given, and an identity already created, say their own")
         snapshot.registrationNeedsApproval = false
         snapshot.serviceHealth = .unavailable("The RotorFS service is not installed.")
-        let broken = snapshot.setupChecklist().items[0]
+        let brokenChecklist = snapshot.setupChecklist()
+        let broken = brokenChecklist.items[0]
         check(
             broken.state == .failed &&
                 broken.detail == "The RotorFS service is not installed." &&
-                broken.remedy == .refresh && broken.remedy?.title == "Try Again",
-            "an unavailable service fails its item with Retry")
+                broken.remedy == .refresh && broken.remedy?.title == "Try Again" &&
+                brokenChecklist.mode == .checklist &&
+                brokenChecklist.headlineNeedsUser,
+            "an unavailable service fails its item with Retry: a service that never answers still reaches the checklist")
 
         snapshot.serviceAvailable = true
         snapshot.serviceHealth = .ready
@@ -3641,11 +3763,13 @@ private enum RotorFSUITests {
         let oneLeft = snapshot.setupChecklist()
         check(
             oneLeft.mode == .checklist && oneLeft.headline == "One step left" &&
-                oneLeft.remainingCount == 1 && oneLeft.banner == nil &&
+                oneLeft.remainingCount == 1 &&
+                oneLeft.blockingItem?.kind == .finderIntegration &&
                 oneLeft.items[0].state == .done &&
                 oneLeft.items[0].detail == "Allowed in Login Items" &&
                 oneLeft.items[1].state == .needsApproval &&
-                oneLeft.items[1].detail == "Not allowed yet" &&
+                oneLeft.items[1].detail ==
+                    "Not allowed yet. Turn on RotorFS in File System Extensions." &&
                 oneLeft.items[1].remedy == .openFileSystemExtensionsSettings &&
                 oneLeft.items[1].systemImage ==
                     "exclamationmark.triangle.fill" &&
@@ -3667,46 +3791,77 @@ private enum RotorFSUITests {
             id: uuid(30), name: "Projects", path: "/Users/tester/Projects",
             port: 19_820, access: .readOnly, desiredState: .running,
             state: .running, trustedMacs: 1, detail: nil)]
+        // The checklist stays until every item is done, with folders
+        // shared or without: the folders keep sharing, and the card shows
+        // what is left to do rather than a list over an alarm.
         let sharing = snapshot.setupChecklist()
         check(
-            sharing.mode == .sharing &&
-                sharing.headline == "Needs attention" &&
+            sharing.mode == .checklist &&
+                sharing.headline == "One step left" &&
                 sharing.headlineNeedsUser &&
-                sharing.caption == "Shared from this Mac" &&
-                sharing.banner?.item.kind == .finderIntegration &&
-                sharing.banner?.title ==
-                    "Finder integration needs your approval" &&
-                sharing.banner?.message ==
-                    "Folders from other Macs can open once it is allowed." &&
-                sharing.banner?.remedy == .openFileSystemExtensionsSettings,
-            "with a share, an unfinished item becomes a banner over the SHARING list and the header says Needs attention, never a green Ready above it")
-        // An item RotorFS is still checking or creating has no remedy and
-        // no approval to explain, so it is not promoted into a banner that
-        // would say "needs attention" with nothing to press. Every launch
-        // with a share already made passes through this state.
+                sharing.caption == "Setup" &&
+                sharing.blockingItem?.kind == .finderIntegration &&
+                sharing.items[1].state == .needsApproval &&
+                sharing.items[1].remedy == .openFileSystemExtensionsSettings,
+            "with a share, an unfinished item still shows the checklist, never the shared folders under a green Ready")
+        // An item RotorFS is still checking or creating has nothing to
+        // press and is about to be done. Every launch of a Mac already in
+        // use passes through this state, since the service and Finder
+        // integration answer in either order, so the card waits quietly
+        // rather than flashing the checklist.
         snapshot.fileSystemExtension = .checking
         let stillChecking = snapshot.setupChecklist()
         check(
-            stillChecking.mode == .sharing &&
-                stillChecking.headline == "Ready" &&
-                stillChecking.items[1].state == .pending &&
-                stillChecking.banner == nil,
-            "an item RotorFS is still checking is not a banner: there is nothing for the user to do yet")
+            stillChecking.mode == .checking &&
+                stillChecking.headline == "Checking…" &&
+                !stillChecking.headlineNeedsUser &&
+                stillChecking.blockingItem == nil &&
+                stillChecking.items[1].state == .pending,
+            "on a Mac that shares a folder, an item RotorFS is still checking keeps the card quiet: neither the checklist nor Ready")
         snapshot.fileSystemExtension = .enabled
         let configuredIdentity = snapshot.identity
         snapshot.identity = RotorFSIdentityPresentation(
             state: .notConfigured, fingerprint: nil, detail: nil)
         check(
-            snapshot.setupChecklist().mode == .sharing &&
-                snapshot.setupChecklist().banner == nil,
-            "an identity RotorFS is creating is not a banner either")
+            snapshot.setupChecklist().mode == .checking &&
+                snapshot.setupChecklist().headline == "Checking…",
+            "an identity RotorFS is creating keeps that card quiet too")
         snapshot.identity = configuredIdentity
+        // A Mac that has paired is in use as much as one that shares.
+        var paired = snapshot
+        paired.shares = []
+        paired.fileSystemExtension = .checking
+        paired.trustedMacs = [RotorFSTrustedMacPresentation(
+            id: uuid(60), displayName: "Studio",
+            fingerprint: String(repeating: "c", count: 64),
+            state: .active,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            activatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            revokedAt: nil, remoteRevocationAcknowledgedAt: nil,
+            activeSessionCount: 0, sessionTransports: [],
+            sessionInventoryStale: false)]
+        check(
+            paired.setupChecklist().mode == .checking,
+            "a Mac that has paired before waits quietly on a pending item as well")
+        // A Mac being set up for the first time keeps its checklist while
+        // an item is checked: the person has just approved Login Items
+        // and is reading it, and blanking the card until Finder
+        // integration answers would take it from under them.
+        paired.trustedMacs = []
+        let firstRunPending = paired.setupChecklist()
+        check(
+            firstRunPending.mode == .checklist &&
+                firstRunPending.headline == "One step left" &&
+                firstRunPending.items[1].state == .pending &&
+                firstRunPending.blockingItem == nil,
+            "a Mac with no share and no pairing keeps its checklist, pending rows included, and a pending row holds nothing up")
 
         snapshot.fileSystemExtension = .enabled
         let ready = snapshot.setupChecklist()
         check(
             ready.mode == .ready && ready.allDone && ready.headline == "Ready" &&
-                ready.caption == "Shared from this Mac" && ready.banner == nil &&
+                ready.caption == "Shared from this Mac" &&
+                ready.blockingItem == nil &&
                 ready.remainingCount == 0 &&
                 ready.items.allSatisfy(\.isDone) &&
                 ready.items[1].detail == "Allowed",
@@ -3769,27 +3924,20 @@ private enum RotorFSUITests {
             state: .running, trustedMacs: 1, detail: nil)]
         let attention = snapshot.setupChecklist()
         check(
-            attention.mode == .sharing &&
-                attention.headline == "Needs attention" &&
+            attention.mode == .checklist &&
+                attention.headline == "One step left" &&
+                attention.headlineNeedsUser &&
                 attention.items[1].state == .failed &&
                 attention.items[1].detail == "FSKit is unavailable." &&
-                attention.banner?.title == "Finder integration needs attention" &&
-                attention.banner?.message == "FSKit is unavailable." &&
-                attention.banner?.remedy == .refresh,
-            "a failed item with a share is a banner with its own detail and Retry, not an approval")
+                attention.items[1].remedy == .refresh &&
+                attention.blockingItem?.kind == .finderIntegration,
+            "a failed item with a share is the checklist with its own detail and Retry")
 
-        // The banner is an orange alarm with a remedy under it, so an item
-        // RotorFS is merely checking is not one: there is nothing to press
-        // and nothing wrong, and while a pending item took the banner it
-        // also hid the failed item below it, whose Retry is real.
+        // A failed item below a pending one still brings the checklist
+        // up: only a card whose unfinished items are all pending waits
+        // quietly, so the Retry is never hidden behind Checking….
         var pending = snapshot
         pending.fileSystemExtension = .checking
-        let checkingWithShare = pending.setupChecklist()
-        check(
-            checkingWithShare.mode == .sharing &&
-                checkingWithShare.items[1].state == .pending &&
-                checkingWithShare.banner == nil,
-            "an item RotorFS is still checking raises no banner")
         let identityFailure = RotorFSActionErrorPresentation(
             code: "identity_creation_failed", step: "identity_creation",
             message: "The keychain is locked.",
@@ -3798,19 +3946,20 @@ private enum RotorFSUITests {
             state: .notConfigured, fingerprint: nil, detail: nil)
         let hidden = pending.setupChecklist(identityError: identityFailure)
         check(
-            hidden.items[1].state == .pending &&
+            hidden.mode == .checklist &&
+                hidden.items[1].state == .pending &&
                 hidden.items[2].state == .failed &&
-                hidden.banner?.item.kind == .identity &&
-                hidden.banner?.title == "Identity needs attention" &&
-                hidden.banner?.message == "The keychain is locked." &&
-                hidden.banner?.remedy == .retryIdentity,
-            "a failed item below a pending one is the banner, so its Retry is reachable")
+                hidden.items[2].detail == "The keychain is locked." &&
+                hidden.items[2].remedy == .retryIdentity &&
+                hidden.blockingItem?.kind == .identity,
+            "a failed item below a pending one shows the checklist, so its Retry is reachable")
 
         // The Agent answered, and what it answered with is trouble: the
         // service is available, its health is action-required, and the
-        // inventories the window draws went stale with it. Calling
-        // background sharing done there was the window's only chance to
-        // say so — the Map draws no notice of its own.
+        // inventories the window draws went stale with it. Background
+        // sharing fails there and carries the trouble, since its item
+        // is the window's only place to say so — the Macs view draws no
+        // notice of its own.
         let unreadableError = "RotorFS could not read the share inventory."
         var unreadable = RotorFSUISnapshot()
         unreadable.serviceAvailable = true
@@ -3836,19 +3985,55 @@ private enum RotorFSUITests {
             id: uuid(30), name: "Projects", path: "/Users/tester/Projects",
             port: 19_820, access: .readOnly, desiredState: .running,
             state: .running, trustedMacs: 1, detail: nil)]
-        let unreadBanner = unreadableSharing.setupChecklist()
+        let unreadWithShare = unreadableSharing.setupChecklist()
         check(
-            unreadBanner.mode == .sharing &&
-                unreadBanner.banner?.item.kind == .backgroundSharing &&
-                unreadBanner.banner?.title ==
-                    "Background sharing needs attention" &&
-                unreadBanner.banner?.message == unreadableError &&
-                unreadBanner.banner?.remedy == .refresh,
-            "with a share still listed the same trouble is the banner over the SHARING list")
+            unreadWithShare.mode == .checklist &&
+                unreadWithShare.blockingItem?.kind == .backgroundSharing &&
+                unreadWithShare.items[0].detail == unreadableError &&
+                unreadWithShare.items[0].remedy == .refresh,
+            "with a share still listed the same trouble is the checklist, not a list of folders the service could not read")
+        // Some service trouble Try Again cannot clear. A Local Network
+        // permission that was denied leaves the service running and
+        // waiting, so the checklist stays up for as long as it is denied.
+        // It is a step in System Settings, not a failure: the item says
+        // where to allow it, in words that hold while macOS is still
+        // asking, and its button opens the pane.
+        var localNetwork = unreadableSharing
+        localNetwork.inventoryError = nil
+        localNetwork.serviceTrouble = RotorFSLocalNetworkPermission.guidance
+        localNetwork.serviceHealth = .actionRequired(
+            RotorFSLocalNetworkPermission.guidance)
+        let localNetworkChecklist = localNetwork.setupChecklist()
+        check(
+            localNetworkChecklist.mode == .checklist &&
+                localNetwork.awaitsLocalNetworkPermission &&
+                localNetworkChecklist.items.count == 3 &&
+                localNetworkChecklist.items[0].state == .needsApproval &&
+                localNetworkChecklist.items[0].detail ==
+                    "RotorFS is waiting for Local Network permission. Click Allow when macOS asks, or turn RotorFSAgent on in System Settings > Privacy & Security > Local Network." &&
+                localNetworkChecklist.items[0].detail ==
+                    RotorFSLocalNetworkPermission.setupDetail &&
+                localNetworkChecklist.items[0].remedy ==
+                    .openLocalNetworkSettings &&
+                RotorFSSetupRemedy.openLocalNetworkSettings.title ==
+                    "Open System Settings…" &&
+                localNetworkChecklist.blockingItem?.detail ==
+                    RotorFSLocalNetworkPermission.setupDetail &&
+                localNetwork.notice ==
+                    RotorFSLocalNetworkPermission.setupDetail,
+            "a denied Local Network permission keeps the checklist up as a step that needs approval: its item and the menu's notice say where to allow it, and the button opens the pane")
+        // The same sentence from a service that is not answering is that
+        // service's failure, with Try Again.
+        var localNetworkGone = localNetwork
+        localNetworkGone.serviceAvailable = false
+        check(
+            !localNetworkGone.awaitsLocalNetworkPermission &&
+                localNetworkGone.setupChecklist().items[0].state == .failed,
+            "only a service that answers waits on Local Network permission")
         // A configuration the Agent says nothing can read is the one
-        // inventory failure Try Again cannot answer: the item and the
-        // banner offer Reset RotorFS… instead, with the Agent's catalog
-        // sentence as the detail. Every other failure keeps Try Again.
+        // inventory failure Try Again cannot answer: the item offers
+        // Reset RotorFS… instead, with the Agent's catalog sentence as
+        // the detail. Every other failure keeps Try Again.
         let damaged = RotorFSReportCode.rfs367
         let damagedSentence = "\(damaged.message) \(damaged.recovery)"
         var damagedSnapshot = unreadable
@@ -3868,9 +4053,10 @@ private enum RotorFSUITests {
         var damagedSharing = damagedSnapshot
         damagedSharing.shares = unreadableSharing.shares
         check(
-            damagedSharing.setupChecklist().banner?.remedy ==
-                .resetConfiguration,
-            "the banner over a stale SHARING list offers the same reset")
+            damagedSharing.setupChecklist().mode == .checklist &&
+                damagedSharing.setupChecklist().items[0].remedy ==
+                    .resetConfiguration,
+            "with folders shared, the checklist offers the same reset")
         var gone = damagedSnapshot
         gone.serviceAvailable = false
         check(
@@ -3879,7 +4065,7 @@ private enum RotorFSUITests {
             "a reset is never offered for a service that is not answering")
         check(
             unread.items[0].remedy == .refresh &&
-                unreadBanner.banner?.remedy == .refresh,
+                unreadWithShare.items[0].remedy == .refresh,
             "an inventory failure the Agent does not call a configuration problem keeps Try Again")
 
         // The confirmation says what goes, what stays, and the one step on
@@ -3919,9 +4105,9 @@ private enum RotorFSUITests {
 
         // The service from before an update, finishing: news, not a fault.
         // The item says what it waits for and offers nothing to press, the
-        // notice says the same, and with folders shared it is said above
-        // the list in blue under an Updating headline rather than under a
-        // Ready one or an orange alarm.
+        // notice says the same, and the headline reads Updating in gray
+        // rather than Ready or an orange alarm, with folders shared or
+        // without.
         let finishingLocal = "RotorFS is finishing an update. Eject RotorFS volumes in Finder. RotorFS finishes the update when they’re ejected."
         var updating = stopped
         updating.serviceTrouble = finishingLocal
@@ -3952,15 +4138,14 @@ private enum RotorFSUITests {
                     !checklist.headlineNeedsUser &&
                     checklist.headlineIsUpdating &&
                     checklist.caption == "Setup" &&
-                    checklist.banner == nil,
+                    checklist.blockingItem?.state == .updating,
                 "the checklist says an update is under way in grey, not setup left to do (\(name) identity)")
         }
         check(
             freshUpdate.setupChecklist().items[2].state == .pending,
             "a fresh launch still checks the identity while it updates")
         // An item that waits on the user outranks the update: the
-        // checklist stays orange, and with folders shared the banner is
-        // that item's.
+        // checklist stays orange, with folders shared or without.
         var updatingAndApproval = updating
         updatingAndApproval.fileSystemExtension = .requiresApproval
         let approvalChecklist = updatingAndApproval.setupChecklist()
@@ -3975,25 +4160,23 @@ private enum RotorFSUITests {
             state: .running, trustedMacs: 1, detail: nil)]
         let updatingSharing = updating.setupChecklist()
         check(
-            updatingSharing.mode == .sharing &&
-                updatingSharing.banner?.title == "Background sharing is updating" &&
-                updatingSharing.banner?.message == finishingLocal &&
-                updatingSharing.banner?.isProblem == false &&
-                updatingSharing.banner?.remedy == nil &&
+            updatingSharing.mode == .checklist &&
+                updatingSharing.items[0].state == .updating &&
+                updatingSharing.items[0].detail == finishingLocal &&
+                updatingSharing.items[0].remedy == nil &&
                 updatingSharing.headline == "Updating" &&
                 !updatingSharing.headlineNeedsUser &&
                 updatingSharing.headlineIsUpdating,
-            "with folders shared, the update is said above the list, in blue, under Updating")
+            "with folders shared, the update is the checklist's Background sharing item under a gray Updating, not swallowed by Checking…")
         updatingAndApproval.shares = updating.shares
         let approvalSharing = updatingAndApproval.setupChecklist()
         check(
-            approvalSharing.banner?.title ==
-                "Finder integration needs your approval" &&
-                approvalSharing.banner?.isProblem == true &&
-                approvalSharing.headline == "Needs attention" &&
+            approvalSharing.mode == .checklist &&
+                approvalSharing.items[1].state == .needsApproval &&
+                approvalSharing.headline == "Setup" &&
                 approvalSharing.headlineNeedsUser &&
                 !approvalSharing.headlineIsUpdating,
-            "with folders shared, an approval still owed takes the banner from the update")
+            "with folders shared, an approval still owed outranks the update in the headline")
         // A copy of the app an update replaced: orange, with nothing to
         // press, since Try Again would meet the new service again.
         var replaced = stopped
@@ -4016,10 +4199,9 @@ private enum RotorFSUITests {
         stoppedSharing.shares = updating.shares
         let stoppedSharingChecklist = stoppedSharing.setupChecklist()
         check(
-            stoppedSharingChecklist.banner?.isProblem == true &&
-                stoppedSharingChecklist.banner?.title ==
-                    "Background sharing needs attention" &&
-                stoppedSharingChecklist.headline == "Needs attention" &&
+            stoppedSharingChecklist.mode == .checklist &&
+                stoppedSharingChecklist.items[0].state == .failed &&
+                stoppedSharingChecklist.headline == "One step left" &&
                 stoppedSharingChecklist.headlineNeedsUser &&
                 !stoppedSharingChecklist.headlineIsUpdating,
             "a service that stopped answering stays an orange alarm")
@@ -4027,8 +4209,7 @@ private enum RotorFSUITests {
         // A folder that failed to start, a connection that dropped, or a
         // Start the Agent refused is the row's trouble, not the service's,
         // and the row says it. Background sharing stays done, so the card
-        // keeps its Ready headline and no banner repeats a sentence the
-        // row beneath it already carries.
+        // keeps its Ready headline and its list of folders.
         var rowTrouble = unreadable
         rowTrouble.inventoryError = nil
         rowTrouble.serviceTrouble = nil
@@ -4044,13 +4225,13 @@ private enum RotorFSUITests {
                 rowChecklist.headline == "Ready" &&
                 rowChecklist.items[0].state == .done &&
                 rowChecklist.items[0].detail == "Allowed in Login Items" &&
-                rowChecklist.banner == nil,
-            "a row's own failure is not this Mac's setup: background sharing stays done and no banner takes the blame")
+                rowChecklist.blockingItem == nil,
+            "a row's own failure is not this Mac's setup: background sharing stays done and the checklist stays away")
     }
 
     /// One rule decides what a list with no rows says of itself, so the
-    /// menu and the Map's This Mac card cannot disagree about an outage:
-    /// only a current inventory that holds nothing is empty.
+    /// menu and the This Mac card in the Macs view cannot disagree about
+    /// an outage: only a current inventory that holds nothing is empty.
     private static func testInventoryPlaceholders() {
         let noShares = "No folders shared yet."
         let noMacs = "No other Mac yet. Plug one in with Thunderbolt."
@@ -4076,6 +4257,33 @@ private enum RotorFSUITests {
                     "Other Macs unavailable." &&
                 snapshot.macsOutage == "Other Macs unavailable.",
             "an inventory the Agent could not describe is unavailable, never empty")
+
+        // Background sharing that macOS has not been told to allow has
+        // read nothing and failed at nothing: neither list reports an
+        // outage, and neither says it is empty.
+        var awaitingApproval = snapshot
+        awaitingApproval.inventoryError = nil
+        awaitingApproval.registrationNeedsApproval = true
+        check(
+            awaitingApproval.trustInventoryState == .unavailable &&
+                awaitingApproval.macsOutage == nil &&
+                awaitingApproval.macsPlaceholder(empty: noMacs) ==
+                    "Turn on Background sharing to find other Macs." &&
+                awaitingApproval.sharesPlaceholder(
+                    empty: noShares,
+                    awaitingSetup: RotorFSUISnapshot.sharesAwaitingSetupLine) ==
+                    "Turn on Background sharing to share folders." &&
+                awaitingApproval.noticeRemedy == .openLoginItemsSettings,
+            "while background sharing waits on approval the lists say what the step brings, not that they are unavailable, and the menu's notice opens the page its sentence names")
+        // That line is the menu bar panel's. Monitoring's table lists
+        // sessions, where shared folders never appear, so it keeps the
+        // family's own placeholder.
+        check(
+            awaitingApproval.sharesPlaceholder(empty: noShares) ==
+                "Shared folders unavailable." &&
+                awaitingApproval.sessionsTable ==
+                    .state("Shared folders unavailable."),
+            "only a surface that has a line for the approval says it: Monitoring's sessions table does not promise folders")
 
         snapshot.shareInventoryAvailable = true
         snapshot.trustInventoryAvailable = true
@@ -4377,7 +4585,7 @@ private enum RotorFSUITests {
             "Try Again returns to editing with the folder and access kept")
     }
 
-    /// The alerts the Map raises: what Remove Trust promises, the
+    /// The alerts the Macs view raises: what Remove Trust promises, the
     /// sentence it adds where the Mac has a saved connection to forget,
     /// and the last one it owes while a volume from that Mac is in
     /// Finder. Each sentence is earned by the card's own counts, so a Mac
@@ -4641,7 +4849,7 @@ private enum RotorFSUITests {
             format: "00000000-0000-0000-0000-%012d", value))!
     }
 
-    /// The fixture the Network and Analytics questions are asked over:
+    /// The fixture the route and Monitoring questions are asked over:
     /// one trusted Mac, its folders, and the peer row that puts it on the
     /// cable. Every case below starts here and changes one thing.
     private static func routeFixture() -> (
@@ -4682,10 +4890,10 @@ private enum RotorFSUITests {
         return (snapshot, mac, projects, renders, archive)
     }
 
-    /// The route the Network view groups by and the sentence its rows
-    /// write. It is `routeTitle(_:)`'s own judgement carrying one more
-    /// fact — the link, so grouping orders Macs by the rule that named
-    /// them — and one more population, the folders open over it.
+    /// The route that reaches a Mac: the name the line under the Mac's
+    /// name starts with, the link that name stands for, so no reader
+    /// parses the name back to learn it, and the folders open over it,
+    /// which the Macs view's line counts.
     private static func testRouteValue() {
         let fixture = routeFixture()
         let projects = fixture.projects
@@ -4701,8 +4909,7 @@ private enum RotorFSUITests {
             overCable.route(mac)?.link == .thunderbolt &&
                 overCable.route(mac)?.title == "Thunderbolt" &&
                 overCable.route(mac)?.folderLinks == [.thunderbolt] &&
-                overCable.route(mac)?.openFolders == 1 &&
-                overCable.route(mac)?.lesserLinkLine == nil,
+                overCable.route(mac)?.openFolders == 1,
             "a folder over the cable names the cable and counts itself")
 
         var offCable = overCable
@@ -4740,9 +4947,8 @@ private enum RotorFSUITests {
             twoLinks.route(mac)?.link == .ethernet &&
                 twoLinks.route(mac)?.title == "Ethernet" &&
                 twoLinks.route(mac)?.folderLinks == [.ethernet, .wifi] &&
-                twoLinks.route(mac)?.openFolders == 2 &&
-                twoLinks.route(mac)?.lesserLinkLine == "1 over Wi-Fi",
-            "a Mac with folders over two links is named by the better and counts the other")
+                twoLinks.route(mac)?.openFolders == 2,
+            "a Mac with folders over two links is named by the better and counts both")
 
         var threeLinks = twoLinks
         threeLinks.physicalPeerInventoryStale = false
@@ -4753,10 +4959,8 @@ private enum RotorFSUITests {
             threeLinks.route(mac)?.link == .thunderbolt &&
                 threeLinks.route(mac)?.folderLinks ==
                     [.thunderbolt, .ethernet, .wifi] &&
-                threeLinks.route(mac)?.openFolders == 3 &&
-                threeLinks.route(mac)?.lesserLinkLine ==
-                    "1 over Ethernet · 1 over Wi-Fi",
-            "two lesser links are named best first, one sentence apiece")
+                threeLinks.route(mac)?.openFolders == 3,
+            "folders over three links are listed best first")
 
         // Authenticated TCP with nothing naming the link is the network
         // with no name, which is the unknown link's whole meaning.
@@ -4768,8 +4972,7 @@ private enum RotorFSUITests {
         check(
             unnamed.route(mac)?.link == .unknown &&
                 unnamed.route(mac)?.title == "Network" &&
-                unnamed.route(mac)?.folderLinks == [.unknown] &&
-                unnamed.route(mac)?.lesserLinkLine == nil,
+                unnamed.route(mac)?.folderLinks == [.unknown],
             "a network route nothing named is the unknown link, named Network")
 
         // The live gate is the route's: an RDMA volume the Agent has not
@@ -4820,11 +5023,11 @@ private enum RotorFSUITests {
                 inbound.route(mac)?.openFolders == 0,
             "a Mac reading a folder here names the route it reads over and opens none")
 
-        // A session names the route the way it names the segment, so a Mac
-        // reading a folder here over the cable while its own folder is open
-        // over Ethernet is reached over Thunderbolt and counts that folder
-        // as one on a lesser link, which the cable's label says under its
-        // name.
+        // A session names the route as a connection does, and the cable
+        // wins wherever a route uses it, so a Mac reading a folder here
+        // over the cable while its own folder is open over Ethernet is
+        // reached over Thunderbolt and counts that folder as one open over
+        // a lesser link.
         var mixed = inbound
         mixed.physicalPeerInventoryStale = true
         mixed.mounts = [mount(
@@ -4834,9 +5037,7 @@ private enum RotorFSUITests {
             mixed.route(mac)?.link == .thunderbolt &&
                 mixed.route(mac)?.folderLinks == [.ethernet] &&
                 mixed.route(mac)?.openFolders == 1 &&
-                mixed.route(mac)?.lesserLinkLine == "1 over Ethernet" &&
-                mixed.macCards().first?.route?.lesserLinkLine ==
-                    "1 over Ethernet",
+                mixed.macCards().first?.route?.folderLinks == [.ethernet],
             "a Mac read over the cable with its own folder open over Ethernet is named by the cable and counts the folder as one over Ethernet")
 
         check(
@@ -4871,7 +5072,7 @@ private enum RotorFSUITests {
             "a revoked epoch's volume is still in Finder and is not a folder open")
     }
 
-    /// What Monitoring calls the link, from the Map column's own cards:
+    /// What Monitoring calls the link, from the Macs view's own cards:
     /// the one trusted Mac online by name, how many where there are more.
     private static func testMonitoringNamesItsLink() {
         let fixture = routeFixture()
@@ -5121,6 +5322,59 @@ private enum RotorFSUITests {
             "a volume mounted to read over one link names the eject and a new Connect")
     }
 
+    /// A folder that runs over the network because its Thunderbolt port
+    /// had no RDMA queue pair to give says so on its row while it runs: the
+    /// catalog's sentence and what frees the port, under its report code,
+    /// beside the offer of the cable and the Use Faster Link the recovery
+    /// names. The folder is connected, so its status line is its access. A
+    /// folder that could not connect at all, with no other route, says the
+    /// same sentence with the recovery of a Connect. A folder with no such
+    /// note says nothing.
+    private static func testQueuePairsNote() {
+        let fixture = routeFixture()
+        let projects = fixture.projects
+        func row(_ snapshot: RotorFSUISnapshot) -> RotorFSMacFolderRow? {
+            snapshot.macCards().first?.folders.first { $0.shareID == projects.id }
+        }
+        let message = RotorFSQueuePairsUnavailable.message
+        var downgraded = fixture.snapshot
+        downgraded.mounts = [mount(
+            94, share: projects, state: .running, mounted: true,
+            transport: .authenticatedTCP, routeClass: .ethernet,
+            detail: message)]
+        let noted = row(downgraded)
+        check(
+            noted?.attentionLine ==
+                message + " " + RotorFSQueuePairsUnavailable.recovery &&
+                noted?.attentionLine.flatMap(RotorFSReportCode.matching)?.code ==
+                    "RFS-434",
+            "a folder downgraded for want of a queue pair says why, under its code: \(noted?.attentionLine ?? "nil")")
+        check(
+            noted?.fasterLinkLine == RotorFSMacFolderRow.cableAvailableLine &&
+                noted?.offersUpgrade == true &&
+                noted?.statusLine == "Read & write",
+            "the note takes neither the cable's offer nor the folder's status")
+
+        var quiet = fixture.snapshot
+        quiet.mounts = [mount(
+            94, share: projects, state: .running, mounted: true,
+            transport: .authenticatedTCP, routeClass: .ethernet)]
+        check(
+            row(quiet)?.attentionLine == nil,
+            "a folder over the network with no note needs no attention")
+
+        var failed = fixture.snapshot
+        failed.mounts = [mount(
+            94, share: projects, state: .failed, mounted: false,
+            detail: message)]
+        check(
+            row(failed)?.attentionLine ==
+                message + " " + RotorFSQueuePairsUnavailable.connectRecovery &&
+                row(failed)?.attentionLine.flatMap(
+                    RotorFSReportCode.matching)?.code == "RFS-434",
+            "a folder that could not connect for want of a queue pair says to connect again: \(row(failed)?.attentionLine ?? "nil")")
+    }
+
     /// The faster link's sentence, which is one statement per Mac and has
     /// a plural because "it" cannot name either of two folders.
     private static func testFasterLinkPlural() {
@@ -5203,7 +5457,7 @@ private enum RotorFSUITests {
             "a faster link's line carries no report code")
     }
 
-    /// The two Analytics readings of this Mac's own shares: the folders
+    /// The two Monitoring readings of this Mac's own shares: the folders
     /// more than one Mac is reading, and the sessions table. Both are
     /// gated by session truth, so a share carried forward through a
     /// refresh the Agent could not answer contributes neither.
@@ -5274,7 +5528,7 @@ private enum RotorFSUITests {
                     folder: "Project-Data", mac: "Studio",
                     access: "Read only", transport: "Thunderbolt"),
             ]) && serving.sessionsTable.line == nil,
-            "the table lists a session per share in share order, with the four cells a session carries and the link in the Map's own words")
+            "the table lists a session per share in share order, with the four cells a session carries and the link in the Macs view's own words")
         check(
             serving.sharedFolderRow?.names == ["notes"] &&
                 serving.sharedFolderRow?.title == "notes" &&

@@ -110,7 +110,10 @@ the multi-link mode above describes.
 If you move a cable to another port that is set up on both Macs, Connect uses
 the port the cable is in now. Nothing needs restarting. Give discovery a moment
 to find the new port first. Connect does not try a saved route on a port that
-is no longer up, so it does not wait on the port the cable left.
+is no longer up, so it does not wait on the port the cable left. If the port
+now holds a cable to another paired Mac, Connect does not try the first Mac's
+saved route there either, once this Mac has paired with that other Mac, or
+connected one of its folders, over the port.
 
 Macs that are already paired do not need to pair again. Connect and
 Reconnect look for fresh standalone routes even when an Ethernet route still

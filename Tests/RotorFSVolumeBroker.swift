@@ -20,7 +20,11 @@ import Synchronization
 // request. A credential request asks the installed responder: a credential is
 // sent back and its control descriptor relayed to the reader's end of the
 // exchange, as the broker relays a share; none is a refusal, which closes the
-// exchange unanswered as the Agent's refusal does. The container goes when
+// exchange unanswered as the Agent's refusal does. An RDMA data lane's
+// credential is the Agent's too: the broker attaches the lane to the Agent's
+// link, hosted in this process (The Agent's links, below), names the lane's
+// region and the link's ID in the response, and relays the lane's control
+// channel through a relay bound to that attachment. The container goes when
 // the suite ends.
 
 /// The access a credential request asks for: a new mount's, or a standing
@@ -43,8 +47,33 @@ final class BrokerCredential: @unchecked Sendable {
     var serverGID: Data?
     var readLaneSockets: [String] = []
     var metadataSocket: String?
+    /// The peer an RDMA lane's link goes to.
+    var peer = AgentPeer()
+    /// Whether an RDMA credential is a data lane's, which the broker
+    /// attaches to the Agent's link. The metadata sibling's is not: it
+    /// carries no cells and names no region.
+    var dataLane = true
+    /// The credential is a write lane's: the broker attaches it to its read
+    /// lane's link as a writer, with no extent.
+    var writeLane = false
     private let lock = NSLock()
     private var descriptor: Int32 = -1
+    private var attached: AgentFolder?
+
+    /// The route of an RDMA data lane's credential, which the broker
+    /// attaches; nil for any other.
+    var attachedRoute: AgentRoute? {
+        guard !initialTCP, dataLane, let rdmaDevice, let clientGID, let serverGID else {
+            return nil
+        }
+        return AgentRoute(device: rdmaDevice, client: clientGID, server: serverGID)
+    }
+
+    /// The lane's place on the Agent's link, once the broker attached it.
+    var folder: AgentFolder? {
+        get { lock.withLock { attached } }
+        set { lock.withLock { attached = newValue } }
+    }
 
     /// Owns `descriptor` (-1 for none), closing the one held.
     func setControlDescriptor(_ descriptor: Int32) {
@@ -103,6 +132,8 @@ private let currentSpy = Mutex<BrokerSpy?>(nil)
 /// The handover requests the volumes made, by broker socket: the newest one
 /// each, kept open as the Agent's broker keeps it, for a test to answer.
 private let handoverNotices = Mutex<[String: Int32]>([:])
+/// The folder of the RDMA data lane each broker socket last attached.
+private let socketFolders = Mutex<[String: AgentFolder]>([:])
 private let container = Mutex<String?>(nil)
 private let brokerSockets = Mutex<[String: String]>([:])
 
@@ -197,13 +228,22 @@ func brokerClosed(_ descriptor: Int32) {
     }
 }
 
-/// The port every credential names, which no reader connects to.
-private let brokerPort: UInt16 = 7001
+/// The port every credential names, which no reader connects to, and every
+/// link hello's channel.
+let brokerPort: UInt16 = 7001
 
 /// The response a credential is on the wire: an RDMA credential names the
-/// peer's address, a TCP one its host, as the broker's do.
-func brokerResponse(_ credential: BrokerCredential) -> TLConnectionBrokerResponseWire {
+/// peer's address, a TCP one its host, as the broker's do, and an RDMA data
+/// lane's names `region`, the lane's region and the ID of the Agent's link.
+func brokerResponse(_ credential: BrokerCredential, region: RotorFSReaderRegion? = nil)
+    -> TLConnectionBrokerResponseWire
+{
     var wire = TLConnectionBrokerResponseWire()
+    if let region {
+        fill(&wire.regionName, with: bytes(of: region.name))
+        wire.regionBytes = region.bytes.bigEndian
+        wire.linkID = region.link
+    }
     wire.magic = wire32(TLConnectionBrokerResponseMagic)
     wire.version = wire32(TLConnectionBrokerProtocolVersion)
     wire.flags = wire32(
@@ -333,14 +373,46 @@ private func handle(_ client: Int32, socket: String) {
             _ = Darwin.close(client)
             return
         }
-        let sent = sendRecord(client, brokerResponse(credential))
+        // An RDMA data lane gets its place on the Agent's link, and its
+        // region, before its credential is written. An attach that is
+        // refused fails the lane's connection, as the Agent's does: the
+        // exchange closes unanswered.
+        var folder: AgentFolder?
+        if let route = credential.attachedRoute {
+            // The lane this one replaces at its socket leaves the link
+            // first, as the Agent's broker stops a relay before it attaches
+            // again: the new lane is not handed a link its last channel is
+            // about to retire.
+            socketFolders.withLock { $0.removeValue(forKey: socket) }?.detach()
+            switch AgentFolder.attach(
+                peer: credential.peer, route: route, trust: credential.trustID,
+                share: credential.shareID, writes: credential.writeLane)
+            {
+            case .success(let attached):
+                folder = attached
+                credential.folder = attached
+                socketFolders.withLock { $0[socket] = attached }
+            case .failure:
+                brokerHandled.signal()
+                _ = Darwin.close(client)
+                return
+            }
+        }
+        let sent = sendRecord(client, brokerResponse(credential, region: folder?.region))
         brokerHandled.signal()
         let channel = credential.takeControlDescriptor()
         if sent && channel >= 0 {
-            relay(client, channel)
+            if let folder {
+                folder.relay(local: client, remote: channel)
+            } else {
+                relay(client, channel)
+            }
             return
         }
         if channel >= 0 { _ = Darwin.close(channel) }
+        // A lane whose credential went nowhere, or has no channel, binds
+        // nothing: its place on the link goes when its exchange does.
+        defer { folder?.detach() }
         // A channelless credential holds its exchange until the reader lets
         // it go.
         var byte: UInt8 = 0
@@ -437,4 +509,357 @@ func brokerContainer() -> URL {
 /// The container's broker root, as the mount hands it to its reader.
 func brokerRoot() -> Data? {
     RotorFSBrokerClient.root(of: brokerContainer())
+}
+
+// MARK: - The Agent's links
+
+// The Agent's part of an RDMA data lane, hosted in this process through the
+// core's C interface as the Agent's Swift hosts it
+// (Product/TLProductCore.swift, TLCredentialBroker): `AgentFolder.attach` is
+// the Agent's attach of one lane (RotorFSLinkAttach), which ensures the link
+// to the lane's peer over its route and makes the lane's region, and
+// `AgentFolder.relay` is the Agent's relay of the lane's control channel
+// (RotorFSRelayCreateBound), which binds the folder as the server's config
+// passes and detaches it when the relay ends (RotorFSLinkDetach). When a link
+// has to be made the core calls back for a channel to the peer's share
+// server: the suites whose transports run over made-up verbs install what
+// opens it (`installLinkDial`), and a suite that installs nothing makes no
+// link.
+
+/// A peer Mac as the Agent's links know one: the fingerprint of the
+/// certificate its TLS sessions present. A case's lanes go to a peer of
+/// their own unless it names one, so one case's links are no other case's.
+struct AgentPeer: Sendable, Equatable {
+    let fingerprint: String
+
+    private static let next = Atomic<UInt32>(1)
+
+    init() {
+        let number = Self.next.add(1, ordering: .sequentiallyConsistent).oldValue
+        fingerprint = String(repeating: "0", count: 56) + String(format: "%08x", number)
+    }
+}
+
+/// The route of an RDMA lane and of the link it attaches to: this Mac's RDMA
+/// device and the two GIDs.
+struct AgentRoute: Sendable, Equatable {
+    var device: String
+    var client: Data
+    var server: Data
+}
+
+/// What a link hello's channel is opened for: the link's peer and route and
+/// the share whose port the hello goes to.
+struct AgentLinkCall: Sendable {
+    let peer: AgentPeer
+    let route: AgentRoute
+    let trust: UUID
+    let share: UUID
+}
+
+/// Opens a link hello's channel: the Agent's end of a socket whose other end
+/// a share server answers, plainly, as past TLS, or nil with an errno. The
+/// core calls it only when a link has to be made, on the thread that then
+/// creates the link's queue pair.
+typealias AgentLinkDial = @Sendable (AgentLinkCall) -> Int32?
+
+private let linkDial = Mutex<AgentLinkDial?>(nil)
+
+/// Installs what opens a link hello's channel.
+func installLinkDial(_ dial: AgentLinkDial?) {
+    linkDial.withLock { $0 = dial }
+}
+
+/// A link hello's channel as the host retains it for the core: one end of a
+/// socket pair, and the fingerprint its TLS peer would present.
+private final class LinkChannel: @unchecked Sendable {
+    let descriptor: Int32
+    let fingerprint: [UInt8]
+
+    init(_ descriptor: Int32, fingerprint: String) {
+        self.descriptor = descriptor
+        self.fingerprint = Array(fingerprint.utf8)
+    }
+
+    deinit { _ = Darwin.close(descriptor) }
+
+    static func borrow<Result>(
+        _ channel: UnsafeMutableRawPointer?, _ body: (LinkChannel) -> Result
+    ) -> Result {
+        Unmanaged<LinkChannel>.fromOpaque(channel!)._withUnsafeGuaranteedRef(body)
+    }
+
+    /// 1 when bytes or the end can be read within `timeout` milliseconds, 0
+    /// when not, or a negated errno.
+    func readable(_ timeout: Int32) -> Int32 {
+        var pending = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+        while true {
+            let ready = Darwin.poll(&pending, 1, timeout)
+            if ready < 0 && errno == EINTR { continue }
+            return ready < 0 ? -errno : (ready > 0 ? 1 : 0)
+        }
+    }
+}
+
+/// The channel table over `LinkChannel` (RotorFSChannelIO).
+private let linkChannelIO = RotorFSChannelIO(
+    read: { channel, bytes, length, timeout in
+        LinkChannel.borrow(channel) { channel in
+            let ready = channel.readable(timeout)
+            if ready <= 0 { return Int(ready) }
+            let count = recv(channel.descriptor, bytes, length, 0)
+            // The end of the channel is no timeout.
+            return count > 0 ? count : -Int(count == 0 ? ECONNRESET : errno)
+        }
+    },
+    write: { channel, bytes, length, _ in
+        LinkChannel.borrow(channel) { sendAll($0.descriptor, bytes, length) ? 0 : EPIPE }
+    },
+    finish: { _, _ in 0 },
+    waitReadable: { channel, timeout in LinkChannel.borrow(channel) { $0.readable(timeout) } },
+    peerClosed: { _ in 0 },
+    cancel: { channel in
+        LinkChannel.borrow(channel) { _ = shutdown($0.descriptor, SHUT_RDWR) }
+    },
+    retain: { channel in
+        guard let channel else { return nil }
+        _ = Unmanaged<LinkChannel>.fromOpaque(channel).retain()
+        return channel
+    },
+    release: { channel in
+        guard let channel else { return }
+        Unmanaged<LinkChannel>.fromOpaque(channel).release()
+    },
+    linkClass: { _ in
+        let name: StaticString = "thunderbolt"
+        return UnsafeRawPointer(name.utf8Start).assumingMemoryBound(to: CChar.self)
+    },
+    peerFingerprint: { channel, text in
+        LinkChannel.borrow(channel) { channel in
+            channel.fingerprint.withUnsafeBufferPointer {
+                _ = memcpy(text, $0.baseAddress, $0.count)
+            }
+            text![channel.fingerprint.count] = 0
+            return 0
+        }
+    },
+    peerCertificate: { _, _, _ in ENOTSUP },
+    arrivalInterface: { _, _ in ENOTSUP })
+
+/// One attach, for its connect: what its link hello's channel is opened
+/// for, and whether the core asked for the channel.
+private struct Attach {
+    let call: AgentLinkCall
+    var dialed = false
+}
+
+/// The connect of an attach's configuration: `context` is the attach.
+private func linkConnect(
+    _ context: UnsafeMutableRawPointer?, _ address: UnsafePointer<CChar>?, _ port: UInt16,
+    _ fingerprint: UnsafePointer<CChar>?, _ timeout: Int32, _ error: UnsafeMutablePointer<Int32>?
+) -> UnsafeMutableRawPointer? {
+    let attach = context!.assumingMemoryBound(to: Attach.self)
+    let call = attach.pointee.call
+    check(!attach.pointee.dialed, "an attach opens at most one channel")
+    attach.pointee.dialed = true
+    check(
+        String(cString: fingerprint!) == call.peer.fingerprint && port == brokerPort,
+        "a link hello's channel is pinned to the link's peer, at the share's port")
+    guard let dial = linkDial.withLock({ $0 }), let descriptor = dial(call) else {
+        error?.pointee = ECONNREFUSED
+        return nil
+    }
+    error?.pointee = 0
+    return Unmanaged.passRetained(
+        LinkChannel(descriptor, fingerprint: call.peer.fingerprint)
+    ).toOpaque()
+}
+
+/// The remote of a folder's relay as the host retains it: the Agent's end of
+/// the channel to the share server.
+private final class RelayRemote: @unchecked Sendable {
+    let descriptor: Int32
+    init(_ descriptor: Int32) { self.descriptor = descriptor }
+    deinit { _ = Darwin.close(descriptor) }
+
+    static func borrow<Result>(
+        _ remote: UnsafeMutableRawPointer?, _ body: (RelayRemote) -> Result
+    ) -> Result {
+        Unmanaged<RelayRemote>.fromOpaque(remote!)._withUnsafeGuaranteedRef(body)
+    }
+}
+
+private let relayRemoteIO = RotorFSRelayIO(
+    writeRemote: { remote, bytes, length in
+        RelayRemote.borrow(remote) { sendAll($0.descriptor, bytes, length) }
+    },
+    readRemote: { remote, relay, consume in
+        RelayRemote.borrow(remote) { remote in
+            var buffer = [UInt8](repeating: 0, count: 16384)
+            while true {
+                let count = buffer.withUnsafeMutableBytes {
+                    recv(remote.descriptor, $0.baseAddress, $0.count, 0)
+                }
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { return 0 }
+                return buffer.withUnsafeBytes { consume!(relay, $0.baseAddress, count) } ? 1 : -1
+            }
+        }
+    },
+    cancelRemote: { remote in
+        RelayRemote.borrow(remote) { _ = shutdown($0.descriptor, SHUT_RDWR) }
+    },
+    releaseRemote: { remote in Unmanaged<RelayRemote>.fromOpaque(remote!).release() })
+
+/// One folder's lane as the Agent holds it: its attachment to a link, with
+/// its region. The last reference lets the folder go, if nothing did before.
+final class AgentFolder: @unchecked Sendable {
+    /// The folder's region and its link's ID, as its credential names them.
+    let region: RotorFSReaderRegion
+    /// Whether this folder's attach opened a link hello's channel: it made
+    /// its link.
+    let madeLink: Bool
+    private let name: String
+    private let lock = NSLock()
+    private var handle: OpaquePointer?
+    private let ended = DispatchSemaphore(value: 0)
+
+    private static let nextName = Atomic<UInt32>(1)
+
+    private init(_ attachment: RotorFSLinkAttachment, name: String, madeLink: Bool) {
+        var region = RotorFSReaderRegion()
+        fill(&region.name, with: name.utf8)
+        region.bytes = attachment.regionBytes
+        region.link = attachment.linkID
+        self.region = region
+        self.name = name
+        self.madeLink = madeLink
+        handle = attachment.folder
+    }
+
+    deinit { detach() }
+
+    /// Attaches a folder of `share` under `trust` to the link to `peer` over
+    /// `route`, as the Agent does for a lane's credential: the folder, or
+    /// the errno of a refused attach. With `writes` the folder is a write
+    /// lane's, on the link its read lane made (RotorFSLinkAttachWriter).
+    static func attach(
+        peer: AgentPeer, route: AgentRoute, trust: UUID, share: UUID, writes: Bool = false
+    ) -> Result<AgentFolder, POSIXError> {
+        check(
+            route.client.count == 16 && route.server.count == 16, "a lane's route has its GIDs")
+        let number = nextName.add(1, ordering: .sequentiallyConsistent).oldValue
+        let name = "/rfs.t\(getpid()).\(number)"
+        var attach = Attach(
+            call: AgentLinkCall(peer: peer, route: route, trust: trust, share: share))
+        var attachment = RotorFSLinkAttachment()
+        var stop: Int32 = 0
+        let code = withUnsafeMutablePointer(to: &attach) { call in
+            withUnsafeMutablePointer(to: &stop) { stop in
+                withUnsafePointer(to: linkChannelIO) { io in
+                    route.device.withCString { device in
+                        peer.fingerprint.withCString { fingerprint in
+                            name.withCString { regionName in
+                                "127.0.0.1".withCString { address in
+                                    var config = RotorFSLinkConfig()
+                                    config.address = address
+                                    config.port = brokerPort
+                                    config.device = device
+                                    config.peerFingerprint = fingerprint
+                                    fill(&config.localGID, with: route.client)
+                                    fill(&config.remoteGID, with: route.server)
+                                    fill(&config.trust, with: bytes(of: trust))
+                                    fill(&config.share, with: bytes(of: share))
+                                    config.regionName = regionName
+                                    config.channelIO = io
+                                    config.context = UnsafeMutableRawPointer(call)
+                                    config.connect = linkConnect
+                                    config.stop = OpaquePointer(stop)
+                                    return writes
+                                        ? RotorFSLinkAttachWriter(&config, &attachment)
+                                        : RotorFSLinkAttach(&config, &attachment)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        guard code == 0 else {
+            check(
+                attachment.folder == nil && attachment.regionBytes == 0,
+                "a refused attach hands out nothing")
+            return .failure(POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO))
+        }
+        check(attachment.folder != nil && attachment.regionBytes != 0, "an attach's folder")
+        return .success(AgentFolder(attachment, name: name, madeLink: attach.dialed))
+    }
+
+    /// Whether the region's name names no shared memory object, asked of a
+    /// folder that was let go: unlinking a name that is gone fails with
+    /// ENOENT.
+    var nameIsGone: Bool {
+        name.withCString { shm_unlink($0) } != 0 && errno == ENOENT
+    }
+
+    /// Lets the folder go, as the Agent does when its relay ends, unless it
+    /// already went: whether this call did.
+    @discardableResult
+    func detach() -> Bool {
+        let taken = lock.withLock { () -> OpaquePointer? in
+            defer { handle = nil }
+            return handle
+        }
+        if let taken { RotorFSLinkDetach(taken) }
+        return taken != nil
+    }
+
+    /// The Agent's relay of the lane's control channel, bound to the folder:
+    /// `local` is the Agent's end of the socket the reader holds and
+    /// `remote` its end of the channel to the share server, and the relay
+    /// takes both. It runs until either side ends; the folder is then
+    /// detached.
+    func relay(local: Int32, remote: Int32) {
+        var io = relayRemoteIO
+        let retained = Unmanaged.passRetained(RelayRemote(remote))
+        let relay = lock.withLock {
+            RotorFSRelayCreateBound(local, retained.toOpaque(), &io, handle)
+        }
+        guard let relay else { fail("the folder's relay is created") }
+        let core = UncheckedPointer(relay)
+        Thread.detachNewThread { [self] in
+            let pumps = DispatchGroup()
+            for upload in [true, false] {
+                pumps.enter()
+                Thread.detachNewThread {
+                    // A pump that ends stops the other.
+                    RotorFSRelayPump(core.pointer, upload)
+                    RotorFSRelayCancel(core.pointer)
+                    pumps.leave()
+                }
+            }
+            pumps.wait()
+            // The relay closes the local socket, which it took.
+            RotorFSRelayDestroy(core.pointer)
+            detach()
+            ended.signal()
+        }
+    }
+
+    /// Waits up to five seconds for the folder's relay to end and the folder
+    /// to be detached.
+    func awaitReleased(file: StaticString = #fileID, line: UInt = #line) {
+        check(
+            ended.wait(timeout: .now() + 5) == .success,
+            "the folder's relay ended and the folder was detached", file: file, line: line)
+        // It stays ended for the next that asks.
+        ended.signal()
+        check(lock.withLock { handle == nil }, "a released folder is detached", file: file, line: line)
+    }
+}
+
+/// A pointer a thread hands another.
+struct UncheckedPointer: @unchecked Sendable {
+    let pointer: OpaquePointer
+    init(_ pointer: OpaquePointer) { self.pointer = pointer }
 }

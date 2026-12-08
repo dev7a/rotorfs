@@ -51,6 +51,10 @@ struct RotorFSConnectionSessionEvent: Encodable {
     /// How many RDMA lanes the session reads over, on connection_ready of
     /// an RDMA route; absent otherwise.
     let readLanes: Int?
+    /// True on connection_ready of a route over the network that the
+    /// session took because the Thunderbolt port had no RDMA queue pair to
+    /// give it (`RotorFSQueuePairsUnavailable`); absent otherwise.
+    let queuePairsUnavailable: Bool?
     let stopReason: RotorFSConnectionStopReason?
     let interruption: RotorFSConnectionInterruption?
 
@@ -64,7 +68,8 @@ struct RotorFSConnectionSessionEvent: Encodable {
         stopReason: RotorFSConnectionStopReason? = nil,
         interruption: RotorFSConnectionInterruption? = nil,
         runtimeAccess: TLShareAccess? = nil,
-        readLanes: Int? = nil
+        readLanes: Int? = nil,
+        queuePairsUnavailable: Bool = false
     ) {
         self.event = event
         connectionID = connection.id
@@ -83,9 +88,34 @@ struct RotorFSConnectionSessionEvent: Encodable {
         self.sessionDirectory = sessionDirectory
         self.shardingPolicy = shardingPolicy
         self.readLanes = readLanes
+        self.queuePairsUnavailable = queuePairsUnavailable ? true : nil
         self.stopReason = stopReason
         self.interruption = interruption
     }
+}
+
+/// Whether a Thunderbolt port refused a session an RDMA queue pair, noted
+/// from the threads the route race runs on and read on the session's own.
+private final class RotorFSQueuePairsRefusal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var refused: Bool
+
+    init(_ refused: Bool) { self.refused = refused }
+
+    var noted: Bool { lock.withLock { refused } }
+
+    func note() { lock.withLock { refused = true } }
+}
+
+/// The ports whose browse for the Mac failed, noted from the browse and
+/// read on the session's own thread.
+private final class RotorFSFailedPortBrowses: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ports = Set<String>()
+
+    var noted: Set<String> { lock.withLock { ports } }
+
+    func note(_ port: String) { lock.withLock { _ = ports.insert(port) } }
 }
 
 /// Watches the Agent's end of the connection control channel.
@@ -262,16 +292,25 @@ struct RotorFSConnectionSessionHost {
     /// Whether the session has been asked to hand its volume over since it
     /// last looked; a session that hosts no handover answers false.
     let takeHandoverRequest: @Sendable () -> Bool
+    /// Told the RDMA devices the session's lanes run over once they are
+    /// chosen, so the Agent knows which folders a port carries. A session
+    /// over the network names none.
+    var noteLinkDevices: @Sendable ([String]) -> Void = { _ in }
     let report: (RotorFSConnectionSessionEvent) throws -> Void
     let diagnostic: (String) -> Void
     let discoveryDiagnostic: @Sendable (RotorFSPeerDiscoveryFailure) -> Void
     let routeProbe: TLShareRouteProbeRunner
+    /// How the session's brokers reach the Agent's links, which carry its
+    /// RDMA data lanes.
+    let links: TLAgentLinks
 
     static func hosted(
         channelDescriptor: Int32,
         stopRequested: @escaping @Sendable () -> Bool,
         takeHandoverRequest: @escaping @Sendable () -> Bool,
+        noteLinkDevices: @escaping @Sendable ([String]) -> Void = { _ in },
         routeProbe: TLShareRouteProbeRunner,
+        links: TLAgentLinks,
         diagnostic: @escaping (String) -> Void,
         discoveryDiagnostic: @escaping @Sendable (RotorFSPeerDiscoveryFailure) -> Void
     ) -> RotorFSConnectionSessionHost {
@@ -280,6 +319,7 @@ struct RotorFSConnectionSessionHost {
             beginObservingStop: {},
             stopRequested: stopRequested,
             takeHandoverRequest: takeHandoverRequest,
+            noteLinkDevices: noteLinkDevices,
             report: {
                 try RotorFSConnectionSession.writeFully(
                     try RotorFSConnectionSession.encodedLine($0),
@@ -287,7 +327,8 @@ struct RotorFSConnectionSessionHost {
             },
             diagnostic: diagnostic,
             discoveryDiagnostic: discoveryDiagnostic,
-            routeProbe: routeProbe)
+            routeProbe: routeProbe,
+            links: links)
     }
 }
 
@@ -341,7 +382,9 @@ struct RotorFSConnectionSession {
         channelDescriptor: Int32,
         stopRequested: @escaping @Sendable () -> Bool,
         takeHandoverRequest: @escaping @Sendable () -> Bool = { false },
+        noteLinkDevices: @escaping @Sendable ([String]) -> Void = { _ in },
         routeProbe: TLShareRouteProbeRunner,
+        links: TLAgentLinks,
         diagnostic: @escaping (String) -> Void,
         discoveryDiagnostic: @escaping @Sendable (RotorFSPeerDiscoveryFailure) -> Void
     ) -> RotorFSHostedConnectionSessionResult {
@@ -351,7 +394,9 @@ struct RotorFSConnectionSession {
                 channelDescriptor: channelDescriptor,
                 stopRequested: stopRequested,
                 takeHandoverRequest: takeHandoverRequest,
+                noteLinkDevices: noteLinkDevices,
                 routeProbe: routeProbe,
+                links: links,
                 diagnostic: diagnostic,
                 discoveryDiagnostic: discoveryDiagnostic))
         do {
@@ -410,10 +455,46 @@ struct RotorFSConnectionSession {
     /// interruption: with it the session is a resume, which mounts
     /// nothing, binds that very socket path again and hands the already
     /// mounted volume's module a credential for the route it selects now.
+    ///
+    /// A Thunderbolt port that has no RDMA queue pair to give downgrades
+    /// the connection instead of failing it. The route walk already takes
+    /// the next route when the probe's own queue pair is refused. A port
+    /// that gave the probe one and then refuses the link's, because
+    /// another app took it in between, is found only when a lane attaches,
+    /// after the route was chosen: the session then runs once more, over
+    /// the routes that need no queue pair. Nothing is mounted at that
+    /// point of a connect, and a resume's volume keeps waiting for its
+    /// credential.
     func connect(
         _ savedConnection: TLRemoteMountDefinition,
         resumingSessionDirectory: String? = nil,
         resumingShardingPolicy: RotorFSConnectionShardingPolicy? = nil
+    ) throws {
+        do {
+            try connect(
+                savedConnection,
+                resumingSessionDirectory: resumingSessionDirectory,
+                resumingShardingPolicy: resumingShardingPolicy,
+                overCable: true)
+        } catch let refused as RotorFSQueuePairsUnavailable
+            where refused.step == .attach && !sessionHost.stopRequested() {
+            sessionHost.diagnostic(
+                "The Thunderbolt port has no RDMA queue pair for this connection. Connecting over the network instead.")
+            try connect(
+                savedConnection,
+                resumingSessionDirectory: resumingSessionDirectory,
+                resumingShardingPolicy: resumingShardingPolicy,
+                overCable: false)
+        }
+    }
+
+    /// The session, over the routes `overCable` allows: every route, or,
+    /// without it, only those that need no RDMA queue pair.
+    private func connect(
+        _ savedConnection: TLRemoteMountDefinition,
+        resumingSessionDirectory: String?,
+        resumingShardingPolicy: RotorFSConnectionShardingPolicy?,
+        overCable: Bool
     ) throws {
         guard (resumingSessionDirectory != nil) == (resumingShardingPolicy != nil) else {
             throw TLProductError.invalidConfiguration(
@@ -485,21 +566,70 @@ struct RotorFSConnectionSession {
             // read is nil and says nothing about any port, so the rule
             // stands down rather than dropping every cable route.
             let inventory = RotorFSThunderboltInterfaces.liveInventory()
-            let livePorts = inventory?.livePorts
-            let directCandidates = try peerCatalog.directConnectionCandidates(
-                peerTrust: peerTrust, standaloneInterfaces: inventory?.evidence ?? [],
-                diagnostic: sessionHost.discoveryDiagnostic)
-            let activeDevices = TLDirectConnectionProfile.detectActiveRDMADevices()
-                .devicesForInitialSelection
+            // A port the user turned off for RotorFS carries no folder: it
+            // is no live port for a saved route, no port to look for the
+            // Mac on, and its RDMA device does not count. Pairing reads the
+            // inventory itself, and is not asked here.
+            // A port the other Mac turned off is not left out here: that
+            // Mac names no route on it and refuses one, and what this Mac
+            // last heard of it may be older than the cable in the port.
+            let portsOff = RotorFSFolderPorts.shared.interfacesOff
+            let livePorts = inventory?.livePorts.subtracting(portsOff)
+            // A session that runs without the cable walks no direct
+            // route: none is looked for, and no RDMA device counts.
+            let browsePorts = overCable
+                ? (inventory?.evidence ?? []).filter {
+                    !portsOff.contains($0.interfaceName)
+                }
+                : []
+            let failedBrowses = RotorFSFailedPortBrowses()
+            let discoveryDiagnostic = sessionHost.discoveryDiagnostic
+            let directCandidates = overCable
+                ? try peerCatalog.directConnectionCandidates(
+                    peerTrust: peerTrust,
+                    standaloneInterfaces: browsePorts,
+                    diagnostic: { failure in
+                        failedBrowses.note(failure.interfaceName)
+                        discoveryDiagnostic(failure)
+                    })
+                : []
+            let activeDevices = overCable
+                ? TLDirectConnectionProfile.detectActiveRDMADevices()
+                    .devicesForInitialSelection
+                    .subtracting(portsOff.map { "rdma_" + $0 })
+                : []
+            // The ports that have since proved a cable route to another
+            // Mac, so a saved route from before a cable was moved is not
+            // tried on the port the cable left it for. Only a port the
+            // browse above looked at counts, since a route the browse
+            // found again is tried whatever was proved since. A
+            // configuration that cannot be read says nothing, and every
+            // route is tried.
+            let failedPorts = failedBrowses.noted
+            let otherMacsPorts = TLConnectionTransportSelector
+                .cablePortsProvedForOtherMacs(
+                    than: peerTrust,
+                    among: (try? store.load().peerTrusts) ?? [],
+                    browsed: Set(browsePorts.filter {
+                        !failedPorts.contains($0.interfaceName)
+                    }.map(\.rdmaDevice)))
             let multiLink = shardingPolicy == .multiLink
+            // Whether the port refused this session a queue pair: its
+            // probe's here, or its link's before this pass began.
+            let queuePairsRefused = RotorFSQueuePairsRefusal(!overCable)
             let probe: @Sendable (
                 TLConnectionTransportSelection, TLTransportProbeCancellation
             ) throws -> TLConnectionTransportProbeResult = { candidate, cancellation in
-                try TLAuthenticatedShareGrantProbe.probe(
-                    for: probedConnection, peerTrust: peerTrust,
-                    identity: identity.secIdentity,
-                    selection: candidate, routeProbe: routeProbe,
-                    cancellation: cancellation)
+                do {
+                    return try TLAuthenticatedShareGrantProbe.probe(
+                        for: probedConnection, peerTrust: peerTrust,
+                        identity: identity.secIdentity,
+                        selection: candidate, routeProbe: routeProbe,
+                        cancellation: cancellation)
+                } catch let refused as RotorFSQueuePairsUnavailable {
+                    queuePairsRefused.note()
+                    throw refused
+                }
             }
             var additionalReadLanes: [TLConnectionTransportSelection] = []
             var selected: (selection: TLConnectionTransportSelection, access: TLShareAccess)
@@ -513,6 +643,7 @@ struct RotorFSConnectionSession {
                     peerTrust: peerTrust, activeRDMADevices: activeDevices,
                     livePorts: livePorts,
                     additionalDirectCandidates: directCandidates,
+                    cablePortsProvedForOtherMacs: otherMacsPorts,
                     sessionStopRequested: stopRequested, probe: probe)
                 : nil
             if let lanes, let first = lanes.selections.first, let access = lanes.access {
@@ -524,6 +655,7 @@ struct RotorFSConnectionSession {
                     peerTrust: peerTrust, activeRDMADevices: activeDevices,
                     livePorts: livePorts,
                     additionalDirectCandidates: directCandidates,
+                    cablePortsProvedForOtherMacs: otherMacsPorts,
                     alreadyFailed: lanes?.failedRoutes ?? [],
                     sessionStopRequested: stopRequested, probe: probe)
             }
@@ -558,11 +690,14 @@ struct RotorFSConnectionSession {
             let broker = try TLCredentialBroker(
                 selection: selected.selection,
                 resumingSessionDirectory: resumingSessionDirectory,
-                additionalReadLanes: additionalReadLanes)
+                additionalReadLanes: additionalReadLanes,
+                links: sessionHost.links)
             // A link of a multi-link session that goes down from here on,
             // before the module admits its lanes and records their links,
             // is one this process's link watcher notes (oneLinkWentDown).
             let lanesUpAtNanoseconds = DispatchTime.now().uptimeNanoseconds
+            sessionHost.noteLinkDevices(
+                selected.selection.kind == .rdma ? broker.readLaneDevices : [])
             if selected.selection.kind == .rdma, broker.readLaneDevices.count > 1 {
                 RotorFSLinkWatchStart()
             }
@@ -793,7 +928,11 @@ struct RotorFSConnectionSession {
                 telemetryPath: broker.telemetryPath,
                 runtimeAccess: broker.runtimeAccess,
                 readLanes: selected.selection.kind == .rdma
-                    ? broker.readLaneCount : nil))
+                    ? broker.readLaneCount : nil,
+                // The folder runs over the network though its cable is in:
+                // the Agent says why on its status.
+                queuePairsUnavailable: selected.selection.kind != .rdma &&
+                    queuePairsRefused.noted))
             if let agentChannel = sessionHost.agentChannel {
                 do {
                     try waitForTelemetryAcquisitionAcknowledgement(
@@ -1353,7 +1492,8 @@ struct RotorFSConnectionSession {
         // auxiliary or receiving unrelated requests never renews it.
         let reportDeadline = TLConnectionResumeTimingPolicy(
             laneCount: broker.readLaneCount,
-            metadataControl: broker.hasMetadataControl).reportDeadline(
+            metadataControl: broker.hasMetadataControl,
+            writeLaneCount: broker.writeLaneCount).reportDeadline(
                 startingAt: DispatchTime.now().uptimeNanoseconds)
         while true {
             if let report = broker.resumeReport {

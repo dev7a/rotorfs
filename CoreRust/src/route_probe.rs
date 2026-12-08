@@ -12,9 +12,16 @@
 //! list over a bridge holds every active port, which are tried in order. An
 //! empty list fails the probe right after the list query, with no attempt.
 //! The probe takes at most 20 s, and each attempt at most 2 s.
+//!
+//! A probe that fails with ENOMEM says one thing: this Mac's device refused
+//! one of the probe's own queue pairs with ENOMEM, because the port's are
+//! all taken (`endpoint::creation_error`). The host connects the folder
+//! over a slower route then, and says why. Any other step that reports
+//! ENOMEM fails the probe with ENOBUFS.
 use crate::{
     big_endian::{put_u32, u32_at},
     channel::{ChannelIo, ChannelTable},
+    endpoint,
     helper::{self, Endpoint, Failed},
     protocol, queue, server_route,
 };
@@ -38,7 +45,8 @@ const ATTEMPT_SECONDS: f64 = 2.;
 
 /// The channel connect: (context, address, port, fingerprint, timeout in
 /// milliseconds, error) to a retained channel, or null with the error set.
-type Connect = unsafe extern "C" fn(
+/// A link hello's channel is opened by the same call (link_client.rs).
+pub(crate) type Connect = unsafe extern "C" fn(
     *mut c_void,
     *const c_char,
     u16,
@@ -97,8 +105,8 @@ fn hello(config: &Config, flags: u64) -> [u8; HELLO] {
     hello
 }
 /// The server's answer to an access query: this build's version and fixed
-/// geometry, no status, transport or session, no access beyond read-write,
-/// a name, and the share and trust the hello named.
+/// geometry, no status, transport, link, channel or session, no access
+/// beyond read-write, a name, and the share and trust the hello named.
 fn config_valid(config: &[u8; CONFIG], hello: &[u8; HELLO]) -> bool {
     let name = u32_at(config, 32);
     u32_at(config, 0) as u64 == protocol::TLShareConfigMagic as u64
@@ -106,6 +114,7 @@ fn config_valid(config: &[u8; CONFIG], hello: &[u8; HELLO]) -> bool {
         && u32_at(config, 8) == 0
         && u32_at(config, 116) == 0
         && u32_at(config, 120) == 0
+        && config[36..52].iter().all(|&b| b == 0)
         && u32_at(config, 12) as u64 & !(protocol::TLShareFlagReadWrite as u64) == 0
         && u32_at(config, 16) as u64 == protocol::TLShareSlotBytes as u64
         && u32_at(config, 20) as u64 == protocol::TLShareDepth as u64
@@ -165,11 +174,12 @@ fn result_line(
     )
 }
 
-/// One pinned channel, cancelled and released when dropped.
-struct Link<'a> {
-    io: &'a ChannelIo,
-    channel: *mut c_void,
-    stop: &'a AtomicI32,
+/// One pinned channel, cancelled and released when dropped. The end that
+/// makes a link runs its link hello over one too (link_client.rs).
+pub(crate) struct Link<'a> {
+    pub(crate) io: &'a ChannelIo,
+    pub(crate) channel: *mut c_void,
+    pub(crate) stop: &'a AtomicI32,
 }
 impl Drop for Link<'_> {
     fn drop(&mut self) {
@@ -198,7 +208,7 @@ impl Link<'_> {
         }
         Ok(config)
     }
-    fn read(&self, bytes: &mut [u8], deadline: f64) -> Result<(), c_int> {
+    pub(crate) fn read(&self, bytes: &mut [u8], deadline: f64) -> Result<(), c_int> {
         match self.io.read_full(
             self.channel,
             bytes.as_mut_ptr(),
@@ -210,7 +220,7 @@ impl Link<'_> {
             error => Err(error),
         }
     }
-    fn write(&self, bytes: &[u8], deadline: f64) -> Result<(), c_int> {
+    pub(crate) fn write(&self, bytes: &[u8], deadline: f64) -> Result<(), c_int> {
         match self
             .io
             .write_full(self.channel, bytes.as_ptr(), bytes.len(), deadline)
@@ -247,7 +257,7 @@ unsafe extern "C" fn link_check(native: *mut c_void) -> c_int {
     let link = unsafe { &*native.cast::<Link>() };
     link.io.check(link.channel, link.stop)
 }
-static LINK: server_route::Io = server_route::Io {
+pub(crate) static LINK: server_route::Io = server_route::Io {
     read: link_read,
     write: link_write,
     check: link_check,
@@ -367,6 +377,14 @@ impl<'a> Probe<'a> {
                 .map_err(|error| Failed::new(error, "the local RDMA device could not be opened"))?;
             initial.peer[20..36].try_into().unwrap()
         };
+        // A port the user turned off for folders proves no route from this
+        // end either, and no queue pair is made on it to try.
+        if crate::inventory::off(self.device.to_bytes()) {
+            return Err(Failed::new(
+                libc::ENODEV,
+                "the Thunderbolt port is turned off for RotorFS",
+            ));
+        }
         let (granted, routes) = self.routes(total)?;
         let mut hello = hello(
             self.config,
@@ -395,7 +413,8 @@ impl<'a> Probe<'a> {
                 &self.config.trust,
                 &self.config.share,
             );
-            return helper::emit(self.config.events, line.as_bytes()).map_err(Failed::bare);
+            return helper::emit(self.config.events, line.as_bytes())
+                .map_err(|error| Failed::bare(endpoint::elsewhere(error)));
         }
         Err(if self.stopped() {
             Failed::new(libc::EINTR, "the route probe was stopped")
@@ -407,8 +426,13 @@ impl<'a> Probe<'a> {
     /// valid route list, asked for over one channel within 2 s.
     fn routes(&self, total: f64) -> Result<(u32, [u8; ROUTE_LIST]), Failed> {
         let deadline = total.min(queue::monotonic() + ATTEMPT_SECONDS);
+        // Neither the connection nor the server's answer asked this Mac's
+        // port for a queue pair: their ENOMEM is not the port's refusal.
         let link = self.connect(deadline).map_err(|error| {
-            Failed::new(error, "the authenticated route list connection failed")
+            Failed::new(
+                endpoint::elsewhere(error),
+                "the authenticated route list connection failed",
+            )
         })?;
         let hello = hello(
             self.config,
@@ -426,7 +450,7 @@ impl<'a> Probe<'a> {
                 "the server returned no valid RDMA route list",
             )),
             Err(error) => Err(Failed::new(
-                error,
+                endpoint::elsewhere(error),
                 "the server returned no valid RDMA route list",
             )),
         }
@@ -457,6 +481,7 @@ impl<'a> Probe<'a> {
                 &endpoint.peer,
                 hello,
                 deadline,
+                None,
                 |route| {
                     route.exchange(false).map_err(|_| libc::EPROTO)?;
                     route.prove(false, &mut proof)

@@ -24,6 +24,8 @@ enum RotorFSPeerControlConstants {
     /// budget runs out (`RotorFSPeerTrustTransactionClient`).
     static let maximumRequestsPerSession = 64
     static let maximumCatalogShares = 128
+    /// More Thunderbolt ports than any Mac has.
+    static let maximumCatalogPorts = 16
     static let maximumRouteHints = 8
     static let maximumAdvertisedLinkLayerAddresses = 12
     static let maximumNameBytes = 255
@@ -131,6 +133,33 @@ struct RotorFSPeerContactTag: Equatable, Sendable {
     }
 }
 
+extension RotorFSPeerControlCodec {
+    /// A paired Mac's port list is bounded like everything else it sends:
+    /// few ports, each receptacle once, each word a short lowercase token,
+    /// each address canonical and on one port only.
+    static func validatePorts(_ ports: [RotorFSPeerPort]) throws {
+        func token(_ value: String?) -> Bool {
+            guard let value else { return true }
+            return (1...16).contains(value.utf8.count) &&
+                value.utf8.allSatisfy { (0x61...0x7a).contains($0) }
+        }
+        let addresses = ports.compactMap(\.linkLayerAddress)
+        guard ports.count <= RotorFSPeerControlConstants.maximumCatalogPorts,
+              Set(ports.map(\.receptacle)).count == ports.count,
+              ports.allSatisfy({
+                  (0...255).contains($0.receptacle) && token($0.face) &&
+                      token($0.slot)
+              }),
+              addresses.allSatisfy({
+                  RotorFSPeerLinkLayerAddress.canonical($0) == $0
+              }),
+              Set(addresses).count == addresses.count else {
+            throw RotorFSPeerControlContractError.invalidValue(
+                "the catalog's Thunderbolt ports are invalid")
+        }
+    }
+}
+
 enum RotorFSPeerLinkLayerAddress {
     static func canonical(_ value: String) -> String? {
         let components = value.split(
@@ -186,12 +215,25 @@ struct RotorFSPhysicalPeer: Codable, Equatable, Sendable {
     /// How many of those links are standalone Thunderbolt ports rather than
     /// the bridge: the links a multi-link connection can read and write
     /// over, one lane each. The bridge is a link for pairing and a single
-    /// route, never a lane.
+    /// route, never a lane. A port the user turned off for RotorFS is no
+    /// lane and is not counted.
     let standaloneLinkCount: Int
     /// What System Settings calls the local port this card presents, such
     /// as `Thunderbolt 4`; nil for the bridge and for a port macOS names
     /// nothing.
     let portLabel: String?
+    /// How many of the links may carry folders: those on a port of this Mac
+    /// that the user has not turned off for RotorFS. Nil from a scan that
+    /// did not say, which reads as every link.
+    private let folderLinks: Int?
+    /// The links to this Mac that may carry folders. `linkCount` says how
+    /// many links there are, which is what pairing asks; with every one of
+    /// them turned off this is 0, and the Mac's folders use the network.
+    var folderLinkCount: Int { folderLinks ?? linkCount }
+    /// Each usable link to this Mac: which of this Mac's ports the cable is
+    /// in, and, once the Mac has said which ports it has, which of its own
+    /// the other end is in. Nil from a scan that did not say.
+    let links: [RotorFSPeerLink]?
 
     init(
         discoveryID: UUID, displayName: String, hostName: String,
@@ -200,7 +242,8 @@ struct RotorFSPhysicalPeer: Codable, Equatable, Sendable {
         bridgeMember: String?, rdmaDevice: String?,
         mappingState: RotorFSPeerMappingState, disabledReason: String?,
         hardwareModel: String? = nil, linkCount: Int = 1,
-        standaloneLinkCount: Int = 0, portLabel: String? = nil
+        standaloneLinkCount: Int = 0, portLabel: String? = nil,
+        folderLinkCount: Int? = nil, links: [RotorFSPeerLink]? = nil
     ) {
         self.discoveryID = discoveryID
         self.displayName = displayName
@@ -219,6 +262,8 @@ struct RotorFSPhysicalPeer: Codable, Equatable, Sendable {
         self.linkCount = linkCount
         self.standaloneLinkCount = standaloneLinkCount
         self.portLabel = portLabel
+        self.folderLinks = folderLinkCount
+        self.links = links
     }
 
     var isEnabled: Bool { mappingState.isEnabled }
@@ -532,12 +577,163 @@ struct RotorFSPeerControlDescription: Codable, Equatable, Sendable {
 
 struct RotorFSPeerControlCatalogRequest: Codable, Equatable, Sendable {
     let trustID: UUID?
+    /// The asking Mac's own Thunderbolt ports, where it names its pairing:
+    /// a Mac whose ports changed asks each Mac it is paired with for its
+    /// catalog at once, and this is how that Mac hears of the change. Nil
+    /// from a Mac that does not say, which is every Mac on an earlier
+    /// version, and one such a Mac does not read. Read it through
+    /// `validPorts`.
+    var ports: [RotorFSPeerPort]? = nil
+
+    /// The list where it keeps its bounds, and nil otherwise: a request
+    /// with a list that breaks them is answered as one with none.
+    var validPorts: [RotorFSPeerPort]? {
+        guard let ports,
+              (try? RotorFSPeerControlCodec.validatePorts(ports)) != nil
+        else { return nil }
+        return ports
+    }
 }
 
 struct RotorFSPeerControlCatalog: Codable, Equatable, Sendable {
     let revision: UInt64
     let observedAt: Date
     let shares: [RotorFSRemoteShare]
+    /// The answering Mac's Thunderbolt ports, for a Mac it is paired with
+    /// and no other: the catalog a Mac reads before pairing has none, and
+    /// neither has any discovery record. Nil from a Mac that does not say,
+    /// which is every Mac on an earlier version; it reads as nothing known,
+    /// and never as no port. Read it through `validPorts`.
+    var ports: [RotorFSPeerPort]? = nil
+
+    /// The list, or nil for none and for one that breaks its bounds, which
+    /// tells this Mac nothing it can use.
+    var validPorts: [RotorFSPeerPort]? {
+        guard let ports,
+              (try? RotorFSPeerControlCodec.validatePorts(ports)) != nil
+        else { return nil }
+        return ports
+    }
+}
+
+/// What each paired Mac last said of its Thunderbolt ports: held in memory
+/// by the Agent, for as long as it runs and the Mac stays paired. Nothing
+/// here is stored. A Mac's list arrives with its catalog and with each
+/// catalog it asks this Mac for, over the authenticated channel.
+final class RotorFSPeerPortLayouts: @unchecked Sendable {
+    static let shared = RotorFSPeerPortLayouts()
+
+    private let lock = NSLock()
+    private var listed: [String: [RotorFSPeerPort]] = [:]
+    private var changed: (@Sendable (String, Bool) -> Void)?
+    private var local: (@Sendable () -> [RotorFSPeerPort]?)?
+
+    /// Installs what is told when a Mac's list changes, with that Mac's
+    /// fingerprint and whether a port went off in it since its last list. A port that came on
+    /// at the other Mac is a link that came up; one that went off is a
+    /// link about to go, which the folders on it are handed over from.
+    func install(changed: @escaping @Sendable (String, Bool) -> Void) {
+        lock.lock()
+        self.changed = changed
+        lock.unlock()
+    }
+
+    /// Installs what reads this Mac's own list for the catalog requests it
+    /// sends. The Agent installs it; nothing else names its ports.
+    func install(local: @escaping @Sendable () -> [RotorFSPeerPort]?) {
+        lock.lock()
+        self.local = local
+        lock.unlock()
+    }
+
+    /// This Mac's own list now, where it keeps its bounds, for a catalog
+    /// request that names a pairing.
+    func localPorts() -> [RotorFSPeerPort]? {
+        lock.lock()
+        let local = self.local
+        lock.unlock()
+        guard let ports = local?(),
+              (try? RotorFSPeerControlCodec.validatePorts(ports)) != nil
+        else { return nil }
+        return ports
+    }
+
+    /// Keeps the ports the Mac with this fingerprint listed in the catalog
+    /// it just served. A catalog with no list, from a Mac on an earlier
+    /// version, or with one that breaks its bounds, forgets the last one:
+    /// nothing is known of that Mac's ports.
+    func record(fingerprint: String, catalog: RotorFSPeerControlCatalog) {
+        record(fingerprint: fingerprint, ports: catalog.validPorts)
+    }
+
+    /// Keeps `ports` as the last list of the Mac with this fingerprint,
+    /// and tells of a change.
+    func record(fingerprint: String, ports: [RotorFSPeerPort]?) {
+        func off(_ ports: [RotorFSPeerPort]?) -> Set<Int> {
+            Set((ports ?? []).filter(\.isOff).map(\.receptacle))
+        }
+        lock.lock()
+        let key = fingerprint.lowercased()
+        let before = listed[key]
+        listed[key] = ports
+        let changed = before != ports ? self.changed : nil
+        lock.unlock()
+        // A first list says what is off, not what went off: no folder
+        // can be on a port that was off before this Mac heard of it.
+        changed?(
+            key, before != nil && !off(ports).subtracting(off(before)).isEmpty)
+    }
+
+    func ports(fingerprint: String) -> [RotorFSPeerPort]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return listed[fingerprint.lowercased()]
+    }
+
+    /// Forgets every Mac but those with these fingerprints: the Macs this
+    /// one is still paired with.
+    func keep(fingerprints: Set<String>) {
+        let kept = Set(fingerprints.map { $0.lowercased() })
+        lock.lock()
+        defer { lock.unlock() }
+        listed = listed.filter { kept.contains($0.key) }
+    }
+}
+
+/// One cable between this Mac and another: its two ends.
+struct RotorFSPeerLink: Codable, Equatable, Sendable {
+    /// The interface, `enN`, of this Mac's port the cable is in.
+    let localPort: String
+    /// The other Mac's port the cable is in, when that Mac is paired with
+    /// this one and has listed its ports; nil otherwise.
+    let remotePort: RotorFSPeerPort?
+    /// Whether this Mac's user turned its end off for RotorFS.
+    let isOffHere: Bool
+
+    /// Whether the cable may carry folders: both ends are on.
+    var carriesFolders: Bool { !isOffHere && remotePort?.isOff != true }
+}
+
+/// One Thunderbolt port of a paired Mac, as that Mac describes it: which
+/// receptacle, where it is on the chassis, the hardware address a cable in
+/// it shows the Mac at its other end, and whether that Mac's user turned
+/// the port off for RotorFS.
+///
+/// The address is what ties a cable's two ends together. This Mac's scan
+/// reads, on each of its own ports, the address of the port at the far end;
+/// the far Mac's own list says which of its receptacles that address is.
+struct RotorFSPeerPort: Codable, Equatable, Sendable {
+    /// The number the hardware gives the receptacle.
+    let receptacle: Int
+    /// The side of the chassis the port is on, `back`, `front`, `left` or
+    /// `right`, and where along it; nil on a Mac that does not say.
+    let face: String?
+    let slot: String?
+    /// The port's hardware address, in canonical form; nil where the Mac
+    /// could not read it.
+    let linkLayerAddress: String?
+    /// The port carries no folder: its Mac's user turned it off.
+    let isOff: Bool
 }
 
 struct RotorFSPeerControlPrepareRequest: Codable, Equatable, Sendable {
@@ -902,6 +1098,11 @@ enum RotorFSPeerControlCodec {
                     "the catalog is too large or has duplicate share IDs")
             }
             try value.shares.forEach(validateShare)
+            // The port list is not checked here. It is an extra a Mac may
+            // send, and one this Mac cannot read must not cost it the
+            // folders the same frame lists: the sender leaves out a list
+            // it could not vouch for, and the reader drops one that fails
+            // `validatePorts` and keeps the catalog.
         case .prepareRequest(let value):
             try validateReference(RotorFSPeerControlTransactionReference(
                 transactionID: value.transactionID,

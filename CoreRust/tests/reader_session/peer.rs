@@ -1,13 +1,26 @@
 //! The share server's side of a reader's control channel: the handshake for
-//! authenticated TCP and for RDMA with its peer records and route proof, the
-//! metadata requests the cases ask, and the checks a server can make of the
-//! channel. Requests skip the doorbells an RDMA lane rings.
+//! authenticated TCP, for an RDMA lane, which attaches to the Agent's link,
+//! and for a metadata sibling; the metadata requests the cases ask; and the
+//! checks a server can make of the channel. Requests skip the doorbells an
+//! RDMA lane rings. For the Agent's link it is the server's side of the link
+//! hello, with the queue pairs' peer records and the route proof.
+//!
+//! The RDMA fixtures are here too, in which this binary is both of a lane's
+//! other parties (agent.rs, verbs.rs). `attach` is the Agent's attach of a
+//! lane's folder, with the link hello this module answers. `admit` is the
+//! server's answer to the lane's attaching hello. `rdma_session` makes a
+//! primary whose lane attached that way, with its control channel through
+//! the Agent's relay, and `settle`, `released` and `Session::finish` wait
+//! for what the Agent does on its own threads: the READs' closing ACKs, and
+//! the folder's and the link's end.
 use crate::{
+    agent::{Folder, Peer, Route},
     big_endian::{put_u32, put_u64, u32_at},
     broker::{Server, Spy},
     core::{Options, Reader},
-    hooks::{Queue, RESUME_QUEUE, Signal},
-    verbs::ProofFault,
+    hooks::{Queue, RESUME_QUEUE, STREAM_QUEUE, Signal},
+    tcp::pattern,
+    verbs::{self, Endpoint},
 };
 use errno::errno;
 use rotorfs_core::protocol;
@@ -22,7 +35,11 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -30,9 +47,16 @@ use std::{
 pub(crate) const TCP_WRITE: u64 =
     protocol::TLShareFlagReadWrite as u64 | protocol::TLShareFlagBulkTCP as u64;
 pub(crate) const EPOCH_STEP: u64 = 1 << 48;
+/// The first channel a share server opens on a link this binary's Agent
+/// made: the server's GID is the higher of the route's two, so its end
+/// draws the even numbers.
+pub(crate) const FIRST: u32 = 2;
 
 /// The handshake's answer: the share `Test` of `trust` and `share`, with
-/// status, transport and write grant.
+/// status, transport and write grant. An RDMA lane's answer names the cell's
+/// length and the receives each end keeps posted, and its caller adds the
+/// channel and the link (serve_attach); a TCP session's names the frames
+/// TCP carries.
 pub(crate) fn config(
     trust: [u8; 16],
     share: [u8; 16],
@@ -50,8 +74,16 @@ pub(crate) fn config(
         0
     };
     put_u32(&mut wire, 12, granted as u32);
-    put_u32(&mut wire, 16, protocol::TLShareSlotBytes as u32);
-    put_u32(&mut wire, 20, protocol::TLShareDepth as u32);
+    let (slot, depth) = if tcp {
+        (protocol::TLShareSlotBytes, protocol::TLShareDepth)
+    } else {
+        (
+            protocol::TLShareCellBytes,
+            protocol::TLShareCellReceiveDepth,
+        )
+    };
+    put_u32(&mut wire, 16, slot as u32);
+    put_u32(&mut wire, 20, depth as u32);
     put_u32(&mut wire, 24, protocol::TLShareMaximumRetries as u32);
     put_u32(&mut wire, 28, protocol::TLShareAckEveryBatches as u32);
     put_u32(&mut wire, 32, 4);
@@ -74,7 +106,8 @@ pub(crate) fn config(
     wire
 }
 /// Reads a hello and checks it asks for `flags` of `trust` and `share`, as a
-/// first session on its route: no parent session and, for TCP, no GIDs.
+/// first session on its route: no parent session, no link and, for TCP, no
+/// GIDs.
 pub(crate) fn expect_hello(
     peer: &mut UnixStream,
     flags: u64,
@@ -92,6 +125,8 @@ pub(crate) fn expect_hello(
     assert_eq!(hello[16..32], share);
     assert_eq!(hello[32..48], trust);
     assert!(hello[48..96].iter().all(|b| *b == 0));
+    assert_eq!(hello.len(), 144);
+    assert!(hello[128..144].iter().all(|b| *b == 0));
     if flags & protocol::TLShareFlagBulkTCP as u64 != 0 {
         assert!(hello[96..128].iter().all(|b| *b == 0));
     }
@@ -286,14 +321,15 @@ fn proof(role: u64, nonce: &[u8; 32], client: &[u8; 16], server: &[u8; 16]) -> V
 }
 /// What an RDMA lane's server expects and answers: the lane's index among
 /// `count` lanes (a count of 1 is an unstriped primary), its access, the
-/// status it answers with and the proof fault it plays.
+/// status it answers with, and whether it is a write lane, the one beside
+/// read lane `index` of `count`.
 #[derive(Clone, Copy)]
 pub(crate) struct Lane {
     pub(crate) index: u8,
     pub(crate) count: u8,
     pub(crate) writable: bool,
     pub(crate) status: u32,
-    pub(crate) fault: ProofFault,
+    pub(crate) write_lane: bool,
 }
 impl Lane {
     pub(crate) const PRIMARY: Self = Self {
@@ -301,8 +337,25 @@ impl Lane {
         count: 1,
         writable: true,
         status: 0,
-        fault: ProofFault::None,
+        write_lane: false,
     };
+    /// Lane `index` of `count`, granted.
+    pub(crate) fn of(index: u8, count: u8, writable: bool) -> Self {
+        Self {
+            index,
+            count,
+            writable,
+            status: 0,
+            write_lane: false,
+        }
+    }
+    /// The write lane beside read lane `index` of `count`, granted.
+    pub(crate) fn writer(index: u8, count: u8) -> Self {
+        Self {
+            write_lane: true,
+            ..Self::of(index, count, true)
+        }
+    }
 }
 /// Waits for the end the client leaves: it sends nothing more.
 pub(crate) fn wait_for_end(peer: &mut UnixStream) {
@@ -313,73 +366,11 @@ pub(crate) fn wait_for_end(peer: &mut UnixStream) {
         "the client sends nothing more"
     );
 }
-/// The server's side of an RDMA lane's handshake on the lane's route: the
-/// hello, which a lane beyond the first sends with its primary's session,
-/// and its answer; then the queue pairs' peer records and the route proof's
-/// challenge, confirmation and acceptance. A refusal stops after its
-/// answer. A proof fault plays its part of the exchange (a wrong peer
-/// record, challenge or acceptance), then waits for the client to close
-/// where the client stops: before its local peer record when its device
-/// carries another GID, before the confirmation when the challenge or the
-/// proof's transfer fails. ClosedControl returns after its challenge, and
-/// the caller lets the channel go. `gate` signals once the hello is in and
-/// waits before the answer.
-pub(crate) fn serve_lane(
-    peer: &mut UnixStream,
-    trust: [u8; 16],
-    share: [u8; 16],
-    lane: Lane,
-    gate: Option<(&Signal, &Signal)>,
-) {
-    let (client, server) = lane_gids(lane.index);
-    let mut hello = vec![0; size_of::<protocol::TLShareHelloWire>()];
-    peer.read_exact(&mut hello).unwrap();
-    let striped = lane.count > 1;
-    let flags = if lane.writable {
-        protocol::TLShareFlagReadWrite
-    } else {
-        0
-    } | if striped {
-        protocol::TLShareFlagStripedRead
-    } else {
-        0
-    };
-    assert_eq!(u32_at(&hello, 0) as u64, protocol::TLShareHelloMagic as u64);
-    assert_eq!(u32_at(&hello, 8) as u64, flags as u64);
-    let reserved = if striped {
-        (u32::from(lane.count) << 16) | u32::from(lane.index)
-    } else {
-        0
-    };
-    assert_eq!(u32_at(&hello, 12), reserved);
-    assert_eq!(hello[16..32], share);
-    assert_eq!(hello[32..48], trust);
-    let parent = lane.index > 0;
-    assert!(
-        hello[48..64]
-            .iter()
-            .all(|b| *b == if parent { 0x41 } else { 0 })
-    );
-    assert!(
-        hello[64..96]
-            .iter()
-            .all(|b| *b == if parent { 0x42 } else { 0 })
-    );
-    assert_eq!(hello[96..112], client);
-    assert_eq!(hello[112..128], server);
-    if let Some((reached, release)) = gate {
-        reached.signal();
-        assert!(release.wait(5.0), "the case released the lane's server");
-    }
-    peer.write_all(&config(trust, share, lane.status, false, lane.writable))
-        .unwrap();
-    if lane.status != 0 {
-        return;
-    }
-    if lane.fault == ProofFault::WrongLocalGid {
-        // The client's device carries another GID: it never selects one.
-        return wait_for_end(peer);
-    }
+/// The server's side of the route exchange and the proof of a link's queue
+/// pair between `client` and `server`, which follow a link hello's config:
+/// the queue pairs' peer records, then the proof's challenge, the Agent's
+/// confirmation and the acceptance.
+fn prove_route(peer: &mut UnixStream, client: [u8; 16], server: [u8; 16]) {
     let mut local = [0u8; size_of::<protocol::TLSharePeerWire>()];
     peer.read_exact(&mut local).unwrap();
     assert_eq!(u32_at(&local, 0) as u64, protocol::TLSharePeerMagic as u64);
@@ -397,43 +388,15 @@ pub(crate) fn serve_lane(
     put_u32(&mut remote, 12, 9);
     put_u32(&mut remote, 16, 5);
     remote[20..36].copy_from_slice(&server);
-    match lane.fault {
-        ProofFault::WrongPeerGid => remote[20] ^= 1,
-        ProofFault::WrongPeerGidIndex => remote[10..12].copy_from_slice(&2u16.to_be_bytes()),
-        _ => {}
-    }
     peer.write_all(&remote).unwrap();
-    if matches!(
-        lane.fault,
-        ProofFault::NoChallenge | ProofFault::WrongPeerGid | ProofFault::WrongPeerGidIndex
-    ) {
-        return wait_for_end(peer);
-    }
-    let mut nonce = [0x63; 32];
-    let mut challenge = proof(
+    let nonce = [0x63; 32];
+    let challenge = proof(
         protocol::TLShareRDMAProofChallenge as u64,
         &nonce,
         &client,
         &server,
     );
-    match lane.fault {
-        ProofFault::WrongChallengeGid => challenge[48] ^= 1,
-        ProofFault::ZeroChallengeNonce => {
-            nonce = [0; 32];
-            challenge[16..48].copy_from_slice(&nonce);
-        }
-        _ => {}
-    }
     peer.write_all(&challenge).unwrap();
-    match lane.fault {
-        // The server's side ends after its challenge: the caller lets the
-        // channel go.
-        ProofFault::ClosedControl => return,
-        ProofFault::None | ProofFault::WrongAcceptedNonce => {}
-        // The client refuses the challenge or fails the proof's transfer
-        // on its queue pair, and confirms nothing.
-        _ => return wait_for_end(peer),
-    }
     let mut confirmed = vec![0u8; 80];
     peer.read_exact(&mut confirmed).unwrap();
     assert_eq!(
@@ -445,37 +408,160 @@ pub(crate) fn serve_lane(
             &server
         )
     );
-    let mut accepted = proof(
+    let accepted = proof(
         protocol::TLShareRDMAProofAccepted as u64,
         &nonce,
         &client,
         &server,
     );
-    if lane.fault == ProofFault::WrongAcceptedNonce {
-        accepted[16] ^= 1;
-    }
     peer.write_all(&accepted).unwrap();
-    if lane.fault == ProofFault::WrongAcceptedNonce {
-        wait_for_end(peer);
+}
+/// The server's side of a link hello on the route between the GIDs
+/// `client` and `server`: the hello, a query that requires RDMA with Link,
+/// which names no session and no link; its answer, a config that names a
+/// link's cells, the link `link` and no channel; then the route exchange
+/// and the proof of the link's queue pair. The Agent's end closes the
+/// channel once it has the acceptance.
+pub(crate) fn serve_link(
+    peer: &mut UnixStream,
+    trust: [u8; 16],
+    share: [u8; 16],
+    (client, server): ([u8; 16], [u8; 16]),
+    link: [u8; 16],
+) {
+    let mut hello = vec![0; size_of::<protocol::TLShareHelloWire>()];
+    peer.read_exact(&mut hello).unwrap();
+    let mut expected = vec![0; size_of::<protocol::TLShareHelloWire>()];
+    put_u32(&mut expected, 0, protocol::TLShareHelloMagic as u32);
+    put_u32(&mut expected, 4, protocol::TLShareProtocolVersion as u32);
+    put_u32(
+        &mut expected,
+        8,
+        (protocol::TLShareFlagAccessQuery
+            | protocol::TLShareFlagRequireRDMA
+            | protocol::TLShareFlagLink) as u32,
+    );
+    expected[16..32].copy_from_slice(&share);
+    expected[32..48].copy_from_slice(&trust);
+    expected[96..112].copy_from_slice(&client);
+    expected[112..128].copy_from_slice(&server);
+    // The whole record: no session, no link, and the route's two GIDs.
+    assert_eq!(hello, expected);
+    let mut answer = config(trust, share, 0, false, false);
+    // A link has no channel yet, and its hello opens no session.
+    put_u32(&mut answer, 120, 0);
+    answer[36..52].copy_from_slice(&link);
+    answer[156..204].fill(0);
+    peer.write_all(&answer).unwrap();
+    prove_route(peer, client, server);
+    wait_for_end(peer);
+}
+/// How a share server answers a lane's hello: the link the hello must name,
+/// the channel a granted lane's config names on the link `named`, and the
+/// nonce of its Accepted, which is none for a server that proved no queue
+/// pair.
+#[derive(Clone, Copy)]
+pub(crate) struct Attach {
+    pub(crate) link: [u8; 16],
+    pub(crate) channel: u32,
+    pub(crate) named: [u8; 16],
+    pub(crate) nonce: [u8; 32],
+}
+impl Attach {
+    /// The answer that opens `channel` on `link`.
+    pub(crate) fn on(link: [u8; 16], channel: u32) -> Self {
+        Self {
+            link,
+            channel,
+            named: link,
+            nonce: [0; 32],
+        }
     }
 }
-/// The server's side of an RDMA primary's handshake on the test route.
-pub(crate) fn serve_rdma(peer: &mut UnixStream, options: Options, fault: ProofFault) {
-    let lane = Lane {
-        writable: options.write,
-        fault,
-        ..Lane::PRIMARY
-    };
-    serve_lane(peer, options.trust, options.share, lane, None);
+/// The server's side of an RDMA lane's handshake: the hello, a lane's with
+/// Attach and the link's ID, which a lane beyond the first sends with its
+/// primary's session; its answer, a config with the lane's status and, for
+/// a granted lane, the link and the channel `attach` names; and, for a
+/// granted lane, the proof's Accepted with no nonce. There is no route
+/// exchange and no proof: the link was proved when it was made. `reached`
+/// runs once the hello is in, before the answer.
+pub(crate) fn serve_attach(
+    peer: &mut UnixStream,
+    trust: [u8; 16],
+    share: [u8; 16],
+    lane: Lane,
+    attach: Attach,
+    reached: impl FnOnce(),
+) {
+    let (client, server) = lane_gids(lane.index);
+    let mut hello = vec![0; size_of::<protocol::TLShareHelloWire>()];
+    peer.read_exact(&mut hello).unwrap();
+    // A write lane names its place among the read lanes, whatever their
+    // count, and its session, as a lane beyond the first does.
+    let striped = lane.count > 1 || lane.write_lane;
+    let flags = protocol::TLShareFlagAttach
+        | if lane.writable {
+            protocol::TLShareFlagReadWrite
+        } else {
+            0
+        }
+        | if lane.write_lane {
+            protocol::TLShareFlagWriteLane
+        } else if striped {
+            protocol::TLShareFlagStripedRead
+        } else {
+            0
+        };
+    let mut expected = vec![0; size_of::<protocol::TLShareHelloWire>()];
+    put_u32(&mut expected, 0, protocol::TLShareHelloMagic as u32);
+    put_u32(&mut expected, 4, protocol::TLShareProtocolVersion as u32);
+    put_u32(&mut expected, 8, flags as u32);
+    if striped {
+        put_u32(
+            &mut expected,
+            12,
+            (u32::from(lane.count) << 16) | u32::from(lane.index),
+        );
+    }
+    expected[16..32].copy_from_slice(&share);
+    expected[32..48].copy_from_slice(&trust);
+    if lane.index > 0 || lane.write_lane {
+        expected[48..64].fill(0x41);
+        expected[64..96].fill(0x42);
+    }
+    expected[96..112].copy_from_slice(&client);
+    expected[112..128].copy_from_slice(&server);
+    expected[128..144].copy_from_slice(&attach.link);
+    // The whole record: a lane's hello, with Attach and the link's ID.
+    assert_eq!(hello, expected);
+    reached();
+    let mut answer = config(trust, share, lane.status, false, lane.writable);
+    if lane.status == 0 {
+        put_u32(&mut answer, 120, attach.channel);
+        answer[36..52].copy_from_slice(&attach.named);
+    }
+    peer.write_all(&answer).unwrap();
+    if lane.status != 0 {
+        return;
+    }
+    let accepted = proof(
+        protocol::TLShareRDMAProofAccepted as u64,
+        &attach.nonce,
+        &client,
+        &server,
+    );
+    peer.write_all(&accepted).unwrap();
 }
 /// The server's side of a metadata sibling's handshake: authenticated TCP
-/// for metadata alone, under its primary's session, answered with `status`.
+/// for metadata alone, under its primary's session, answered with `status`
+/// and `channel`, which a share server leaves 0.
 pub(crate) fn serve_metadata(
     peer: &mut UnixStream,
     trust: [u8; 16],
     share: [u8; 16],
     writable: bool,
     status: u32,
+    channel: u32,
 ) {
     let access = if writable {
         protocol::TLShareFlagReadWrite
@@ -506,6 +592,7 @@ pub(crate) fn serve_metadata(
             (protocol::TLShareFlagMetadataOnly | access) as u32,
         );
     }
+    put_u32(&mut answer, 120, channel);
     peer.write_all(&answer).unwrap();
 }
 /// The case directories `scratch` made that their cases have not removed,
@@ -660,27 +747,203 @@ impl Control {
         );
     }
 }
-/// An RDMA primary over the test route, its control channel served by a
-/// control server that answers for `files`, whose queue pair serves them.
-pub(crate) fn rdma_session(options: Options, files: Vec<File>) -> (Reader, Control) {
+
+// MARK: RDMA sessions
+
+/// A link ID no other link of this process has.
+fn link_id() -> [u8; 16] {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut id = [0x4c; 16];
+    id[8..].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    id
+}
+/// Attaches a folder of `share` to the link to `peer` over `route`, a
+/// lane's, as the Agent does before it hands the lane its credential. A
+/// link that has to be made is made with a link hello this binary's share
+/// server answers under a new ID.
+pub(crate) fn attach(peer: Peer, trust: [u8; 16], share: [u8; 16], route: &Route) -> Folder {
+    let link = link_id();
+    let gids = (route.client, route.server);
+    let folder = Folder::attach(peer, route, trust, share, move |mut stream| {
+        serve_link(&mut stream, trust, share, gids, link);
+    })
+    .expect("the folder attaches");
+    let region = folder.region();
+    if let Some(endpoint) = folder.endpoint() {
+        assert_eq!(region.link, link, "the link the server named");
+        // The link's proof: one receive and one SEND, on its own queue pair.
+        assert_eq!(endpoint.proof_posts(), (1, 1));
+    }
+    assert!(region.bytes != 0 && folder.named());
+    assert!(peer.linked(route));
+    folder
+}
+/// The made-up device of the link `folder`'s attach made.
+pub(crate) fn device(folder: &Folder) -> &'static Endpoint {
+    folder.endpoint().expect("the attach made the link")
+}
+/// The share server's side of the control channel of a lane that attaches
+/// `folder`: the lane's hello and its answer on the folder's link, with the
+/// link's queue pair told the channel before the answer.
+pub(crate) fn admit(
+    peer: &mut UnixStream,
+    trust: [u8; 16],
+    share: [u8; 16],
+    lane: Lane,
+    folder: &Folder,
+) {
+    let answer = Attach::on(folder.region().link, FIRST);
+    let endpoint = device(folder);
+    serve_attach(peer, trust, share, lane, answer, || endpoint.attach(FIRST));
+}
+/// The share server's side of the control channel of a write lane that
+/// attaches `folder`: the write lane's hello and its answer, which names
+/// `channel` on the folder's link, its read lane's. The link's queue pair
+/// is told nothing: no cell of the lane's travels in these cases.
+pub(crate) fn admit_writer(
+    peer: &mut UnixStream,
+    trust: [u8; 16],
+    share: [u8; 16],
+    lane: Lane,
+    folder: &Folder,
+    channel: u32,
+) {
+    let answer = Attach::on(folder.region().link, channel);
+    serve_attach(peer, trust, share, lane, answer, || {});
+}
+/// An RDMA primary: the reader, its control channel's share server, the
+/// folder the Agent holds for its lane, the made-up device of the link the
+/// folder is attached to, and the peer.
+pub(crate) struct Session {
+    pub(crate) reader: Reader,
+    pub(crate) control: Control,
+    pub(crate) folder: Folder,
+    pub(crate) endpoint: &'static Endpoint,
+    pub(crate) peer: Peer,
+}
+/// An RDMA primary over the test route. The Agent attached its folder to a
+/// link to a peer of the session's own, the reader's route carries the
+/// folder's region and the link, and its control channel passes the Agent's
+/// relay to a control server that answers for `files`, which the link's
+/// queue pair serves too.
+pub(crate) fn rdma_session(options: Options, files: Vec<File>) -> Session {
     rdma_session_with(options, files, None)
 }
 /// An RDMA primary as rdma_session makes one, which keeps its performance
 /// page at `telemetry`.
 pub(crate) fn rdma_session_with(
-    options: Options,
+    mut options: Options,
     files: Vec<File>,
     telemetry: Option<&CStr>,
-) -> (Reader, Control) {
-    let (client, mut peer) = UnixStream::pair().unwrap();
-    let server = thread::spawn(move || {
-        serve_rdma(&mut peer, options, ProofFault::None);
-        peer
-    });
+) -> Session {
+    let peer = Peer::new();
+    let (trust, share) = (options.trust, options.share);
+    let folder = attach(peer, trust, share, &Route::lane(0));
+    let endpoint = device(&folder);
+    options.route.region = folder.region();
+    let (client, local) = UnixStream::pair().unwrap();
+    let mut remote = folder.relay(local);
+    let lane = Lane::of(0, options.lanes as u8, options.write);
+    let server = {
+        let folder = folder.clone();
+        thread::spawn(move || {
+            admit(&mut remote, trust, share, lane, &folder);
+            remote
+        })
+    };
+    let lists = verbs::lists();
     let reader = Reader::connect_with(options, client.into_raw_fd(), telemetry)
-        .expect("the reader connects");
-    let peer = server.join().unwrap();
+        .expect("the reader attaches");
+    let remote = server.join().unwrap();
+    // The lane has no queue pair of its own: its handshake opened no
+    // device, and the device's name is the route's, which the Agent's link
+    // is on.
+    assert_eq!(verbs::lists(), lists);
     assert_eq!(reader.device_name(), b"rdma_test");
-    reader.endpoint().serve_files(&files, 1, 0);
-    (reader, Control::serve(peer, files))
+    // The Agent unlinked the region's name when it bound the channel.
+    assert!(!folder.named());
+    endpoint.serve_files(&files, options.lanes, 0);
+    Session {
+        reader,
+        control: Control::serve(remote, files),
+        folder,
+        endpoint,
+        peer,
+    }
+}
+/// Waits until the readers' streams have settled and the Agent has sent
+/// what their reads left it to send: no READ on `endpoints` awaits its
+/// closing ACK, and a further round finds nothing new.
+pub(crate) fn settle(readers: &[&Reader], endpoints: &[&Endpoint]) {
+    let snapshot = || -> Vec<u32> { endpoints.iter().map(|e| e.controls()).collect() };
+    let mut last = Vec::new();
+    for _ in 0..100 {
+        for reader in readers {
+            reader.queue(STREAM_QUEUE).fence();
+        }
+        assert!(
+            eventually(2.0, || endpoints.iter().all(|e| !e.awaiting_ack())),
+            "every READ's closing ACK arrived"
+        );
+        let now = snapshot();
+        if now == last {
+            return;
+        }
+        last = now;
+    }
+    panic!("the streams settled");
+}
+/// Checks that nothing of the Agent's is left of `folder` once its lane's
+/// control channel ended: its relay ended and it was detached, its region
+/// has no name, and the queue pair of the link its attach made is
+/// destroyed, with its device closed. The link deregistered its slab and,
+/// after it, the extent that each folder whose channel opened on it had
+/// brought.
+pub(crate) fn released(folder: &Folder) {
+    folder.assert_released();
+    if let Some(endpoint) = folder.endpoint() {
+        assert!(
+            eventually(2.0, || endpoint.opens() == (1, 1)),
+            "the link's queue pair is destroyed and its device closed"
+        );
+        let trace = endpoint.trace();
+        // The slab, and an extent for each folder whose channel opened.
+        let regions = trace.matches('M').count().max(1);
+        assert_eq!(
+            trace,
+            format!("Q{}SRPCL", "M".repeat(regions)),
+            "the link retired once"
+        );
+    }
+}
+impl Session {
+    /// Ends the session, which did not fail, and checks what it leaves:
+    /// its control channel closed, and nothing of the Agent's.
+    pub(crate) fn finish(self) {
+        settle(&[&self.reader], &[self.endpoint]);
+        assert!(!self.reader.failed());
+        self.reader.quiesce();
+        self.control.assert_closed();
+        released(&self.folder);
+        assert!(!self.peer.linked(&Route::lane(0)), "no link is left");
+    }
+}
+/// Reads `length` bytes of `handle` at `offset` into a buffer guarded on
+/// both sides, and checks them against the file's pattern.
+pub(crate) fn read_pattern(reader: &Reader, handle: u64, offset: u64, length: u64) {
+    let length = length as usize;
+    let mut storage = vec![0xa5u8; length + 32];
+    reader
+        .read_into(handle, offset, &mut storage[16..16 + length])
+        .expect("a read of the pattern");
+    let mut expected = vec![0u8; length];
+    pattern(handle, offset, &mut expected);
+    if storage[16..16 + length] != expected[..] {
+        let at = (0..length)
+            .find(|&index| storage[16 + index] != expected[index])
+            .unwrap();
+        panic!("handle {handle} at {offset} for {length} differs at {at}");
+    }
+    assert!(storage[..16].iter().all(|byte| *byte == 0xa5));
+    assert!(storage[16 + length..].iter().all(|byte| *byte == 0xa5));
 }

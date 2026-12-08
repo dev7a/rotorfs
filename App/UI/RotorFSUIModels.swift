@@ -262,7 +262,7 @@ enum RotorFSTransport: String, Equatable, Hashable, Sendable {
     case authenticatedTCP = "authenticated_tcp"
 
     /// The link a session over this transport runs on, in the words the
-    /// Map uses, where the session names no link of its own: anything
+    /// Macs view uses, where the session names no link of its own: anything
     /// that is not the cable is the network.
     var linkTitle: String {
         switch self {
@@ -278,7 +278,7 @@ enum RotorFSTransport: String, Equatable, Hashable, Sendable {
         }
     }
 
-    /// The route by the name the Map uses for it: the cable, or the
+    /// The route by the name the Macs view uses for it: the cable, or the
     /// network, with no protocol.
     var shortTitle: String {
         switch self {
@@ -293,7 +293,7 @@ enum RotorFSTransport: String, Equatable, Hashable, Sendable {
 }
 
 extension RotorFSLinkClass {
-    /// The link by the name the Map uses for it. An unknown link has no
+    /// The link by the name the Macs view uses for it. An unknown link has no
     /// name of its own, so the transport that reached it speaks for it —
     /// the one name every surface prints for a route nothing named, kept
     /// here rather than as a fallback beside each reader.
@@ -310,9 +310,9 @@ extension RotorFSLinkClass {
 /// The route that reaches an online trusted Mac: the link the Mac is
 /// named under, the name that link is printed by, and one entry per
 /// folder this Mac has open from it. `RotorFSUISnapshot.route(_:)` is the
-/// only writer, so the Map's link label and the sentence under a Mac's
-/// name are two readings of one value rather than two rules that could
-/// drift.
+/// only writer, so the line under a Mac's name in the Macs view, the menu
+/// and the details popover are readings of one value rather than rules
+/// that could drift.
 struct RotorFSMacRoute: Equatable, Sendable {
     /// The link the Mac is named under: the best one any of its open
     /// folders runs over.
@@ -329,8 +329,8 @@ struct RotorFSMacRoute: Equatable, Sendable {
     var openFolders: Int { folderLinks.count }
 
     /// How many of a Mac's folders are open, and, while none is, how many
-    /// are still in Finder waiting for an eject. The Map's link and its
-    /// segments print this one sentence.
+    /// are still in Finder waiting for an eject. The line under a Mac's
+    /// name in the Macs view prints it for folders waiting for an eject.
     static func openFoldersLine(_ count: Int, toEject: Int) -> String {
         if count == 0, toEject > 0 {
             return toEject == 1 ? "1 folder to eject" : "\(toEject) folders to eject"
@@ -340,21 +340,6 @@ struct RotorFSMacRoute: Equatable, Sendable {
         case 1: return "1 folder open"
         default: return "\(count) folders open"
         }
-    }
-
-    /// "1 over Wi-Fi", or "1 over Ethernet · 1 over Wi-Fi" where two
-    /// lesser links carry folders; nil where none does. The folders on
-    /// the link the Mac is named under are the rest, so the sentence
-    /// names only what runs somewhere else, best lesser link first.
-    var lesserLinkLine: String? {
-        var counts: [RotorFSLinkClass: Int] = [:]
-        for folder in folderLinks where folder != link {
-            counts[folder, default: 0] += 1
-        }
-        guard !counts.isEmpty else { return nil }
-        return counts.keys.sorted { $0.rank < $1.rank }.map {
-            "\(counts[$0] ?? 0) over \($0.routeTitle)"
-        }.joined(separator: " · ")
     }
 }
 
@@ -412,7 +397,7 @@ enum RotorFSTrustState: Equatable, Sendable {
     /// half-filled one, which is `prepared`'s and sits in the same place
     /// on the same kind of card; the equally obvious
     /// `questionmark.shield` is not a name the system symbol set holds,
-    /// so it drew nothing at all where a shield was meant to stand.
+    /// so it would draw nothing at all where a shield is meant to stand.
     var systemImage: String {
         switch self {
         case .prepared: return "shield.lefthalf.filled"
@@ -670,8 +655,8 @@ enum RotorFSShareUse: Equatable, Sendable {
 
     /// "MacBook is using it.", under the share's access: one Mac by name,
     /// more by their count. Nothing while nobody has the folder open, and
-    /// nothing while the sessions are unknown, which SESSIONS says in its
-    /// own words.
+    /// nothing while the sessions are unknown, which Monitoring's sessions
+    /// table says in its own words.
     var note: String? {
         switch self {
         case .none, .unknown: return nil
@@ -848,7 +833,24 @@ struct RotorFSMountPresentation: Identifiable, Equatable, Sendable {
             return multiLink.message + " " +
                 (isMounted ? multiLink.reconnectRecovery : multiLink.recovery)
         }
+        if RotorFSQueuePairsUnavailable.matches(value) {
+            return RotorFSQueuePairsUnavailable.message + " " +
+                RotorFSQueuePairsUnavailable.connectRecovery
+        }
         return RotorFSActionErrorPresentation.readableMessage(value)
+    }
+
+    /// What a folder that runs says about the route it is not on: its
+    /// Thunderbolt port had no RDMA queue pair to give RotorFS, because
+    /// another app holds them, so the connection runs over the network.
+    /// Nothing failed, and the sentence says what frees the port. The row's
+    /// Use Faster Link, which a cable that is in offers, is the press its
+    /// recovery names.
+    var slowerRouteNote: String? {
+        guard state == .running, interruption == nil,
+              RotorFSQueuePairsUnavailable.matches(detail) else { return nil }
+        return RotorFSQueuePairsUnavailable.message + " " +
+            RotorFSQueuePairsUnavailable.recovery
     }
 
     /// The route by the name every drawn surface gives it — the cable,
@@ -990,7 +992,7 @@ struct RotorFSMountPresentation: Identifiable, Equatable, Sendable {
     }
 
     var rowDetail: String? {
-        interruptionWarning ?? stoppedDetail ?? failureDetail
+        interruptionWarning ?? stoppedDetail ?? failureDetail ?? slowerRouteNote
     }
 
     /// One short sentence for the folder row where the multi-sentence
@@ -1002,7 +1004,7 @@ struct RotorFSMountPresentation: Identifiable, Equatable, Sendable {
             return RotorFSReportCode.interruptionSentence(
                 interruption, trustRemoved: trustWasRemoved, mac: peerName)
         }
-        return failureDetail ?? stoppedDetail
+        return failureDetail ?? stoppedDetail ?? slowerRouteNote
     }
 
     var accessibilitySummary: String {
@@ -1041,7 +1043,7 @@ struct RotorFSActionErrorPresentation: Equatable, Sendable {
     /// what to do; when what it asks for is a single press RotorFS already
     /// makes elsewhere, the refusal is worth offering as that press, on
     /// the row that was refused, rather than sending the reader to the
-    /// other column to find the same button on This Mac's checklist. Most
+    /// sidebar to find the same button on This Mac's checklist. Most
     /// refusals ask for something no button can do and leave this nil.
     let remedy: RotorFSSetupRemedy?
 
@@ -1232,6 +1234,12 @@ struct RotorFSPhysicalPeerPresentation: Identifiable, Equatable, Sendable {
     /// How many of them are standalone ports, which a multi-link
     /// connection reads and writes over one lane each; the bridge is not.
     let standaloneLinkCount: Int
+    /// How many of them may carry folders: the links on a Thunderbolt port
+    /// that neither Mac's user turned off for RotorFS.
+    let folderLinkCount: Int
+    /// Each usable link's two ends, as far as the scan and the other Mac
+    /// have said; empty from a scan that did not say.
+    let links: [RotorFSPeerLink]
 
     init(
         id: UUID, displayName: String, address: String, fingerprint: String,
@@ -1240,7 +1248,8 @@ struct RotorFSPhysicalPeerPresentation: Identifiable, Equatable, Sendable {
         disabledReason: String?, trustedPeerID: UUID?,
         hardwareModel: String? = nil, lastSeenAt: Date? = nil,
         portLabel: String? = nil, linkCount: Int = 1,
-        standaloneLinkCount: Int = 0
+        standaloneLinkCount: Int = 0, folderLinkCount: Int? = nil,
+        links: [RotorFSPeerLink] = []
     ) {
         self.id = id
         self.displayName = displayName
@@ -1257,6 +1266,8 @@ struct RotorFSPhysicalPeerPresentation: Identifiable, Equatable, Sendable {
         self.portLabel = portLabel
         self.linkCount = linkCount
         self.standaloneLinkCount = standaloneLinkCount
+        self.folderLinkCount = folderLinkCount ?? linkCount
+        self.links = links
     }
 
     var isSelectable: Bool {
@@ -1475,8 +1486,8 @@ struct RotorFSTrustedMacPresentation: Identifiable, Equatable, Sendable {
     }
 }
 
-/// The Change Access alert on the Map: the share, the one other access it
-/// can take, and the share-wide consequence the alert states.
+/// The Change Access alert in the Macs view: the share, the one other
+/// access it can take, and the share-wide consequence the alert states.
 struct RotorFSAccessChangeState: Equatable, Sendable {
     let share: RotorFSSharePresentation
 
@@ -1484,7 +1495,7 @@ struct RotorFSAccessChangeState: Equatable, Sendable {
         "The new access applies to every paired Mac. RotorFS will briefly stop only “\(share.name)” and disconnect every Mac using it. Other shared folders stay connected."
     }
 
-    /// The access the Map's alert offers: the one the share does not have.
+    /// The access the alert offers: the one the share does not have.
     var otherAccess: RotorFSAccess {
         share.access == .readOnly ? .readWrite : .readOnly
     }
@@ -1667,6 +1678,10 @@ struct RotorFSUISnapshot: Equatable, Sendable {
     /// What the last Thunderbolt scan said of itself. Read only when the
     /// scan could not report an inventory, through `physicalPeerScanFailure`.
     var physicalPeerDiscoveryDetail: String?
+    /// The last Thunderbolt scan was refused for want of Local Network
+    /// permission. `apply(_:)` folds it into `serviceTrouble`, so setup
+    /// says so even when no listener has reported the refusal.
+    var physicalPeerScanDeniedLocalNetwork = false
     var physicalPeers: [RotorFSPhysicalPeerPresentation] = []
     /// "Use multiple Thunderbolt links", as the store last read it: what a
     /// fresh Connect would use.
@@ -1699,9 +1714,8 @@ struct RotorFSUISnapshot: Equatable, Sendable {
     var configurationProblem: RotorFSConfigurationProblem?
     /// Whether Reset RotorFS… is offered: a configuration the Agent says
     /// it cannot read, while the Agent is answering. Every surface that
-    /// says the configuration-problem sentence asks this — the checklist,
-    /// its banner and the menu bar's notice — because the sentence names
-    /// the button.
+    /// says the configuration-problem sentence asks this — the checklist
+    /// and the menu bar's notice — because the sentence names the button.
     var offersConfigurationReset: Bool {
         serviceAvailable && configurationProblem != nil
     }
@@ -1711,10 +1725,17 @@ struct RotorFSUISnapshot: Equatable, Sendable {
     /// the store's throttle and the wired sentence that rests on those
     /// hints being rewritten read one number.
     static let catalogRefreshInterval: TimeInterval = 15
-    /// How old the newest route hint may be and still say a wired route is
-    /// there. See `hasCurrentWiredProof(_:)`.
+    /// How old the newest route hint may be and still say a route is
+    /// there. See `hasCurrentRouteProof(_:)`.
     static let wiredRouteProofInterval: TimeInterval =
         catalogRefreshInterval * 3
+    /// A paired Mac that is not online is asked for its folders no more
+    /// often than this, to learn whether the network reaches it. Nothing
+    /// scans Ethernet or Wi-Fi as the Thunderbolt scan scans the cable, so
+    /// the asking is the only way such a Mac is found with no folder open.
+    /// It is slower than the browse of an online Mac because a Mac that is
+    /// away costs the Agent's peer queue a whole failed walk each time.
+    static let presenceProbeInterval: TimeInterval = 60
     /// This Mac's name as System Settings shows it, from
     /// `Host.current().localizedName`; the store sets it once.
     var localDisplayName: String?
@@ -1725,74 +1746,24 @@ struct RotorFSUISnapshot: Equatable, Sendable {
     /// Something is moving bytes right now in either direction: a
     /// connection to another Mac's folder that is running over a route
     /// nothing current denies, or another Mac's live session on a folder
-    /// this Mac shares. The Activity surfaces are enabled only while this
-    /// holds, so only current truth counts.
+    /// this Mac shares. The quit notice (`RotorFSQuitNotice`) reads it,
+    /// with the shares' switches, to tell whether anything stays on after
+    /// RotorFS quits. Only current truth counts.
     ///
     /// Both halves ask for current truth first. `markInventoriesStale()`
     /// keeps the rows the Agent last described — a stale mount still reads
     /// running, and a stale share still carries the sessions it had — so
-    /// without these gates the link went on drawing a live route, its rates
-    /// and its sparkline for a connection that ended with the service,
-    /// while every card beside it read Not connected.
+    /// without these gates a connection that ended with the service would
+    /// still count as live while every card reads Not connected.
     ///
-    /// `countsAsLiveConnection(_:)` is the connection half's whole rule,
-    /// and it is the same rule the per-Mac answer below narrows, so the
-    /// aggregate and every segment agree about what a connection proves.
+    /// `countsAsLiveConnection(_:)` is the connection half's whole rule.
     /// A volume the Agent has not reaped over a cable a current scan says
-    /// is gone moves nothing, so Activity goes with the traffic rather
-    /// than staying enabled over a flat minute beside a card that reads
-    /// `Not connected`.
+    /// is gone moves nothing, so it does not count.
     var hasLiveConnection: Bool {
         (mountInventoryState.hasCurrentTruth &&
             mounts.contains { countsAsLiveConnection($0) }) ||
             shares.contains {
                 $0.reportsCurrentSessions && !$0.runtimeSessions.isEmpty
-            }
-    }
-
-    /// `hasLiveConnection`, narrowed to one Mac: a connection of this
-    /// Mac's to a folder of `trustID`, or a session of that Mac on a
-    /// folder this Mac shares. A link segment belongs to one card, so it
-    /// asks this rather than the aggregate — two Macs on two cables, one
-    /// of them idle, must not both draw rates.
-    ///
-    /// The connection half is the aggregate's own
-    /// `countsAsLiveConnection(_:)`, so a segment can never claim traffic
-    /// the aggregate does not count; the card is what it adds. A segment
-    /// is drawn beside the card it speaks for, so it may go live only over
-    /// a route that card is online through, and `isOnline(_:)` is that
-    /// whole question — asked here rather than restated, so the two cannot
-    /// drift apart.
-    ///
-    /// The inventory gates are the aggregate's, and for the same reason: a
-    /// last-known inventory proves nothing, so a segment never draws a
-    /// live cable to a Mac RotorFS can no longer describe. Traffic no
-    /// single Mac owns — a share with more than one session open on it, or
-    /// a connection reached through a trust no live record claims, which
-    /// has nothing to be online by and whose card is offline by
-    /// construction — is nobody's segment and stays in the aggregate that
-    /// enables Activity.
-    ///
-    /// A share counts for one Mac on exactly the terms its bytes do. The
-    /// Agent attributes a share's live counter to the one session it has
-    /// and to no session at all otherwise, so a share two Macs are reading
-    /// carries no rate for either of them; a segment that went live on it
-    /// anyway would draw a solid cable reading zero under a blank minute,
-    /// which is the two-cable case saying less than the plain trusted
-    /// state does. So this asks the share the same question the counter
-    /// does: one session, and it is this Mac's.
-    func hasLiveConnection(with trustID: UUID) -> Bool {
-        guard let mac = trustedMacs.first(where: {
-            $0.id == trustID && $0.state != .revoked
-        }), isOnline(mac) else { return false }
-        return (mountInventoryState.hasCurrentTruth &&
-            mounts.contains {
-                $0.peerTrustID == trustID && countsAsLiveConnection($0)
-            }) ||
-            shares.contains { share in
-                share.reportsCurrentSessions &&
-                    share.runtimeSessions.count == 1 &&
-                    share.runtimeSessions[0].trustID == trustID
             }
     }
 
@@ -1817,23 +1788,24 @@ struct RotorFSUISnapshot: Equatable, Sendable {
     /// This Mac has recorded a trust at some point, removed ones
     /// included: the Agent keeps a revoked record as a tombstone and
     /// deletes only epochs that never activated, so this outlives the
-    /// cards — removing the last trust empties the Mac column, not this.
+    /// cards — removing the last trust removes the last paired Mac's card,
+    /// not this.
     ///
     /// A record read once answers for good, a stale inventory included:
     /// the rows the Agent last described are still evidence of a trust
-    /// this Mac has had, and asking for current truth here put the link
-    /// back to promising a first Mac through every outage. Only a Map that
-    /// has never read the inventory has nothing to go on — `apply(_:)`
-    /// leaves `trustedMacs` empty until one is available — and that is the
-    /// state the promise is for.
+    /// this Mac has had, and asking for current truth here would promise a
+    /// first Mac again through every outage. Only a snapshot that has never
+    /// read the inventory has nothing to go on — `apply(_:)` leaves
+    /// `trustedMacs` empty until one is available — and that is the state
+    /// the promise is for.
     var hasEverTrustedAMac: Bool { !trustedMacs.isEmpty }
 
     /// The service's own sentence, wherever a surface reports one. It
     /// reads the health and nothing else: `inventoryError` is what the
     /// last reply's status said, and a service that has since stopped
     /// answering has no current inventory verdict to report — reading it
-    /// first left the menu quoting an inventory error under a card that
-    /// already said the service was gone.
+    /// first would leave the menu quoting an inventory error under a card
+    /// that already says the service is gone.
     ///
     /// The health counts the rows' trouble too, so the menu bar glyph
     /// wears its badge for a folder that failed; the notice is the
@@ -1843,11 +1815,33 @@ struct RotorFSUISnapshot: Equatable, Sendable {
     var notice: String? {
         switch serviceHealth {
         case .checking: return "Checking the RotorFS service."
-        case .actionRequired: return serviceTrouble
+        case .actionRequired:
+            // One sentence for the step wherever it is said: the menu's
+            // notice and This Mac's checklist item.
+            return awaitsLocalNetworkPermission
+                ? RotorFSLocalNetworkPermission.setupDetail : serviceTrouble
         case .unavailable(let detail): return detail
         case .updating(let update): return update.sentence
         case .ready: return nil
         }
+    }
+
+    /// The button under the menu's notice: the remedy of the setup step
+    /// the notice asks for. The menu draws no checklist, so without it
+    /// the sentence names a switch and offers no way to its page.
+    var noticeRemedy: RotorFSSetupRemedy? {
+        if offersConfigurationReset { return .resetConfiguration }
+        if registrationNeedsApproval { return .openLoginItemsSettings }
+        if awaitsLocalNetworkPermission { return .openLocalNetworkSettings }
+        return nil
+    }
+
+    /// The service answers and its own trouble is Local Network
+    /// permission, from a listener or from the scan. A step the person
+    /// takes in System Settings, not a failure: nothing here can retry it.
+    var awaitsLocalNetworkPermission: Bool {
+        serviceAvailable &&
+            serviceTrouble == RotorFSLocalNetworkPermission.guidance
     }
 
     /// What a list with no rows draws in place of them. Only an inventory
@@ -1860,24 +1854,44 @@ struct RotorFSUISnapshot: Equatable, Sendable {
     static let sharesUnavailablePlaceholder = RotorFSReportCode.rfs141.message
     static let macsUnavailablePlaceholder = RotorFSReportCode.rfs103.message
     static let sessionsUnavailablePlaceholder = RotorFSReportCode.rfs142.message
-    /// Monitoring's own words for a share list confirmed empty. The table
-    /// under Sessions is about this Mac's folders, so it names them the
-    /// way This Mac's card does rather than the way the menu does.
+    /// Monitoring's own words for a share list confirmed empty. Its
+    /// sessions table is about this Mac's folders, so the line names this
+    /// Mac.
     static let analyticsNoSharesLine = "This Mac shares no folders yet."
     /// What a list of the other Macs draws once the trust records have
-    /// been read and hold none. The menu and the Map list the
+    /// been read and hold none. The menu and the Macs view list the
     /// same Macs, so they say it in the same words from one home, and
     /// `macsPlaceholder(empty:)` is the one rule that chooses between it
     /// and the two states that are not emptiness.
     static let noOtherMacLine =
         "No other Mac yet. Plug one in with Thunderbolt."
-    /// The line this Mac's SHARING list draws instead of folder rows, or
-    /// nil while `shares` is the truth and the rows speak for themselves.
-    /// `empty` is the surface's own words for a list confirmed empty; the
-    /// menu and the Map's card differ only there, and read one rule for
-    /// the two states that are not emptiness.
-    func sharesPlaceholder(empty: String) -> String? {
+    /// What the two lists say while macOS has not been told to allow
+    /// background sharing. Nothing has been read and nothing has failed:
+    /// the checklist asks for the step, and these lines only say what
+    /// the step brings. Neither invites a pairing or says a list is
+    /// empty, since a Mac paired for months whose switch was turned off
+    /// reads them too.
+    static let macsAwaitingSetupLine =
+        "Turn on Background sharing to find other Macs."
+    static let sharesAwaitingSetupLine =
+        "Turn on Background sharing to share folders."
+    /// The line the "Shared from this Mac" list draws instead of folder
+    /// rows, or nil while `shares` is the truth and the rows speak for
+    /// themselves. `empty` is the surface's own words for a list confirmed
+    /// empty; the menu and the Macs view's card differ only there, and
+    /// read one rule for the two states that are not emptiness.
+    ///
+    /// `awaitingSetup` is the surface's line while macOS has not been
+    /// told to allow background sharing. Only the menu bar panel has
+    /// one: This Mac's card draws the checklist then, and Monitoring's
+    /// table lists sessions, which that line does not describe.
+    func sharesPlaceholder(
+        empty: String, awaitingSetup: String? = nil
+    ) -> String? {
         guard shares.isEmpty else { return nil }
+        if registrationNeedsApproval, let awaitingSetup {
+            return awaitingSetup
+        }
         return Self.placeholder(
             for: shareInventoryState, empty: empty,
             unavailable: Self.sharesUnavailablePlaceholder)
@@ -1888,18 +1902,26 @@ struct RotorFSUISnapshot: Equatable, Sendable {
     /// ground to say no other Mac is known. The caller has already found it
     /// has no card to draw.
     func macsPlaceholder(empty: String) -> String {
-        Self.placeholder(
+        guard !registrationNeedsApproval else {
+            return Self.macsAwaitingSetupLine
+        }
+        return Self.placeholder(
             for: trustInventoryState, empty: empty,
             unavailable: Self.macsUnavailablePlaceholder)
     }
 
     /// The same sentence for the surfaces that draw something other than a
-    /// row in place of the missing list — the Map's dashed card — or nil
-    /// while the list can be believed. Without it the Map went on inviting
-    /// the user to connect another Mac, and saying RotorFS was still
-    /// looking, over the very snapshot whose menu read "Other Macs
+    /// row in place of the missing list — the Macs view's dashed card — or
+    /// nil while the list can be believed. Without it the Macs view would
+    /// invite the user to connect another Mac, and say RotorFS is still
+    /// looking, over the very snapshot whose menu reads "Other Macs
     /// unavailable."
+    ///
+    /// Background sharing that macOS has not been told to allow is not an
+    /// outage: the list was never asked for, and the card says what the
+    /// step brings instead (`macsAwaitingSetupLine`).
     var macsOutage: String? {
+        guard !registrationNeedsApproval else { return nil }
         switch trustInventoryState {
         case .stale, .unavailable: return Self.macsUnavailablePlaceholder
         case .loading, .empty, .available: return nil
@@ -1975,7 +1997,7 @@ extension RotorFSUISnapshot {
     }
 }
 
-// MARK: - The Map: one Mac, one card
+// MARK: - The Macs view: one Mac, one card
 
 /// How a Mac earned its card. A revoked trust has no card at all.
 enum RotorFSMacCardKind: Equatable, Sendable {
@@ -2107,6 +2129,17 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
     /// A Use Faster Link the store started for this row and has not
     /// resolved, which `isUpgrading` reads.
     var isUpgradePending: Bool = false
+    /// The folder is open over the network while the only cables to its
+    /// Mac are on ports the user turned off for RotorFS, by
+    /// `RotorFSUISnapshot.portsAreOff(to:of:)`. The row says so in place of
+    /// the cable's offer, which it cannot make: Use Faster Link would find
+    /// nothing faster.
+    var portsAreOff: Bool = false
+    /// The ports that are off are the other Mac's alone, by
+    /// `RotorFSUISnapshot.portsAreOffOnOtherMacOnly(fingerprint:)`: the row
+    /// then says where they are, since this Mac's Settings cannot turn them
+    /// on.
+    var portsAreOffOnOtherMac: Bool = false
 
     /// The trust the folder is reached through.
     var trustID: UUID { id.trustID }
@@ -2301,6 +2334,19 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
     /// met.
     static let cableAvailableLine = "Thunderbolt is available."
 
+    /// What a folder open over the network says while the only cables to
+    /// its Mac are on ports the user turned off for RotorFS. It is the
+    /// user's own choice and not a fault, so like the offers it carries no
+    /// report code and is drawn as a quiet note; it names where the choice
+    /// is, since the row has no button for it.
+    static let portsOffLine =
+        "The cable is on a Thunderbolt port that is off for RotorFS in Settings."
+
+    /// The same, where the port that is off is the other Mac's: this Mac's
+    /// Settings have nothing to change, so the line says whose do.
+    static let portsOffOnOtherMacLine =
+        "The cable is on a Thunderbolt port that is off for RotorFS on the other Mac."
+
     /// The same sentence for the wired link one rank below the cable,
     /// said to a folder running over Wi-Fi. One shape, so a reader who has
     /// met the cable's line reads this one without stopping.
@@ -2340,6 +2386,13 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
     var fasterLinkLine: String? {
         guard !awaitsAutomaticMove else { return nil }
         if cableIsAvailable { return Self.cableAvailableLine }
+        // Ethernet is an offer the row's button answers, so it is said
+        // before the cable the user chose not to use.
+        if ethernetIsAvailable { return Self.ethernetAvailableLine }
+        if portsAreOff {
+            return portsAreOffOnOtherMac
+                ? Self.portsOffOnOtherMacLine : Self.portsOffLine
+        }
         return ethernetIsAvailable ? Self.ethernetAvailableLine : nil
     }
 
@@ -2653,10 +2706,11 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
     }
 }
 
-/// One card in the Mac column: a trusted Mac with the folders it serves,
-/// a trust in progress, or a Mac discovered on the link. Pure projection
-/// of the snapshot; the store's per-row pending set and errors are passed
-/// in so the projection has no state of its own.
+/// One Mac's card, as the Macs view's panel and the menu draw it: a
+/// trusted Mac with the folders it serves, a trust in progress, or a Mac
+/// discovered on the link. Pure projection of the snapshot; the store's
+/// per-row pending set and errors are passed in so the projection has no
+/// state of its own.
 struct RotorFSMacCardPresentation: Identifiable, Equatable, Sendable {
     /// The Mac's identity fingerprint whenever the card knows one, so the
     /// same Mac keeps the same card — and the same SwiftUI identity —
@@ -2699,8 +2753,8 @@ struct RotorFSMacCardPresentation: Identifiable, Equatable, Sendable {
     /// non-revoked trust, a pending one included, since a trust being
     /// confirmed can already have a route. It carries the link as well as
     /// its name, and how many folders are open over which link, so the
-    /// card, the Map's segment and the details popover all read one
-    /// value.
+    /// card, the line under the Mac's name in the Macs view and the
+    /// details popover all read one value.
     let route: RotorFSMacRoute?
     /// How many Thunderbolt links reach the Mac right now, as the current
     /// scan counts them: the bridge, and each standalone port the Mac
@@ -2743,8 +2797,8 @@ struct RotorFSMacCardPresentation: Identifiable, Equatable, Sendable {
         trustState == .prepared && pendingApproval == nil
     }
     /// A card whose Mac cannot be acted on: a trust in progress, or a Mac
-    /// that is not on the link. A discovered card's own dim, dashed
-    /// treatment follows `kind`, not this.
+    /// that is not on the link. A Mac that is not paired yet is told
+    /// apart by `kind`, not this: its cables on the stage are dashed.
     var isFaded: Bool { kind == .pending || !isOnline }
     /// What this card's folder rows say while RotorFS resumes a
     /// connection under a volume still in Finder: `Reconnecting…` where a
@@ -2778,9 +2832,9 @@ struct RotorFSMacCardPresentation: Identifiable, Equatable, Sendable {
     /// Whether a trust request at the head of the menu bar's list already
     /// is this Mac's row there: a trust in progress that one of `requests`
     /// names, with no folder rows of its own to head. Drawn again in a
-    /// block of its own, the same Mac said the same sentence twice, one
-    /// under the other. A card that still carries folder rows keeps its
-    /// block, since those rows need a name over them.
+    /// block of its own, the same Mac would say the same sentence twice,
+    /// one under the other. A card that still carries folder rows keeps
+    /// its block, since those rows need a name over them.
     func isStoodFor(by requests: [RotorFSTrustRequestState]) -> Bool {
         guard kind == .pending, folders.isEmpty, let trustID else {
             return false
@@ -2907,10 +2961,10 @@ struct RotorFSMacCardPresentation: Identifiable, Equatable, Sendable {
         guard kind == .trusted else { return nil }
         if !isOnline, !folders.isEmpty {
             // The rows of an off-cable Mac keep their Connect, so this is
-            // no longer an instruction the user has to carry out before
-            // anything can happen: it is what the press will do. With no
-            // rows there is no press, and what the card can say is what
-            // it knows of the folders, below.
+            // not an instruction the user has to carry out before anything
+            // can happen: it is what the press will do. With no rows there
+            // is no press, and what the card can say is what it knows of
+            // the folders, below.
             return "Connect tries the cable first, then the network."
         }
         // The card belongs to the other Mac, and "This Mac" is this one
@@ -3006,11 +3060,11 @@ struct RotorFSSessionRow: Identifiable, Equatable, Sendable {
     }
 }
 
-/// What the SESSIONS table draws: its rows, or the one line that stands
-/// in for them. Session truth is the gate — a share whose sessions were
-/// carried forward through a refresh the Agent could not answer describes
-/// no session that is running now — so the table says so rather than
-/// listing what may already have ended.
+/// What Monitoring's sessions table draws: its rows, or the one line that
+/// stands in for them. Session truth is the gate — a share whose sessions
+/// were carried forward through a refresh the Agent could not answer
+/// describes no session that is running now — so the table says so rather
+/// than listing what may already have ended.
 enum RotorFSSessionsTable: Equatable, Sendable {
     case rows([RotorFSSessionRow])
     case state(String)
@@ -3040,11 +3094,11 @@ extension RotorFSUISnapshot {
         physicalPeerInventoryAvailable && !physicalPeerInventoryStale
     }
 
-    /// Why the Mac column has nothing to show when the scan itself could
-    /// not run: what the last scan reported, for the placeholder that
-    /// would otherwise claim RotorFS is still looking. Nil while the
-    /// inventory is current, when the detail describes a scan that
-    /// succeeded.
+    /// Why the sidebar's Other Macs list has nothing to show when the scan
+    /// itself could not run: what the last scan reported, for the
+    /// placeholder that would otherwise claim RotorFS is still looking.
+    /// Nil while the inventory is current, when the detail describes a
+    /// scan that succeeded.
     var physicalPeerScanFailure: String? {
         guard !hasCurrentPhysicalPeerTruth else { return nil }
         return physicalPeerDiscoveryDetail
@@ -3058,9 +3112,6 @@ extension RotorFSUISnapshot {
         }
     }
 
-    /// A Mac found on the link is online while a current scan has it
-    /// present; a retained row for a Mac that left, or any row after a
-    /// failed scan, is last known.
     /// The links a card counts: the scan's own count while it has the
     /// Mac on the cable now, and 1 otherwise, so a Mac that left the cable
     /// or a scan gone stale never claims more than the one it was seen on.
@@ -3069,6 +3120,9 @@ extension RotorFSUISnapshot {
         return max(1, peer.linkCount)
     }
 
+    /// A Mac found on the link is online while a current scan has it
+    /// present; a retained row for a Mac that left, or any row after a
+    /// failed scan, is last known.
     func isOnline(_ peer: RotorFSPhysicalPeerPresentation) -> Bool {
         hasCurrentPhysicalPeerTruth && peer.isPresent
     }
@@ -3150,12 +3204,10 @@ extension RotorFSUISnapshot {
     /// trust record status does not list at all is denied by nothing; a
     /// revoked record still names its Mac and is asked like any other.
     ///
-    /// This is the whole of what a connection proves, and every live
-    /// surface reads it: `hasLiveConnection`, which enables Activity and
-    /// lights the single link; `hasLiveConnection(with:)`, which lights one
-    /// card's segment and adds that card's own `isOnline(_:)`; and
-    /// `isOnline(_:)` and `route(_:)`, which never name a cable a
-    /// current scan denies. Every reader asks
+    /// This is the whole of what a connection proves, and every answer
+    /// about what is live reads it: `hasLiveConnection`, which the quit
+    /// notice reads, and `isOnline(_:)` and `route(_:)`, which never name
+    /// a cable a current scan denies. Every reader asks
     /// `mountInventoryState.hasCurrentTruth` first: a last-known inventory
     /// proves nothing at all.
     func countsAsLiveConnection(_ mount: RotorFSMountPresentation) -> Bool {
@@ -3172,20 +3224,50 @@ extension RotorFSUISnapshot {
 
     /// A trusted Mac is online while a current scan has it on the
     /// Thunderbolt link, a connection to it is carrying a folder over a
-    /// route the scan cannot speak for, or it holds a live session on a
+    /// route the scan cannot speak for, it holds a live session on a
     /// folder this Mac shares — the one direction neither the cable scan
-    /// nor this Mac's connections can see.
+    /// nor this Mac's connections can see — or a route to it over the
+    /// network answered a moment ago (`networkProof(_:)`), which is how a
+    /// Mac on Ethernet or Wi-Fi is online with no folder open.
     ///
     /// `countsAsLiveConnection(_:)` is what a connection has to pass. A
     /// last-known connection inventory proves nothing. The card's actions
     /// and the background catalog refresh use this one test.
-    func isOnline(_ mac: RotorFSTrustedMacPresentation) -> Bool {
+    ///
+    /// `countingNetworkProof` is false for the one caller that must not
+    /// read the last arm: the background browse with **Look for paired
+    /// Macs on the network** off, whose own answers would otherwise keep
+    /// a Mac online, and browsed, for as long as it answered.
+    func isOnline(
+        _ mac: RotorFSTrustedMacPresentation, countingNetworkProof: Bool = true
+    ) -> Bool {
         if isOnLink(fingerprint: mac.fingerprint) { return true }
         if hasInboundSession(from: mac) { return true }
+        if countingNetworkProof, networkProof(mac) != nil { return true }
         guard mountInventoryState.hasCurrentTruth else { return false }
         return mounts.contains {
             $0.peerTrustID == mac.id && countsAsLiveConnection($0)
         }
+    }
+
+    /// The network link a route to `mac` answered on a moment ago, or nil.
+    ///
+    /// The evidence is the trust's newest route hint, which is written
+    /// where a route authenticates: the Mac proved its identity on that
+    /// link. The background browse writes one for each Mac it reaches,
+    /// and it also asks the paired Macs that are not online, every
+    /// `presenceProbeInterval`. The hint must be recent by the snapshot's
+    /// own moment (`hasCurrentRouteProof(_:)`), so a Mac that stops
+    /// answering is offline again within three browse intervals, and the
+    /// trust records must be current, since a last-known record proves
+    /// nothing. A hint for the cable is not read: the scan answers for
+    /// the cable, and a cable just pulled out must not keep its Mac
+    /// online for the age of a hint.
+    func networkProof(_ mac: RotorFSTrustedMacPresentation) -> RotorFSLinkClass? {
+        guard mac.state == .active, trustInventoryState.hasCurrentTruth,
+              let link = mac.lastAuthenticatedLinkClass, link != .thunderbolt,
+              hasCurrentRouteProof(mac) else { return nil }
+        return link
     }
 
     /// This folder is open over the network while a current scan has its
@@ -3215,7 +3297,44 @@ extension RotorFSUISnapshot {
             mount.peerTrustID == mac.id &&
             mount.transport == .authenticatedTCP &&
             isOnLink(fingerprint: mac.fingerprint) &&
+            !portsAreOff(fingerprint: mac.fingerprint) &&
             countsAsLiveConnection(mount)
+    }
+
+    /// This folder is open over the network, and the cable is there but
+    /// may not carry it: every link to its Mac is on a Thunderbolt port
+    /// the user turned off for RotorFS on this Mac. The same reading as
+    /// `cableIsAvailable(to:of:)`, with the other answer about the ports.
+    func portsAreOff(
+        to mount: RotorFSMountPresentation,
+        of mac: RotorFSTrustedMacPresentation
+    ) -> Bool {
+        mountInventoryState.hasCurrentTruth &&
+            mount.peerTrustID == mac.id &&
+            mount.transport == .authenticatedTCP &&
+            portsAreOff(fingerprint: mac.fingerprint) &&
+            countsAsLiveConnection(mount)
+    }
+
+    /// A current scan has the Mac with this fingerprint on usable
+    /// Thunderbolt links, and none of them may carry folders: each is on a
+    /// port the user turned off. A Mac the scan found but could not use,
+    /// such as one whose RDMA device is not up, has no usable link at all,
+    /// and that is not the ports' doing.
+    func portsAreOff(fingerprint: String) -> Bool {
+        hasCurrentPhysicalPeerTruth && physicalPeers.contains {
+            $0.isPresent && $0.fingerprint == fingerprint &&
+                $0.linkCount > 0 && $0.folderLinkCount == 0
+        }
+    }
+
+    /// The ports that are off are all the other Mac's: this Mac has every
+    /// port of those links on, so its own Settings have nothing to change.
+    func portsAreOffOnOtherMacOnly(fingerprint: String) -> Bool {
+        portsAreOff(fingerprint: fingerprint) && physicalPeers.contains {
+            $0.isPresent && $0.fingerprint == fingerprint &&
+                !$0.links.isEmpty && $0.links.allSatisfy { !$0.isOffHere }
+        }
     }
 
     /// This folder is running over Wi-Fi while Ethernet reaches its Mac:
@@ -3243,7 +3362,7 @@ extension RotorFSUISnapshot {
     /// App holding its background refreshes back — writes no newer hint
     /// at all, and a hint that stopped being replaced would otherwise
     /// keep the sentence for ever. So the hint must also be recent by the
-    /// snapshot's own moment, which is `hasCurrentWiredProof(_:)`.
+    /// snapshot's own moment, which is `hasCurrentRouteProof(_:)`.
     ///
     /// The folder's own route must be Wi-Fi by its own proof: a route
     /// whose link nothing named reads `Network`, and Ethernet cannot be
@@ -3260,7 +3379,7 @@ extension RotorFSUISnapshot {
             mount.transport == .authenticatedTCP &&
             mount.routeClass == .wifi &&
             mac.lastAuthenticatedLinkClass == .ethernet &&
-            hasCurrentWiredProof(mac) &&
+            hasCurrentRouteProof(mac) &&
             countsAsLiveConnection(mount)
     }
 
@@ -3268,8 +3387,9 @@ extension RotorFSUISnapshot {
     /// Mac, and a fresh Connect would use more: the setting is on, the
     /// folder runs over RDMA on the lanes its session reported, and the
     /// current scan finds more standalone ports to that Mac — the links a
-    /// multi-link connection reads over, up to four. The bridge counts for
-    /// the Map's label but is never a lane, so it is not counted here.
+    /// multi-link connection reads over, up to four. The bridge counts in
+    /// the line under the Mac's name in the Macs view but is never a lane,
+    /// so it is not counted here.
     func moreLinksAreAvailable(
         to mount: RotorFSMountPresentation,
         of mac: RotorFSTrustedMacPresentation
@@ -3299,7 +3419,7 @@ extension RotorFSUISnapshot {
     /// keeps the sentence and one whose browses have stopped answering
     /// loses it within a minute. A Mac RotorFS has never authenticated,
     /// and a snapshot from before the first status, claim nothing.
-    private func hasCurrentWiredProof(
+    private func hasCurrentRouteProof(
         _ mac: RotorFSTrustedMacPresentation
     ) -> Bool {
         guard let observedAt = lastUpdated,
@@ -3317,18 +3437,18 @@ extension RotorFSUISnapshot {
     /// with no name where nothing proved one; the cable by a current scan
     /// alone (`isOnLink(fingerprint:)`) only while no folder is open over
     /// the network, since a cable plugged back in under a session running
-    /// over Ethernet moves no bytes onto it, and a segment reading
-    /// `Thunderbolt` above Ethernet's rate said the wrong thing about
+    /// over Ethernet moves no bytes onto it, and a Monitoring row naming
+    /// `Thunderbolt` beside Ethernet's rate would say the wrong thing about
     /// both; nil while the Mac is offline. A peer row retained after a
-    /// failed scan no longer proves the cable, so a Mac kept online by
-    /// its running mounted connection reports that connection's route,
-    /// and one kept online by a session on a folder this Mac shares
-    /// reports that session's. Only the connections `isOnline(_:)` counts
-    /// as live speak here, by the same `countsAsLiveConnection(_:)` — a
-    /// stopped volume waiting on a Finder eject names a route nothing
-    /// travels, and an unreaped RDMA volume names no cable a current scan
-    /// denies — and a last-known connection inventory proves nothing,
-    /// which the inbound-session path would otherwise reach past.
+    /// failed scan does not prove the cable, so a Mac kept online by its
+    /// running mounted connection reports that connection's route, and one
+    /// kept online by a session on a folder this Mac shares reports that
+    /// session's. Only the connections `isOnline(_:)` counts as live speak
+    /// here, by the same `countsAsLiveConnection(_:)` — a stopped volume
+    /// waiting on a Finder eject names a route nothing travels, and an
+    /// unreaped RDMA volume names no cable a current scan denies — and a
+    /// last-known connection inventory proves nothing, which the
+    /// inbound-session path would otherwise reach past.
     ///
     /// The value carries the link as well as its name, and the link of
     /// every folder open over it, so a reader never parses the name back
@@ -3386,7 +3506,8 @@ extension RotorFSUISnapshot {
         }
         let named = Self.routeLink(
             transports: transports, classed: classed,
-            isOnLink: isOnLink(fingerprint: mac.fingerprint))
+            isOnLink: isOnLink(fingerprint: mac.fingerprint),
+            proved: networkProof(mac))
         return RotorFSMacRoute(
             link: named.link, title: named.title,
             folderLinks: folderLinks.sorted { $0.rank < $1.rank })
@@ -3401,7 +3522,7 @@ extension RotorFSUISnapshot {
     /// alone names the cable last, for a Mac with no folder open at all.
     private static func routeLink(
         transports: Set<RotorFSTransport>, classed: [RotorFSLinkClass],
-        isOnLink: Bool
+        isOnLink: Bool, proved: RotorFSLinkClass?
     ) -> (link: RotorFSLinkClass, title: String) {
         if transports.contains(.rdma) {
             return (.thunderbolt, RotorFSTransport.rdma.shortTitle)
@@ -3413,6 +3534,9 @@ extension RotorFSUISnapshot {
         if isOnLink {
             return (.thunderbolt, RotorFSTransport.rdma.shortTitle)
         }
+        // No folder is open and the Mac is not on the cable: the link a
+        // route to it just answered on is the one it is reached over.
+        if let proved { return (proved, proved.routeTitle) }
         return (.unknown, RotorFSLinkClass.unknown.routeTitle)
     }
 
@@ -3434,7 +3558,7 @@ extension RotorFSUISnapshot {
         serviceAvailable && mountInventoryState.hasCurrentTruth
     }
 
-    /// The Mac column: every non-revoked trust, every Mac on the link that
+    /// The Mac cards: every non-revoked trust, every Mac on the link that
     /// no trust record claims, and every saved connection whose trust record
     /// is revoked or not in status, in that order. One Mac is one card,
     /// keyed by its fingerprint wherever one is known: a revoked record
@@ -3515,13 +3639,14 @@ extension RotorFSUISnapshot {
                 mac.state == .active ? .trusted : .pending
             // Not `isOnline`: the Agent's route walk tries the cable
             // first and then authenticated TCP over any interface, so a
-            // trusted Mac reachable only over the network is connectable
-            // and a card that hid the button spoke for a scan that
-            // answers for the cable alone. `isOnline` keeps every other
-            // meaning — the card and its rows stay faded, the subtitle
-            // stays "Not connected", the shield stays grey and the
-            // segment stays offline — so nothing claims a route that has
-            // not been proved; the press is what proves one.
+            // trusted Mac reachable only over the network is connectable,
+            // and hiding the button would let a scan that answers for the
+            // cable alone speak for every route. `isOnline` keeps every
+            // other meaning — the card and its rows stay faded, the
+            // subtitle stays "Not connected", the shield stays grey and
+            // the Mac stands faint on the stage unless a cable goes to
+            // it — so nothing claims a route that has not been proved;
+            // the press is what proves one.
             let allowsActions = kind == .trusted && allowsFolderActionsNow
             // A faded card says nothing about a faster link either: the
             // line is about ejecting and connecting again, and a card
@@ -3530,6 +3655,11 @@ extension RotorFSUISnapshot {
             let cableAvailableShares: Set<UUID> = kind == .trusted
                 ? Set(macMounts.lazy
                     .filter { cableIsAvailable(to: $0, of: mac) }
+                    .map(\.remoteShareID))
+                : []
+            let portsOffShares: Set<UUID> = kind == .trusted
+                ? Set(macMounts.lazy
+                    .filter { portsAreOff(to: $0, of: mac) }
                     .map(\.remoteShareID))
                 : []
             let ethernetAvailableShares: Set<UUID> = kind == .trusted
@@ -3587,6 +3717,9 @@ extension RotorFSUISnapshot {
                         cableAvailableShares: cableAvailableShares,
                         ethernetAvailableShares: ethernetAvailableShares,
                         moreLinksShares: moreLinksShares,
+                        portsOffShares: portsOffShares,
+                        portsOffOnOtherMac: portsAreOffOnOtherMacOnly(
+                            fingerprint: mac.fingerprint),
                         pending: pending, upgrading: upgrading,
                         errors: errors, refusals: refusals, now: now),
                     fingerprint: mac.fingerprint, cardID: cardID,
@@ -3709,7 +3842,8 @@ extension RotorFSUISnapshot {
     /// running serves nobody. Otherwise the trusted Macs with a session,
     /// by name, each once, in the order the share lists them; sessions
     /// that resolve to no trusted Mac are not given an invented name, as
-    /// SESSIONS gives them none, but they still mean somebody is there.
+    /// the sessions table gives them none, but they still mean somebody is
+    /// there.
     func use(of share: RotorFSSharePresentation) -> RotorFSShareUse {
         guard share.reportsCurrentSessions else {
             return share.state == .running
@@ -3729,12 +3863,12 @@ extension RotorFSUISnapshot {
         })
     }
 
-    /// What SESSIONS draws, in order: an inventory with no share at all
-    /// says so in the same words every other list of this Mac's folders
-    /// does, so a list still loading or unreadable is never called "no
-    /// sessions"; then a share whose session truth is not current, which
-    /// speaks with the store's own sentence where it has one and with the
-    /// family's placeholder where it has none; then the rows.
+    /// What the sessions table draws, in order: an inventory with no share
+    /// at all says so by the same rule every other list of this Mac's
+    /// folders uses, so a list still loading or unreadable is never called
+    /// "no sessions"; then a share whose session truth is not current,
+    /// which speaks with the store's own sentence where it has one and with
+    /// the family's placeholder where it has none; then the rows.
     ///
     /// `hasCurrentRuntimeSessionTruth` is the test, not
     /// `reportsCurrentSessions`: a stopped share serves nothing and has
@@ -3766,7 +3900,7 @@ extension RotorFSUISnapshot {
                     folder: share.name, mac: mac.displayName,
                     access: session.access.title,
                     // The session's own link where it names one, so a
-                    // Mac the Map calls Ethernet is Ethernet here too.
+                    // Mac the Macs view calls Ethernet is Ethernet here too.
                     transport: session.transport == .authenticatedTCP
                         ? session.linkClass?.routeTitle
                             ?? session.transport.linkTitle
@@ -3793,6 +3927,8 @@ extension RotorFSUISnapshot {
         cableAvailableShares: Set<UUID> = [],
         ethernetAvailableShares: Set<UUID> = [],
         moreLinksShares: Set<UUID> = [],
+        portsOffShares: Set<UUID> = [],
+        portsOffOnOtherMac: Bool = false,
         pending: Set<RotorFSMacFolderRow.ID>,
         upgrading: Set<RotorFSMacFolderRow.ID> = [],
         errors: [RotorFSMacFolderRow.ID: RotorFSActionErrorPresentation],
@@ -3831,7 +3967,10 @@ extension RotorFSUISnapshot {
                 moreLinksAreAvailable: moreLinksShares.contains(share.id),
                 hasCurrentRecoveryCatalog: hasCurrentRecoveryCatalog(mount),
                 catalogRefusal: refusals[id],
-                isUpgradePending: upgrading.contains(id)))
+                isUpgradePending: upgrading.contains(id),
+                portsAreOff: portsOffShares.contains(id.shareID),
+                portsAreOffOnOtherMac: portsOffOnOtherMac &&
+                    portsOffShares.contains(id.shareID)))
         }
         for mount in mounts where !listed.contains(mount.remoteShareID) {
             listed.insert(mount.remoteShareID)
@@ -3861,7 +4000,10 @@ extension RotorFSUISnapshot {
                     mount.remoteShareID),
                 hasCurrentRecoveryCatalog: hasCurrentRecoveryCatalog(mount),
                 catalogRefusal: refusals[id],
-                isUpgradePending: upgrading.contains(id)))
+                isUpgradePending: upgrading.contains(id),
+                portsAreOff: portsOffShares.contains(id.shareID),
+                portsAreOffOnOtherMac: portsOffOnOtherMac &&
+                    portsOffShares.contains(id.shareID)))
         }
         return rows
     }
@@ -3912,6 +4054,7 @@ enum RotorFSSetupItemState: CaseIterable, Equatable, Sendable {
 enum RotorFSSetupRemedy: Equatable, Sendable {
     case openLoginItemsSettings
     case openFileSystemExtensionsSettings
+    case openLocalNetworkSettings
     case refresh
     /// Ask the Agent for this Mac's identity again after `ensureIdentity()`
     /// failed; a refresh alone would not retry it.
@@ -3922,7 +4065,8 @@ enum RotorFSSetupRemedy: Equatable, Sendable {
 
     var title: String {
         switch self {
-        case .openLoginItemsSettings, .openFileSystemExtensionsSettings:
+        case .openLoginItemsSettings, .openFileSystemExtensionsSettings,
+             .openLocalNetworkSettings:
             return "Open System Settings…"
         case .refresh, .retryIdentity: return "Try Again"
         case .resetConfiguration: return "Reset RotorFS…"
@@ -3951,130 +4095,100 @@ struct RotorFSSetupChecklistItem: Identifiable, Equatable, Sendable {
     }
 }
 
-/// The banner above the SHARING list while a share exists but setup is not
-/// complete: the first unfinished item, phrased for the card header.
-struct RotorFSSetupBanner: Equatable, Sendable {
-    let item: RotorFSSetupChecklistItem
-
-    var title: String {
-        switch item.state {
-        case .needsApproval: return "\(item.title) needs your approval"
-        case .updating: return "\(item.title) is updating"
-        case .done, .pending, .failed: return "\(item.title) needs attention"
-        }
-    }
-
-    /// An orange alarm, or — while RotorFS finishes an update — news in
-    /// blue, as the menu's notice says it.
-    var isProblem: Bool { item.state != .updating }
-
-    /// A failed or updating item's own detail; otherwise what the approval
-    /// unlocks.
-    var message: String {
-        if item.state == .failed || item.state == .updating {
-            return item.detail
-        }
-        switch item.kind {
-        case .backgroundSharing:
-            return "Sharing keeps working after this window closes once it is allowed."
-        case .finderIntegration:
-            return "Folders from other Macs can open once it is allowed."
-        case .identity:
-            return "Other Macs can pair with this Mac once its identity exists."
-        }
-    }
-
-    var remedy: RotorFSSetupRemedy? { item.remedy }
-}
-
 enum RotorFSSetupMode: Equatable, Sendable {
-    /// No share yet and setup incomplete: the card body is the checklist.
+    /// Nothing to show yet: the service has not answered for the first
+    /// time, or a Mac already in use is only waiting on items RotorFS is
+    /// still checking or creating. The card body is empty.
+    case checking
+    /// An item is not done: the card body is the checklist.
     case checklist
-    /// Shares exist but setup is incomplete: the SHARING list under a banner.
-    case sharing
-    /// Everything done: the SHARING list alone.
+    /// Every item is done: the card body is the list of shared folders.
     case ready
 }
 
 /// The This Mac card's state: three items, each done, pending, needing
 /// approval, or failed with a remedy, and the mode the card body takes.
+///
+/// The card shows the checklist until every item is done, and only then
+/// the shared folders. Folders already shared keep sharing in the
+/// background meanwhile; they are not drawn, so nothing about them can be
+/// changed from the window until setup is finished.
 struct RotorFSSetupChecklist: Equatable, Sendable {
     let items: [RotorFSSetupChecklistItem]
     let mode: RotorFSSetupMode
 
-    init(items: [RotorFSSetupChecklistItem], hasShares: Bool) {
+    /// `awaitingService` is true until the service has answered or failed
+    /// for the first time. Before that every item is unknown, and a
+    /// checklist drawn from unknowns would show a Mac in use for months
+    /// its first-run welcome for a moment at every launch.
+    ///
+    /// `isInUse` is true when this Mac shares a folder or has paired with
+    /// another Mac. On such a Mac, items that are only pending are about
+    /// to be done: the service's answer and Finder integration's answer
+    /// arrive in either order, and drawing the checklist between the two
+    /// would flash it at every launch. A Mac being set up for the first
+    /// time keeps its checklist with pending rows instead, so approving
+    /// one item does not blank the card while the next is checked.
+    init(
+        items: [RotorFSSetupChecklistItem], awaitingService: Bool,
+        isInUse: Bool
+    ) {
         self.items = items
-        let allDone = items.allSatisfy(\.isDone)
-        if allDone {
+        let unfinished = items.filter { !$0.isDone }
+        if unfinished.isEmpty {
             mode = .ready
+        } else if awaitingService {
+            mode = .checking
+        } else if isInUse, unfinished.allSatisfy({ $0.state == .pending }) {
+            mode = .checking
         } else {
-            mode = hasShares ? .sharing : .checklist
+            mode = .checklist
         }
     }
 
     var allDone: Bool { mode == .ready }
     var remainingCount: Int { items.filter { !$0.isDone }.count }
-    var caption: String { mode == .checklist ? "Setup" : "Shared from this Mac" }
+    var caption: String { mode == .ready ? "Shared from this Mac" : "Setup" }
 
-    /// The header state: Ready, One step left, Setup, Needs attention, or
-    /// Updating. With a share already sharing and nothing waiting on the
-    /// user the card reads Ready; while the orange banner is up the header
-    /// says the same thing the banner does, so a green Ready never sits
-    /// above an alarm. While RotorFS finishes an update and nothing waits
-    /// on the user it reads Updating in either mode: after an update the
-    /// App often cannot tell whether folders are shared — the service from
-    /// before cannot answer it — so the card falls back to the checklist,
-    /// and an update there is not setup left to do.
+    /// The header state: Ready, Checking…, Updating, One step left or
+    /// Setup. While RotorFS finishes an update and nothing waits on the
+    /// user it reads Updating: after an update the service from before
+    /// cannot answer, and an update is not setup left to do.
     var headline: String {
         switch mode {
         case .ready: return "Ready"
-        case .sharing:
-            guard let banner else { return "Ready" }
-            return banner.isProblem
-                ? RotorFSReportCode.rfs145.message : "Updating"
+        case .checking: return "Checking…"
         case .checklist:
             if updatingOnly { return "Updating" }
             return remainingCount == 1 ? "One step left" : "Setup"
         }
     }
 
-    /// Whether the header's dot is orange: setup is not finished, or the
-    /// banner is asking for something — unless all that is unfinished is
-    /// an update RotorFS is finishing and items it is still checking.
-    var headlineNeedsUser: Bool {
-        guard !updatingOnly else { return false }
-        return mode == .checklist || banner?.isProblem == true
-    }
+    /// Whether the header's dot is orange: the checklist is up, unless all
+    /// that is unfinished is an update RotorFS is finishing and items it
+    /// is still checking.
+    var headlineNeedsUser: Bool { mode == .checklist && !updatingOnly }
 
     /// Whether the header says RotorFS is finishing an update: neither
     /// green nor orange, since it is neither ready nor in trouble.
-    var headlineIsUpdating: Bool { updatingOnly }
+    var headlineIsUpdating: Bool { mode == .checklist && updatingOnly }
 
     /// An item is updating and none needs approval or failed: an item that
-    /// waits on the user outranks the update in the headline, the dot and
-    /// the banner alike.
+    /// waits on the user outranks the update in the headline and the dot.
     private var updatingOnly: Bool {
         items.contains { $0.state == .updating } && !items.contains {
             $0.state == .needsApproval || $0.state == .failed
         }
     }
 
-    /// The banner is an orange alarm with a remedy under it, so it names
-    /// the first item that is waiting on the user, not merely unfinished.
-    /// An item RotorFS is still checking or creating has nothing to press
-    /// and no fault to report — and while it sat first in the list it also
-    /// hid a later item that did have a Retry — so a card whose only
-    /// unfinished item is pending carries no banner at all. An update
-    /// RotorFS is finishing is the exception that is not an alarm: the
-    /// SHARING list under it would otherwise read Ready while the app
-    /// cannot reach the service, so it is said above the list in blue —
-    /// unless an item is waiting on the user, which takes the place.
-    var banner: RotorFSSetupBanner? {
-        guard mode == .sharing else { return nil }
-        let item = items.first {
-            $0.state == .needsApproval || $0.state == .failed
-        } ?? items.first { $0.state == .updating }
-        return item.map(RotorFSSetupBanner.init(item:))
+    /// The first item that holds setup up while the checklist is shown:
+    /// one that waits on the user, failed, or is updating. Sharing a new
+    /// folder waits on it, since the folder would start sharing and
+    /// appear nowhere in the window. An item RotorFS is still checking or
+    /// creating holds nothing up: it is about to be done.
+    var blockingItem: RotorFSSetupChecklistItem? {
+        guard mode == .checklist else { return nil }
+        return items.first { !$0.isDone && $0.state != .pending }
     }
 }
 
@@ -4106,31 +4220,39 @@ struct RotorFSConfigurationResetState: Equatable, Sendable {
 extension RotorFSUISnapshot {
     /// The setup checklist for this snapshot. `identityError` is the
     /// store's last `ensureIdentity()` failure, which the Identity item
-    /// surfaces with a Retry; `fileSystemExtensionInstruction` is what the
-    /// store learned the user has to do in System Settings when the File
-    /// System Extensions pane could not be opened directly, shown as the
-    /// Finder integration item's detail while approval is still owed.
+    /// surfaces with a Try Again; `fileSystemExtensionInstruction` is what
+    /// the store learned the user has to do in System Settings when the
+    /// File System Extensions pane could not be opened directly, shown as
+    /// the Finder integration item's detail while approval is still owed.
     func setupChecklist(
         identityError: RotorFSActionErrorPresentation? = nil,
         fileSystemExtensionInstruction: String? = nil
     ) -> RotorFSSetupChecklist {
-        RotorFSSetupChecklist(
+        // Finder integration and the identity are read only once macOS
+        // allows background sharing, so until then they wait on it and
+        // say so, in place of a check that is not running.
+        let waits = registrationNeedsApproval
+        return RotorFSSetupChecklist(
             items: [
                 backgroundSharingItem,
                 finderIntegrationItem(
-                    instruction: fileSystemExtensionInstruction),
-                identityItem(error: identityError),
+                    instruction: fileSystemExtensionInstruction,
+                    waitsOnBackgroundSharing: waits),
+                identityItem(
+                    error: identityError, waitsOnBackgroundSharing: waits),
             ],
-            hasShares: !shares.isEmpty)
+            awaitingService: serviceHealth == .checking,
+            isInUse: !shares.isEmpty || hasEverTrustedAMac)
     }
 
     /// This Mac's card offers to turn notifications on only while macOS
     /// has never been asked about them. The offer is not a fourth setup
     /// item: the three items are what Ready means, and an offer nobody has
-    /// to accept must neither hold the headline back nor raise the
-    /// approval banner over a Mac that is already sharing. It is drawn in
-    /// every mode instead, since a Mac with connections that can be
-    /// interrupted is exactly the one the offer is for.
+    /// to accept must neither hold the headline back nor keep the
+    /// checklist up over a Mac that is already sharing. It is drawn under
+    /// the checklist and under the shared folders alike, since a Mac with
+    /// connections that can be interrupted is exactly the one the offer
+    /// is for.
     ///
     /// No answer at all — an Agent that has not heard back from the
     /// notification center — offers nothing: the answer it is about to
@@ -4165,18 +4287,22 @@ extension RotorFSUISnapshot {
     /// nothing wrong with itself. A service that answers and then reports
     /// its own trouble — an inventory it could not read, a peer control
     /// that is not listening — leaves `serviceAvailable` true, and calling
-    /// the item done there left the window with nowhere to say so: the
-    /// card read Ready while the inventories it draws were stale and their
-    /// actions disabled. `serviceTrouble` is that text, so the item
-    /// carries it, with the remedy the trouble implies — Open System
-    /// Settings… while approval is owed, otherwise Retry.
+    /// the item done there would leave the window with nowhere to say so:
+    /// the card would read Ready while the inventories it draws are stale
+    /// and their actions disabled. `serviceTrouble` is that text, so the
+    /// item carries it, with the remedy the trouble implies — Open System
+    /// Settings… while approval is owed, otherwise Try Again.
+    ///
+    /// The item is not done while that trouble lasts, so the card keeps
+    /// the checklist up for as long as it does. A detail is the only
+    /// place the window says what to do, so it says it in full.
     ///
     /// A folder that failed to start, a connection to another Mac that
     /// dropped, and a Start or Stop the Agent refused are not this item's
     /// business: the row says so itself, on the card that owns it. Asking
-    /// the health here instead swept those in, and background sharing —
-    /// which is fine — took the blame in a banner that repeated the row's
-    /// own sentence.
+    /// the health whether the item is done would sweep those in, and
+    /// background sharing — which is fine — would take the blame for
+    /// another row's trouble.
     private var backgroundSharingItem: RotorFSSetupChecklistItem {
         if serviceAvailable, serviceTrouble == nil {
             return RotorFSSetupChecklistItem(
@@ -4186,7 +4312,17 @@ extension RotorFSUISnapshot {
         if registrationNeedsApproval {
             return RotorFSSetupChecklistItem(
                 kind: .backgroundSharing, state: .needsApproval,
-                detail: RotorFSReportCode.rfs147.message, remedy: .openLoginItemsSettings)
+                detail: Self.backgroundSharingApprovalDetail,
+                remedy: .openLoginItemsSettings)
+        }
+        // Local Network permission is a step in System Settings, like the
+        // one above: Try Again cannot clear it, so the item names the
+        // switch and opens the pane.
+        if awaitsLocalNetworkPermission {
+            return RotorFSSetupChecklistItem(
+                kind: .backgroundSharing, state: .needsApproval,
+                detail: RotorFSLocalNetworkPermission.setupDetail,
+                remedy: .openLocalNetworkSettings)
         }
         if serviceHealth == .checking {
             return RotorFSSetupChecklistItem(
@@ -4217,8 +4353,17 @@ extension RotorFSUISnapshot {
             remedy: remedy)
     }
 
+    /// The button opens Login Items & Extensions at its top; the switch
+    /// is further down the page, under a heading the sentence has to name.
+    static let backgroundSharingApprovalDetail =
+        "\(RotorFSReportCode.rfs147.message). In System Settings, scroll to Background App Activity and turn on RotorFS."
+    static let finderIntegrationApprovalDetail =
+        "\(RotorFSReportCode.rfs147.message). Turn on RotorFS in File System Extensions."
+    static let waitsForBackgroundSharingDetail =
+        "Waiting for Background sharing"
+
     private func finderIntegrationItem(
-        instruction: String?
+        instruction: String?, waitsOnBackgroundSharing: Bool
     ) -> RotorFSSetupChecklistItem {
         switch fileSystemExtension {
         case .enabled:
@@ -4228,12 +4373,14 @@ extension RotorFSUISnapshot {
         case .requiresApproval:
             return RotorFSSetupChecklistItem(
                 kind: .finderIntegration, state: .needsApproval,
-                detail: instruction ?? RotorFSReportCode.rfs147.message,
+                detail: instruction ?? Self.finderIntegrationApprovalDetail,
                 remedy: .openFileSystemExtensionsSettings)
         case .checking:
             return RotorFSSetupChecklistItem(
                 kind: .finderIntegration, state: .pending,
-                detail: "Checking…", remedy: nil)
+                detail: waitsOnBackgroundSharing
+                    ? Self.waitsForBackgroundSharingDetail : "Checking…",
+                remedy: nil)
         case .unavailable(let detail):
             return RotorFSSetupChecklistItem(
                 kind: .finderIntegration, state: .failed,
@@ -4243,9 +4390,10 @@ extension RotorFSUISnapshot {
 
     /// An identity the service reports as configured is done whatever a
     /// creation attempt reported; otherwise a creation failure outranks
-    /// the pending states, with the store's `retryIdentity()` as its Retry.
+    /// the pending states, with the store's `retryIdentity()` behind its
+    /// Try Again.
     private func identityItem(
-        error: RotorFSActionErrorPresentation?
+        error: RotorFSActionErrorPresentation?, waitsOnBackgroundSharing: Bool
     ) -> RotorFSSetupChecklistItem {
         if let error, identity?.state != .configured {
             return RotorFSSetupChecklistItem(
@@ -4260,11 +4408,15 @@ extension RotorFSUISnapshot {
         case .notConfigured:
             // The store creates it on its own once the service is available.
             return RotorFSSetupChecklistItem(
-                kind: .identity, state: .pending, detail: "Creating…",
+                kind: .identity, state: .pending,
+                detail: waitsOnBackgroundSharing
+                    ? Self.waitsForBackgroundSharingDetail : "Creating…",
                 remedy: nil)
         case nil:
             return RotorFSSetupChecklistItem(
-                kind: .identity, state: .pending, detail: "Checking…",
+                kind: .identity, state: .pending,
+                detail: waitsOnBackgroundSharing
+                    ? Self.waitsForBackgroundSharingDetail : "Checking…",
                 remedy: nil)
         case .inaccessible, .unavailable:
             return RotorFSSetupChecklistItem(
@@ -4445,8 +4597,8 @@ struct RotorFSPairingSheetState: Identifiable, Equatable, Sendable {
     /// reader has to act on, and a standing description of the trust under
     /// them reads as the second half of that message rather than as the
     /// sheet's own explanation, so it is withheld for exactly as long as
-    /// the sheet presents a failure with a recovery under it. Retry, or
-    /// the reason going away, brings it back; every other phase says it,
+    /// the sheet presents a failure with a recovery under it. Try Again,
+    /// or the reason going away, brings it back; every other phase says it,
     /// whether or not `Trust` can be pressed there.
     var showsConsequence: Bool { error == nil }
 

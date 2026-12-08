@@ -1,34 +1,56 @@
-//! Made-up librdma for the readers' endpoints. This binary defines librdma's
-//! device list, open, close, port and GID queries and resource calls, so the
-//! static linker binds the core's calls to these and no case reaches a
-//! device. The core posts and polls through its context's own ops, as the
-//! SDK's inline calls do, so the functions below see each work request and
-//! each poll: they serve the route proof, checking the client's proof frame
-//! against the route, READs with their window and retry ACKs, and WRITEs with
-//! their data SENDs and downlink answers, as the share server would. A READ
-//! names a file an endpoint serves and stays within its lane-local size, or
-//! is refused as the server refuses it; a BATCH is not served. A case can
-//! make up the devices of the next list, play a route proof fault, refuse the
-//! next read, fill data frames from each file's pattern as one lane of a
-//! stripe serves it, damage a frame after its checksum, hold a post, a poll
-//! or a data SEND, fail a read's post or an uplink post, fail a queue pair's
-//! destruction or let the proof's deadline pass. Each endpoint is a made-up
-//! device a reader's native owner armed for the next device list its thread
-//! reads; endpoints live as long as the process.
+//! Made-up librdma for the queue pairs of the links the Agent's part of
+//! this binary makes (agent.rs). This binary defines librdma's device list,
+//! open, close, port and GID queries and resource calls, so the static
+//! linker binds the core's calls to these and no case reaches a device. The
+//! core posts and polls through its context's own ops, as the SDK's inline
+//! calls do, so the functions below see each work request and each poll of a
+//! link's thread: they serve the link's route proof, checking the Agent's
+//! proof frame against the route, then the fixed-length cells of the one
+//! folder the cases attach to the link, as the share server would: READs
+//! with their window and retry ACKs, and WRITEs with their DATA cells,
+//! window ACKs and FINAL. A READ names a file an endpoint serves and stays
+//! within its lane-local size, or is refused as the server refuses it; a
+//! BATCH is not served. No reader posts or polls: a lane's reader hands its
+//! requests to the Agent through its port.
+//!
+//! The device holds the link to the cell rules. Every receive and every
+//! SEND after the proof is one cell long, at most TLShareCellReceiveDepth
+//! receives are posted and at most TLShareCellSendDepth SENDs in flight, and
+//! the receives are topped up before each SEND is posted. A cell the server
+//! sends lands in the link's oldest receive, and a SEND completes at once:
+//! the server always has a receive for it. Each cell the link sends must
+//! decode, carry the channel the share server's config named for the folder
+//! (`attach`) and the link sequence after the last one's, zero its padding,
+//! and be the one its request expects. A folder's write lane has a channel
+//! of its own on the link (`attach_writer`): it carries the folder's WRITEs
+//! and nothing else, its request IDs ascend apart from the read channel's,
+//! and a READ may then be open beside a write.
+//!
+//! A case can refuse the next READ, with a refusal that is sound or
+//! damaged, fill DATA cells from each file's pattern as one lane of a
+//! stripe serves it, damage a cell after its checksum, hold the server's
+//! answer to a READ, hold and then fail the post of a write's DATA cell,
+//! and make every poll of a queue pair fail, as one in error does. Each
+//! endpoint is a made-up device, armed on the thread that makes the link
+//! (`arm_link`) for the next device list that thread reads; endpoints live
+//! as long as the process. The device lists read are counted, and so are
+//! the devices still open, which a case's end finds none of.
 use crate::{
-    big_endian::{put_u32, put_u64, u32_at, u64_at},
-    hooks::{DESTROYS, JUMPED, Signal, this_thread},
+    big_endian::{put_u32, u32_at},
+    hooks::Signal,
     peer::File,
     tcp::pattern,
 };
-use errno::{Errno, errno, set_errno};
+use errno::{Errno, set_errno};
 use rotorfs_core::{
+    cell,
     ibv::{
         self, ibv_context, ibv_cq, ibv_device, ibv_gid, ibv_mr, ibv_pd, ibv_port_attr, ibv_qp,
         ibv_qp_attr, ibv_qp_init_attr, ibv_recv_wr, ibv_send_wr, ibv_wc,
     },
-    protocol::{self, Downlink, Uplink},
+    protocol,
 };
+use std::sync::atomic::AtomicU32;
 use std::{
     cell::{Cell, UnsafeCell},
     collections::{HashMap, VecDeque},
@@ -36,7 +58,7 @@ use std::{
     mem, ptr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -51,8 +73,8 @@ fn continued(seed: u32, bytes: &[u8]) -> u32 {
     // SAFETY: a readable range of at most a frame.
     unsafe { crc32(c_ulong::from(seed), bytes.as_ptr(), bytes.len() as c_uint) as u32 }
 }
-/// A data frame's checksum: the CRC-32 of its header without the checksum,
-/// continued over its payload when the header flags it.
+/// A TCP data frame's checksum: the CRC-32 of its header without the
+/// checksum, continued over its payload when the header flags it.
 pub(crate) fn data_sum(header: &[u8], payload: &[u8]) -> u32 {
     let sum = continued(checksum(&header[..36]), &header[40..64]);
     if u32_at(header, 40) & protocol::TLShareDataPayloadChecked as u32 != 0 {
@@ -61,84 +83,21 @@ pub(crate) fn data_sum(header: &[u8], payload: &[u8]) -> u32 {
         sum
     }
 }
-/// Flags a data header to check its payload and seals its checksum.
+/// Flags a TCP data header to check its payload and seals its checksum.
 pub(crate) fn seal(header: &mut [u8], payload: &[u8]) {
     put_u32(header, 40, protocol::TLShareDataPayloadChecked as u32);
     let sum = data_sum(header, payload);
     put_u32(header, 36, sum);
 }
 
-/// How the route proof goes. The server's control side can send no
-/// challenge, a wrong peer record or challenge, a wrong acceptance, or end
-/// the channel after its challenge (peer.rs). The made-up device can carry
-/// another GID than the route's, fail the proof's posts, damage the frame it
-/// echoes or the completions it reports, or never complete the proof's
-/// receive. NoChallenge and NoCompletion let the handshake thread's raw
-/// clock jump past the proof deadline.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum ProofFault {
-    None,
-    NoChallenge,
-    WrongPeerGid,
-    WrongPeerGidIndex,
-    WrongChallengeGid,
-    ZeroChallengeNonce,
-    WrongAcceptedNonce,
-    ClosedControl,
-    WrongLocalGid,
-    NoCompletion,
-    WrongResponseNonce,
-    WrongResponseGid,
-    NonzeroPadding,
-    WrongReceiveOpcode,
-    WrongReceiveId,
-    ShortReceive,
-    FailedSend,
-    PostReceiveFailure,
-    PostSendFailure,
-}
-/// The proof fault the next armed endpoint takes.
-static NEXT_PROOF_FAULT: Mutex<ProofFault> = Mutex::new(ProofFault::None);
-pub(crate) fn set_proof_fault(fault: ProofFault) {
-    *NEXT_PROOF_FAULT.lock().unwrap() = fault;
-}
-
-/// A made-up device: its name, the GID its port carries, whether that port
-/// is active, and the errno its protection domain's allocation fails with
-/// (0 for none).
-#[derive(Clone)]
-pub(crate) struct Device {
-    pub(crate) name: Vec<u8>,
-    pub(crate) gid: [u8; 16],
-    pub(crate) active: bool,
-    pub(crate) pd_error: c_int,
-}
-impl Device {
-    pub(crate) fn new(name: &[u8], gid: [u8; 16]) -> Self {
-        Self {
-            name: name.to_vec(),
-            gid,
-            active: true,
-            pd_error: 0,
-        }
-    }
-}
-/// The devices the next device list a reader reads holds, in place of the
-/// one device its route names.
-static NEXT_DEVICES: Mutex<Option<Vec<Device>>> = Mutex::new(None);
-pub(crate) fn offer(devices: Vec<Device>) {
-    *NEXT_DEVICES.lock().unwrap() = Some(devices);
-}
-
-/// A call a case holds: the call signals `entered` and waits for `release`,
-/// then fails.
+/// A call a case holds: the call signals `entered` and waits for `release`.
 #[derive(Default)]
 pub(crate) struct Hold {
     pub(crate) entered: Signal,
     pub(crate) release: Signal,
 }
-/// How a refusal's first frame is damaged: not at all, by naming another
-/// request, or by a wrong checksum.
+/// How a refusal's FINAL is damaged: not at all, by naming another request,
+/// or by a wrong header checksum.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Damage {
     None,
@@ -157,36 +116,34 @@ struct Records {
     qp: ibv_qp,
     queues: u32,
 }
-/// A READ the server serves: the range it asks for, the refusal its first
-/// group carries instead, which of the endpoint's reads it is, from 1, and
-/// the pass the server sends with the retries it took there.
+/// A READ the server serves: the range it asks for, which of the endpoint's
+/// reads it is, from 1, and the pass the server sends with the retries it
+/// took there.
 struct Transaction {
     handle: u64,
     offset: u64,
     length: u64,
-    refused: Option<(u32, Damage)>,
     ordinal: u32,
     pass: (u64, u64),
     retries: u32,
 }
-const PAYLOAD: u64 = protocol::TLRangePayloadBytes as u64;
-/// The server's pass from message `start`: up to a window of messages.
-fn window(start: u64, messages: u64) -> (u64, u64) {
-    (
-        start,
-        start + (messages - start).min(protocol::TLShareWindowMessages as u64),
-    )
+const PAYLOAD: u64 = protocol::TLShareCellPayloadBytes as u64;
+/// The cells of a READ's window (24 MiB, 384 cells).
+const READ_WINDOW: u64 =
+    protocol::TLRangeWindowMessages as u64 * protocol::TLRangePayloadBytes as u64 / PAYLOAD;
+/// The cells of a WRITE's window between two answers (12 MiB, 192 cells).
+const WRITE_WINDOW: u64 =
+    protocol::TLShareWindowMessages as u64 * protocol::TLSharePayloadBytes as u64 / PAYLOAD;
+/// The cells of one cache bank, which the Agent checks together and retries
+/// from.
+const GROUP: u64 = protocol::TLRangeDepth as u64 * protocol::TLRangePayloadBytes as u64 / PAYLOAD;
+/// The server's pass from cell `start`: up to a read window of cells.
+fn window(start: u64, cells: u64) -> (u64, u64) {
+    (start, start + (cells - start).min(READ_WINDOW))
 }
 impl Transaction {
-    fn messages(&self) -> u64 {
-        self.length.div_ceil(PAYLOAD)
-    }
-    /// Message `sequence`'s file offset and payload length.
-    fn message(&self, sequence: u64) -> (u64, usize) {
-        (
-            self.offset + sequence * PAYLOAD,
-            (self.length - sequence * PAYLOAD).min(PAYLOAD) as usize,
-        )
+    fn cells(&self) -> u64 {
+        cell::cells(self.length)
     }
 }
 /// The bytes of a file of `size` that lane `lane` of `lanes` serves, as the
@@ -198,21 +155,79 @@ fn lane_size(size: u64, lanes: u32, lane: u32) -> u64 {
             .saturating_sub(u64::from(lane) * STRIPE)
             .min(STRIPE)
 }
-/// A WRITE in flight: its frame, the data SENDs of the current pass, and
-/// the bytes its SENDs carried.
+/// A WRITE as its REQUEST cell names it: its request ID, the handle, the
+/// ranges of its table and its data bytes.
+#[derive(Clone, Copy)]
+pub(crate) struct Write {
+    pub(crate) request: u64,
+    pub(crate) handle: u64,
+    pub(crate) count: u32,
+    pub(crate) length: u64,
+}
+/// A write's FINAL as a case's server answers it: whether it refuses the
+/// write, and the response record, whose status the FINAL carries.
+pub(crate) struct Final {
+    pub(crate) refused: bool,
+    pub(crate) response: [u8; RESPONSE],
+}
+/// A WRITE in flight: its REQUEST, the DATA cells it sent, the end of the
+/// window it is in, whether that window is all in, and the bytes its cells
+/// carried.
 struct Flight {
-    request: Uplink,
+    write: Write,
+    /// It came on the write lane's channel, where its answers go.
+    writer: bool,
     sent: u64,
+    window: u64,
+    answered: bool,
     data: Vec<u8>,
-    /// The ranges its table named, once its first message arrived.
+    /// The ranges its table named, once its first cell arrived.
     extents: Vec<protocol::WriteExtent>,
 }
-/// How the server answers a write's pass: from its WRITE frame, the ranges
-/// its table named, the messages the pass sent and the bytes the write has
-/// carried so far. The answer is a WINDOW_ACK at the pass's end or a FINAL,
-/// as the case's server would send.
+impl Flight {
+    /// The table, then the data.
+    fn cells(&self) -> u64 {
+        1 + cell::cells(self.write.length)
+    }
+}
+/// How the server answers a write once its last cell is in: from its
+/// REQUEST, the ranges its table named, the cells it sent and the bytes they
+/// carried. The device sends the window ACKs before it itself.
 pub(crate) type Answer =
-    Box<dyn FnMut(&Uplink, &[protocol::WriteExtent], u64, &[u8]) -> Downlink + Send>;
+    Box<dyn FnMut(&Write, &[protocol::WriteExtent], u64, &[u8]) -> Final + Send>;
+/// A cell the server has to send.
+enum Out {
+    /// DATA cell `sequence` of the READ `request`.
+    Data { request: u64, sequence: u64 },
+    /// A write's ACK, which asks for the cells from `next`, on the write
+    /// lane's channel when `writer`.
+    Ack {
+        request: u64,
+        next: u64,
+        writer: bool,
+    },
+    /// A READ's refusal, or a write's end with its response, on the write
+    /// lane's channel when `writer`.
+    Final {
+        request: u64,
+        status: u32,
+        refused: bool,
+        response: Option<[u8; RESPONSE]>,
+        damage: Damage,
+        writer: bool,
+    },
+}
+impl Out {
+    /// Whether the cell is one of the READ `request`: its data or its
+    /// refusal, on the folder's own channel.
+    fn of_read(&self, request: u64) -> bool {
+        matches!(
+            self,
+            Out::Data { request: of, .. } | Out::Final { request: of, writer: false, .. }
+                if *of == request
+        )
+    }
+}
 /// What the server's side of the queue pair holds.
 #[derive(Default)]
 struct Server {
@@ -222,50 +237,62 @@ struct Server {
     proof_receives: u32,
     proof_sends: u32,
     proved: bool,
-    /// Posted data receives: their work ID, address and length.
-    posted: Vec<(u64, usize, u32)>,
-    /// The posted downlink receive's address, or zero.
-    downlink: usize,
-    transactions: HashMap<u64, Transaction>,
-    uplink_pending: bool,
-    /// Write data SENDs awaiting their completions, in posting order.
+    /// The link's posted receives, oldest first: their work ID and address.
+    receives: VecDeque<(u64, usize)>,
+    /// The link's SENDs awaiting their completions, in posting order.
     sends: VecDeque<u64>,
+    /// The link sequence of the last cell the link sent, and of the last
+    /// one the server sent: 0 before the first, which is 1.
+    link_received: u32,
+    link_sent: u32,
+    /// The highest request ID a REQUEST carried, on the folder's channel
+    /// and on its write lane's.
+    last_request: u64,
+    last_writer_request: u64,
+    /// The WRITEs taken on the write lane's channel.
+    writer_writes: u32,
+    /// The cells the server has to send, oldest first.
+    outbox: VecDeque<Out>,
+    transactions: HashMap<u64, Transaction>,
     write: Option<Flight>,
     answer: Option<Answer>,
     writes: u32,
-    data_sends: u32,
-    sequence: u64,
-    frames: u32,
+    data_cells: u32,
+    controls: u32,
     scheduled: u64,
     produced: u64,
-    fail_uplink: c_int,
     refuse: Option<(u32, Damage)>,
-    hold_post: Option<Arc<Hold>>,
-    fail_post: bool,
-    hold_poll: Option<Arc<Hold>>,
     hold_send: Option<Arc<Hold>>,
-    /// The READ at this offset whose delivery is held, and the request it
-    /// became.
-    hold_read: Option<(u64, Arc<Hold>)>,
+    /// The READ whose answer is held, the next one or the next at this
+    /// offset, and the request it became.
+    hold_read: Option<(Option<u64>, Arc<Hold>)>,
     held: Option<(u64, Arc<Hold>)>,
-    /// Every receive the server filled: its work ID, address and length.
+    /// The next READ is kept open, and the request it became: its cells
+    /// wait while the link's thread goes on with every other cell.
+    keep_read: Option<Arc<Hold>>,
+    kept: Option<(u64, Arc<Hold>, bool)>,
+    /// The next write's FINAL is kept back, and whether a poll found it
+    /// due: the link's thread goes on with every other cell.
+    keep_write: Option<(Arc<Hold>, bool)>,
+    /// Every DATA cell the server delivered: the work ID and address of the
+    /// receive it landed in, and its length.
     delivered: Vec<(u64, usize, u32)>,
     /// The READs taken, and the retry ACKs.
     reads: u32,
     retries: u32,
-    /// What data frames carry: zeros, or the pattern of each handle's file
+    /// What DATA cells carry: zeros, or the pattern of each handle's file
     /// at the offsets this lane serves among a stripe's lanes.
     stripe: Option<(u32, u32)>,
-    /// A frame the server damages after its checksum: the read, the
-    /// message and how many deliveries more.
+    /// A cell the server damages after its checksum: the read, the cell and
+    /// how many deliveries more.
     corrupt: Option<Corruption>,
     /// The lane-local size of each file the endpoint serves, by handle.
     files: HashMap<u64, u64>,
-    /// Every work request the core posted, receive or send.
+    /// Every work request the link posted, receive or send.
     requests: u32,
 }
-/// A data frame the server spoils: message `sequence` of the endpoint's
-/// read `read`, for `remaining` deliveries.
+/// A DATA cell the server spoils: cell `sequence` of the endpoint's read
+/// `read`, for `remaining` deliveries.
 #[derive(Clone, Copy)]
 struct Corruption {
     read: u32,
@@ -274,37 +301,38 @@ struct Corruption {
 }
 impl Server {
     fn awaiting_ack(&self) -> bool {
-        self.transactions.values().any(|t| t.refused.is_none())
+        !self.transactions.is_empty()
     }
 }
-/// One made-up device and the endpoint created on it, for a route whose
-/// server carries `server_gid`.
+/// One made-up device and the link's endpoint created on it, for a route
+/// whose server carries `server_gid`.
 pub(crate) struct Endpoint {
     name: CString,
     gid: [u8; 16],
     server_gid: [u8; 16],
-    active: bool,
-    pd_error: c_int,
-    proof: ProofFault,
     records: UnsafeCell<Records>,
     server: Mutex<Server>,
-    /// Device opens and closes, and whether a protection domain was asked
-    /// for: the device was selected.
+    /// Device opens and closes.
     opened: AtomicUsize,
     closed: AtomicUsize,
-    selected: AtomicBool,
-    /// Signalled for each WRITE frame the server takes.
+    /// Signalled for each WRITE the server takes.
     pub(crate) written: Signal,
     /// The handles released, in release order: Q, M, S, R, P, C and L for
     /// the queue pair, memory region, completion queues, protection domain,
-    /// context and list; q for a queue pair whose destruction failed.
+    /// context and list.
     trace: Mutex<String>,
-    /// The errno the first destructor call found.
-    first_errno: Mutex<Option<c_int>>,
-    /// The next queue pair destruction fails with this errno.
-    fail_qp: AtomicI32,
-    /// What a destructor checks before it releases.
-    inspect: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// The channel every cell on the queue pair carries: the number the
+    /// share server's config named for the folder attached to the link, 0
+    /// before a case says.
+    channel: AtomicU32,
+    /// The channel of the folder's write lane, 0 for none: its cells are
+    /// WRITEs and their DATA.
+    writer: AtomicU32,
+    /// The capacity the queue pair was created with, which the link asks
+    /// for.
+    capacity: Mutex<(u32, u32)>,
+    /// Every poll of the queue pair fails, as one in error does.
+    broken: AtomicBool,
 }
 // SAFETY: the records are written before the endpoint is shared and then only
 // through librdma's calls, which the core serializes per handle; the server
@@ -313,45 +341,50 @@ unsafe impl Sync for Endpoint {}
 // SAFETY: as above.
 unsafe impl Send for Endpoint {}
 static ENDPOINTS: Mutex<Vec<&'static Endpoint>> = Mutex::new(Vec::new());
-/// A device list of several endpoints, null-terminated, at a stable address.
-struct List(Box<[*mut ibv_device]>);
-// SAFETY: the list is written before it is shared and never again.
-unsafe impl Send for List {}
-// SAFETY: as above.
-unsafe impl Sync for List {}
-static LISTS: Mutex<Vec<&'static List>> = Mutex::new(Vec::new());
-/// What the next device list this thread reads holds.
-#[derive(Clone, Copy)]
-enum Armed {
-    One(&'static Endpoint),
-    Many(&'static List),
-}
 thread_local! {
-    static ARMED: Cell<Option<Armed>> = const { Cell::new(None) };
+    /// The endpoint whose device the next device list this thread reads
+    /// holds.
+    static ARMED: Cell<Option<&'static Endpoint>> = const { Cell::new(None) };
 }
-/// A new endpoint on `device` toward the server GID `server`, recorded but
-/// not armed.
-fn endpoint(device: &Device, server: [u8; 16]) -> &'static Endpoint {
+/// Device lists read, by any thread.
+static LISTS: AtomicUsize = AtomicUsize::new(0);
+/// How many device lists the core has read: one for each queue pair it set
+/// out to create.
+pub(crate) fn lists() -> usize {
+    LISTS.load(Ordering::SeqCst)
+}
+/// How many made-up devices are open: each is a link's whose queue pair is
+/// not destroyed.
+pub(crate) fn open_devices() -> usize {
+    let endpoints = ENDPOINTS.lock().unwrap();
+    endpoints
+        .iter()
+        .filter(|endpoint| {
+            endpoint.opened.load(Ordering::SeqCst) != endpoint.closed.load(Ordering::SeqCst)
+        })
+        .count()
+}
+/// A made-up device named `name` whose port carries `client`, on a route to
+/// the server GID `server`, for the queue pair of a link the Agent's part
+/// of this binary creates on this thread: the next device list the thread
+/// reads holds the device. Endpoints live as long as the process.
+pub(crate) fn arm_link(name: &[u8], client: [u8; 16], server: [u8; 16]) -> &'static Endpoint {
     // SAFETY: all-integer and pointer records, for which zero is valid.
     let records: Records = unsafe { mem::zeroed() };
-    let proof = mem::replace(&mut *NEXT_PROOF_FAULT.lock().unwrap(), ProofFault::None);
     let endpoint: &'static Endpoint = Box::leak(Box::new(Endpoint {
-        name: CString::new(device.name.clone()).unwrap(),
-        gid: device.gid,
+        name: CString::new(name).unwrap(),
+        gid: client,
         server_gid: server,
-        active: device.active,
-        pd_error: device.pd_error,
-        proof,
         records: UnsafeCell::new(records),
         server: Mutex::new(Server::default()),
         opened: AtomicUsize::new(0),
         closed: AtomicUsize::new(0),
-        selected: AtomicBool::new(false),
         written: Signal::new(),
         trace: Mutex::new(String::new()),
-        first_errno: Mutex::new(None),
-        fail_qp: AtomicI32::new(0),
-        inspect: Mutex::new(None),
+        channel: AtomicU32::new(0),
+        writer: AtomicU32::new(0),
+        capacity: Mutex::new((0, 0)),
+        broken: AtomicBool::new(false),
     }));
     let own = ptr::from_ref(endpoint).cast_mut().cast::<c_void>();
     // SAFETY: the new endpoint's records, which nothing else sees yet.
@@ -373,42 +406,8 @@ fn endpoint(device: &Device, server: [u8; 16]) -> &'static Endpoint {
         r.receive.cq_context = own;
     }
     ENDPOINTS.lock().unwrap().push(endpoint);
+    ARMED.with(|armed| armed.set(Some(endpoint)));
     endpoint
-}
-/// A made-up device named `name` whose port carries `client`, on a route to
-/// the server GID `server`, for the next device list this thread reads; or,
-/// when a case offered devices, those devices, and the one of them named
-/// `name` when there is one.
-pub(crate) fn arm(name: &[u8], client: [u8; 16], server: [u8; 16]) -> &'static Endpoint {
-    if let Some(devices) = NEXT_DEVICES.lock().unwrap().take() {
-        let endpoints: Vec<_> = devices
-            .iter()
-            .map(|device| endpoint(device, server))
-            .collect();
-        let mut list: Vec<*mut ibv_device> = endpoints
-            .iter()
-            // SAFETY: each endpoint's live device record.
-            .map(|endpoint| unsafe { &raw mut (*endpoint.records()).device })
-            .collect();
-        list.push(ptr::null_mut());
-        let list: &'static List = Box::leak(Box::new(List(list.into_boxed_slice())));
-        LISTS.lock().unwrap().push(list);
-        ARMED.with(|armed| armed.set(Some(Armed::Many(list))));
-        return endpoints
-            .iter()
-            .copied()
-            .find(|endpoint| endpoint.name.as_bytes() == name)
-            .unwrap_or(endpoints[0]);
-    }
-    let endpoint = endpoint(&Device::new(name, client), server);
-    ARMED.with(|armed| armed.set(Some(Armed::One(endpoint))));
-    endpoint
-}
-/// The last `count` endpoints armed, oldest first, whose readers may not
-/// have connected.
-pub(crate) fn recent(count: usize) -> Vec<&'static Endpoint> {
-    let endpoints = ENDPOINTS.lock().unwrap();
-    endpoints[endpoints.len() - count..].to_vec()
 }
 impl Endpoint {
     fn records(&self) -> *mut Records {
@@ -435,34 +434,40 @@ impl Endpoint {
     pub(crate) fn trace(&self) -> String {
         self.trace.lock().unwrap().clone()
     }
-    pub(crate) fn first_errno(&self) -> Option<c_int> {
-        *self.first_errno.lock().unwrap()
+    /// The cells on the queue pair carry `channel` from here: the number
+    /// the share server's config names for the folder attached to the link.
+    pub(crate) fn attach(&self, channel: u32) {
+        self.channel.store(channel, Ordering::SeqCst);
     }
-    pub(crate) fn fail_qp(&self, error: c_int) {
-        self.fail_qp.store(error, Ordering::SeqCst);
+    /// The folder's write lane has `channel` on the link from here: the
+    /// number the share server's config names for the write lane.
+    pub(crate) fn attach_writer(&self, channel: u32) {
+        self.writer.store(channel, Ordering::SeqCst);
     }
-    pub(crate) fn inspect(&self, check: impl Fn() + Send + 'static) {
-        *self.inspect.lock().unwrap() = Some(Box::new(check));
+    /// The WRITEs the server took on the write lane's channel.
+    pub(crate) fn writer_writes(&self) -> u32 {
+        self.server.lock().unwrap().writer_writes
     }
-    /// Device opens and closes, and whether a protection domain was asked
-    /// for on the device.
+    /// Every poll of the queue pair fails from here, as one in error does.
+    pub(crate) fn fail_polls(&self) {
+        self.broken.store(true, Ordering::SeqCst);
+    }
+    /// Device opens and closes.
     pub(crate) fn opens(&self) -> (usize, usize) {
         (
             self.opened.load(Ordering::SeqCst),
             self.closed.load(Ordering::SeqCst),
         )
     }
-    pub(crate) fn selected(&self) -> bool {
-        self.selected.load(Ordering::SeqCst)
-    }
-    /// The route proof's receives and sends posted.
+    /// The receives and SENDs the link posted for its route proof.
     pub(crate) fn proof_posts(&self) -> (u32, u32) {
         let server = self.server.lock().unwrap();
         (server.proof_receives, server.proof_sends)
     }
-    /// Uplink frames served, and whether a READ awaits its last ACK.
-    pub(crate) fn frames(&self) -> u32 {
-        self.server.lock().unwrap().frames
+    /// The REQUEST and ACK cells the server took, and whether a READ awaits
+    /// its closing ACK.
+    pub(crate) fn controls(&self) -> u32 {
+        self.server.lock().unwrap().controls
     }
     pub(crate) fn awaiting_ack(&self) -> bool {
         self.server.lock().unwrap().awaiting_ack()
@@ -473,7 +478,7 @@ impl Endpoint {
         let server = self.server.lock().unwrap();
         (server.scheduled, server.produced)
     }
-    /// The work requests the core posted on the endpoint's queue pair.
+    /// The work requests the link posted on the endpoint's queue pair.
     pub(crate) fn requests(&self) -> u32 {
         self.server.lock().unwrap().requests
     }
@@ -492,13 +497,13 @@ impl Endpoint {
                 .insert(file.handle, lane_size(file.size, lanes, lane));
         }
     }
-    /// Data frames carry the pattern of each handle's file at the offsets
+    /// DATA cells carry the pattern of each handle's file at the offsets
     /// lane `lane` of `lanes` serves, in place of zeros.
     pub(crate) fn serve_pattern(&self, lanes: u32, lane: u32) {
         self.server.lock().unwrap().stripe = Some((lanes, lane));
     }
-    /// Message `sequence` of this endpoint's `read`th READ, from 1, is
-    /// damaged after its checksum on its next `times` deliveries.
+    /// Cell `sequence` of this endpoint's `read`th READ, from 1, is damaged
+    /// after its checksum on its next `times` deliveries.
     pub(crate) fn corrupt(&self, read: u32, sequence: u64, times: u32) {
         self.server.lock().unwrap().corrupt = Some(Corruption {
             read,
@@ -506,76 +511,65 @@ impl Endpoint {
             remaining: times,
         });
     }
-    /// Every receive the server filled, oldest first: its work ID, the
-    /// address of its registered slot and its length.
+    /// Every DATA cell the server delivered, oldest first: the work ID of
+    /// the receive it landed in, the address of its registered slot and its
+    /// length.
     pub(crate) fn delivered(&self) -> Vec<(u64, usize, u32)> {
         self.server.lock().unwrap().delivered.clone()
     }
-    /// The WRITE frames and the write data SENDs the server took.
+    /// The WRITEs and the writes' DATA cells the server took.
     pub(crate) fn writes(&self) -> (u32, u32) {
         let server = self.server.lock().unwrap();
-        (server.writes, server.data_sends)
+        (server.writes, server.data_cells)
     }
-    /// The next uplink post fails with `error`.
-    pub(crate) fn fail_uplink(&self, error: c_int) {
-        self.server.lock().unwrap().fail_uplink = error;
-    }
-    pub(crate) fn uplink_failure_pending(&self) -> bool {
-        self.server.lock().unwrap().fail_uplink != 0
-    }
-    /// The next READ is refused with `status`: its first group is filled
-    /// with refusal frames, the first damaged as `damage` says.
+    /// The next READ is refused with `status`: one FINAL in place of its
+    /// first cell, damaged as `damage` says.
     pub(crate) fn refuse_next(&self, status: u32, damage: Damage) {
         self.server.lock().unwrap().refuse = Some((status, damage));
     }
-    /// How the server answers each pass of the writes that follow; a case
-    /// that writes says.
+    /// How the server answers the writes that follow, once each one's last
+    /// cell is in; a case that writes says.
     pub(crate) fn answer_writes(
         &self,
-        answer: impl FnMut(&Uplink, &[protocol::WriteExtent], u64, &[u8]) -> Downlink + Send + 'static,
+        answer: impl FnMut(&Write, &[protocol::WriteExtent], u64, &[u8]) -> Final + Send + 'static,
     ) {
         self.server.lock().unwrap().answer = Some(Box::new(answer));
     }
-    /// Holds the first receive post of the next READ, which then fails.
-    pub(crate) fn hold_post(&self) -> Arc<Hold> {
-        let hold = Arc::new(Hold::default());
-        self.server.lock().unwrap().hold_post = Some(Arc::clone(&hold));
-        hold
-    }
-    /// The first receive post of the next READ fails with EIO.
-    pub(crate) fn fail_post(&self) {
-        self.server.lock().unwrap().fail_post = true;
-    }
-    /// Holds the next receive poll that has receives to wait for, which then
-    /// fails.
-    pub(crate) fn hold_poll(&self) -> Arc<Hold> {
-        let hold = Arc::new(Hold::default());
-        self.server.lock().unwrap().hold_poll = Some(Arc::clone(&hold));
-        hold
-    }
-    /// Holds the first poll for the frames of the next READ at `offset`,
-    /// which then delivers them.
-    pub(crate) fn hold_read(&self, offset: u64) -> Arc<Hold> {
+    /// Holds the server's answer to the next READ, or to the next READ at
+    /// `offset`: the link's first poll for the READ's first cell, its data
+    /// or its refusal, waits for the case, and then delivers it.
+    pub(crate) fn hold_read(&self, offset: Option<u64>) -> Arc<Hold> {
         let hold = Arc::new(Hold::default());
         self.server.lock().unwrap().hold_read = Some((offset, Arc::clone(&hold)));
         hold
     }
-    /// Holds the next write data SEND's post, which then fails with EIO.
+    /// Keeps the next READ open: its cells, data or refusal, wait until the
+    /// case releases them, and the link's thread, which `hold_read` stops,
+    /// goes on with every other cell meanwhile. `entered` says that a poll
+    /// found the READ's first cell due.
+    pub(crate) fn keep_read(&self) -> Arc<Hold> {
+        let hold = Arc::new(Hold::default());
+        self.server.lock().unwrap().keep_read = Some(Arc::clone(&hold));
+        hold
+    }
+    /// Keeps the next write open: once its last cell is in, its FINAL waits
+    /// until the case releases it, and the link's thread goes on with every
+    /// other cell meanwhile. `entered` says that a poll found the FINAL due.
+    pub(crate) fn keep_write(&self) -> Arc<Hold> {
+        let hold = Arc::new(Hold::default());
+        self.server.lock().unwrap().keep_write = Some((Arc::clone(&hold), false));
+        hold
+    }
+    /// Holds the link's post of the next DATA cell of a write, which then
+    /// fails with EIO: the link's failure.
     pub(crate) fn hold_send(&self) -> Arc<Hold> {
         let hold = Arc::new(Hold::default());
         self.server.lock().unwrap().hold_send = Some(Arc::clone(&hold));
         hold
     }
-    /// A destructor's record: the check, the first errno, the trace entry.
+    /// A destructor's record: its trace entry.
     fn release(&self, entry: char) {
-        if let Some(check) = &*self.inspect.lock().unwrap() {
-            check();
-        }
-        self.first_errno.lock().unwrap().get_or_insert(errno().0);
         self.trace.lock().unwrap().push(entry);
-        DESTROYS.fetch_add(1, Ordering::SeqCst);
-        // Teardown keeps its own errno across these calls.
-        set_errno(Errno(libc::ENOSPC));
     }
 }
 /// The endpoint `handle` belongs to.
@@ -600,37 +594,23 @@ fn named(context: *mut c_void) -> &'static Endpoint {
 /// ibv_get_device_list's contract.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ibv_get_device_list(count: *mut c_int) -> *mut *mut ibv_device {
-    let Some(armed) = ARMED.with(Cell::take) else {
+    LISTS.fetch_add(1, Ordering::SeqCst);
+    let Some(endpoint) = ARMED.with(Cell::take) else {
         set_errno(Errno(libc::ENODEV));
         return ptr::null_mut();
     };
-    // SAFETY: the caller's count and the armed list, which lives as long as
-    // the process.
+    // SAFETY: the caller's count and the armed endpoint's list, which lives
+    // as long as the process.
     unsafe {
-        match armed {
-            Armed::One(endpoint) => {
-                *count = 1;
-                (*endpoint.records()).list.as_mut_ptr()
-            }
-            Armed::Many(list) => {
-                *count = list.0.len() as c_int - 1;
-                list.0.as_ptr().cast_mut()
-            }
-        }
+        *count = 1;
+        (*endpoint.records()).list.as_mut_ptr()
     }
 }
 /// # Safety
 /// ibv_free_device_list's contract.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ibv_free_device_list(list: *mut *mut ibv_device) {
-    let many = LISTS
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|known| ptr::eq(known.0.as_ptr(), list));
-    if !many {
-        owning(list.cast()).release('L');
-    }
+    owning(list.cast()).release('L');
 }
 /// # Safety
 /// ibv_get_device_name's contract.
@@ -656,8 +636,6 @@ unsafe extern "C" fn ibv_close_device(context: *mut ibv_context) -> c_int {
     endpoint.release('C');
     0
 }
-/// librdma's port state for a port that is down.
-const PORT_DOWN: u32 = 1;
 /// The exported compatibility entry, which the SDK's macro reaches for a
 /// context that is not extended, as every made-up one is.
 ///
@@ -670,14 +648,10 @@ unsafe extern "C" fn ibv_query_port(
     attributes: *mut ibv_port_attr,
 ) -> c_int {
     assert_eq!(port, 1);
-    let endpoint = owning(context.cast());
+    owning(context.cast());
     // SAFETY: the caller's writable record.
     unsafe {
-        (*attributes).state = if endpoint.active {
-            ibv::IBV_PORT_ACTIVE
-        } else {
-            PORT_DOWN
-        };
+        (*attributes).state = ibv::IBV_PORT_ACTIVE;
         (*attributes).lid = 1;
     }
     0
@@ -693,12 +667,8 @@ unsafe extern "C" fn ibv_query_gid(
 ) -> c_int {
     assert_eq!((port, index), (1, 1));
     let endpoint = owning(context.cast());
-    let mut value = endpoint.gid;
-    if endpoint.proof == ProofFault::WrongLocalGid {
-        value[0] ^= 1;
-    }
     // SAFETY: the caller's writable GID.
-    unsafe { (*gid).raw = value };
+    unsafe { (*gid).raw = endpoint.gid };
     0
 }
 /// # Safety
@@ -706,11 +676,6 @@ unsafe extern "C" fn ibv_query_gid(
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ibv_alloc_pd(context: *mut ibv_context) -> *mut ibv_pd {
     let endpoint = owning(context.cast());
-    endpoint.selected.store(true, Ordering::SeqCst);
-    if endpoint.pd_error != 0 {
-        set_errno(Errno(endpoint.pd_error));
-        return ptr::null_mut();
-    }
     // SAFETY: the endpoint's live records.
     unsafe { (&raw mut (*endpoint.records()).pd).cast() }
 }
@@ -791,6 +756,9 @@ unsafe extern "C" fn ibv_create_qp(
     // SAFETY: the caller's readable attributes.
     assert_eq!(unsafe { (*attributes).qp_type }, ibv::IBV_QPT_UC);
     let endpoint = owning(pd.cast());
+    // SAFETY: as above.
+    let capacity = unsafe { &(*attributes).cap };
+    *endpoint.capacity.lock().unwrap() = (capacity.max_send_wr, capacity.max_recv_wr);
     // SAFETY: the endpoint's live records.
     unsafe { &raw mut (*endpoint.records()).qp }
 }
@@ -798,27 +766,30 @@ unsafe extern "C" fn ibv_create_qp(
 /// ibv_destroy_qp's contract.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ibv_destroy_qp(qp: *mut ibv_qp) -> c_int {
-    let endpoint = owning(qp.cast());
-    let error = endpoint.fail_qp.swap(0, Ordering::SeqCst);
-    endpoint.release(if error == 0 { 'Q' } else { 'q' });
-    error
+    owning(qp.cast()).release('Q');
+    0
 }
-/// A reader's endpoint keeps the capacity it was created with.
+/// A link asks for its queue pair's capacity, and has what it asked for.
 ///
 /// # Safety
 /// ibv_query_qp's contract.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ibv_query_qp(
-    _: *mut ibv_qp,
+    qp: *mut ibv_qp,
     _: *mut ibv_qp_attr,
     _: c_int,
-    _: *mut ibv_qp_init_attr,
+    initial: *mut ibv_qp_init_attr,
 ) -> c_int {
-    panic!("a reader's queue pair is not queried");
+    let endpoint = owning(qp.cast());
+    let (send, receive) = *endpoint.capacity.lock().unwrap();
+    // SAFETY: the caller's writable attributes.
+    unsafe {
+        (*initial).cap.max_send_wr = send;
+        (*initial).cap.max_recv_wr = receive;
+    }
+    0
 }
-/// INIT, then the RTR and RTS moves toward the server's peer record. The
-/// proof waits for its challenge from RTS on: a NoChallenge endpoint's
-/// thread finds its deadline passed there.
+/// INIT, then the RTR and RTS moves toward the server's peer record.
 ///
 /// # Safety
 /// ibv_modify_qp's contract.
@@ -828,18 +799,11 @@ unsafe extern "C" fn ibv_modify_qp(
     attributes: *mut ibv_qp_attr,
     _: c_int,
 ) -> c_int {
-    let endpoint = named(
-        // SAFETY: the endpoint's queue pair.
-        unsafe { (*qp).qp_context },
-    );
     // SAFETY: the caller's readable attributes and the endpoint's queue pair.
     unsafe {
         let state = (*attributes).qp_state;
         assert_eq!(state, (*qp).state + 1, "each move from the state before");
         (*qp).state = state;
-        if state == ibv::IBV_QPS_RTS && endpoint.proof == ProofFault::NoChallenge {
-            JUMPED.store(this_thread(), Ordering::SeqCst);
-        }
     }
     0
 }
@@ -848,8 +812,13 @@ unsafe extern "C" fn ibv_modify_qp(
 
 const FRAME: usize = protocol::TLRangeFrameBytes as usize;
 const STRIPE: u64 = protocol::TLShareReadStripeBytes as u64;
-const CONTROL: usize = protocol::TLShareControlFrameBytes as usize;
-const HEADER: usize = size_of::<protocol::TLShareDataHeader>();
+const CELL: usize = protocol::TLShareCellBytes as usize;
+const HEADER: usize = protocol::TLShareCellHeaderBytes as usize;
+const RESPONSE: usize = size_of::<protocol::TLShareResponseWire>();
+const RECEIVES: usize = protocol::TLShareCellReceiveDepth as usize;
+const SENDS: usize = protocol::TLShareCellSendDepth as usize;
+const CHECKED: u32 = protocol::TLShareCellPayloadChecked as u32;
+const REFUSED: u32 = protocol::TLShareCellRefused as u32;
 
 unsafe extern "C" fn post_recv(
     qp: *mut ibv_qp,
@@ -866,35 +835,22 @@ unsafe extern "C" fn post_recv(
     if !server.proved {
         assert!(wr.wr_id == 2 && sge.length as usize == FRAME && server.proof_receive == 0);
         assert_eq!(server.proof_sends, 0, "the proof's receive is posted first");
-        if endpoint.proof == ProofFault::PostReceiveFailure {
-            return libc::ENOMEM;
-        }
         server.proof_receives += 1;
         server.proof_receive = sge.addr as usize;
         return 0;
     }
-    if wr.wr_id == protocol::TLShareDownlinkWorkID as u64 {
-        // A write's downlink receive, one at a time, with no data SEND in
-        // flight.
-        assert!(sge.length as usize == CONTROL && server.downlink == 0);
-        assert!(server.sends.is_empty());
-        server.downlink = sge.addr as usize;
-        return 0;
-    }
-    if server.posted.is_empty() && std::mem::take(&mut server.fail_post) {
-        return libc::EIO;
-    }
-    if server.posted.is_empty()
-        && let Some(hold) = server.hold_post.take()
-    {
-        drop(server);
-        hold.entered.signal();
-        assert!(hold.release.wait(5.0), "the case released the post");
-        return libc::EIO;
-    }
-    server
-        .posted
-        .push((wr.wr_id, sge.addr as usize, sge.length));
+    // A receive takes only a message of its own length, and every message
+    // is a cell.
+    assert_eq!(sge.length as usize, CELL, "a receive of one cell");
+    assert!(
+        server.receives.len() < RECEIVES,
+        "no more receives than the depth"
+    );
+    assert!(
+        server.receives.iter().all(|&(id, _)| id != wr.wr_id),
+        "a slot has one receive"
+    );
+    server.receives.push_back((wr.wr_id, sge.addr as usize));
     0
 }
 /// The client's proof frame, checked against the record the server expects
@@ -915,40 +871,64 @@ fn check_proof(endpoint: &Endpoint, frame: &[u8]) {
     );
 }
 /// The server's echo of the client's proof frame, into the receive it
-/// posted, with the fault the endpoint plays.
-fn answer_proof(endpoint: &Endpoint, server: &mut Server, frame: &[u8]) {
+/// posted.
+fn answer_proof(server: &mut Server, frame: &[u8]) {
     // SAFETY: the posted receive's registered frame, distinct from this one.
     let answer = unsafe { std::slice::from_raw_parts_mut(server.proof_receive as *mut u8, FRAME) };
     answer.copy_from_slice(frame);
     put_u32(answer, 8, protocol::TLShareRDMAProofServer as u32);
-    match endpoint.proof {
-        ProofFault::WrongResponseNonce => answer[16] ^= 1,
-        ProofFault::WrongResponseGid => answer[64] ^= 1,
-        ProofFault::NonzeroPadding => answer[FRAME - 1] = 1,
-        _ => {}
-    }
     server.proof_send_pending = true;
     server.proof_receive_pending = true;
 }
-/// A READ, WRITE or ACK the client sent on the uplink.
-fn serve_uplink(endpoint: &Endpoint, server: &mut Server, uplink: Uplink) {
-    match uplink.kind {
-        protocol::TLShareUplinkRead => {
-            assert_eq!(uplink.ack_request, 0, "a READ follows nothing");
-            server.scheduled += uplink.length;
+/// Queues the DATA cells of `request`'s pass.
+fn send_pass(server: &mut Server, request: u64) {
+    let (start, end) = server.transactions[&request].pass;
+    server
+        .outbox
+        .extend((start..end).map(|sequence| Out::Data { request, sequence }));
+}
+/// A REQUEST the client sent: a READ, which the server answers with its
+/// first window or a refusal, or a WRITE, whose cells follow.
+fn serve_request(
+    endpoint: &Endpoint,
+    server: &mut Server,
+    id: u64,
+    request: &cell::Request,
+    writer: bool,
+) {
+    let last = if writer {
+        &mut server.last_writer_request
+    } else {
+        &mut server.last_request
+    };
+    assert!(id > *last, "request IDs ascend");
+    *last = id;
+    let lanes = endpoint.writer.load(Ordering::SeqCst) != 0;
+    match request.operation {
+        protocol::TLShareCellOperationRead => {
+            assert!(!writer, "a write lane serves no READ");
+            assert!(
+                server.write.as_ref().is_none_or(|flight| flight.writer),
+                "no READ beside a write on its channel"
+            );
+            assert!(server.transactions.len() < 2, "at most two READs at a time");
+            server.scheduled += request.length;
+            if let Some(hold) = server.keep_read.take() {
+                server.kept = Some((id, hold, false));
+            }
             if server
                 .hold_read
                 .as_ref()
-                .is_some_and(|(offset, _)| *offset == uplink.offset)
+                .is_some_and(|(offset, _)| offset.is_none_or(|at| at == request.offset))
             {
                 let (_, hold) = server.hold_read.take().unwrap();
-                server.held = Some((uplink.request, hold));
+                server.held = Some((id, hold));
             }
             // The server's preflight: a handle it serves, and a range within
             // the bytes this lane holds of the file.
-            let preflight = match server.files.get(&uplink.handle) {
+            let preflight = match server.files.get(&request.handle) {
                 None => Some(libc::EBADF as u32),
-                Some(&size) if uplink.offset > size || uplink.length > size - uplink.offset => {
+                Some(&size) if request.offset > size || request.length > size - request.offset => {
                     Some(libc::EIO as u32)
                 }
                 Some(_) => None,
@@ -958,116 +938,147 @@ fn serve_uplink(endpoint: &Endpoint, server: &mut Server, uplink: Uplink) {
                 .take()
                 .or(preflight.map(|status| (status, Damage::None)));
             server.reads += 1;
+            if let Some((status, damage)) = refused {
+                // A refusal is one FINAL, in place of the READ's first cell.
+                server.outbox.push_back(Out::Final {
+                    request: id,
+                    status,
+                    refused: true,
+                    response: None,
+                    damage,
+                    writer: false,
+                });
+                return;
+            }
             let ordinal = server.reads;
             server.transactions.insert(
-                uplink.request,
+                id,
                 Transaction {
-                    handle: uplink.handle,
-                    offset: uplink.offset,
-                    length: uplink.length,
-                    refused,
+                    handle: request.handle,
+                    offset: request.offset,
+                    length: request.length,
                     ordinal,
-                    pass: window(0, uplink.length.div_ceil(PAYLOAD)),
+                    pass: window(0, cell::cells(request.length)),
                     retries: 0,
                 },
             );
+            send_pass(server, id);
         }
-        protocol::TLShareUplinkReadAck => {
-            let transaction = server
-                .transactions
-                .get_mut(&uplink.ack_request)
-                .expect("an ACK of a READ in flight");
-            let messages = transaction.messages();
-            let (start, end) = transaction.pass;
-            // What the server's read_ack takes: a success at the pass's end,
-            // or a retry from inside the pass while retries remain.
-            if uplink.ack_status == 0 {
-                assert_eq!(uplink.ack_next, end, "a window ACK at its pass's end");
-                if end == messages {
-                    server.transactions.remove(&uplink.ack_request);
-                } else {
-                    transaction.pass = window(end, messages);
-                    transaction.retries = 0;
-                }
-            } else {
-                assert_eq!(uplink.ack_status, libc::EBADMSG as u32, "a retry ACK");
-                assert!(
-                    start <= uplink.ack_next && uplink.ack_next < end,
-                    "a retry from inside its pass"
-                );
-                assert!(
-                    u64::from(transaction.retries) < protocol::TLShareMaximumRetries as u64,
-                    "a retry the server still takes"
-                );
-                // The client checks a group of messages at once and retries
-                // from the first message of the group the server damaged.
-                if let Some(corrupt) = server.corrupt
-                    && corrupt.read == transaction.ordinal
-                {
-                    let group = corrupt.sequence / protocol::TLRangeDepth as u64
-                        * protocol::TLRangeDepth as u64;
-                    assert_eq!(uplink.ack_next, group, "the damaged message's group");
-                }
-                transaction.retries += 1;
-                transaction.pass = window(uplink.ack_next, messages);
-                server.retries += 1;
-            }
-        }
-        protocol::TLShareUplinkWrite => {
-            // The downlink receive is posted before the WRITE; no read is open.
-            assert!(server.downlink != 0 && server.write.is_none());
-            assert!(!server.awaiting_ack(), "no read is open beside a write");
+        protocol::TLShareCellOperationWrite => {
+            assert!(server.write.is_none(), "one write at a time");
+            assert_eq!(writer, lanes, "a folder's writes are on its write lane");
+            assert!(
+                writer || !server.awaiting_ack(),
+                "no read is open beside a write on its channel"
+            );
             server.writes += 1;
+            server.writer_writes += u32::from(writer);
+            let write = Write {
+                request: id,
+                handle: request.handle,
+                count: request.count,
+                length: request.length,
+            };
+            let cells = 1 + cell::cells(write.length);
             server.write = Some(Flight {
-                request: uplink,
+                write,
+                writer,
                 sent: 0,
-                data: vec![0; uplink.length as usize],
+                // The first window carries the table too.
+                window: cells.min(1 + WRITE_WINDOW),
+                answered: true,
+                data: vec![0; request.length as usize],
                 extents: Vec::new(),
             });
             endpoint.written.signal();
         }
-        kind => panic!("an unserved uplink kind {kind}"),
+        operation => panic!("an unserved operation {operation}"),
     }
 }
-/// The length of message `sequence` of the WRITE in flight on the wire.
-fn message_bytes(server: &Server, sequence: u64) -> usize {
-    let request = server.write.as_ref().expect("a WRITE in flight").request;
-    HEADER + protocol::write_payload(sequence, request.count, request.length)
-}
-/// One SEND of the WRITE in flight, checked as the server's codec would: its
-/// table, whose ranges the flight keeps, or data, copied into the write's
-/// bytes.
-fn take_data(server: &mut Server, id: u64, frame: &[u8]) {
-    let flight = server.write.as_mut().expect("a WRITE in flight");
-    let sequence = id & 0xffff_ffff;
-    let relative = protocol::write_data_offset(sequence);
-    let length = protocol::write_payload(sequence, flight.request.count, flight.request.length);
-    assert_eq!(id >> 32, flight.request.request, "the SEND's request");
-    assert_eq!(u32_at(frame, 0) as u64, protocol::TLShareDataMagic as u64);
-    assert_eq!(
-        u32_at(frame, 4) as u64,
-        protocol::TLShareProtocolVersion as u64
+/// A READ's ACK: what the server's read takes, a success at the pass's end,
+/// which asks for the next window or closes the READ, or a retry from
+/// inside the pass while retries remain.
+fn serve_ack(server: &mut Server, header: &cell::Header) {
+    let request = header.request;
+    let transaction = server
+        .transactions
+        .get_mut(&request)
+        .expect("an ACK of a READ in flight");
+    let cells = transaction.cells();
+    let (start, end) = transaction.pass;
+    assert!(
+        !server
+            .outbox
+            .iter()
+            .any(|out| matches!(out, Out::Data { request: of, .. } if *of == request)),
+        "an ACK once its pass has landed"
     );
-    assert_eq!(u64_at(frame, 8), flight.request.request);
-    assert_eq!(u64_at(frame, 16), sequence);
-    assert_eq!(u64_at(frame, 24), relative);
-    assert_eq!(u32_at(frame, 32) as usize, length);
-    let payload = &frame[HEADER..HEADER + length];
-    assert_eq!(
-        u32_at(frame, 36),
-        data_sum(&frame[..HEADER], payload),
-        "the SEND's checksum"
-    );
-    if sequence == 0 {
-        flight.extents =
-            protocol::write_extents(payload, flight.request.count, flight.request.length)
-                .expect("a valid table");
+    if header.status == 0 {
+        assert_eq!(header.sequence, end, "a window ACK at its pass's end");
+        if end == cells {
+            server.transactions.remove(&request);
+            return;
+        }
+        transaction.pass = window(end, cells);
+        transaction.retries = 0;
     } else {
-        flight.data[relative as usize..relative as usize + length].copy_from_slice(payload);
+        assert_eq!(header.status, libc::EBADMSG as u32, "a retry ACK");
+        assert!(
+            start <= header.sequence && header.sequence < end,
+            "a retry from inside its pass"
+        );
+        assert!(
+            u64::from(transaction.retries) < protocol::TLShareMaximumRetries as u64,
+            "a retry the server still takes"
+        );
+        // The Agent checks a bank's cells at once and retries from the
+        // first cell of the bank the server damaged.
+        if let Some(corrupt) = server.corrupt
+            && corrupt.read == transaction.ordinal
+        {
+            assert_eq!(
+                header.sequence,
+                corrupt.sequence / GROUP * GROUP,
+                "the damaged cell's bank"
+            );
+        }
+        transaction.retries += 1;
+        transaction.pass = window(header.sequence, cells);
+        server.retries += 1;
+    }
+    send_pass(server, request);
+}
+/// One DATA cell of the WRITE in flight, checked as the server's codec
+/// would: the cell its sequence names, its table, whose ranges the flight
+/// keeps, or data, copied into the write's bytes.
+fn take_data(server: &mut Server, header: &cell::Header, payload: &[u8]) {
+    let flight = server.write.as_mut().expect("a WRITE in flight");
+    let write = flight.write;
+    assert_eq!(header.request, write.request, "the cell's request");
+    assert_eq!(header.sequence, flight.sent, "a write's cells in order");
+    assert!(
+        flight.sent < flight.window,
+        "no cell past the window before its answer"
+    );
+    let place = cell::write_cell(write.count as usize, write.length, header.sequence);
+    assert_eq!(
+        place,
+        Some((header.offset, header.payload)),
+        "the cell's place"
+    );
+    assert!(header.intact(payload, checksum), "the cell's payload");
+    if header.sequence == 0 {
+        assert!(header.flags & CHECKED != 0, "a table is always checked");
+        flight.extents = protocol::write_extents(payload, write.count as usize, write.length)
+            .expect("a valid table");
+    } else {
+        let at = header.offset as usize;
+        flight.data[at..at + payload.len()].copy_from_slice(payload);
     }
     flight.sent += 1;
-    server.data_sends += 1;
-    server.sends.push_back(id);
+    // The window's last cell is in: the server owes its answer.
+    flight.answered = flight.sent != flight.window;
+    server.data_cells += 1;
 }
 unsafe extern "C" fn post_send(
     qp: *mut ibv_qp,
@@ -1094,45 +1105,99 @@ unsafe extern "C" fn post_send(
         assert!(wr.wr_id == 1 && sge.length as usize == FRAME && server.proof_receive != 0);
         assert_eq!(server.proof_sends, 0, "the proof sends once");
         check_proof(endpoint, frame);
-        if endpoint.proof == ProofFault::PostSendFailure {
-            return libc::ENOSPC;
-        }
         server.proof_sends += 1;
-        answer_proof(endpoint, &mut server, frame);
+        answer_proof(&mut server, frame);
         return 0;
     }
-    if wr.wr_id != protocol::TLShareUplinkWorkID as u64 {
-        // Write messages follow their WRITE frame's completed SEND, each at
-        // its own length.
-        assert!(server.write.is_some() && !server.uplink_pending);
-        assert_eq!(
-            sge.length as usize,
-            message_bytes(&server, wr.wr_id & 0xffff_ffff),
-            "the message's exact length"
-        );
-        if let Some(hold) = server.hold_send.take() {
-            drop(server);
-            hold.entered.signal();
-            assert!(hold.release.wait(5.0), "the case released the SEND");
-            return libc::EIO;
-        }
-        take_data(&mut server, wr.wr_id, frame);
-        return 0;
-    }
-    let uplink = protocol::uplink(frame, checksum).expect("a valid uplink frame");
-    // Sequence 1 follows the proof; a failed post still spent its sequence.
+    // Every SEND is one cell, within the SEND depth, and the client tops
+    // its receives up before it sends.
+    assert_eq!(sge.length as usize, CELL, "a SEND of one cell");
+    assert!(server.sends.len() < SENDS, "no more SENDs than the depth");
     assert_eq!(
-        uplink.sequence,
-        server.sequence + 1,
-        "the uplink's sequence"
+        server.receives.len(),
+        RECEIVES,
+        "the receives are posted before a SEND"
     );
-    server.sequence = uplink.sequence;
-    if server.fail_uplink != 0 {
-        return std::mem::take(&mut server.fail_uplink);
+    let header = cell::Header::decode(frame, checksum).expect("a valid cell header");
+    let channel = endpoint.channel.load(Ordering::SeqCst);
+    let writer = endpoint.writer.load(Ordering::SeqCst);
+    let writer = writer != 0 && header.channel == writer;
+    assert!(
+        writer || header.channel == channel,
+        "the channel the config named"
+    );
+    let payload = &frame[HEADER..HEADER + header.payload as usize];
+    assert!(
+        frame[HEADER + payload.len()..]
+            .iter()
+            .all(|byte| *byte == 0),
+        "a cell's padding is zero"
+    );
+    let request = (header.kind == protocol::TLShareCellKindRequest).then(|| {
+        assert!(header.intact(payload, checksum), "the request record");
+        cell::request(payload).expect("a valid request record")
+    });
+    // A post the case holds never reaches the server: the link ends there,
+    // so the cell's link sequence is not spent.
+    if header.kind == protocol::TLShareCellKindData
+        && let Some(hold) = server.hold_send.take()
+    {
+        assert!(server.write.is_some(), "a DATA cell of a write");
+        drop(server);
+        hold.entered.signal();
+        assert!(hold.release.wait(5.0), "the case released the SEND");
+        return libc::EIO;
     }
-    server.frames += 1;
-    serve_uplink(endpoint, &mut server, uplink);
-    server.uplink_pending = true;
+    // The first cell after the proof is cell 1.
+    assert_eq!(
+        header.link_sequence,
+        server.link_received.wrapping_add(1),
+        "the cell's link sequence"
+    );
+    server.link_received = header.link_sequence;
+    match header.kind {
+        protocol::TLShareCellKindRequest => {
+            server.controls += 1;
+            serve_request(
+                endpoint,
+                &mut server,
+                header.request,
+                &request.unwrap(),
+                writer,
+            );
+        }
+        protocol::TLShareCellKindAck => {
+            assert!(!writer, "a write lane acknowledges nothing");
+            server.controls += 1;
+            serve_ack(&mut server, &header);
+        }
+        protocol::TLShareCellKindData => {
+            let flight = server.write.as_ref().expect("a WRITE in flight");
+            assert_eq!(writer, flight.writer, "a write's cells on its channel");
+            take_data(&mut server, &header, payload);
+        }
+        protocol::TLShareCellKindCancel => {
+            assert!(!writer, "a write lane cancels nothing here");
+            server.controls += 1;
+            let request = header.request;
+            if server.transactions.remove(&request).is_some() {
+                server
+                    .outbox
+                    .retain(|out| !matches!(out, Out::Data { request: of, .. } if *of == request));
+                server.outbox.push_back(Out::Final {
+                    request,
+                    status: libc::ECANCELED as u32,
+                    refused: false,
+                    response: None,
+                    damage: Damage::None,
+                    writer: false,
+                });
+            }
+        }
+        kind => panic!("a cell of kind {kind} from the client"),
+    }
+    // The server has a receive for every cell: the SEND completes.
+    server.sends.push_back(wr.wr_id);
     0
 }
 fn completion(id: u64, opcode: u32, length: u32) -> ibv_wc {
@@ -1144,82 +1209,139 @@ fn completion(id: u64, opcode: u32, length: u32) -> ibv_wc {
     wc.byte_len = length;
     wc
 }
-/// The case's answer to the write pass that just sent everything.
-fn answer_write(server: &mut Server) -> Downlink {
-    let flight = server.write.as_ref().expect("a WRITE in flight");
-    let answer = server.answer.as_mut().expect("the case answers its writes");
-    answer(&flight.request, &flight.extents, flight.sent, &flight.data)
-}
-/// One received frame's bytes: data from `request`'s message `sequence`, or
-/// its refusal.
-fn fill(server: &mut Server, request: u64, id: u64, slot: &mut [u8], first: bool) {
-    let transaction = &server.transactions[&request];
-    let sequence = id & 0xffff_ffff;
-    let handle = transaction.handle;
-    let (offset, payload) = transaction.message(sequence);
-    assert_eq!(slot.len(), HEADER + payload, "the receive's exact length");
-    slot.fill(0);
-    if let Some((status, damage)) = transaction.refused {
-        let named = if first && damage == Damage::Request {
-            request ^ 1
-        } else {
-            request
-        };
-        protocol::encode_refusal(
-            slot,
-            named,
-            sequence,
-            offset,
-            payload as u32,
-            status,
-            checksum,
-        );
-        if first && damage == Damage::Checksum {
-            slot[size_of::<protocol::TLShareRefusalWire>() - 1] ^= 1;
-        }
+/// Answers the write whose window is all in: its next window's ACK, or,
+/// past its last cell, the case's FINAL.
+fn answer_write(server: &mut Server) {
+    let flight = server.write.as_mut().expect("a WRITE in flight");
+    flight.answered = true;
+    let (request, writer) = (flight.write.request, flight.writer);
+    if flight.sent < flight.cells() {
+        flight.window = (flight.window + WRITE_WINDOW).min(flight.cells());
+        let next = flight.sent;
+        server.outbox.push_back(Out::Ack {
+            request,
+            next,
+            writer,
+        });
         return;
     }
+    let answer = server.answer.as_mut().expect("the case answers its writes");
+    let last = answer(&flight.write, &flight.extents, flight.sent, &flight.data);
+    server.write = None;
+    server.outbox.push_back(Out::Final {
+        request,
+        status: u32_at(&last.response, 8),
+        refused: last.refused,
+        response: Some(last.response),
+        damage: Damage::None,
+        writer,
+    });
+}
+/// The payload of DATA cell `sequence` of the READ `request`, into `payload`:
+/// the cell's file offset.
+fn fill(server: &Server, request: u64, sequence: u64, payload: &mut [u8]) -> u64 {
+    let transaction = &server.transactions[&request];
+    let (offset, bytes) = cell::read_cell(transaction.offset, transaction.length, sequence)
+        .expect("a cell of the READ");
+    assert_eq!(payload.len(), bytes as usize);
     if let Some((lanes, lane)) = server.stripe {
         // This lane's offsets in the file's stripes.
         let (lanes, lane) = (u64::from(lanes), u64::from(lane));
         let mut filled = 0;
-        while filled < payload {
+        while filled < payload.len() {
             let position = offset + filled as u64;
             let within = position % STRIPE;
             let physical = (position / STRIPE * lanes + lane) * STRIPE + within;
-            let count = (payload - filled).min((STRIPE - within) as usize);
+            let count = (payload.len() - filled).min((STRIPE - within) as usize);
             pattern(
-                handle,
+                transaction.handle,
                 physical,
-                &mut slot[HEADER + filled..HEADER + filled + count],
+                &mut payload[filled..filled + count],
             );
             filled += count;
         }
     }
-    let ordinal = transaction.ordinal;
-    put_u32(slot, 0, protocol::TLShareDataMagic as u32);
-    put_u32(slot, 4, protocol::TLShareProtocolVersion as u32);
-    put_u64(slot, 8, request);
-    put_u64(slot, 16, sequence);
-    put_u64(slot, 24, offset);
-    put_u32(slot, 32, payload as u32);
-    let (head, rest) = slot.split_at_mut(HEADER);
-    seal(head, rest);
-    if let Some(corrupt) = &mut server.corrupt
-        && corrupt.read == ordinal
-        && corrupt.sequence == sequence
-        && corrupt.remaining > 0
-    {
-        slot[HEADER + payload / 2] ^= 0x80;
-        corrupt.remaining -= 1;
+    offset
+}
+/// Writes the next cell the server sends into `slot`, a posted receive's
+/// whole cell, on `channel`: its header sealed as the next cell of the
+/// server's link, its payload and zero padding. Whether it is a DATA cell.
+fn deliver(server: &mut Server, channel: u32, out: Out, slot: &mut [u8]) -> bool {
+    slot.fill(0);
+    let (head, body) = slot.split_at_mut(HEADER);
+    let mut spoil = None;
+    let mut wrong_sum = false;
+    let header = match out {
+        Out::Data { request, sequence } => {
+            let transaction = &server.transactions[&request];
+            let ordinal = transaction.ordinal;
+            let (_, bytes) = cell::read_cell(transaction.offset, transaction.length, sequence)
+                .expect("a cell of the READ");
+            let payload = &mut body[..bytes as usize];
+            let offset = fill(server, request, sequence, payload);
+            server.produced += u64::from(bytes);
+            if let Some(corrupt) = &mut server.corrupt
+                && corrupt.read == ordinal
+                && corrupt.sequence == sequence
+                && corrupt.remaining > 0
+            {
+                corrupt.remaining -= 1;
+                spoil = Some(bytes as usize / 2);
+            }
+            // The server checks every payload, as a sender may.
+            cell::Header::data(channel, request, sequence, offset, payload, true, checksum)
+        }
+        Out::Ack { request, next, .. } => cell::Header {
+            kind: protocol::TLShareCellKindAck,
+            channel,
+            request,
+            sequence: next,
+            ..cell::Header::default()
+        },
+        Out::Final {
+            request,
+            status,
+            refused,
+            response,
+            damage,
+            ..
+        } => {
+            let payload = response.as_ref().map_or(&[][..], |record| &record[..]);
+            body[..payload.len()].copy_from_slice(payload);
+            wrong_sum = damage == Damage::Checksum;
+            let named = if damage == Damage::Request {
+                request ^ 1
+            } else {
+                request
+            };
+            let sealed = cell::Header::data(channel, named, 0, 0, payload, false, checksum);
+            cell::Header {
+                kind: protocol::TLShareCellKindFinal,
+                status,
+                flags: sealed.flags | if refused { REFUSED } else { 0 },
+                ..sealed
+            }
+        }
+    };
+    server.link_sent = server.link_sent.wrapping_add(1);
+    header.seal(server.link_sent, head.try_into().unwrap(), checksum);
+    if wrong_sum {
+        head[HEADER - 1] ^= 1;
     }
-    server.produced += payload as u64;
+    // Damage after the checksums: the payload's no longer holds.
+    if let Some(at) = spoil {
+        body[at] ^= 0x80;
+    }
+    header.kind == protocol::TLShareCellKindData
 }
 unsafe extern "C" fn poll_cq(cq: *mut ibv_cq, limit: c_int, out: *mut ibv_wc) -> c_int {
     // SAFETY: the endpoint's completion queue.
     let endpoint = named(unsafe { (*cq).cq_context });
     // SAFETY: the endpoint's live records.
     let send = ptr::eq(cq, unsafe { &raw mut (*endpoint.records()).send });
+    if endpoint.broken.load(Ordering::SeqCst) {
+        return -1;
+    }
     let mut server = endpoint.server.lock().unwrap();
     let write = |index: usize, wc: ibv_wc| {
         // SAFETY: the caller's array of `limit` records.
@@ -1228,19 +1350,7 @@ unsafe extern "C" fn poll_cq(cq: *mut ibv_cq, limit: c_int, out: *mut ibv_wc) ->
     if send {
         if server.proof_send_pending {
             server.proof_send_pending = false;
-            let mut wc = completion(1, ibv::IBV_WC_SEND, 0);
-            if endpoint.proof == ProofFault::FailedSend {
-                wc.status = ibv::IBV_WC_WR_FLUSH_ERR;
-            }
-            write(0, wc);
-            return 1;
-        }
-        if server.uplink_pending {
-            server.uplink_pending = false;
-            write(
-                0,
-                completion(protocol::TLShareUplinkWorkID as u64, ibv::IBV_WC_SEND, 0),
-            );
+            write(0, completion(1, ibv::IBV_WC_SEND, 0));
             return 1;
         }
         let count = server.sends.len().min(limit as usize);
@@ -1251,59 +1361,35 @@ unsafe extern "C" fn poll_cq(cq: *mut ibv_cq, limit: c_int, out: *mut ibv_wc) ->
         return count as c_int;
     }
     if server.proof_receive_pending {
-        match endpoint.proof {
-            ProofFault::NoCompletion => {
-                JUMPED.store(this_thread(), Ordering::SeqCst);
-                return 0;
-            }
-            ProofFault::ClosedControl => return 0,
-            _ => {}
-        }
         server.proof_receive_pending = false;
         server.proved = true;
-        let mut wc = completion(2, ibv::IBV_WC_RECV, FRAME as u32);
-        match endpoint.proof {
-            ProofFault::WrongReceiveOpcode => wc.opcode = ibv::IBV_WC_SEND,
-            ProofFault::WrongReceiveId => wc.wr_id = 3,
-            ProofFault::ShortReceive => wc.byte_len = FRAME as u32 - 1,
-            _ => {}
-        }
-        write(0, wc);
+        write(0, completion(2, ibv::IBV_WC_RECV, FRAME as u32));
         return 1;
     }
-    if server.downlink != 0 && server.write.is_some() && server.sends.is_empty() {
-        // The server answers a pass once all of its messages were sent.
-        let answer = answer_write(&mut server);
-        // SAFETY: the posted downlink receive's registered frame, which the
-        // client lends the server until its completion.
-        let frame = unsafe { &mut *(server.downlink as *mut [u8; CONTROL]) };
-        protocol::encode_downlink(&answer, frame, checksum);
-        if answer.kind == protocol::TLShareDownlinkFinal {
-            server.write = None;
-        } else if let Some(flight) = &mut server.write {
-            flight.sent = 0;
+    if let Some(flight) = server.write.as_ref().filter(|flight| !flight.answered) {
+        // A write the case keeps open has its last cell in and no FINAL.
+        let last = flight.sent == flight.cells();
+        let kept = last
+            && match server.keep_write.take() {
+                Some((hold, entered)) if hold.release.pending() == 0 => {
+                    if !entered {
+                        hold.entered.signal();
+                    }
+                    server.keep_write = Some((hold, true));
+                    true
+                }
+                _ => false,
+            };
+        if !kept {
+            // The server answers a window once all of its cells are in.
+            answer_write(&mut server);
         }
-        server.downlink = 0;
-        write(
-            0,
-            completion(
-                protocol::TLShareDownlinkWorkID as u64,
-                ibv::IBV_WC_RECV,
-                CONTROL as u32,
-            ),
-        );
-        return 1;
-    }
-    if !server.posted.is_empty()
-        && let Some(hold) = server.hold_poll.take()
-    {
-        drop(server);
-        hold.entered.signal();
-        assert!(hold.release.wait(5.0), "the case released the poll");
-        return -1;
     }
     if let Some((request, _)) = &server.held
-        && server.posted.iter().any(|(id, ..)| id >> 32 == *request)
+        && matches!(
+            server.outbox.front(),
+            Some(Out::Data { request: of, .. } | Out::Final { request: of, .. }) if of == request
+        )
     {
         let (_, hold) = server.held.take().unwrap();
         drop(server);
@@ -1311,31 +1397,47 @@ unsafe extern "C" fn poll_cq(cq: *mut ibv_cq, limit: c_int, out: *mut ibv_wc) ->
         assert!(hold.release.wait(5.0), "the case released the READ");
         server = endpoint.server.lock().unwrap();
     }
+    // The cells of a READ the case keeps open wait for its release.
+    let kept = match server.kept.take() {
+        Some((_, hold, _)) if hold.release.pending() != 0 => None,
+        Some((request, hold, entered)) => {
+            let due = server.outbox.iter().any(|out| out.of_read(request));
+            if due && !entered {
+                hold.entered.signal();
+            }
+            server.kept = Some((request, hold, entered || due));
+            Some(request)
+        }
+        None => None,
+    };
+    // A cell lands in the oldest receive, whatever it is.
     let mut delivered = 0;
     while delivered < limit as usize {
-        let Some(index) = server
-            .posted
+        let next = server
+            .outbox
             .iter()
-            .position(|(id, _, _)| server.transactions.contains_key(&(id >> 32)))
-        else {
+            .position(|out| kept.is_none_or(|request| !out.of_read(request)));
+        let Some(next) = next else {
             break;
         };
-        let (id, address, length) = server.posted.remove(index);
-        let request = id >> 32;
-        // SAFETY: the posted receive's registered slot, which the client
-        // lends the server until its completion.
-        let slot = unsafe { std::slice::from_raw_parts_mut(address as *mut u8, length as usize) };
-        let first = id & 0xffff_ffff == 0;
-        fill(&mut server, request, id, slot, first);
-        server.delivered.push((id, address, length));
-        write(delivered, completion(id, ibv::IBV_WC_RECV, length));
-        delivered += 1;
-        // A refusal fills the first group the client posted; nothing follows.
-        if server.transactions[&request].refused.is_some()
-            && !server.posted.iter().any(|(id, ..)| id >> 32 == request)
-        {
-            server.transactions.remove(&request);
+        let Some((id, address)) = server.receives.pop_front() else {
+            break;
+        };
+        let out = server.outbox.remove(next).unwrap();
+        // SAFETY: the posted receive's registered slot, a cell long, which
+        // the client lends the server until its completion.
+        let slot = unsafe { std::slice::from_raw_parts_mut(address as *mut u8, CELL) };
+        // A write's answers go out on the channel its WRITE came on.
+        let channel = match out {
+            Out::Ack { writer: true, .. } | Out::Final { writer: true, .. } => &endpoint.writer,
+            _ => &endpoint.channel,
         }
+        .load(Ordering::SeqCst);
+        if deliver(&mut server, channel, out, slot) {
+            server.delivered.push((id, address, CELL as u32));
+        }
+        write(delivered, completion(id, ibv::IBV_WC_RECV, CELL as u32));
+        delivered += 1;
     }
     delivered as c_int
 }

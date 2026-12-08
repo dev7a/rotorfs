@@ -3,13 +3,16 @@ import OSLog
 /// The one unified-log definition site for the Swift processes and the
 /// FSKit extension. Every line carries the product subsystem, so one
 /// predicate reads a whole session back from `log show`; the extension's
-/// telemetry (`RotorFSTelemetry`) logs under the `fskit` category. The one
-/// line source outside it is the Rust core's link watcher
-/// (`CoreRust/src/link_watch.rs`, through `CoreRust/src/oslog.rs`), which
-/// runs in the extension and in the Agent with no reader or server to hand
-/// its lines to: it logs under the `link-watch` category of the same
-/// subsystem, every field public, an ended peer at the default level and a
-/// failed start as `.error`.
+/// telemetry (`RotorFSTelemetry`) logs under the `fskit` category. Two line
+/// sources are outside it, both in the Rust core, which writes through
+/// `CoreRust/src/oslog.rs` under the same subsystem, every field public.
+/// The link watcher (`CoreRust/src/link_watch.rs`) runs in the extension
+/// and in the Agent with no reader or server to hand its lines to: it logs
+/// under the `link-watch` category, an ended peer at the default level and
+/// a failed start as `.error`. The Agent's relay (`CoreRust/src/relay.rs`)
+/// logs one line under the `relay` category, as `.error`, when it stops at
+/// a hello it does not pass: the line names the rule that refused the
+/// hello, a word from a fixed list, and nothing of the hello.
 ///
 /// Levels: lifecycle is `.notice`, a failure or refusal is `.error`, and
 /// chatter is `.debug`. `.info` is not persisted by default and `.fault`

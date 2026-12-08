@@ -610,8 +610,12 @@ final class RotorFSPeerControlClient {
     }
 
     func catalog(trustID: UUID? = nil) throws -> RotorFSPeerControlCatalog {
+        // A request that names its pairing says this Mac's own ports.
         let response = try request(.catalogRequest(
-            RotorFSPeerControlCatalogRequest(trustID: trustID)))
+            RotorFSPeerControlCatalogRequest(
+                trustID: trustID,
+                ports: trustID == nil
+                    ? nil : RotorFSPeerPortLayouts.shared.localPorts())))
         guard case .catalogResponse(let catalog) = response else {
             throw unexpected(response, expected: "catalog response")
         }
@@ -1098,6 +1102,11 @@ struct RotorFSPeerControlServiceHandlers: Sendable {
     var standalonePairingAllowed: @Sendable (
         RotorFSPeerAuthenticatedContext
     ) -> Bool = { _ in false }
+    /// Takes the Thunderbolt ports a paired Mac said are its own, in a
+    /// catalog request that named its pairing.
+    var peerPorts: @Sendable (
+        RotorFSPeerAuthenticatedContext, [RotorFSPeerPort]
+    ) -> Void = { _, _ in }
 }
 
 enum RotorFSPeerControlServiceError: LocalizedError {
@@ -1141,7 +1150,17 @@ struct RotorFSPeerControlServiceHandler: Sendable {
                 message = .describeResponse(try handlers.describe(context))
             case .catalogRequest(let value):
                 try authorize(.catalog, trustID: value.trustID, context: context)
-                message = .catalogResponse(try handlers.catalog(context))
+                var catalog = try handlers.catalog(context)
+                // The ports are for a paired Mac. A catalog asked for with
+                // no pairing named, which the cable allows before there is
+                // one, carries no port list.
+                if value.trustID == nil { catalog.ports = nil }
+                // The asker's own ports, under the pairing it named and
+                // the fingerprint TLS authenticated.
+                if value.trustID != nil, let ports = value.validPorts {
+                    handlers.peerPorts(context, ports)
+                }
+                message = .catalogResponse(catalog)
             case .prepareRequest(let value):
                 try authorize(
                     .prepare, trustID: value.proposedTrustID, context: context)

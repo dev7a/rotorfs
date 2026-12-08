@@ -6,7 +6,8 @@ set -euo pipefail
 # because a sandboxed client may only reach a service whose name begins
 # with one of its own groups. The group carries the team prefix, which is
 # known only once the Agent is signed, so the service name is written here
-# from the Agent's own signed entitlements rather than checked in. The label
+# from the Agent's own signed entitlements rather than checked in. That group
+# is the first of the Agent's two; the second names its shared memory. The label
 # is the Agent's bundle identifier, the app's with `.agent` after it, and the
 # service takes the same name below the group, so a build that gives the app
 # an identifier of its own gives its Agent a job and a service of their own.

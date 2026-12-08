@@ -48,12 +48,10 @@ struct RotorFSSettingsContent: View {
 /// The Status pane: every setup item this Mac has, with its state and its
 /// remedy, and the identifier of the build that is running.
 ///
-/// The Map's card draws the same checklist only while setup is unfinished
-/// and no folder is shared, and hands the space to the SHARING list the
-/// moment everything passes — which on a first launch is a list that
-/// appears for as long as it takes the first status to land. Here it has a
-/// place that does not move, readable before anything has gone wrong and
-/// while something has.
+/// The card in the Macs view draws the same checklist only while a setup
+/// item is not done, and hands the space to the "Shared from this Mac"
+/// list the moment everything passes. Here it has a place that does not
+/// move, readable before anything has gone wrong and while something has.
 ///
 /// It is the card's own rows over the card's own model, read from the same
 /// store, so the two cannot disagree while both are on screen, and every

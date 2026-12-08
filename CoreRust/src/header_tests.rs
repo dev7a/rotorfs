@@ -14,6 +14,7 @@ fn rust() -> Vec<Constant> {
     [
         crate::broker::header_constants(),
         crate::protocol::header_constants(),
+        crate::region::header_constants(),
         crate::server::header_constants(),
         crate::volume::header_constants(),
     ]
@@ -387,6 +388,11 @@ fn darwin_values_are_the_sdks() {
             "netinet6/in6.h",
             "INET6_ADDRSTRLEN",
             crate::broker::INET6_ADDRSTRLEN,
+        ),
+        (
+            "sys/posix_shm.h",
+            "PSHMNAMLEN",
+            crate::region::TLRegionNameBytes,
         ),
     ] {
         let text = fs::read_to_string(include.join(header)).unwrap();

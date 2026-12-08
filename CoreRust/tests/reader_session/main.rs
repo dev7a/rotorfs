@@ -1,25 +1,41 @@
 //! The reader's session over wire peers, run by the reader core through its C
 //! interface: its control watch, the terminal report, the resume poll and the
-//! outcomes it reports, retirement after the stream's quiescence; the
-//! handshake's bounds, device selection, route proof and its deadline, and lane
-//! admission (handshake.rs); the terminal classes and the refusals that keep a
-//! session (terminal.rs), over a decrypted TCP server for reads and read-ahead
-//! among others (tcp.rs); a failure found while draining, a stream job's hold
-//! on its owner, cleanup of a lane family and the striped scheduler
+//! outcomes it reports (session.rs); retirement after the stream's
+//! quiescence, the control watch beside a stream, and resumes that rebuild a
+//! lane family or leave RDMA for TCP (transport.rs); the handshake's bounds,
+//! an RDMA lane whose credential names no region, the link watcher a lane's
+//! handshake starts, and the admission of read lanes and of write lanes
+//! (handshake.rs); the terminal classes and the refusals that keep a session
+//! (terminal.rs), over a decrypted TCP server for reads and read-ahead among
+//! others (tcp.rs); a failure found while draining, a stream job's hold on
+//! its owner, cleanup of a lane family and the striped scheduler
 //! (lifetime.rs); what the reader refuses before it asks, request IDs and
 //! generations, spellings, listings, folder change polls, handles and their
-//! accounting (metadata.rs); the RDMA cache, its retries and striped assembly over frames
-//! of each file's pattern (cache.rs); TCP read-ahead (read_ahead.rs); and a
-//! parallel write's assembly and accounting, and a striped read whose lane
-//! fails (writes.rs). Each reader is owned by an Objective-C
-//! object this binary defines at run time, whose dealloc destroys the core as
-//! the extension's reader does, so the core's stream jobs, watch events and
-//! resume polls hold and load a real native owner. A credential broker runs in
-//! this process, in a mkdtemp container laid out as the Agent lays out its own;
-//! the share server's side of every control channel is a Unix socket this
-//! binary serves, plainly, as past the TLS relay, and the RDMA sessions run
-//! over made-up verbs whose queue pairs this binary serves too: the route
-//! proof, READ, WRITE and their refusals (verbs.rs).
+//! accounting (metadata.rs); the RDMA cache, its retries and striped assembly
+//! over cells of each file's pattern (cache.rs); TCP read-ahead
+//! (read_ahead.rs); a parallel write's assembly and accounting, a striped
+//! read whose lane fails, and the resume poll's pace once a family lost one
+//! of its links, as the link watcher a lane's handshake starts notes it
+//! (writes.rs, handshake.rs); and an RDMA lane's attachment to the
+//! Agent's link, its cells through its port, the loss of its link and the
+//! resume that attaches again (attach.rs).
+//!
+//! Each reader is owned by an Objective-C object this binary defines at run
+//! time, whose dealloc destroys the core as the extension's reader does, so
+//! the core's stream jobs, watch events and resume polls hold and load a real
+//! native owner. A credential broker runs in this process, in a mkdtemp
+//! container laid out as the Agent lays out its own; the share server's side
+//! of every control channel is a Unix socket this binary serves, plainly, as
+//! past the TLS relay (peer.rs).
+//!
+//! An RDMA lane has no queue pair: it attaches to a link the Agent made and
+//! runs its cells through a port to the Agent. This binary is the Agent too
+//! (agent.rs): it makes each link with a link hello, makes the folder's
+//! region, hands both to the reader in its credential or its route, and
+//! relays the lane's control channel through a relay bound to the folder.
+//! The links' queue pairs are on made-up verbs, which this binary serves as
+//! the share server: the link's route proof, then READ, WRITE and their
+//! refusals in fixed-length cells (verbs.rs). No link outlives its case.
 //!
 //! The binary defines dispatch_queue_create, dispatch_after_f,
 //! dispatch_sync_f, dispatch_source_create,
@@ -45,6 +61,8 @@
 //! nothing.
 use std::fs;
 
+mod agent;
+mod attach;
 #[allow(dead_code, unused_imports)]
 #[path = "../../src/big_endian.rs"]
 mod big_endian;
@@ -53,6 +71,11 @@ mod cache;
 mod core;
 mod handshake;
 mod hooks;
+// Its definitions of IOKit serve the link watcher, which the Agent's links
+// start and a lane's handshake starts for itself. Two cases end a peer
+// interface (handshake.rs, writes.rs); what else the module offers a test is
+// not used here.
+#[allow(dead_code)]
 #[path = "../../src/iokit_hooks.rs"]
 mod iokit_hooks;
 mod lifetime;
@@ -87,9 +110,14 @@ fn main() {
         .collect();
     let mut ran = 0;
     for (name, case) in [
+        // First: it needs a process in which no link was made yet.
+        (
+            "lane_handshake_starts_the_link_watcher",
+            handshake::lane_handshake_starts_the_link_watcher as fn(),
+        ),
         (
             "watch_installation_failure",
-            session::watch_installation_failure as fn(),
+            session::watch_installation_failure,
         ),
         (
             "resume_poll_is_refused_until_armed",
@@ -152,28 +180,22 @@ fn main() {
             transport::stale_watch_event_after_rebind,
         ),
         (
-            "control_watch_rearms_after_send_failure",
-            transport::control_watch_rearms_after_send_failure,
-        ),
-        ("proof_deadline", transport::proof_deadline),
-        (
-            "lost_link_fences_the_lane",
-            transport::lost_link_fences_the_lane,
+            "control_watch_outlives_a_failed_stream",
+            transport::control_watch_outlives_a_failed_stream,
         ),
         ("configuration_bounds", handshake::configuration_bounds),
         ("invalid_selected_gids", handshake::invalid_selected_gids),
         (
-            "selected_device_is_exact_and_unique",
-            handshake::selected_device_is_exact_and_unique,
-        ),
-        ("selected_route_proof", handshake::selected_route_proof),
-        (
-            "local_rdma_error_does_not_retry",
-            handshake::local_rdma_error_does_not_retry,
+            "lane_without_a_region_is_refused",
+            handshake::lane_without_a_region_is_refused,
         ),
         (
             "lane_admission_is_unique_and_atomic",
             handshake::lane_admission_is_unique_and_atomic,
+        ),
+        (
+            "write_lane_admission_is_on_its_read_lanes_link",
+            handshake::write_lane_admission_is_on_its_read_lanes_link,
         ),
         (
             "invalid_directory_entries_fail_terminally",
@@ -192,8 +214,8 @@ fn main() {
             terminal::ambiguous_write_fails_terminally,
         ),
         (
-            "rdma_ambiguous_write_fails_terminally",
-            terminal::rdma_ambiguous_write_fails_terminally,
+            "rdma_ambiguous_write_ends_the_session",
+            terminal::rdma_ambiguous_write_ends_the_session,
         ),
         (
             "malformed_response_fails_terminally",
@@ -206,6 +228,10 @@ fn main() {
         (
             "refused_read_fails_terminally",
             terminal::refused_read_fails_terminally,
+        ),
+        (
+            "rdma_read_past_the_retry_limit_fails_terminally",
+            terminal::rdma_read_past_the_retry_limit_fails_terminally,
         ),
         (
             "rdma_write_refusal_keeps_the_session",
@@ -233,8 +259,8 @@ fn main() {
             metadata::write_admission_preserves_channel,
         ),
         (
-            "read_admission_and_invalid_frames",
-            metadata::read_admission_and_invalid_frames,
+            "read_admission_and_invalid_cells",
+            metadata::read_admission_and_invalid_cells,
         ),
         ("lookup_bom_semantics", metadata::lookup_bom_semantics),
         (
@@ -275,8 +301,8 @@ fn main() {
             metadata::handle_stat_refreshes_reader_bounds,
         ),
         (
-            "damaged_frames_retry_within_the_read",
-            cache::damaged_frames_retry_within_the_read,
+            "damaged_cells_retry_within_the_read",
+            cache::damaged_cells_retry_within_the_read,
         ),
         ("cache_keeps_files_apart", cache::cache_keeps_files_apart),
         ("striped_cache_assembly", cache::striped_cache_assembly),
@@ -300,6 +326,14 @@ fn main() {
         ),
         ("parallel_write_assembly", writes::parallel_write_assembly),
         (
+            "a_write_lane_carries_writes_beside_the_read_lane",
+            writes::a_write_lane_carries_writes_beside_the_read_lane,
+        ),
+        (
+            "a_write_lane_that_lost_its_control_ends_the_session_as_a_loss",
+            writes::a_write_lane_that_lost_its_control_ends_the_session_as_a_loss,
+        ),
+        (
             "parallel_scattered_write_assembly",
             writes::parallel_scattered_write_assembly,
         ),
@@ -316,6 +350,10 @@ fn main() {
             writes::lost_lane_link_polls_at_the_handover_pace,
         ),
         (
+            "an_idle_lane_that_lost_its_link_keeps_a_server_fault_from_ending_the_volume",
+            writes::an_idle_lane_that_lost_its_link_keeps_a_server_fault_from_ending_the_volume,
+        ),
+        (
             "resume_rebuilds_read_lane_family",
             transport::resume_rebuilds_read_lane_family,
         ),
@@ -328,8 +366,32 @@ fn main() {
             transport::rebind_replaces_rdma_route_with_tcp,
         ),
         (
-            "rdma_reproof_restarts_the_uplink",
-            transport::rdma_reproof_restarts_the_uplink,
+            "attached_lane_reads_through_its_port",
+            attach::attached_lane_reads_through_its_port,
+        ),
+        (
+            "attached_lane_writes_through_its_port",
+            attach::attached_lane_writes_through_its_port,
+        ),
+        (
+            "attached_stripe_uses_a_link_for_each_lane",
+            attach::attached_stripe_uses_a_link_for_each_lane,
+        ),
+        (
+            "attached_lane_loss_resumes_on_a_new_link",
+            attach::attached_lane_loss_resumes_on_a_new_link,
+        ),
+        (
+            "resumed_session_admits_its_write_lane_again",
+            attach::resumed_session_admits_its_write_lane_again,
+        ),
+        (
+            "stale_link_refuses_the_attach",
+            attach::stale_link_refuses_the_attach,
+        ),
+        (
+            "attach_that_is_not_bound_fails_the_handshake",
+            attach::attach_that_is_not_bound_fails_the_handshake,
         ),
     ] {
         if !chosen.is_empty() && !chosen.iter().any(|part| name.contains(part.as_str())) {
@@ -337,6 +399,12 @@ fn main() {
         }
         case();
         *broker::SPY.lock().unwrap() = None;
+        // Nothing of the Agent's outlives a case: each link went with its
+        // last folder, its queue pair destroyed and its device closed.
+        assert!(
+            peer::eventually(2.0, || verbs::open_devices() == 0),
+            "{name} left a link up"
+        );
         println!("reader session {name} ... ok");
         ran += 1;
     }

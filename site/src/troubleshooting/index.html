@@ -24,20 +24,29 @@
 <ul>
   <li>RotorFS shows <strong>Ready</strong> on the <strong>This Mac</strong> card.</li>
   <li>RDMA over Thunderbolt is on, as in <a href="../get-started/#turn-on-rdma">Get started</a>.</li>
-  <li>RotorFS is allowed under <strong>System Settings → Privacy &amp; Security → Local Network</strong>.</li>
+  <li><strong>RotorFSAgent</strong>, the name RotorFS has in that list, is on under <strong>System Settings → Privacy &amp; Security → Local Network</strong>.</li>
   <li>Both Macs run the same release of RotorFS.</li>
   <li>Both Macs have Thunderbolt 5. A Mac with Thunderbolt 4 can’t pair.</li>
 </ul>
-<p>If <strong>Pair…</strong> is dimmed on the other Mac’s card, the reason is shown under it.</p>
+<p>If <strong>Pair…</strong> is dimmed in the other Mac’s panel, the reason is shown under it.</p>
 
 <h2 id="finder-integration">Finder integration is off after an update</h2>
-<p>That’s expected: macOS turns it off whenever the app is replaced. Click <strong>Open System Settings…</strong> next to <strong>Finder integration</strong> and turn RotorFS on under <strong>File System Extensions</strong>.</p>
+<p>That’s expected: macOS turns it off whenever the app is replaced. Click <strong>Open System Settings…</strong> next to <strong>Finder integration</strong> and turn RotorFS on under <strong>File System Extensions</strong>. Until then the <strong>This Mac</strong> card shows the setup checklist in place of your shared folders, and <strong>Connect</strong> and <strong>Share Folder…</strong> are dimmed. Your folders stay shared meanwhile.</p>
+
+<h2 id="checklist-back">The setup checklist is back and my shared folders aren’t listed</h2>
+<p>The <strong>This Mac</strong> card shows the checklist whenever a setup item isn’t done, and lists your shared folders again once every item is. Your folders stay shared while the checklist is up. Finish the item it shows:</p>
+<ul>
+  <li><strong>Finder integration</strong> says <strong>Not allowed yet</strong>: click <strong>Open System Settings…</strong> and turn RotorFS on under <strong>File System Extensions</strong>.</li>
+  <li><strong>Background sharing</strong> says <strong>Not allowed yet</strong>: click <strong>Open System Settings…</strong>, scroll to <strong>Background App Activity</strong> and turn RotorFS on.</li>
+  <li><strong>Background sharing</strong> says RotorFS is waiting for Local Network permission: click <strong>Open System Settings…</strong> and turn <strong>RotorFSAgent</strong>, the name RotorFS has in that list, on under <strong>Privacy &amp; Security → Local Network</strong>. RotorFS notices the change by itself: the checklist goes away and the Macs find each other a few seconds later.</li>
+  <li><strong>Background sharing</strong> shows another message: click <strong>Try Again</strong>, or follow what the message says.</li>
+</ul>
 
 <h2 id="different-copy">Finder integration says macOS registered a different copy</h2>
 <p>macOS is using the Finder integration of another copy of RotorFS, not the one in Applications. Remove the other copies:</p>
 <ul>
-  <li>If the RotorFS disk image is still mounted, eject it.</li>
-  <li>If another copy is somewhere else, such as Downloads, move it to the Trash.</li>
+  <li>Move any other copy of RotorFS to the Trash, such as one in Downloads or one built from the source.</li>
+  <li>If the message stays, eject the RotorFS disk image if it’s still mounted.</li>
 </ul>
 <p>RotorFS checks again every two seconds while it’s open, so the message clears once macOS stops listing the other copy. If Finder integration then needs approval, turn it back on as in <a href="#finder-integration">Finder integration is off after an update</a>.</p>
 
@@ -53,8 +62,14 @@
 <p>When RotorFS doesn’t offer <strong>Reconnect</strong>, for example because its background service restarted, or because the sharing Mac changed the folder to <strong>Read Only</strong> while you had it open read and write, eject the volume if it’s still in Finder, then click <strong>Connect</strong>.</p>
 <p>A write in progress when the route went away fails and can be left partly written, and reconnecting doesn’t resend it, whether RotorFS reconnects by itself or you click <strong>Reconnect</strong>, so check files you were saving at that moment.</p>
 
-<h2 id="volume-vanished">A volume disappeared when a cable was pulled</h2>
-<p>If a Thunderbolt link goes down just as a transfer starts on it, macOS can end the RotorFS process that started the transfer. This is a macOS bug, reported to Apple. If that process held the volume on your Mac, the volume disappears as if you had ejected it: click <strong>Connect</strong> to open the folder again. If it was the background service, macOS restarts it, and the connections it held end.</p>
+<h2 id="rdma-in-use">A folder can’t use RDMA although the cable is plugged in</h2>
+<p>macOS gives each Thunderbolt port three RDMA connections, shared by all the apps on a Mac. RotorFS uses one RDMA connection per cable, and it counts against the port at each end. All the folders that the two Macs open from each other over that cable share it, in both directions. RotorFS closes it once no folder uses the cable.</p>
+<p>If other apps that use RDMA hold all of a Thunderbolt port’s RDMA connections on your Mac, RotorFS opens the folder over a slower TCP route instead. The folder’s row says <strong>Another app is using all the RDMA connections this Thunderbolt port allows, so RotorFS can’t use the faster link.</strong> Quit the app that uses RDMA on that port, then click <strong>Use Faster Link</strong> to upgrade the connection, or keep using the slower one. If the folder couldn’t connect at all, quit that app, then click <strong>Connect</strong>.</p>
+<p>If it’s the sharing Mac’s port that is full, your Mac can’t tell, and the folder’s row says only <strong>Thunderbolt is available.</strong> Quit the app that uses RDMA on the sharing Mac, then click <strong>Use Faster Link</strong>.</p>
+
+<h2 id="volume-vanished">Folders lost their connection when a cable was pulled</h2>
+<p>If a Thunderbolt link goes down just as a transfer starts on it, macOS can end RotorFS’s background service on either Mac. This is a macOS bug, reported to Apple. macOS restarts the service, and the connections it held end.</p>
+<p>If it was the service on your Mac, the folder’s row says that RotorFS restarted. Eject the volume if it’s still in Finder, then click <strong>Connect</strong>. If it was the service on the sharing Mac, the folder’s connection was interrupted, and RotorFS can reconnect it, as <a href="#interrupted">A folder says its connection was interrupted</a> describes.</p>
 
 <h2 id="file-not-found">A file created on another Mac can’t be found</h2>
 <p>When an app looks for a name on a RotorFS volume and finds nothing, macOS remembers that the name is missing. So if an app looked for a file before another Mac created it, macOS can keep reporting <code>No such file or directory</code> for it, even though the folder listing shows it.</p>

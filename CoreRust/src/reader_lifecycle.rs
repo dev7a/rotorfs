@@ -1,15 +1,14 @@
-//! Reader shutdown separates cancellation, worker completion, DMA retirement and
-//! destruction. Native hands back the RDMA owner it held after the join.
+//! Reader shutdown separates cancellation, worker completion and
+//! destruction. A lane has no queue pair of its own: once its worker joined,
+//! its port to the Agent goes, and its region is unmapped.
 use super::*;
-use crate::{resources, worker};
-use errno::{errno, set_errno};
-use std::io::Write;
+use crate::worker;
 impl Reader {
     /// Retires the session's transport: cancels its channels, stops and
-    /// invalidates every lane, joins the worker, retires the RDMA owner, its
-    /// link watch and the control watch, and drops the control. The caller
-    /// excludes foreground work; the reader and its native owner stay
-    /// borrowed through return, which may be native deallocation.
+    /// invalidates every lane, joins the worker, lets the lane's port go,
+    /// ends the control watch, and drops the control. The caller excludes
+    /// foreground work; the reader and its native owner stay borrowed
+    /// through return, which may be native deallocation.
     pub(crate) unsafe fn cleanup(&self) {
         // SAFETY: the caller's contract.
         unsafe { cleanup(ptr::from_ref(self).cast_mut()) };
@@ -58,14 +57,14 @@ unsafe fn cleanup(reader: *mut Reader) {
     }
     // SAFETY: the child snapshot owns only child leases, never the primary.
     let family = unsafe { owner.family() };
-    for child in family.children.iter() {
+    for child in family.lanes() {
         // SAFETY: snapshot retains every child; stop/cancel ALL before join.
         unsafe {
             worker::stop((*child.reader).storage().worker);
             (*child.reader).cancel();
         }
     }
-    for child in family.children.iter() {
+    for child in family.lanes() {
         // SAFETY: the snapshot keeps every sibling alive; each child enters
         // its own monitor, which no caller of cleanup holds.
         unsafe { &*child.reader }.session().invalidate();
@@ -73,34 +72,15 @@ unsafe fn cleanup(reader: *mut Reader) {
     // SAFETY: no mutable membership borrow crosses releases or the executor fence.
     unsafe {
         owner.publish_children(Vec::new());
+        owner.publish_writers(Vec::new());
         worker::join(worker);
     }
-    // SAFETY: all CPU borrowers are joined. Native clears the view and hands
-    // back the RDMA owner it held, or null; the executor no longer serves a
-    // session.
-    let retiring = unsafe { (owner.native_io.take)(owner.native) };
     // SAFETY: the reader's live worker.
     unsafe { &*worker }.detach();
-    // errno is kept across the teardown's diagnostics.
-    let saved = errno();
-    if !retiring.is_null() {
-        // SAFETY: the unique owner creation returned, with no CPU borrower or
-        // native alias left; failed destruction retains and fences the group
-        // instead of freeing active storage.
-        let result = resources::retire(unsafe { *Box::from_raw(retiring) });
-        if result.error != 0 {
-            let _ = writeln!(
-                std::io::stderr(),
-                "RDMA owner retained at stage {} (error {})",
-                result.stage,
-                result.error
-            );
-        }
-    }
-    // The queue pair is gone, so its link watch ends: a later loss of that
-    // device's peer must not fence the lane's next queue pair.
-    owner.unwatch_link();
-    set_errno(saved);
+    // The lane holds no queue pair: its port goes, and with it the mapping
+    // of its region.
+    // SAFETY: the worker joined, and the caller excludes foreground work.
+    unsafe { owner.end_port() };
     // SAFETY: the watch retires before the control socket; its source owns
     // the duplicated descriptor until its cancellation handler finishes. The
     // joined control allocation can then retire; later readiness observes no
@@ -134,8 +114,8 @@ pub unsafe extern "C" fn RotorFSReaderInvalidate(reader: *mut Reader) {
     }
 }
 /// Destroys the reader from its native owner's dealloc: cleanup joins every
-/// CPU user and retires or fences DMA before the core's allocations go, the
-/// performance page among them.
+/// CPU user and unmaps the lane's region before the core's allocations go,
+/// the performance page among them.
 ///
 /// # Safety
 /// `reader` is null or uniquely owned, and no job escapes the call.

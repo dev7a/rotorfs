@@ -139,7 +139,7 @@ impl Fixture {
                     ID,
                     HANDLE,
                     OFFSET,
-                    &[crate::client_write::Segment { bytes: b, length }],
+                    &[Segment { bytes: b, length }],
                     length,
                 )
             } else {
@@ -440,7 +440,7 @@ fn invalid_buffers_and_offsets_do_not_consume_control() {
                 ID,
                 HANDLE,
                 u64::MAX,
-                &[crate::client_write::Segment {
+                &[Segment {
                     bytes: &byte,
                     length: 1
                 }],

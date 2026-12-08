@@ -6,8 +6,15 @@
 //! responder; the connection a credential is sent on is the channel it
 //! carries, which the responder's share server serves. A refusal takes the
 //! request and closes the connection unanswered, as the Agent's does.
+//!
+//! A credential can name a folder the Agent's part of this binary attached
+//! to a link (agent.rs). Its response then carries the folder's region and
+//! the link's ID, and the connection it is sent on becomes the local end of
+//! a relay bound to the folder, as the Agent's is: the share server serves
+//! the relay's remote end.
 use crate::{
-    big_endian::{put_u32, u32_at},
+    agent::{Folder, Route},
+    big_endian::{put_u32, put_u64, u32_at},
     hooks::HANDLED,
 };
 use rotorfs_core::broker::{
@@ -50,6 +57,13 @@ pub(crate) struct Credential {
     pub(crate) server: [u8; 16],
     pub(crate) lanes: Vec<Vec<u8>>,
     pub(crate) metadata: Vec<u8>,
+    /// The write lanes' broker sockets, one for each read lane or none.
+    pub(crate) writers: Vec<Vec<u8>>,
+    /// The folder the Agent attached for an RDMA lane, whose region and
+    /// link the response names; none for authenticated TCP and for a
+    /// metadata sibling, which carry no cells, and for a credential a case
+    /// leaves without one.
+    pub(crate) folder: Option<Folder>,
 }
 impl Credential {
     /// Authenticated TCP to the share `share` of trust `trust`, writable.
@@ -67,6 +81,8 @@ impl Credential {
             server: [0; 16],
             lanes: Vec::new(),
             metadata: Vec::new(),
+            writers: Vec::new(),
+            folder: None,
         }
     }
     /// RDMA over the test route, writable.
@@ -91,6 +107,15 @@ impl Credential {
             client,
             server,
             ..Self::rdma(trust, share, b"Test")
+        }
+    }
+    /// The RDMA route the credential names, which the Agent attaches the
+    /// lane's folder over.
+    pub(crate) fn route(&self) -> Route {
+        Route {
+            device: self.device.clone(),
+            client: self.client,
+            server: self.server,
         }
     }
     fn wire(&self) -> Vec<u8> {
@@ -176,6 +201,37 @@ impl Credential {
             offset_of!(TLConnectionBrokerResponseWire, metadataSocket),
             &self.metadata,
         );
+        for (index, writer) in self.writers.iter().enumerate() {
+            text(
+                &mut wire,
+                offset_of!(TLConnectionBrokerResponseWire, writeLaneSockets)
+                    + index * TLConnectionBrokerSocketPathBytes as usize,
+                writer,
+            );
+        }
+        put_u32(
+            &mut wire,
+            offset_of!(TLConnectionBrokerResponseWire, writeLaneCount),
+            self.writers.len() as u32,
+        );
+        if let Some(folder) = &self.folder {
+            let region = folder.region();
+            text(
+                &mut wire,
+                offset_of!(TLConnectionBrokerResponseWire, regionName),
+                &region.name,
+            );
+            put_u64(
+                &mut wire,
+                offset_of!(TLConnectionBrokerResponseWire, regionBytes),
+                region.bytes,
+            );
+            text(
+                &mut wire,
+                offset_of!(TLConnectionBrokerResponseWire, linkID),
+                &region.link,
+            );
+        }
         wire
     }
 }
@@ -355,6 +411,12 @@ fn handle(mut client: UnixStream, socket: &str) {
         };
         let sent = client.write_all(&credential.wire()).is_ok();
         HANDLED.signal();
+        // The channel of a folder the Agent attached passes the Agent's
+        // relay, which binds the folder as the server's config passes.
+        let client = match &credential.folder {
+            Some(folder) if sent => folder.relay(client),
+            _ => client,
+        };
         match server {
             Some(server) if sent => {
                 thread::spawn(move || server(client));

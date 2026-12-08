@@ -20,7 +20,8 @@ enum RotorFSMenuBarPreference {
 /// publishes any notification, and `notificationAuthorization` is what
 /// macOS says about delivering them at all. Connections is how folders
 /// reconnect and which links they use. Advanced is the switches that trade
-/// processor time for speed or freshness, which most people never open.
+/// processor time or background work for speed or freshness, which most
+/// people never open.
 /// The Status pane beside them is this Mac's setup, which only the store
 /// can answer for, so it lives with the tabs that join them.
 ///
@@ -68,6 +69,17 @@ struct RotorFSAppSettingsView: View {
     @State private var autoReconnect = RotorFSAutoReconnectPreference.isEnabled()
     @State private var autoFasterLink = RotorFSAutoFasterLinkPreference.isEnabled()
     @State private var multiLink = RotorFSMultiLinkPreference.isEnabled()
+    @State private var networkPresence = RotorFSNetworkPresencePreference.isEnabled()
+    /// This Mac's Thunderbolt ports, read when the pane appears and when
+    /// RotorFS becomes active again, and the ones turned off for RotorFS.
+    var readThunderboltPorts: () -> [RotorFSThunderboltPort] = {
+        RotorFSThunderboltPorts.read() ?? []
+    }
+    @State private var readPorts: [RotorFSThunderboltPort]?
+    private var thunderboltPorts: [RotorFSThunderboltPort] {
+        readPorts ?? readThunderboltPorts()
+    }
+    @State private var portsOff = RotorFSPortPreference.receptaclesOff()
     @State private var fastReads = RotorFSFastReadsPreference.isEnabled()
     @State private var smallReads = RotorFSSmallReadsPreference.isEnabled()
     @State private var folderUpdates = RotorFSFolderUpdatesPreference.isEnabled()
@@ -197,6 +209,42 @@ struct RotorFSAppSettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            // One switch a Thunderbolt port, named by where the port is on
+            // this Mac. The footer says what a port that is off still does,
+            // and that the other Mac has a say: the two things a person
+            // would otherwise find out by surprise. The Agent reads the
+            // switches at its next poll, so nothing has to connect again.
+            let ports = thunderboltPorts
+            if !ports.isEmpty {
+                Section {
+                    ForEach(ports) { port in
+                        Toggle(isOn: Binding(
+                            get: { !portsOff.contains(port.receptacle) },
+                            set: { allowed in
+                                RotorFSPortPreference.setAllowed(
+                                    allowed, receptacle: port.receptacle)
+                                portsOff = RotorFSPortPreference.receptaclesOff()
+                            })) {
+                            // One line a port: the pane has to fit a
+                            // notebook's three under the other switches.
+                            HStack(spacing: 8) {
+                                Text(RotorFSThunderboltPorts.name(of: port))
+                                if port.isLinked {
+                                    Text(Self.portLinked)
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text(Self.portsHeader)
+                } footer: {
+                    Text(Self.portsFooter)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             case .advanced:
             // The footer says what the switch costs: the cores it takes,
             // and only while another Mac reads. The Agent's read lanes read
@@ -252,6 +300,22 @@ struct RotorFSAppSettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            // The footer says what the switch shows and what it costs: a
+            // look once a minute for each paired Mac that is not online,
+            // which a sleeping Mac may wake for. The App reads the switch
+            // before each look, so the next one follows it.
+            Section {
+                Toggle("Look for paired Macs on the network", isOn: Binding(
+                    get: { networkPresence },
+                    set: { enabled in
+                        RotorFSNetworkPresencePreference.setEnabled(enabled)
+                        networkPresence = RotorFSNetworkPresencePreference.isEnabled()
+                    }))
+            } footer: {
+                Text(Self.networkPresenceFooter)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             // The footer says what the switch fixes, what happens without it,
             // and what it costs: a check every 5 seconds for as long as a
             // folder from another Mac is connected, and that Mac's watch of
@@ -295,6 +359,16 @@ struct RotorFSAppSettingsView: View {
 
     static let multiLinkFooter =
         "Folders from a Mac on more than one Thunderbolt cable use up to four of them at once. Applies after you eject and connect again."
+
+    static let networkPresenceFooter =
+        "Looks on Ethernet or Wi-Fi once a minute, which may wake a sleeping Mac."
+
+    static let portsHeader = "Thunderbolt ports RotorFS can use"
+
+    static let portLinked = "Cable connected"
+
+    static let portsFooter =
+        "A cable carries folders only if both Macs have its port on. With a port off, RotorFS leaves its cable to other apps, and still finds and pairs with Macs on it."
 
     static let fastReadsFooter =
         "Other Macs read this Mac\u{2019}s folders faster. Uses up to two more processor cores for each Thunderbolt link while they read."
@@ -376,6 +450,9 @@ struct RotorFSAppSettingsView: View {
         autoReconnect = RotorFSAutoReconnectPreference.isEnabled()
         autoFasterLink = RotorFSAutoFasterLinkPreference.isEnabled()
         multiLink = RotorFSMultiLinkPreference.isEnabled()
+        networkPresence = RotorFSNetworkPresencePreference.isEnabled()
+        readPorts = readThunderboltPorts()
+        portsOff = RotorFSPortPreference.receptaclesOff()
         fastReads = RotorFSFastReadsPreference.isEnabled()
         smallReads = RotorFSSmallReadsPreference.isEnabled()
         folderUpdates = RotorFSFolderUpdatesPreference.isEnabled()
@@ -389,7 +466,7 @@ struct RotorFSAppSettingsView: View {
 ///
 /// A `SettingsLink` opens nothing from there while RotorFS is not the
 /// active app, and that is the ordinary state of a menu bar extra: after a
-/// login launch the app has never been active, and with the Map closed
+/// login launch the app has never been active, and with the window closed
 /// nothing makes it active. Asking for the Settings scene and activating
 /// brings the window up key from exactly that state, and equally when a
 /// RotorFS window is already in front.

@@ -292,6 +292,15 @@ private struct RotorFSTestHostedShareLauncher: RotorFSHostedShareLaunching {
     }
 }
 
+/// A number a test and the closures it hands out share.
+private final class RotorFSTestCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var held = 0
+    var value: Int { lock.withLock { held } }
+    func set(_ value: Int) { lock.withLock { held = value } }
+    func add(_ amount: Int) { lock.withLock { held += amount } }
+}
+
 /// A hosted connection for tests: the hosted mock's connection session
 /// runs as a child on one socket pair, so the supervisor's hosted-connection
 /// paths see the same event and control protocol; a stop request is a
@@ -305,12 +314,19 @@ private final class RotorFSTestHostedConnectionHandle:
     private var exited = false
     private var finished = false
     private var holdStop = false
+    private var devices: [String] = []
     private var stopTimes: [UInt64] = []
     private var waitDeadlines: [UInt64] = []
     let stopObserved = DispatchSemaphore(value: 0)
     // A marked shutdown caller repeats the stop outside the supervisor queue.
     // Keep that administrative repeat out of the observed retry sequence.
     let administrativeStopQueueKey = DispatchSpecificKey<Bool>()
+
+    /// The RDMA devices the test says the session's lanes run over.
+    var linkDevices: [String] {
+        get { condition.withLock { devices } }
+        set { condition.withLock { devices = newValue } }
+    }
 
     var holdsStopRequests: Bool {
         get { condition.withLock { holdStop } }
@@ -392,7 +408,7 @@ private final class RotorFSTestHostedConnectionHandle:
 }
 
 /// Collects a child's stderr to its end so the exit report carries the
-/// session's own error text, as launchd's StandardErrorPath did.
+/// session's own error text.
 private final class RotorFSTestErrorTextCapture: @unchecked Sendable {
     private let handle: FileHandle
     private let finished = DispatchSemaphore(value: 0)
@@ -502,6 +518,8 @@ private final class RotorFSTestHostedPeerControlHandle:
 private final class RotorFSTestHostedPeerControlLauncher:
     RotorFSHostedPeerControlLaunching, @unchecked Sendable
 {
+    /// The listener the launcher's own denial names.
+    static let firstDeniedListener = UUID()
     private let lock = NSLock()
     private var contexts: [RotorFSHostedPeerControlContext] = []
     private var latestHandleValue: RotorFSTestHostedPeerControlHandle?
@@ -549,7 +567,8 @@ private final class RotorFSTestHostedPeerControlLauncher:
             DispatchQueue.global(qos: .utility).asyncAfter(
                 deadline: .now() + .milliseconds(50)
             ) {
-                context.localNetworkPermissionRequired(interfaceName)
+                context.localNetworkPermissionRequired(
+                    interfaceName, Self.firstDeniedListener)
             }
         }
         handle.run(exitImmediately: exitDetail, onExit: onExit)
@@ -1754,6 +1773,7 @@ private enum RotorFSServiceTests {
         try verifyFIFOGateRelease(root: root)
         try verifyInventoryHookReleasesOnOpen(root: root)
         try verifyHostedHelper()
+        try verifyHostedLinkAttachDeadline()
         try verifyHostsStopAtTheIdentity(root: root)
         try verifyControlClientRequirementAdmitsOnlyTheApp()
         try verifySelectedShareFolderGrant()
@@ -3557,10 +3577,11 @@ private enum RotorFSServiceTests {
 
         setenv(
             "ROTORFS_TEST_SERVICE_PEER_CONTROL_DENY_LOCAL_NETWORK", "en0", 1)
+        let deniedListenerLauncher = RotorFSTestHostedPeerControlLauncher()
         let deniedListenerSupervisor = RotorFSShareSupervisor(
             hostedShareLauncher: RotorFSTestHostedShareLauncher(mockURL: bundledMockURL),
             hostedConnectionLauncher: RotorFSTestHostedConnectionLauncher(mockURL: bundledMockURL),
-            hostedPeerControlLauncher: RotorFSTestHostedPeerControlLauncher(),
+            hostedPeerControlLauncher: deniedListenerLauncher,
             inventoryProvider: RotorFSTestInventoryProvider(),
                 connectionExactMountInspector: testExactMountIsPresent)
         try check(
@@ -3571,6 +3592,47 @@ private enum RotorFSServiceTests {
             return status.peerControl.state == .running &&
                 status.peerControl.detail ==
                     RotorFSLocalNetworkPermission.guidance
+        }
+        // A second listener waits too, then the first is allowed: the
+        // guidance stays until no listener waits, and then goes while
+        // the same server keeps running.
+        guard let deniedListenerContext = deniedListenerLauncher.latestContext
+        else {
+            throw TestFailure(
+                description:
+                    "the denied listener's server was not launched")
+        }
+        let secondListener = UUID()
+        deniedListenerContext.localNetworkPermissionRequired(
+            "en1", secondListener)
+        deniedListenerContext.localNetworkPermissionRestored(
+            "en0", RotorFSTestHostedPeerControlLauncher.firstDeniedListener)
+        deniedListenerContext.localNetworkPermissionRestored("en9", UUID())
+        // The supervisor takes these on its serial queue, ahead of the
+        // status read below.
+        try check(
+            deniedListenerSupervisor.status().status.peerControl.detail ==
+                RotorFSLocalNetworkPermission.guidance,
+            "the guidance stays while another listener still waits for Local Network permission")
+        // The second listener is replaced on its interface while the
+        // permission is still denied. The replacement reports its
+        // denial before the cancelled listener's last report arrives,
+        // and that late report leaves the replacement's denial alone.
+        let replacementListener = UUID()
+        deniedListenerContext.localNetworkPermissionRequired(
+            "en1", replacementListener)
+        deniedListenerContext.localNetworkPermissionRestored(
+            "en1", secondListener)
+        try check(
+            deniedListenerSupervisor.status().status.peerControl.detail ==
+                RotorFSLocalNetworkPermission.guidance,
+            "a replaced listener's last report leaves the guidance of the listener that replaced it")
+        deniedListenerContext.localNetworkPermissionRestored(
+            "en1", replacementListener)
+        try waitUntil("the guidance goes once macOS allows the listeners") {
+            let status = deniedListenerSupervisor.status().status
+            return status.peerControl.state == .running &&
+                status.peerControl.detail == nil
         }
         deniedListenerSupervisor.shutdown()
         try waitUntil("denied-listener supervisor stops") {
@@ -4116,6 +4178,28 @@ private enum RotorFSServiceTests {
                 RotorFSNotificationPreference.applicationGroupInfoDictionaryKey ==
                 "RotorFSIPCApplicationGroup",
             "the Notifications preference defaults to enabled and lives in the App Group suite")
+        // The shared-memory group has a key of its own, in the Agent's and
+        // the extension's Info.plist. A sandboxed shared memory name is the
+        // group, a slash and the object's name in 31 bytes, so the group's
+        // length is pinned with its spelling. An unsigned build's key holds
+        // the suffix without a team, which names no group, and neither does
+        // this test's own bundle.
+        let sharedMemoryGroup =
+            RotorFSSharedMemoryGroup.identifier(from: "TEAMID1234.rotorfs")
+        try check(
+            RotorFSSharedMemoryGroup.infoDictionaryKey ==
+                "RotorFSSharedMemoryGroup" &&
+                sharedMemoryGroup == "TEAMID1234.rotorfs" &&
+                31 - (sharedMemoryGroup?.utf8.count ?? 31) - 1 == 12 &&
+                RotorFSSharedMemoryGroup.identifier(from: "rotorfs") == nil &&
+                RotorFSSharedMemoryGroup.identifier(from: ".rotorfs") == nil &&
+                RotorFSSharedMemoryGroup.identifier(
+                    from: "TEAMID1234.com.dev7a.RotorFS.ipc") == nil &&
+                RotorFSSharedMemoryGroup.identifier(from: "") == nil &&
+                RotorFSSharedMemoryGroup.identifier(from: nil) == nil &&
+                RotorFSSharedMemoryGroup.identifier(from: 7) == nil &&
+                RotorFSSharedMemoryGroup.identifier(in: .main) == nil,
+            "the shared-memory group is read from its own Info.plist key and leaves a name 12 bytes")
         // Only this process can ask macOS whether its notifications are
         // delivered, so the answer is remembered for the status reply. The
         // App reads these exact words.
@@ -4672,6 +4756,16 @@ private enum RotorFSServiceTests {
         try check(
             !reply.success,
             "report one uncertain share while activating an exact trust epoch")
+        // The reply names the trust and the share for the log. A person
+        // is shown RFS-435's sentence in its place.
+        try check(
+            (reply.message ?? "").contains(
+                thirdTrustID.uuidString.lowercased()) &&
+                RotorFSReportCode.matching(reply.message ?? "")?.code ==
+                    "RFS-435" &&
+                RotorFSReportCode.display(reply.message ?? "") ==
+                    RotorFSReportCode.shownAs["RFS-435"],
+            "an incomplete reconciliation is shown as its authored sentence")
         var peerControlRequests = try controlRequests(at: controlLogURL)
         let activationRequests = Array(peerControlRequests.suffix(2))
         try check(
@@ -5280,7 +5374,7 @@ private enum RotorFSServiceTests {
                 mountedStopStatus.connection.mounted,
             "Stop refuses a mounted connection and leaves it running")
         // The refusal proves nothing about the mount, so it must not fence
-        // Connect the way an unproved Stop once did.
+        // Connect: after the eject, Connect starts the connection again.
         try ejectConnection("the UUID connection")
         reply = supervisor.startConnection(id: sharedID)
         try check(reply.success, "restart the UUID connection after its eject")
@@ -5739,6 +5833,112 @@ private enum RotorFSServiceTests {
             try check(RotorFSMultiLinkPreference.sessionPolicy(in: policyDefaults) == expected,
                       "a fresh session snapshots the one switch from its source preference")
         }
+        // "Use for RotorFS", one switch a Thunderbolt port, stored against
+        // the receptacle the hardware numbers, which a restart cannot
+        // rename: every port is on until the user turns one off, and
+        // turning the last one back on leaves nothing stored.
+        try check(RotorFSPortPreference.receptaclesOff(in: policyDefaults).isEmpty &&
+                  RotorFSPortPreference.isAllowed(receptacle: 3, in: policyDefaults) &&
+                  policyDefaults.object(forKey: RotorFSPortPreference.key) == nil,
+                  "every Thunderbolt port carries folders unless the user turned it off")
+        RotorFSPortPreference.setAllowed(false, receptacle: 3, in: policyDefaults)
+        RotorFSPortPreference.setAllowed(false, receptacle: 1, in: policyDefaults)
+        try check(RotorFSPortPreference.receptaclesOff(in: policyDefaults) == [1, 3] &&
+                  !RotorFSPortPreference.isAllowed(receptacle: 3, in: policyDefaults) &&
+                  RotorFSPortPreference.isAllowed(receptacle: 2, in: policyDefaults) &&
+                  policyDefaults.array(forKey: RotorFSPortPreference.key) as? [Int] == [1, 3],
+                  "a port's switch is stored against its receptacle")
+        let somePorts = [
+            RotorFSThunderboltPort(receptacle: 1, interfaceName: "en5", isLinked: true),
+            RotorFSThunderboltPort(receptacle: 2, interfaceName: "en6", isLinked: true),
+        ]
+        try check(RotorFSPortPreference.interfacesOff(
+                    ports: somePorts, in: policyDefaults) == ["en5"],
+                  "a receptacle that is off names its interface as macOS names it now, and one this Mac does not show names none")
+        // The Agent's reading: the preference each time, the registry only
+        // when the preference changed or the interfaces did, and the core
+        // told only when the ports that are off changed.
+        final class Held<Value>: @unchecked Sendable {
+            private let lock = NSLock()
+            private var held: Value
+            init(_ value: Value) { held = value }
+            var value: Value {
+                lock.lock()
+                defer { lock.unlock() }
+                return held
+            }
+            func set(_ value: Value) {
+                lock.lock()
+                held = value
+                lock.unlock()
+            }
+        }
+        let registryReads = Held(0)
+        let namedPorts = Held(somePorts)
+        let coreCalls = Held([[String]]())
+        let registryUnreadable = Held(false)
+        let folderPorts = RotorFSFolderPorts(
+            ports: {
+                registryReads.set(registryReads.value + 1)
+                return registryUnreadable.value ? nil : namedPorts.value
+            },
+            defaults: { UserDefaults(suiteName: policySuite) })
+        let retireCalls = Held(0)
+        folderPorts.install(
+            core: { coreCalls.set(coreCalls.value + [$0]) },
+            retire: { retireCalls.set(retireCalls.value + 1) },
+            linksUp: { 3 })
+        try check(retireCalls.value == 1 && folderPorts.linksUp() == 3,
+                  "a starting Agent retires the links of the ports that are off, having no folder to hand over")
+        try check(folderPorts.interfacesOff == ["en5"] &&
+                  folderPorts.devicesOff == ["rdma_en5"] &&
+                  coreCalls.value == [["rdma_en5"]] && registryReads.value == 1,
+                  "a starting Agent hands the core the ports that are off")
+        try check(!folderPorts.refresh(interfacesChanged: false) &&
+                  registryReads.value == 1 && coreCalls.value.count == 1,
+                  "a poll that finds the preference unchanged reads no registry and tells the core nothing")
+        // macOS names the ports again: the same receptacle, another name.
+        namedPorts.set([
+            RotorFSThunderboltPort(receptacle: 1, interfaceName: "en9", isLinked: true),
+            RotorFSThunderboltPort(receptacle: 2, interfaceName: "en5", isLinked: true),
+        ])
+        try check(folderPorts.refresh(interfacesChanged: true) &&
+                  folderPorts.interfacesOff == ["en9"] &&
+                  coreCalls.value.last == ["rdma_en9"],
+                  "the switch follows its receptacle when macOS names the ports again")
+        try check(!folderPorts.refresh(interfacesChanged: true) &&
+                  coreCalls.value.count == 2,
+                  "an interface change that moves no port tells the core nothing")
+        RotorFSPortPreference.setAllowed(false, receptacle: 2, in: policyDefaults)
+        try check(folderPorts.refresh(interfacesChanged: false) &&
+                  folderPorts.devicesOff == ["rdma_en5", "rdma_en9"] &&
+                  coreCalls.value.last == ["rdma_en5", "rdma_en9"],
+                  "a port the user turned off is off at the next poll")
+        // A registry that cannot be read says nothing about any port: the
+        // ports that were off stay off, the core is told nothing, and the
+        // next reading is taken as if this one had not happened.
+        registryUnreadable.set(true)
+        RotorFSPortPreference.setAllowed(true, receptacle: 2, in: policyDefaults)
+        let callsBeforeFailure = coreCalls.value.count
+        try check(!folderPorts.refresh(interfacesChanged: false) &&
+                  !folderPorts.refresh(interfacesChanged: true) &&
+                  folderPorts.devicesOff == ["rdma_en5", "rdma_en9"] &&
+                  coreCalls.value.count == callsBeforeFailure,
+                  "a registry that cannot be read turned a port on for folders")
+        registryUnreadable.set(false)
+        try check(folderPorts.refresh(interfacesChanged: false) &&
+                  folderPorts.devicesOff == ["rdma_en9"] &&
+                  coreCalls.value.last == ["rdma_en9"],
+                  "the reading after a failed one must be taken, though the preference has not changed since")
+        for receptacle in [1, 2, 3] {
+            RotorFSPortPreference.setAllowed(true, receptacle: receptacle, in: policyDefaults)
+        }
+        let readsBefore = registryReads.value
+        try check(folderPorts.refresh(interfacesChanged: false) &&
+                  folderPorts.interfacesOff.isEmpty && coreCalls.value.last == [] &&
+                  registryReads.value == readsBefore &&
+                  policyDefaults.object(forKey: RotorFSPortPreference.key) == nil,
+                  "every port on again stores nothing, reads no registry and tells the core none is off")
         // The App writes the fastReads switch through UserDefaults; the
         // Agent's read lanes read the same key through CFPreferences, from
         // the same suite.
@@ -7440,6 +7640,39 @@ private enum RotorFSServiceTests {
                     client.cancel()
                 },
                 released: { released == nil }))
+    }
+
+    /// The Agent's attach of a lane carries its request's deadline into
+    /// the core (`RotorFSLinkConfig.deadline`). No link is up to this peer,
+    /// so the attach opens a channel for a link hello, and this host's
+    /// connect refuses the address at once: its scope names an interface
+    /// this Mac has not. With a deadline that has passed the attach opens
+    /// no channel, and answers `ETIMEDOUT` in place of the connect's error,
+    /// with no attachment and no region.
+    private static func verifyHostedLinkAttachDeadline() throws {
+        let (identity, fingerprint) = try inMemoryTLSIdentity()
+        let links = TLAgentLinks.hosted(stop: TLEngineStopFlag())
+        let regionName = "/rfs-svc-\(getpid())"
+        func attach(deadline: Double) -> Int32 {
+            let attached = links.attach(TLLinkAttachRequest(
+                address: "fe80::1%rfsnone0", port: 9, device: "rdma_en0",
+                peerFingerprint: fingerprint.rawValue,
+                localGID: Data([0xfe, 0x80] + [UInt8](repeating: 0, count: 13) + [1]),
+                remoteGID: Data([0xfe, 0x80] + [UInt8](repeating: 0, count: 13) + [2]),
+                trustID: UUID(), shareID: UUID(), regionName: regionName,
+                identity: identity, deadline: deadline, writes: false))
+            let leftBehind = regionName.withCString { shm_unlink($0) } == 0
+            return attached.attachment.folder == nil && !leftBehind
+                ? attached.code : -1
+        }
+        let unbounded = attach(deadline: 0)
+        try check(
+            unbounded == ENXIO,
+            "an attach with no link up asks its host for a channel: \(unbounded)")
+        let late = attach(deadline: TLCredentialAnswerPolicy.now() - 1)
+        try check(
+            late == ETIMEDOUT,
+            "an attach whose deadline has passed opens no channel: \(late)")
     }
 
     /// A TLS identity built in memory and its certificate's fingerprint.
@@ -10037,6 +10270,7 @@ private enum RotorFSServiceTests {
         defer {
             unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_HANDOVER_REFUSE")
             try? FileManager.default.removeItem(at: refuseHandover)
+            unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_QUEUE_PAIRS_TAKEN")
             unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_SHARDING_POLICY")
             unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_FAIL")
             unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
@@ -10078,6 +10312,25 @@ private enum RotorFSServiceTests {
         automatic.setEnabled(false)
         let connectionLauncher = RotorFSTestHostedConnectionLauncher(
             mockURL: mockURL)
+        // The ports that are off for folders, with the core stood in for:
+        // how many links are up on them, and how often they were retired.
+        let portSuite = "com.dev7a.RotorFS.tests.port-handover." + UUID().uuidString
+        defer {
+            UserDefaults(suiteName: portSuite)?
+                .removePersistentDomain(forName: portSuite)
+        }
+        let portLinksUp = RotorFSTestCounter()
+        let portRetires = RotorFSTestCounter()
+        let folderPorts = RotorFSFolderPorts(
+            ports: {
+                [RotorFSThunderboltPort(
+                    receptacle: 1, interfaceName: "en5", isLinked: true)]
+            },
+            defaults: { UserDefaults(suiteName: portSuite) })
+        folderPorts.install(
+            core: { _ in },
+            retire: { portRetires.add(1) },
+            linksUp: { portLinksUp.value })
         let supervisor = RotorFSShareSupervisor(
             hostedShareLauncher: RotorFSTestHostedShareLauncher(
                 mockURL: mockURL),
@@ -10095,8 +10348,16 @@ private enum RotorFSServiceTests {
                 delays: [600], windowSeconds: 3_600,
                 settleSeconds: 0.1, notificationHoldSeconds: 30,
                 flapWindowSeconds: 600),
-            interfaceChangeWatcherFactory: automatic.factory)
+            interfaceChangeWatcherFactory: automatic.factory,
+            folderPorts: folderPorts,
+            folderPortHandoverSeconds: 6)
         defer { supervisor.shutdown() }
+        func turnPort(on: Bool) throws {
+            RotorFSPortPreference.setAllowed(
+                on, receptacle: 1, in: UserDefaults(suiteName: portSuite))
+            try check(supervisor.reload().success,
+                      "the App's poll reads the ports again")
+        }
         try check(supervisor.activate().success,
                   "activate the upgrade fixture")
         let itemID = connection.id.uuidString.lowercased()
@@ -10125,6 +10386,9 @@ private enum RotorFSServiceTests {
         try check(
             current().connection.multiLink == true,
             "the status says the volume reads across several links")
+        try check(
+            current().detail == nil,
+            "a volume over the cable carries no note: \(current().detail ?? "nil")")
 
         // A volume that keeps its session: the press hears why, and the
         // connection runs on, the same session over the same route.
@@ -10148,6 +10412,9 @@ private enum RotorFSServiceTests {
 
         // Handed over: the resume starts as soon as the session ended, and
         // the volume comes back over the route it chose, with no banner.
+        // Its Thunderbolt port has no RDMA queue pair to give, so that
+        // route is over the network, and the session says why.
+        setenv("ROTORFS_TEST_SERVICE_CONNECTION_QUEUE_PAIRS_TAKEN", "true", 1)
         let moved = supervisor.upgradeConnection(id: connection.id)
         try check(moved.success,
                   "the handover answers the press: \(moved.message ?? "nil")")
@@ -10164,6 +10431,82 @@ private enum RotorFSServiceTests {
         try check(
             current().connection.multiLink == true,
             "the resumed volume keeps the policy it was mounted with")
+        // The folder runs, and its status says why it is not on the cable:
+        // the catalog's sentence, which the row shows with its code.
+        try check(
+            current().detail == RotorFSQueuePairsUnavailable.message &&
+                current().detail.flatMap(RotorFSReportCode.matching)?.code ==
+                    "RFS-434",
+            "a volume downgraded for want of a queue pair says why: \(current().detail ?? "nil")")
+        // The next resume finds a queue pair: the note goes with the route.
+        unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_QUEUE_PAIRS_TAKEN")
+        let again = supervisor.upgradeConnection(id: connection.id)
+        try check(again.success,
+                  "the second handover answers the press: \(again.message ?? "nil")")
+        try waitUntil("the second resume takes the handed-over volume") {
+            let status = current()
+            return (try? launches("reconnect")) == 2 &&
+                status.state == .running && status.interruption == nil &&
+                status.connection.mounted
+        }
+        try check(
+            current().detail == nil,
+            "the note outlived the session it described: \(current().detail ?? "nil")")
+
+        // A port that goes off under a running folder: the folder is
+        // handed over before the port's links are retired, and they are
+        // retired as soon as none is up on it.
+        try check(portRetires.value == 1, "the starting Agent's retire")
+        connectionLauncher.latestHandle?.linkDevices = ["rdma_en5", "rdma_en6"]
+        portLinksUp.set(1)
+        try turnPort(on: false)
+        try waitUntil("the folder on the port that went off is handed over") {
+            let status = current()
+            return (try? launches("reconnect")) == 3 &&
+                status.state == .running && status.interruption == nil
+        }
+        try check(portRetires.value == 1 && interruptions.snapshot.isEmpty,
+                  "a link that is still up on the port is not retired, and nothing is posted")
+        portLinksUp.set(0)
+        try waitUntil("the port's links retire once none is up") {
+            portRetires.value == 2
+        }
+        // On again: nothing waits, and whatever was retired is forgotten.
+        try turnPort(on: true)
+        try check(portRetires.value == 3, "a port that comes on retires at once")
+        // A folder on other ports is left alone.
+        connectionLauncher.latestHandle?.linkDevices = ["rdma_en6"]
+        try turnPort(on: false)
+        try check(portRetires.value == 4 && (try launches("reconnect")) == 3 &&
+                    current().state == .running,
+                  "a folder that does not run over the port is not handed over")
+        try turnPort(on: true)
+        // A folder that keeps its session keeps the links up: they are
+        // retired when the wait is over.
+        connectionLauncher.latestHandle?.linkDevices = ["rdma_en5"]
+        portLinksUp.set(1)
+        try check(
+            FileManager.default.createFile(
+                atPath: refuseHandover.path, contents: Data()),
+            "have the volume refuse the port's handover")
+        try turnPort(on: false)
+        try check(portRetires.value == 5, "the links wait for the folder")
+        try waitUntil("the wait for a folder that did not leave ends") {
+            portRetires.value == 6
+        }
+        try check((try launches("reconnect")) == 3,
+                  "the folder that refused was not resumed")
+        try FileManager.default.removeItem(at: refuseHandover)
+        portLinksUp.set(0)
+        try turnPort(on: true)
+        try waitUntil("the refused handover is answered") {
+            supervisor.upgradeConnection(id: connection.id).success
+        }
+        try waitUntil("the volume is back after the last handover") {
+            let status = current()
+            return (try? launches("reconnect")) == 4 &&
+                status.state == .running && status.interruption == nil
+        }
 
         // A session claiming a handover nobody asked for is not believed.
         setenv(
@@ -10189,7 +10532,7 @@ private enum RotorFSServiceTests {
         }
         try check(
             current().interruption?.cause != .handover &&
-                (try launches("reconnect")) == 1,
+                (try launches("reconnect")) == 4,
             "an unasked handover is not believed and starts no resume")
     }
 
@@ -10405,6 +10748,11 @@ private enum RotorFSServiceTests {
         let automatic = RotorFSTestAutomaticReconnectFixture()
         // Off: an upgrade's resume is the upgrade's own, not the ladder's.
         automatic.setEnabled(false)
+        let portSuite = "com.dev7a.RotorFS.tests.port-notice." + UUID().uuidString
+        defer {
+            UserDefaults(suiteName: portSuite)?
+                .removePersistentDomain(forName: portSuite)
+        }
         let links = RotorFSTestFasterLinkFixture(
             trust: peer, peersURL: peersURL)
         let connectionLauncher = RotorFSTestHostedConnectionLauncher(
@@ -10430,7 +10778,13 @@ private enum RotorFSServiceTests {
             interfaceChangeWatcherFactory: automatic.factory,
             automaticFasterLinkEnabled: { links.isEnabled },
             automaticFasterLinkSchedule: RotorFSAutomaticFasterLinkSchedule(
-                lookDelays: [0.05, 0.6]))
+                lookDelays: [0.05, 0.6]),
+            folderPorts: RotorFSFolderPorts(
+                ports: {
+                    [RotorFSThunderboltPort(
+                        receptacle: 1, interfaceName: "en5", isLinked: true)]
+                },
+                defaults: { UserDefaults(suiteName: portSuite) }))
         defer { supervisor.shutdown() }
         try check(supervisor.activate().success,
                   "activate the faster-link fixture")
@@ -10692,6 +11046,66 @@ private enum RotorFSServiceTests {
         try waitUntil("the folder's connection is upgraded to the cable again") {
             settled(raced + 2, transport: "authenticated_tcp")
         }
+
+        // The other Mac says one of its Thunderbolt ports went off: its
+        // links there are about to be retired, so this Mac's folders from
+        // it that run over the cable are handed over first. The looks the
+        // change starts are switched off, so each move counted is this.
+        links.setEnabled(false)
+        func listed(_ receptacle: Int, off: Bool) -> RotorFSPeerPort {
+            RotorFSPeerPort(
+                receptacle: receptacle, face: nil, slot: nil,
+                linkLayerAddress: nil, isOff: off)
+        }
+        func landed(_ moved: Int) -> Bool {
+            let status = current()
+            return (try? moves()) == moved && status.state == .running &&
+                status.interruption == nil && !status.movingToFasterLink
+        }
+        connectionLauncher.latestHandle?.linkDevices = ["rdma_en6"]
+        // The first list says what is off there, and moves nothing.
+        RotorFSPeerPortLayouts.shared.record(fingerprint: peer.fingerprint, ports: nil)
+        RotorFSPeerPortLayouts.shared.record(
+            fingerprint: peer.fingerprint,
+            ports: [listed(1, off: false), listed(2, off: true)])
+        _ = supervisor.status()
+        try check(landed(raced + 2), "a Mac's first list hands nothing over")
+        RotorFSPeerPortLayouts.shared.record(
+            fingerprint: peer.fingerprint.uppercased(),
+            ports: [listed(1, off: true), listed(2, off: true)])
+        try waitUntil("the folder is handed over when the other Mac's port goes off") {
+            landed(raced + 3)
+        }
+        // A port that came on there, and a port that went off under a
+        // folder that runs over the network, hand nothing over.
+        connectionLauncher.latestHandle?.linkDevices = ["rdma_en6"]
+        RotorFSPeerPortLayouts.shared.record(
+            fingerprint: peer.fingerprint,
+            ports: [listed(1, off: false), listed(2, off: true)])
+        _ = supervisor.status()
+        connectionLauncher.latestHandle?.linkDevices = []
+        RotorFSPeerPortLayouts.shared.record(
+            fingerprint: peer.fingerprint,
+            ports: [listed(1, off: true), listed(2, off: true)])
+        _ = supervisor.status()
+        try check(landed(raced + 3),
+                  "only a port that went off under a folder on the cable hands it over")
+        // A port of this Mac that changes is told to each Mac it is paired
+        // with, by asking for that Mac's catalog.
+        let asked = links.browseCount
+        RotorFSPortPreference.setAllowed(
+            false, receptacle: 1, in: UserDefaults(suiteName: portSuite))
+        try check(supervisor.reload().success, "the App's poll reads the ports")
+        try waitUntil("the paired Mac is asked for its catalog when a port goes off") {
+            links.browseCount >= asked + 1
+        }
+        RotorFSPortPreference.setAllowed(
+            true, receptacle: 1, in: UserDefaults(suiteName: portSuite))
+        try check(supervisor.reload().success, "the App's poll reads the ports again")
+        try waitUntil("the paired Mac is asked again when the port comes on") {
+            links.browseCount >= asked + 2
+        }
+        try check(landed(raced + 3), "telling the other Mac moves no folder")
     }
 
     /// Past its window a ladder starts an attempt only when a link comes
@@ -11810,8 +12224,8 @@ private enum RotorFSServiceTests {
     /// vanish after the user's eject with no sweep in between — the App's
     /// 5 s poll is a `reload`, and its mount observers only run while the
     /// window is open. One reload must retire the fenced item, or the
-    /// Map draws a failed row for a record that no longer exists: the
-    /// orphan row forgetting set out to remove.
+    /// Macs view draws a failed row for a record that is gone:
+    /// the orphan row forgetting set out to remove.
     private static func verifyForgottenRecordRetiresTheFencedConnection(
         mockURL: URL, connection: RotorFSConnectionRecord,
         connectionsURL: URL

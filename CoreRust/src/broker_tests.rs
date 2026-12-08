@@ -38,16 +38,27 @@ const _: () = assert!(offset_of!(Credential, trust) == 864);
 const _: () = assert!(offset_of!(Credential, share) == 880);
 const _: () = assert!(offset_of!(Credential, client) == 896);
 const _: () = assert!(offset_of!(Credential, server) == 912);
-const _: () = assert!(offset_of!(Credential, name_length) == 928);
-const _: () = assert!(offset_of!(Credential, lane_count) == 932);
-const _: () = assert!(offset_of!(Credential, address_length) == 936);
-const _: () = assert!(offset_of!(Credential, host_length) == 938);
-const _: () = assert!(offset_of!(Credential, device_length) == 940);
-const _: () = assert!(offset_of!(Credential, lane_lengths) == 942);
-const _: () = assert!(offset_of!(Credential, metadata_socket_length) == 948);
-const _: () = assert!(offset_of!(Credential, port) == 950);
-const _: () = assert!(offset_of!(Credential, writable) == 952);
-const _: () = assert!(offset_of!(Credential, tcp) == 953);
+const _: () = assert!(offset_of!(Credential, link) == 928);
+const _: () = assert!(offset_of!(Credential, region_name) == 944);
+const _: () = assert!(offset_of!(Credential, region_bytes) == 976);
+const _: () = assert!(offset_of!(Credential, name_length) == 984);
+const _: () = assert!(offset_of!(Credential, lane_count) == 988);
+const _: () = assert!(offset_of!(Credential, address_length) == 992);
+const _: () = assert!(offset_of!(Credential, host_length) == 994);
+const _: () = assert!(offset_of!(Credential, device_length) == 996);
+const _: () = assert!(offset_of!(Credential, lane_lengths) == 998);
+const _: () = assert!(offset_of!(Credential, metadata_socket_length) == 1004);
+const _: () = assert!(offset_of!(Credential, port) == 1006);
+const _: () = assert!(offset_of!(Credential, writable) == 1008);
+const _: () = assert!(offset_of!(Credential, tcp) == 1009);
+const _: () = assert!(offset_of!(Credential, writer_count) == 1012);
+const _: () = assert!(offset_of!(Credential, writer_lengths) == 1016);
+const _: () = assert!(offset_of!(Credential, writers) == 1024);
+const _: () = assert!(size_of::<Credential>() == 1440 && align_of::<Credential>() == 8);
+// The response ends with the region's name, its length and the link's ID,
+// then the count of the write lanes and four slots for their socket paths.
+const _: () = assert!(RESPONSE == 964 + 32 + 8 + 16 + 4 + 4 * 104);
+const _: () = assert!(REGION == 964 && REGION_BYTES == 996 && LINK == 1004);
 const _: () = assert!(offset_of!(Outcome, descriptor) == 0);
 const _: () = assert!(offset_of!(Outcome, error) == 4);
 const _: () = assert!(offset_of!(Outcome, message) == 8);
@@ -557,6 +568,15 @@ fn metadata(wire: &mut Wire, value: &[u8]) {
 fn identifier(wire: &mut Wire, at: usize, value: [u8; 16]) {
     wire[at..at + 16].copy_from_slice(&value);
 }
+const REGION: usize = offset_of!(TLConnectionBrokerResponseWire, regionName);
+const REGION_BYTES: usize = offset_of!(TLConnectionBrokerResponseWire, regionBytes);
+const LINK: usize = offset_of!(TLConnectionBrokerResponseWire, linkID);
+/// The region `name` of `bytes` bytes on the link `link`.
+fn shared(wire: &mut Wire, name: &[u8], bytes: u64, link: [u8; 16]) {
+    text(wire, REGION, REGION_NAME, name);
+    wire[REGION_BYTES..REGION_BYTES + 8].copy_from_slice(&bytes.to_be_bytes());
+    identifier(wire, LINK, link);
+}
 fn no_route(wire: &mut Wire) {
     address(wire, b"");
     device(wire, b"");
@@ -655,6 +675,89 @@ fn decode_routes() {
     );
 }
 
+/// A credential names a region by a length that is not zero, with a name
+/// that is a terminated string in its zeroed field and the ID of a link; a
+/// credential without a region carries zeros in all three, and a credential
+/// for TCP never names one.
+#[test]
+fn decode_regions() {
+    const NAMED: &[u8] = b"rotorfs.0123456789abcdef";
+    let none = decoded(&response(0));
+    assert!(!none.shared());
+    assert_eq!(
+        (none.region_name, none.region_bytes, none.link),
+        ([0; REGION_NAME], 0, [0; 16])
+    );
+    assert!(!decoded(&response(TCP)).shared());
+    for flags in [0, WRITABLE] {
+        let mut wire = response(flags);
+        shared(&mut wire, NAMED, 0x1_0203_0405, [0x4c; 16]);
+        let value = decoded(&wire);
+        assert!(value.shared());
+        assert_eq!(
+            (value.region_bytes, value.link),
+            (0x1_0203_0405, [0x4c; 16])
+        );
+        assert_eq!(&value.region_name[..NAMED.len()], NAMED);
+        assert!(value.region_name[NAMED.len()..].iter().all(|&b| b == 0));
+    }
+    // A name fills its field but its terminator, and a region is as long
+    // as its length says, whatever that is.
+    let longest = [b'r'; REGION_NAME - 1];
+    let mut wire = response(0);
+    shared(&mut wire, &longest, u64::MAX >> 1, [1; 16]);
+    let value = decoded(&wire);
+    assert_eq!(value.region_name[..REGION_NAME - 1], longest);
+    assert_eq!(value.region_bytes, u64::MAX >> 1);
+    // A lane's credential and a striped primary's name a region as an
+    // unstriped one does.
+    let mut striped = pair();
+    shared(&mut striped, NAMED, 4096, [2; 16]);
+    assert!(decoded(&striped).shared());
+    let invalid = (libc::EPROTO, "invalid shared region");
+    let with: [fn(&mut Wire); 7] = [
+        // A region with no name, one that fills its field, one with a byte
+        // after its terminator, and one with no link.
+        |w| w[REGION..REGION + REGION_NAME].fill(0),
+        |w| w[REGION..REGION + REGION_NAME].fill(b'r'),
+        |w| w[REGION + REGION_NAME - 1] = b'r',
+        |w| w[REGION + NAMED.len() + 1] = 1,
+        |w| w[LINK..LINK + 16].fill(0),
+        // No region, with a name or a link left behind.
+        |w| w[REGION_BYTES..REGION_BYTES + 8].fill(0),
+        |w| {
+            w[REGION_BYTES..REGION_BYTES + 8].fill(0);
+            w[REGION..REGION + REGION_NAME].fill(0);
+        },
+    ];
+    for (index, change) in with.into_iter().enumerate() {
+        let mut wire = response(0);
+        shared(&mut wire, NAMED, 4096, [0x4c; 16]);
+        change(&mut wire);
+        assert_eq!(refused(decode(&wire)), invalid, "region change {index}");
+    }
+    let without: [fn(&mut Wire); 3] = [
+        |w| w[REGION] = b'r',
+        |w| w[REGION + REGION_NAME - 1] = 1,
+        |w| w[LINK + 15] = 1,
+    ];
+    for (index, change) in without.into_iter().enumerate() {
+        assert_eq!(refusal(0, change), invalid, "no region, change {index}");
+    }
+    // TCP shares no region with the Agent.
+    let tcp = |w: &mut Wire| shared(w, NAMED, 4096, [0x4c; 16]);
+    assert_eq!(refusal(TCP, tcp), invalid);
+    // A rejected request reports its status, whatever its region says.
+    let rejected = |w: &mut Wire| {
+        put_u32(w, 8, libc::EACCES as u32);
+        w[LINK] = 1;
+    };
+    assert_eq!(
+        refusal(0, rejected),
+        (libc::EACCES, "credential request was rejected")
+    );
+}
+
 /// Every header field the decoder checks, with the error each failure takes:
 /// a rejection status passes through, anything else malformed is EPROTO.
 #[test]
@@ -667,7 +770,7 @@ fn decode_header_matrix() {
         put_u32(w, 0, 0);
     };
     assert_eq!(refusal(0, rejected_without_magic), rejected(7));
-    let changes: [Change; 23] = [
+    let changes: [Change; 24] = [
         (0, |w| put_u32(w, 0, 0)),
         (0, |w| put_u32(w, 4, 13)),
         (0, |w| put_u32(w, 12, 1 << 31)),
@@ -706,7 +809,9 @@ fn decode_header_matrix() {
         (TCP, |w| {
             w[offset_of!(TLConnectionBrokerResponseWire, serverGID)] = 1
         }),
-        (WRITABLE | TCP, |w| put_u32(w, 4, 16)),
+        // The version before this one, and the one after.
+        (0, |w| put_u32(w, 4, 16)),
+        (WRITABLE | TCP, |w| put_u32(w, 4, 18)),
     ];
     for (index, (flags, change)) in changes.into_iter().enumerate() {
         assert_eq!(refusal(flags, change), invalid, "header change {index}");
@@ -952,6 +1057,105 @@ fn decode_lanes_and_metadata() {
     lane(&mut marked, 0, b"/tmp/s\xef\xbb\xbf");
     let paths = [b"/tmp/s\xef\xbb\xbf".as_slice(), b"/tmp/s"];
     assert_eq!(lane_paths(&decoded(&marked)), paths);
+}
+
+const WRITER_COUNT: usize = offset_of!(TLConnectionBrokerResponseWire, writeLaneCount);
+const fn writer_offset(index: usize) -> usize {
+    offset_of!(TLConnectionBrokerResponseWire, writeLaneSockets) + index * SOCKET_PATH
+}
+const WRITER_PATHS: [&[u8]; 4] = [
+    b"/private/tmp/rotorfs-writer-0/s",
+    b"/private/tmp/rotorfs-writer-1/s",
+    b"/private/tmp/rotorfs-writer-2/s",
+    b"/private/tmp/rotorfs-writer-3/s",
+];
+fn writer(wire: &mut Wire, index: usize, value: &[u8]) {
+    text(wire, writer_offset(index), SOCKET_PATH, value);
+}
+/// A valid response with `flags` for a session of `readers` read lanes that
+/// lists `writers` write lanes.
+fn listing(flags: u32, readers: u32, writers: u32) -> Wire {
+    let mut wire = response(flags);
+    lanes(&mut wire, readers);
+    for (index, path) in PATHS.iter().take(readers as usize - 1).enumerate() {
+        lane(&mut wire, index, path);
+    }
+    put_u32(&mut wire, WRITER_COUNT, writers);
+    for (index, path) in WRITER_PATHS.iter().take(writers as usize).enumerate() {
+        writer(&mut wire, index, path);
+    }
+    wire
+}
+
+/// A session that writes over RDMA lists a write lane for each of its read
+/// lanes, the primary among them, or none: rooted paths in strict UTF-8,
+/// each terminated in its zeroed field and no other member's path. A session
+/// that does not write, or that runs over TCP, lists none.
+#[test]
+fn decode_write_lanes() {
+    for readers in 1..=4u32 {
+        let value = decoded(&listing(WRITABLE, readers, readers));
+        let paths: Vec<&[u8]> = value.writers().collect();
+        assert_eq!(paths, WRITER_PATHS[..readers as usize]);
+        assert_eq!(lane_paths(&value), PATHS[..readers as usize - 1]);
+        assert!(value.writable && !value.tcp);
+        // None listed, as for a session that reads only.
+        for flags in [0, WRITABLE] {
+            let value = decoded(&listing(flags, readers, 0));
+            assert_eq!((value.writer_count, value.writers().count()), (0, 0));
+        }
+    }
+    let count = (libc::EPROTO, "invalid write lane count");
+    // Fewer or more than the read lanes, a session that does not write, and
+    // one over TCP.
+    assert_eq!(refused(decode(&listing(WRITABLE, 2, 1))), count);
+    assert_eq!(refused(decode(&listing(WRITABLE, 1, 2))), count);
+    assert_eq!(refused(decode(&listing(WRITABLE, 4, 5))), count);
+    assert_eq!(refused(decode(&listing(0, 2, 2))), count);
+    assert_eq!(refused(decode(&listing(TCP | WRITABLE, 1, 1))), count);
+
+    // A path fills its field but its terminator.
+    let longest = format!("/{}", "\u{e9}".repeat(51));
+    let mut boundary = listing(WRITABLE, 1, 1);
+    writer(&mut boundary, 0, longest.as_bytes());
+    let value = decoded(&boundary);
+    assert_eq!(value.writers().collect::<Vec<_>>(), [longest.as_bytes()]);
+
+    let invalid = (libc::EPROTO, "invalid write lane path");
+    let unsafe_path = (libc::EPROTO, "unsafe write lane path");
+    let padding = (libc::EPROTO, "nonzero write lane padding");
+    let first = writer_offset(0);
+    /// A change to a valid response and the refusal it earns.
+    type Case<'a> = (&'a dyn Fn(&mut Wire), (c_int, &'static str));
+    let cases: [Case; 14] = [
+        (&|w| writer(w, 0, b""), invalid),
+        (&|w| w[first..first + SOCKET_PATH].fill(b'x'), invalid),
+        // A path where the count lists none.
+        (&|w| writer(w, 2, WRITER_PATHS[2]), invalid),
+        (&|w| w[writer_offset(3)] = b'/', invalid),
+        (&|w| w[first + WRITER_PATHS[0].len() + 1] = b'x', padding),
+        (&|w| w[writer_offset(3) + 1] = b'x', padding),
+        (&|w| writer(w, 0, b"relative/path"), unsafe_path),
+        (&|w| writer(w, 0, b"~/writer/s"), unsafe_path),
+        (&|w| writer(w, 0, b"\xef\xbb\xbf/tmp/s"), unsafe_path),
+        (&|w| w[first + 1] = 0xff, unsafe_path),
+        (&|w| writer(w, 0, b"/tmp/w\xa9/s"), unsafe_path),
+        // Another write lane's path, a read lane's, and the metadata path.
+        (&|w| writer(w, 1, WRITER_PATHS[0]), unsafe_path),
+        (&|w| writer(w, 1, PATHS[0]), unsafe_path),
+        (
+            &|w| {
+                metadata(w, b"/private/tmp/rotorfs-metadata/s");
+                writer(w, 0, b"/private/tmp/rotorfs-metadata/s");
+            },
+            unsafe_path,
+        ),
+    ];
+    for (index, (change, expected)) in cases.into_iter().enumerate() {
+        let mut wire = listing(WRITABLE, 2, 2);
+        change(&mut wire);
+        assert_eq!(refused(decode(&wire)), expected, "writer change {index}");
+    }
 }
 
 /// A broker of this user in a container: a listener at `c/b/ABCDEF/s`.
@@ -1307,6 +1511,9 @@ enum Route {
         server: [u8; 16],
         lanes: Vec<Vec<u8>>,
         metadata: Option<Vec<u8>>,
+        /// The region the lane shares with the Agent: its name, its length
+        /// and its link's ID.
+        region: Option<(Vec<u8>, u64, [u8; 16])>,
     },
     Tcp {
         host: Vec<u8>,
@@ -1349,7 +1556,11 @@ impl Sent {
                 server,
                 lanes: paths,
                 metadata: socket,
+                region,
             } => {
+                if let Some((name, bytes, link)) = region {
+                    shared(&mut wire, name, *bytes, *link);
+                }
                 address(&mut wire, literal);
                 device(&mut wire, interface);
                 for (at, value) in [
@@ -1412,6 +1623,11 @@ fn sent() -> impl Strategy<Value = Sent> {
     let metadata = prop::option::of(
         any::<u16>().prop_map(|n| format!("/private/tmp/rotorfs-metadata-{n}/s").into_bytes()),
     );
+    let region = prop::option::of((
+        prop::collection::vec(prop::sample::select(b"az09._-".to_vec()), 1..REGION_NAME),
+        1..=u64::MAX >> 1,
+        nonzero16(),
+    ));
     let rdma = (
         prop_oneof![ipv4, scoped()],
         device,
@@ -1419,15 +1635,17 @@ fn sent() -> impl Strategy<Value = Sent> {
         nonzero16(),
         lanes,
         metadata,
+        region,
     )
         .prop_map(
-            |(address, device, client, server, lanes, metadata)| Route::Rdma {
+            |(address, device, client, server, lanes, metadata, region)| Route::Rdma {
                 address,
                 device,
                 client,
                 server,
                 lanes,
                 metadata,
+                region,
             },
         );
     let label = prop::collection::vec(prop::sample::select(b"az09".to_vec()), 1..8);
@@ -1501,8 +1719,12 @@ enum Rule {
     /// a lane is not rooted, an unused lane holds a path, or a lane, the
     /// metadata path or an unused lane holds a byte after its terminator.
     Lanes,
+    /// A region has no name, a name with no terminator or with a byte after
+    /// it, or no link; a credential with no region, and every one for TCP,
+    /// has a byte of a region's name or of a link's ID.
+    Region,
 }
-const RULES: [Rule; 12] = [
+const RULES: [Rule; 13] = [
     Rule::Header,
     Rule::Port,
     Rule::Flags,
@@ -1515,6 +1737,7 @@ const RULES: [Rule; 12] = [
     Rule::Text,
     Rule::LaneCount,
     Rule::Lanes,
+    Rule::Region,
 ];
 /// Breaks `rule` in the wire of `sent`, at the place `at` picks, with
 /// `value` where the rule needs a number.
@@ -1526,6 +1749,10 @@ fn breach(sent: &Sent, wire: &mut Wire, rule: Rule, at: prop::sample::Index, val
             lanes, metadata, ..
         } => (lanes.as_slice(), metadata.as_deref(), false),
         Route::Tcp { .. } => (&[][..], None, true),
+    };
+    let region = match &sent.route {
+        Route::Rdma { region, .. } => region.as_ref(),
+        Route::Tcp { .. } => None,
     };
     match rule {
         Rule::Header => {
@@ -1637,6 +1864,28 @@ fn breach(sent: &Sent, wire: &mut Wire, rule: Rule, at: prop::sample::Index, val
                 _ => wire[METADATA + after(metadata_path.map_or(0, <[u8]>::len))] = byte,
             }
         }
+        Rule::Region => match region {
+            Some((name, ..)) => match value % 4 {
+                0 => wire[REGION..REGION + REGION_NAME].fill(0),
+                1 => wire[REGION..REGION + REGION_NAME].fill(byte),
+                2 if name.len() + 1 < REGION_NAME => {
+                    let after = name.len() + 1 + at.index(REGION_NAME - name.len() - 1);
+                    wire[REGION + after] = byte;
+                }
+                _ => wire[LINK..LINK + 16].fill(0),
+            },
+            // Any byte of the name or of the link's ID, with no length.
+            None => {
+                let places = REGION_NAME + 16;
+                let place = at.index(places);
+                let field = if place < REGION_NAME {
+                    REGION + place
+                } else {
+                    LINK + place - REGION_NAME
+                };
+                wire[field] = byte;
+            }
+        },
     }
 }
 crate::property::properties! {
@@ -1654,8 +1903,13 @@ crate::property::properties! {
         prop_assert_eq!((value.trust, value.share), (sent.trust, sent.share));
         prop_assert_eq!((value.port, value.writable), (sent.port, sent.writable));
         match &sent.route {
-            Route::Rdma { address, device, client, server, lanes, metadata } => {
+            Route::Rdma { address, device, client, server, lanes, metadata, region } => {
                 prop_assert!(!value.tcp && value.host_length == 0);
+                let (name, bytes, link) = region.clone().unwrap_or_default();
+                prop_assert_eq!(value.shared(), region.is_some());
+                prop_assert_eq!((value.region_bytes, value.link), (bytes, link));
+                prop_assert_eq!(&value.region_name[..name.len()], &name[..]);
+                prop_assert!(value.region_name[name.len()..].iter().all(|&b| b == 0));
                 prop_assert_eq!(string(&value.address, value.address_length), &address[..]);
                 prop_assert_eq!(string(&value.device, value.device_length), &device[..]);
                 prop_assert_eq!((value.client, value.server), (*client, *server));
@@ -1674,6 +1928,7 @@ crate::property::properties! {
                 prop_assert_eq!((value.address_length, value.device_length), (0, 0));
                 prop_assert_eq!((value.client, value.server), ([0; 16], [0; 16]));
                 prop_assert_eq!((value.lane_count, value.metadata_socket_length), (0, 0));
+                prop_assert!(!value.shared() && value.link == [0; 16]);
             }
         }
     }
@@ -1718,6 +1973,12 @@ crate::property::properties! {
                     value.lane_lengths.iter().all(|&length| usize::from(length) < SOCKET_PATH)
                 );
                 prop_assert!(usize::from(value.metadata_socket_length) < SOCKET_PATH);
+                // A region has a terminated name and a link; no region has
+                // neither.
+                prop_assert_eq!(value.shared(), value.region_name[0] != 0);
+                prop_assert_eq!(value.shared(), value.link != [0; 16]);
+                prop_assert_eq!(value.region_name[REGION_NAME - 1], 0);
+                prop_assert!(!(value.shared() && value.tcp));
             }
         }
     }

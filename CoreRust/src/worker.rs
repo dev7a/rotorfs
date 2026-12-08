@@ -2,8 +2,8 @@
 //! Its producer runs on a serial libdispatch queue of its own at the
 //! user-initiated QoS, and one condition, a std Mutex and Condvar, protects
 //! its state, cache and control watch. The worker holds its lane's fence
-//! (fence::Fence), which every post of the lane loads and which admission
-//! checks: a fenced lane starts no stream.
+//! (fence::Fence), which the waits of the lane's port load and which
+//! admission checks: a fenced lane starts no stream.
 use crate::{
     cache::{
         Cache, CopyView, Range, RotorFSCacheDemand, RotorFSCachePrefetch, RotorFSCacheUnavailable,
@@ -19,7 +19,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -55,9 +55,6 @@ pub struct Worker {
     /// lane's posts and polls and the link watcher, which also marks it
     /// lost; lifted only by a restart.
     fence: Arc<Fence>,
-    /// When the lane posted its latest receives (verbs::Posts): its
-    /// transactions' waits, a successor's included, read it in a later turn.
-    posts: crate::verbs::Posts,
     /// The executor serves a session: from creation and each joined restart
     /// until cleanup takes the transport back.
     attached: AtomicBool,
@@ -69,6 +66,15 @@ pub struct Worker {
     /// Last selection may speculate. Only lets retirement skip the condition
     /// for random demand; begin rechecks the real window under the condition.
     speculating: AtomicBool,
+    /// Whether a stream range is currently in flight on this worker's cache.
+    /// Updated under `condition` alongside `cache.in_flight`; read under
+    /// `demands` in `demand_finished` so retiring streaming jobs skip taking
+    /// `condition` while a stream is already running.
+    stream_in_flight: AtomicBool,
+    /// Number of callers waiting inside `join()`: while non-zero, `run()` and
+    /// seat-1 pre-staging yield immediately after the active range finishes
+    /// instead of chaining inline.
+    joining: AtomicUsize,
     state: UnsafeCell<State>,
 }
 impl Worker {
@@ -87,38 +93,43 @@ impl Worker {
                 .any(|&(_, count, streaming)| count > streaming)
     }
     /// Other files whose streaming demand is announced on this lane.
-    fn streaming_others(&self, handle: u64) -> Vec<u64> {
-        self.demands
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|&&(h, _, streaming)| h != handle && streaming != 0)
-            .map(|&(h, ..)| h)
-            .collect()
+    fn streaming_others(&self, handle: u64) -> crate::cache::HandleSet {
+        let mut set = crate::cache::HandleSet::default();
+        for &(h, _, streaming) in self.demands.lock().unwrap().iter() {
+            if h != handle && streaming != 0 {
+                set.insert(h);
+            }
+        }
+        set
     }
-    /// Caller holds the condition. No state borrow crosses the submission.
-    /// A fenced lane admits nothing, a stopped one included: stop sets the
-    /// fence before the flag.
-    unsafe fn begin(&self, file: u64, offset: u64, length: u64, mode: u32) -> bool {
+    /// Admits a new range under the held condition without submitting to the
+    /// executor yet. Returns the admitted range on success.
+    unsafe fn admit_locked(&self, file: u64, offset: u64, length: u64, mode: u32) -> Option<Range> {
         if self.fence.is_set() {
-            return false;
+            return None;
         }
+        // SAFETY: exclusive state access under the condition.
+        let state = unsafe { &mut *self.state.get() };
+        if state.error != 0 || !state.cache.can_begin() {
+            return None;
+        }
+        if mode as u64 == RotorFSCachePrefetch
+            && (!state.cache.speculates() || self.demand_blocks_speculation(state))
         {
-            // SAFETY: exclusive state access under the condition.
-            let state = unsafe { &mut *self.state.get() };
-            if state.error != 0
-                || (mode as u64 == RotorFSCachePrefetch
-                    && (!state.cache.speculates() || self.demand_blocks_speculation(state)))
-            {
-                return false;
-            }
-            let range = state.cache.begin(file, offset, length, mode);
-            if range.length == 0 {
-                return false;
-            }
-            state.file_size = file;
-            state.range = range;
+            return None;
         }
+        let range = state.cache.begin(file, offset, length, mode);
+        if range.length == 0 {
+            return None;
+        }
+        state.file_size = file;
+        state.range = range;
+        self.stream_in_flight.store(true, Ordering::Release);
+        Some(range)
+    }
+    /// Submits `run` to the serial executor with one worker Arc count and one
+    /// native owner retain.
+    unsafe fn submit_run(&self) {
         // SAFETY: every worker lives in the Arc create() made; this count and
         // this retain of the native owner pass to the job, which returns them.
         // Submission is asynchronous and serial, and no state borrow lives.
@@ -128,6 +139,17 @@ impl Worker {
             self.executor
                 .submit(ptr::from_ref(self).cast_mut().cast(), run);
         }
+    }
+    /// Caller holds the condition. No state borrow crosses the submission.
+    /// A fenced lane admits nothing, a stopped one included: stop sets the
+    /// fence before the flag.
+    unsafe fn begin(&self, file: u64, offset: u64, length: u64, mode: u32) -> bool {
+        // SAFETY: caller holds the condition.
+        if unsafe { self.admit_locked(file, offset, length, mode) }.is_none() {
+            return false;
+        }
+        // SAFETY: condition held and range admitted.
+        unsafe { self.submit_run() };
         true
     }
 }
@@ -140,50 +162,72 @@ unsafe extern "C" fn run(context: *mut c_void) {
     let worker = unsafe { Arc::from_raw(context.cast_const().cast::<Worker>()) };
     // SAFETY: the retain begin() forgot.
     let _owner = unsafe { native::Strong::adopt(worker.native) };
-    let range = {
+    let mut range = {
         let _condition = worker.condition.lock();
         // SAFETY: copy the admitted range while locked, no borrow across I/O.
         unsafe { (*worker.state.get()).range }
     };
-    let (error, failure, lost) = if worker.stopped.load(Ordering::Acquire) {
-        (libc::ECANCELED, None, false)
-    } else {
-        // SAFETY: the held owner keeps the reader and its entire Rust engine
-        // alive through return. The worker never acquires the operation monitor.
-        let (error, failure) = unsafe {
-            crate::reader::stream(
-                *worker.reader.get(),
-                range.handle,
-                range.offset,
-                range.length,
-            )
+    loop {
+        let (error, failure, lost) = if worker.stopped.load(Ordering::Acquire) {
+            (libc::ECANCELED, None, false)
+        } else {
+            // SAFETY: the held owner keeps the reader and its entire Rust engine
+            // alive through return. The worker never acquires the operation monitor.
+            let (error, failure) = unsafe {
+                crate::reader::stream(
+                    *worker.reader.get(),
+                    range.handle,
+                    range.offset,
+                    range.length,
+                )
+            };
+            // SAFETY: the admitted worker excludes control replacement until return.
+            let lost = error != 0 && unsafe { (&**worker.reader.get()).transport_failed() };
+            (error, failure, lost)
         };
-        // SAFETY: the admitted worker excludes control replacement until return.
-        let lost = error != 0 && unsafe { (&**worker.reader.get()).transport_failed() };
-        (error, failure, lost)
-    };
-    // SAFETY: the job still holds the owner; completion takes the condition.
-    unsafe { worker.complete(error, failure, lost) };
+        // SAFETY: the job still holds the owner; finish takes the condition.
+        let Some(next) = (unsafe { worker.finish(error, failure, lost, true) }) else {
+            break;
+        };
+        range = next;
+    }
 }
 impl Worker {
     pub(crate) unsafe fn bind(&self, reader: *mut crate::reader::Reader) {
         // SAFETY: initialization only, before publication or any submission.
         unsafe { *self.reader.get() = reader };
     }
+    #[cfg(test)]
     unsafe fn complete(&self, error: c_int, failure: Option<&'static CStr>, lost: bool) {
+        // SAFETY: caller's completion contract; tests expect queued submission.
+        let _ = unsafe { self.finish(error, failure, lost, false) };
+    }
+    /// Completes the active stream range under the condition. When `inline` is
+    /// true and the next sequential prefetch continues the same handle with no
+    /// caller waiting in `join()`, returns `Some(next)` so `run()` continues
+    /// inline without a libdispatch re-enqueue hop.
+    unsafe fn finish(
+        &self,
+        error: c_int,
+        failure: Option<&'static CStr>,
+        lost: bool,
+        inline: bool,
+    ) -> Option<Range> {
         let worker = self;
         // Reacquire before completing reservations or publishing failure.
         let _condition = worker.condition.lock();
         let publish = error != 0 && !worker.stopped.load(Ordering::Acquire);
-        let (prefetch, file) = {
+        let (prefetch, file, previous_handle) = {
             // SAFETY: exclusive condition-protected transition; no callback here.
             let state = unsafe { &mut *worker.state.get() };
+            let previous_handle = state.range.handle;
             let prefetch = state.cache.complete();
+            worker.stream_in_flight.store(false, Ordering::Release);
             if publish {
                 state.error = error;
                 state.failure = failure;
             }
-            (error == 0 && prefetch, state.file_size)
+            (error == 0 && prefetch, state.file_size, previous_handle)
         };
         if publish && lost {
             // SAFETY: only an admitted stream can report transport loss; the
@@ -192,12 +236,33 @@ impl Worker {
         }
         // A stream read expects no control bytes, so it leaves the watch's
         // pending state alone: a failed direct batch's suppression stays.
+        let mut next = None;
         if prefetch {
-            // SAFETY: condition held; begin also excludes stopped/failed/draining.
-            unsafe { worker.begin(file, 0, 0, RotorFSCachePrefetch as u32) };
+            if inline
+                && !worker.stopped.load(Ordering::Acquire)
+                && worker.joining.load(Ordering::Acquire) == 0
+            {
+                // SAFETY: condition held; admit_locked checks fence/error/demand.
+                let admitted =
+                    unsafe { worker.admit_locked(file, 0, 0, RotorFSCachePrefetch as u32) };
+                if let Some(admitted) = admitted {
+                    if admitted.handle == previous_handle {
+                        next = Some(admitted);
+                    } else {
+                        // Switching handles yields through the executor queue so
+                        // a pending fence for `previous_handle` is never blocked.
+                        // SAFETY: condition held and range admitted.
+                        unsafe { worker.submit_run() };
+                    }
+                }
+            } else {
+                // SAFETY: condition held; begin also excludes stopped/failed/draining.
+                unsafe { worker.begin(file, 0, 0, RotorFSCachePrefetch as u32) };
+            }
         }
         // Wake waiters after completing every state effect.
         worker.condition.notify();
+        next
     }
     /// The failure a stream published for the next foreground operation.
     ///
@@ -233,8 +298,69 @@ impl Worker {
     /// worker's own executor, where waiting would never end, at once.
     pub(crate) fn join(&self) {
         if !Queue::is_current(&raw const EXECUTOR, ptr::from_ref(self).cast()) {
+            struct Guard<'a>(&'a AtomicUsize);
+            impl Drop for Guard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Release);
+                }
+            }
+            self.joining.fetch_add(1, Ordering::AcqRel);
+            let _guard = Guard(&self.joining);
             self.executor.fence();
         }
+    }
+    /// Reserves banks for a pre-staged successor stream range on the second
+    /// read seat while the active range finishes.
+    pub(crate) unsafe fn stage_next(
+        &self,
+    ) -> Option<(
+        Range,
+        [u32; crate::cache::TLRemoteReaderRangeBankCount as usize],
+        usize,
+    )> {
+        let _condition = self.condition.lock();
+        if self.fence.is_set()
+            || self.stopped.load(Ordering::Acquire)
+            || self.joining.load(Ordering::Acquire) != 0
+        {
+            return None;
+        }
+        // SAFETY: exclusive state access under the condition.
+        let state = unsafe { &mut *self.state.get() };
+        if state.error != 0 || self.demand_blocks_speculation(state) {
+            return None;
+        }
+        state.cache.begin_staged(state.file_size)
+    }
+    /// Promotes a previously staged successor into the active stream range
+    /// once the active range ended cleanly, or returns `false` if it must be
+    /// cancelled and discarded instead.
+    pub(crate) unsafe fn promote_staged(&self) -> bool {
+        let _condition = self.condition.lock();
+        if self.fence.is_set()
+            || self.stopped.load(Ordering::Acquire)
+            || self.joining.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        // SAFETY: exclusive state access under the condition.
+        let state = unsafe { &mut *self.state.get() };
+        if state.error != 0 || self.demand_blocks_speculation(state) {
+            return false;
+        }
+        let Some(range) = state.cache.promote_staged(state.file_size) else {
+            return false;
+        };
+        state.range = range;
+        self.condition.notify();
+        true
+    }
+    /// Releases a pre-staged successor's reserved banks without promoting it.
+    pub(crate) unsafe fn abort_staged(&self) {
+        let _condition = self.condition.lock();
+        // SAFETY: exclusive state access under the condition.
+        unsafe { (*self.state.get()).cache.abort_staged() };
+        self.condition.notify();
     }
 }
 
@@ -264,10 +390,11 @@ pub(crate) fn create(native: *mut c_void) -> Arc<Worker> {
         condition,
         stopped: AtomicBool::new(false),
         fence: Arc::new(Fence::new()),
-        posts: crate::verbs::Posts::default(),
         attached: AtomicBool::new(true),
         demands: Mutex::new(Vec::with_capacity(8)),
         speculating: AtomicBool::new(false),
+        stream_in_flight: AtomicBool::new(false),
+        joining: AtomicUsize::new(0),
         state: UnsafeCell::new(State::default()),
     });
     worker
@@ -313,14 +440,6 @@ pub(crate) unsafe fn stop_flag(worker: *const Worker) -> *const AtomicBool {
 pub(crate) unsafe fn fence(worker: *const Worker) -> *const Fence {
     // SAFETY: native retains owner, whose Arc keeps the fence.
     Arc::as_ptr(unsafe { &(*worker).fence })
-}
-/// The lane's post log, as its verbs context names it.
-///
-/// # Safety
-/// Live owner, retained until the final read.
-pub(crate) unsafe fn posts(worker: *const Worker) -> *const crate::verbs::Posts {
-    // SAFETY: native retains owner, which holds the log.
-    unsafe { &raw const (*worker).posts }
 }
 /// # Safety
 /// Live owner under its condition.
@@ -380,14 +499,21 @@ pub(crate) unsafe fn select(
     // Leaf demand lock, released before the condition. A stream between
     // requests has no queued demand, so files holding unread read-ahead here
     // count as sharers too.
-    let mut sharers = worker.streaming_others(handle);
+    let mut sharers = if ahead != 0 {
+        worker.streaming_others(handle)
+    } else {
+        crate::cache::HandleSet::default()
+    };
     let _condition = worker.condition.lock();
     // SAFETY: the condition owns the state through this short transition.
     let state = unsafe { &mut *worker.state.get() };
     state.file_size = file;
-    state.cache.select(handle, offset, ahead);
-    state.cache.window_owners(&mut sharers);
-    let ahead = ahead.min(crate::cache::pool_share(1 + sharers.len()));
+    let ahead = if ahead != 0 {
+        state.cache.window_owners(handle, &mut sharers);
+        ahead.min(crate::cache::pool_share(1 + sharers.len()))
+    } else {
+        0
+    };
     state.cache.select(handle, offset, ahead);
     worker
         .speculating
@@ -416,7 +542,7 @@ pub(crate) unsafe fn demand_finished(
 ) {
     // SAFETY: retained owner; balances exactly one coordinator announcement.
     let worker = unsafe { &*worker };
-    {
+    let resume = {
         let mut demands = worker.demands.lock().unwrap();
         let index = demands
             .iter()
@@ -432,8 +558,14 @@ pub(crate) unsafe fn demand_finished(
         if *count == 0 {
             demands.swap_remove(index);
         }
-    }
-    if success && worker.speculating.load(Ordering::Relaxed) {
+        // `finish()` clears `stream_in_flight` before locking `demands` inside
+        // `demand_blocks_speculation`, so either `finish()` sees this removal
+        // or we observe `stream_in_flight == false` here.
+        success
+            && !worker.stream_in_flight.load(Ordering::Acquire)
+            && !demands.iter().any(|&(_, count, streams)| count > streams)
+    };
+    if resume && worker.speculating.load(Ordering::Relaxed) {
         // No volume condition held. Recheck demand priority inside begin
         // under the worker condition; another file's newly admitted demand that
         // does not stream, or an exclusive owner, wins that check. Resuming here
@@ -466,6 +598,64 @@ pub(crate) unsafe fn exclusive_end(worker: *const Worker) {
     let state = unsafe { &mut *worker.state.get() };
     state.exclusive = state.exclusive.checked_sub(1).expect("exclusive owner");
 }
+impl Worker {
+    /// Pins the bank covering `offset` under an already-held condition lock,
+    /// waiting on demand fill if necessary and writing the view into `copy`.
+    ///
+    /// # Safety
+    /// Live owner/output, serialized foreground operation; `condition` holds
+    /// `self.condition`.
+    unsafe fn prepare_locked(
+        &self,
+        mut condition: std::sync::MutexGuard<'_, ()>,
+        file: u64,
+        offset: u64,
+        length: usize,
+        copy: *mut CopyView,
+    ) -> c_int {
+        let mut miss_started = None;
+        let error = loop {
+            let (status, view, error, in_flight) = {
+                // SAFETY: exclusive condition-protected state; drop before callback.
+                let state = unsafe { &mut *self.state.get() };
+                let available = state.error == 0 && !self.stopped.load(Ordering::Acquire);
+                let (status, view) = state.cache.prepare(offset, available);
+                (status, view, state.error, state.cache.in_flight)
+            };
+            if status as u64 == RotorFSCacheUnavailable {
+                break if error != 0 { error } else { libc::ECANCELED };
+            }
+            if let Some(view) = view {
+                if miss_started.is_none() {
+                    crate::read_profile::record_cache_hit();
+                }
+                // SAFETY: caller supplied aligned separate output; pin remains held.
+                unsafe { ptr::write(copy, view) };
+                break 0;
+            }
+            if miss_started.is_none() {
+                miss_started = Some(Instant::now());
+                crate::read_profile::record_cache_miss();
+            }
+            if !in_flight
+                // SAFETY: condition held; no mutable borrow crosses submission.
+                && !unsafe { self.begin(file, offset, length as u64, RotorFSCacheDemand as u32) }
+            {
+                // SAFETY: clear waiting state on failed admission while locked.
+                unsafe { (*self.state.get()).cache.prepare(offset, false) };
+                break libc::EIO;
+            }
+            // The wait drops and retakes the condition. No state reference
+            // survives it; spurious wakeups retry all predicates.
+            condition = self.condition.wait(condition);
+        };
+        drop(condition);
+        if let Some(started) = miss_started {
+            crate::read_profile::record_cache_wait(crate::read_profile::elapsed_ns(started));
+        }
+        error
+    }
+}
 /// # Safety
 /// Live owner/output, serialized foreground operation; condition not held.
 pub(crate) unsafe fn prepare(
@@ -480,49 +670,58 @@ pub(crate) unsafe fn prepare(
     }
     // SAFETY: stable caller-owned worker.
     let worker = unsafe { &*worker };
-    // The condition is not held on entry; hold it for the wait/admission loop.
-    let mut condition = worker.condition.lock();
-    let mut miss_started = None;
-    let error = loop {
-        let (status, view, error, in_flight) = {
-            // SAFETY: exclusive condition-protected state; drop before callback.
-            let state = unsafe { &mut *worker.state.get() };
-            let available = state.error == 0 && !worker.stopped.load(Ordering::Acquire);
-            let (status, view) = state.cache.prepare(offset, available);
-            (status, view, state.error, state.cache.in_flight)
-        };
-        if status as u64 == RotorFSCacheUnavailable {
-            break if error != 0 { error } else { libc::ECANCELED };
-        }
-        if let Some(view) = view {
-            if miss_started.is_none() {
-                crate::read_profile::record_cache_hit();
-            }
-            // SAFETY: caller supplied aligned separate output; pin remains held.
-            unsafe { ptr::write(copy, view) };
-            break 0;
-        }
-        if miss_started.is_none() {
-            miss_started = Some(Instant::now());
-            crate::read_profile::record_cache_miss();
-        }
-        if !in_flight
-            // SAFETY: condition held; no mutable borrow crosses submission.
-            && !unsafe { worker.begin(file, offset, length as u64, RotorFSCacheDemand as u32) }
-        {
-            // SAFETY: clear waiting state on failed admission while locked.
-            unsafe { (*worker.state.get()).cache.prepare(offset, false) };
-            break libc::EIO;
-        }
-        // The wait drops and retakes the condition. No state reference
-        // survives it; spurious wakeups retry all predicates.
-        condition = worker.condition.wait(condition);
-    };
-    drop(condition);
-    if let Some(started) = miss_started {
-        crate::read_profile::record_cache_wait(crate::read_profile::elapsed_ns(started));
+    let condition = worker.condition.lock();
+    // SAFETY: condition held; caller supplied aligned separate output.
+    unsafe { worker.prepare_locked(condition, file, offset, length, copy) }
+}
+/// Combines file selection (or frontier update when `reselect` is false) with
+/// bank pinning under a single worker condition lock.
+///
+/// # Safety
+/// Live owner/output, serialized foreground operation; condition not held.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn select_and_prepare(
+    worker: *mut Worker,
+    handle: u64,
+    file: u64,
+    offset: u64,
+    ahead: u64,
+    length: usize,
+    reselect: bool,
+    copy: *mut CopyView,
+) -> c_int {
+    if worker.is_null() || copy.is_null() {
+        return libc::EINVAL;
     }
-    error
+    // SAFETY: stable caller-owned worker.
+    let worker = unsafe { &*worker };
+    let mut sharers = if reselect && ahead != 0 {
+        worker.streaming_others(handle)
+    } else {
+        crate::cache::HandleSet::default()
+    };
+    let condition = worker.condition.lock();
+    {
+        // SAFETY: the condition owns the state through this short transition.
+        let state = unsafe { &mut *worker.state.get() };
+        if reselect {
+            state.file_size = file;
+            let capped = if ahead != 0 {
+                state.cache.window_owners(handle, &mut sharers);
+                ahead.min(crate::cache::pool_share(1 + sharers.len()))
+            } else {
+                0
+            };
+            state.cache.select(handle, offset, capped);
+            worker
+                .speculating
+                .store(state.cache.speculates(), Ordering::Relaxed);
+        } else {
+            state.cache.set_high_water(offset);
+        }
+    }
+    // SAFETY: condition held; caller supplied aligned separate output.
+    unsafe { worker.prepare_locked(condition, file, offset, length, copy) }
 }
 /// # Safety
 /// Null or live owner. Native condition is not held on entry.
@@ -590,9 +789,21 @@ pub(crate) unsafe fn worker_drain_reset(worker: *mut Worker) {
     let _condition = worker.condition.lock();
     // SAFETY: as above, after the producer joined.
     unsafe { (*worker.state.get()).cache.reset() };
+    worker.stream_in_flight.store(false, Ordering::Release);
     worker.condition.notify();
 }
 impl Worker {
+    /// Drops the cache's pool with every bank's table, for a lane that
+    /// starts on a new queue pair: the pool over its slab starts full.
+    ///
+    /// # Safety
+    /// Live joined owner, no active copy, serialized against new work, condition free.
+    pub(crate) unsafe fn forget_pool(&self) {
+        let _condition = self.condition.lock();
+        // SAFETY: exclusive condition-protected reset; no producer runs.
+        unsafe { (*self.state.get()).cache.restart() };
+        self.stream_in_flight.store(false, Ordering::Release);
+    }
     /// # Safety
     /// Live joined owner, no active copy, serialized against new work, condition free.
     pub(crate) unsafe fn restart(&self) {
@@ -601,15 +812,16 @@ impl Worker {
         // SAFETY: exclusive condition-protected reset before readmission.
         unsafe {
             let state = &mut *worker.state.get();
-            state.cache.reset();
+            state.cache.restart();
             state.error = 0;
             state.failure = None;
             // A failed direct foreground batch has no worker completion to
-            // release control-response ownership. Restart follows terminal QP
-            // retirement and precedes the new handshake/watch publication.
+            // release control-response ownership. Restart follows the end of
+            // the lane's port and precedes the new handshake/watch publication.
             worker.watch.pending_locked(false);
         }
-        // The old queue pair retired; its replacement starts unfenced.
+        worker.stream_in_flight.store(false, Ordering::Release);
+        // The old port went; the lane of its replacement starts unfenced.
         worker.fence.clear();
         worker.stopped.store(false, Ordering::Release);
         worker.attached.store(true, Ordering::SeqCst);

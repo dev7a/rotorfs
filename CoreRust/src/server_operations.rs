@@ -1,13 +1,14 @@
 //! Complete share requests and transfer outcomes. The connection worker borrows
-//! its filesystem session, its channel and its verbs resources through this
-//! loop.
+//! its filesystem session, its channel and, for an RDMA lane, its place on
+//! its link through this loop.
 use crate::{
-    big_endian,
+    big_endian, cell,
+    cells::{server as cell_lane, server_read as cell_read, server_write as cell_write},
     filesystem::{self, Item, Session},
-    protocol::{self, Request, Uplink},
+    links,
+    protocol::{self, Request},
     response::Response,
     server::{Poll, changes_payload},
-    server_uplink::{Idle, Lane},
     setting::Setting,
 };
 use std::{
@@ -48,8 +49,8 @@ pub(crate) struct Io {
 /// With the fastReads setting on, two helpers prepare a read group's messages
 /// besides the lane thread: one for each message of a full group but one.
 const PREPARE_HELPERS: u32 = protocol::TLShareDepth as u32 - 1;
-// The operations and uplink kinds as u64, the width this module matches a
-// request's operation and a frame's kind at.
+// The operations as u64, the width this module matches a request's
+// operation at.
 const CHANGES: u64 = protocol::TLShareOperationChanges as u64;
 const CLOSE: u64 = protocol::TLShareOperationClose as u64;
 const CREATE_DIRECTORY: u64 = protocol::TLShareOperationCreateDirectory as u64;
@@ -65,21 +66,33 @@ const STAT: u64 = protocol::TLShareOperationStat as u64;
 const STAT_FS: u64 = protocol::TLShareOperationStatFS as u64;
 const SYNCHRONIZE: u64 = protocol::TLShareOperationSynchronize as u64;
 const TRUNCATE: u64 = protocol::TLShareOperationTruncate as u64;
-const UPLINK_BATCH: u64 = protocol::TLShareUplinkBatch as u64;
-const UPLINK_READ: u64 = protocol::TLShareUplinkRead as u64;
-const UPLINK_WRITE: u64 = protocol::TLShareUplinkWrite as u64;
+const CELL_BATCH: u64 = protocol::TLShareCellOperationBatch as u64;
+const CELL_READ: u64 = protocol::TLShareCellOperationRead as u64;
+const CELL_WRITE: u64 = protocol::TLShareCellOperationWrite as u64;
 pub(crate) struct Context {
     pub(crate) native: *mut c_void,
     pub(crate) io: *const Io,
     pub(crate) read: *const crate::read::ReadContext,
-    pub(crate) write: *const crate::write::WriteContext,
-    pub(crate) verbs: *const crate::verbs::Context,
     pub(crate) timeout: f64,
     pub(crate) writable: bool,
     pub(crate) bulk_tcp: bool,
     pub(crate) auxiliary: bool,
     pub(crate) lanes: u32,
     pub(crate) lane: u32,
+    /// The session's write lanes when the connection is one of them, which
+    /// serves writes only; 0 for any other connection.
+    pub(crate) write_lanes: u32,
+    /// The channel number of the connection's RDMA lane, which its config
+    /// named; 0 without one.
+    pub(crate) channel: u32,
+}
+/// An RDMA lane's place on its link (links.rs): the session's seat on the
+/// channel its connection attached under the context's channel number, and
+/// the link, whose thread the session wakes. The connection detaches the
+/// channel once the loop has returned.
+pub(crate) struct Place<'a> {
+    pub(crate) seat: cell_lane::Seat,
+    pub(crate) link: &'a links::Handle,
 }
 struct Engine<'a> {
     context: &'a Context,
@@ -311,11 +324,12 @@ impl Engine<'_> {
     /// Starts writeback after a multi-link session's write of at least one
     /// message: lanes writing disjoint ranges of one file can stop the
     /// kernel's write-behind for it. The call runs beside the lane, on its
-    /// own descriptor, so the lane's next frame does not wait for it, and a
+    /// own descriptor, so the lane's next request does not wait for it, and a
     /// lane whose last call still runs starts none. Smaller writes and
-    /// single-lane sessions keep the kernel's own schedule.
+    /// single-lane sessions keep the kernel's own schedule, and so does a
+    /// session's only write lane.
     fn start_writeback(&self, fd: &OwnedFd, written: u64) {
-        if self.context.lanes > 1
+        if (self.context.lanes > 1 || self.context.write_lanes > 1)
             && written >= protocol::TLSharePayloadBytes as u64
             && !self.writeback.swap(true, Ordering::Acquire)
         {
@@ -350,11 +364,15 @@ impl Engine<'_> {
         response
     }
     /// A BATCH's per-request checks, as the lane loop runs them for a cold
-    /// batch and for a successor: injected status, the handle table and the
-    /// lane-local bounds, then read admission, last, so no wait separates the
-    /// epoch check from DMA. The transaction owns its descriptor snapshots.
-    fn admit_batch(&self, frame: &Uplink) -> Result<crate::read::Tx, c_int> {
-        let entries = frame.entries();
+    /// batch and for one that follows a batch in flight: injected status, the
+    /// handle table and the lane-local bounds, then read admission, last, so
+    /// no wait separates the epoch check from DMA. The transaction, under
+    /// request `id`, owns its descriptor snapshots.
+    fn admit_batch(
+        &self,
+        id: u64,
+        entries: &[protocol::ReadBatchEntry],
+    ) -> Result<crate::read::Tx, c_int> {
         // SAFETY: the retained projection; a production host injects nothing.
         status(unsafe {
             (self.io.injected_status)(self.context.native, protocol::TLShareOperationReadBatch)
@@ -369,7 +387,7 @@ impl Engine<'_> {
             return Err(libc::EACCES);
         }
         Ok(crate::read::Tx {
-            id: frame.request,
+            id,
             descriptor: -1,
             offset: 0,
             length: 0,
@@ -378,72 +396,115 @@ impl Engine<'_> {
             _fds: descriptors.into_iter().map(|(fd, _)| fd).collect(),
         })
     }
-    /// Serves an uplink BATCH taken by an idle lane at `taken`, and every
-    /// successor that follows it while it is in flight.
-    /// A BATCH that names a predecessor here has none in flight: the client
-    /// and the lane disagree about the frames' order.
-    fn uplink_batch(
+    /// A READ's per-request checks: injected status, the handle and the
+    /// lane-local range. The transaction, under request `id`, owns its
+    /// descriptor.
+    fn admit_read(
         &self,
-        uplink: &mut Lane,
-        frame: Uplink,
-        taken: Instant,
-        helpers: u32,
-    ) -> Result<(), c_int> {
-        if frame.ack_request != 0 {
-            return Err(libc::EPROTO);
+        id: u64,
+        handle: u64,
+        offset: u64,
+        length: u64,
+    ) -> Result<crate::read::Tx, c_int> {
+        // SAFETY: the retained projection; a production host injects nothing.
+        status(unsafe {
+            (self.io.injected_status)(self.context.native, protocol::TLShareOperationRead)
+        })?;
+        let (fd, item) = self.descriptor(handle, false)?;
+        let size = if self.context.lanes > 1 {
+            if item.size > i64::MAX as u64 {
+                return Err(libc::EOVERFLOW);
+            }
+            crate::lanes::lane_size(item.size, self.context.lanes, self.context.lane)
+        } else {
+            item.size
+        };
+        // A range past the lane-local end is refused, like a batch entry
+        // past EOF; the client never asks for one.
+        if offset > size || length > size - offset {
+            return Err(libc::EIO);
         }
-        match self.admit_batch(&frame) {
-            Ok(tx) => self.serve(uplink, tx, taken, helpers),
-            Err(error) => self.refuse(uplink, &frame, error),
+        Ok(crate::read::Tx {
+            id,
+            descriptor: fd.as_raw_fd(),
+            offset,
+            length,
+            entries: Vec::new(),
+            device: self.session.advised_device(),
+            _fds: vec![fd],
+        })
+    }
+    /// A WRITE's per-request checks: a writable share, injected status and
+    /// the handle. The descriptor the write commits to.
+    fn admit_write(&self, handle: u64) -> Result<OwnedFd, c_int> {
+        if !self.context.writable {
+            return Err(libc::EROFS);
+        }
+        // SAFETY: the retained projection; a production host injects nothing.
+        status(unsafe {
+            (self.io.injected_status)(self.context.native, protocol::TLShareOperationWrite)
+        })?;
+        Ok(self.descriptor(handle, true)?.0)
+    }
+    /// A refused write's response: the errno, and the share's generation.
+    fn refused_write(&self, id: u64, error: c_int) -> Response {
+        let mut refused = Response::server(id, error);
+        refused.set64(32, self.session.generation());
+        refused
+    }
+    /// What follows a write's FINAL, which carried `response`, on a lane that
+    /// committed `written` of the `length` bytes its request named: the
+    /// writeback hint, which the answer did not wait for, and the write
+    /// telemetry. A file refusal leaves the stream in step, so the lane goes
+    /// on; EBADMSG and EPROTO end it.
+    fn written(
+        &self,
+        fd: &OwnedFd,
+        response: &Response,
+        written: u64,
+        length: u64,
+    ) -> Result<(), c_int> {
+        self.start_writeback(fd, written);
+        match response.status() {
+            0 => {
+                // The page counts only completely successful writes.
+                if let Some(page) = &self.owner.0.telemetry {
+                    page.add_write(length);
+                }
+                Ok(())
+            }
+            error if error != libc::EBADMSG && error != libc::EPROTO => Ok(()),
+            error => Err(error),
         }
     }
-    /// Serves an uplink READ, taken by an idle lane at `taken`: one
-    /// lane-local range of one handle.
-    fn uplink_read(
-        &self,
-        uplink: &mut Lane,
-        frame: Uplink,
-        taken: Instant,
-        helpers: u32,
-    ) -> Result<(), c_int> {
-        let (offset, length) = (frame.offset, frame.length);
-        let preflight = (|| {
-            // SAFETY: the retained projection; a production host injects nothing.
-            status(unsafe {
-                (self.io.injected_status)(self.context.native, protocol::TLShareOperationRead)
-            })?;
-            let (fd, item) = self.descriptor(frame.handle, false)?;
-            let size = if self.context.lanes > 1 {
-                if item.size > i64::MAX as u64 {
-                    return Err(libc::EOVERFLOW);
+    /// One read transaction ended: the server read profile, then telemetry
+    /// and the read profile's event on success, the read failure on error.
+    fn finished(&self, outcome: &crate::read::Finished<'_>) {
+        crate::read_profile::record_server_read(
+            outcome.batch,
+            outcome.messages,
+            outcome.bytes,
+            outcome.failure.is_some(),
+            outcome.phases,
+        );
+        let native = self.context.native;
+        match outcome.failure {
+            None => {
+                if let Some(page) = &self.owner.0.telemetry {
+                    page.add_read(outcome.bytes);
                 }
-                crate::lanes::lane_size(item.size, self.context.lanes, self.context.lane)
-            } else {
-                item.size
-            };
-            // A range past the lane-local end is refused, like a batch entry
-            // past EOF; the client never asks for one.
-            if offset > size || length > size - offset {
-                return Err(libc::EIO);
+                let entries = if outcome.batch {
+                    outcome.messages as u32
+                } else {
+                    0
+                };
+                // SAFETY: whole-operation profile, no payload borrow escapes.
+                unsafe { (self.io.read_profile)(native, outcome.bytes, entries) };
             }
-            Ok(fd)
-        })();
-        match preflight {
-            Ok(fd) => self.serve(
-                uplink,
-                crate::read::Tx {
-                    id: frame.request,
-                    descriptor: fd.as_raw_fd(),
-                    offset,
-                    length,
-                    entries: Vec::new(),
-                    device: self.session.advised_device(),
-                    _fds: vec![fd],
-                },
-                taken,
-                helpers,
-            ),
-            Err(error) => self.refuse(uplink, &frame, error),
+            // SAFETY: retained adapter and static diagnostic stage.
+            Some((error, stage)) => unsafe {
+                (self.io.read_failure)(native, stage.as_ptr(), error, outcome.id)
+            },
         }
     }
     /// The helpers for a read the idle lane takes: the fastReads setting,
@@ -458,128 +519,6 @@ impl Engine<'_> {
             PREPARE_HELPERS
         } else {
             0
-        }
-    }
-    /// Runs the lane's read loop from an admitted transaction, `helpers`
-    /// preparing its messages beside the lane thread, until the lane is idle
-    /// again; Err ends the lane.
-    fn serve(
-        &self,
-        uplink: &mut Lane,
-        tx: crate::read::Tx,
-        taken: Instant,
-        helpers: u32,
-    ) -> Result<(), c_int> {
-        let mut control = LaneControl {
-            engine: self,
-            lane: uplink,
-        };
-        // SAFETY: owned descriptor snapshots, registered buffers and native
-        // resources remain live through the transfers and their failure
-        // quiescence.
-        unsafe { crate::read::serve(self.context.read, tx, taken, helpers, &mut control) }
-    }
-    /// Serves an uplink WRITE. U stays unposted until the write's data has
-    /// drained; the FINAL follows its repost.
-    fn uplink_write(&self, uplink: &mut Lane, frame: Uplink) -> Result<(), c_int> {
-        let (id, handle) = (frame.request, frame.handle);
-        let preflight = (|| {
-            if !self.context.writable {
-                return Err(libc::EROFS);
-            }
-            // SAFETY: the retained projection; a production host injects nothing.
-            status(unsafe {
-                (self.io.injected_status)(self.context.native, protocol::TLShareOperationWrite)
-            })?;
-            Ok(self.descriptor(handle, true)?.0)
-        })();
-        // SAFETY: an RDMA connection retains its write context and registered
-        // slab through this loop and any DMA retirement after it.
-        let context = unsafe { &*self.context.write };
-        let fd = match preflight {
-            Ok(fd) => fd,
-            Err(error) => {
-                // The client sends its first window before it can see the
-                // refusal; nothing is written, so the lane goes on.
-                // SAFETY: as above; no descriptor is touched.
-                unsafe {
-                    crate::write::absorb(context, id, frame.count, frame.length)?;
-                }
-                uplink.repost()?;
-                let mut refused = Response::server(id, error);
-                refused.set64(32, self.session.generation());
-                return uplink.final_frame(id, true, refused.0);
-            }
-        };
-        let served = (|| {
-            // SAFETY: as above; the descriptor outlives the synchronous transfer.
-            let result = unsafe {
-                crate::write::receive(
-                    context,
-                    fd.as_raw_fd(),
-                    id,
-                    frame.count,
-                    frame.length,
-                    &mut *uplink,
-                )
-            };
-            status(result.transport_error)?;
-            let response = self.final_response(id, handle, result.status, result.written);
-            uplink.repost()?;
-            uplink.final_frame(id, false, response.0)?;
-            // After the final: its answer does not wait for the hint, and the
-            // lane's next frame waits in U.
-            self.start_writeback(&fd, result.written);
-            match response.status() {
-                0 => {
-                    // The page counts only completely successful writes.
-                    if let Some(page) = &self.owner.0.telemetry {
-                        page.add_write(frame.length);
-                    }
-                    Ok(())
-                }
-                // A file refusal leaves the stream framed; the lane goes on.
-                error if error != libc::EBADMSG && error != libc::EPROTO => Ok(()),
-                error => Err(error),
-            }
-        })();
-        if served.is_err() {
-            // Some bytes may have landed: a resumed session must not replay.
-            self.no_resume();
-        }
-        served
-    }
-    /// Sends a preflight refusal into the receives the client posted for the
-    /// request, leaving both queues as they were. Only revoked admission
-    /// (EACCES) also ends the lane; the client fails its session on any
-    /// refusal, and its teardown ends this lane.
-    fn refuse(&self, uplink: &mut Lane, request: &Uplink, error: c_int) -> Result<(), c_int> {
-        let frames = crate::read::first_group(request);
-        let control = LaneControl {
-            engine: self,
-            lane: uplink,
-        };
-        // SAFETY: bank 0 is idle between transfers; the connection retains the
-        // registered slab and native resources through completion or retirement.
-        let result = unsafe {
-            crate::read::refuse(self.context.read, request.request, &frames, error, &control)
-        };
-        if let Err((failure, stage)) = result {
-            // SAFETY: retained adapter and static diagnostic stage.
-            unsafe {
-                (self.io.read_failure)(
-                    self.context.native,
-                    stage.as_ptr(),
-                    failure,
-                    request.request,
-                )
-            };
-            return Err(failure);
-        }
-        if error == libc::EACCES {
-            Err(error)
-        } else {
-            Ok(())
         }
     }
     // TLS Read and Write, on bulk-TCP sessions only: an RDMA lane ends on
@@ -663,9 +602,10 @@ impl Engine<'_> {
             Err(final_status)
         }
     }
-    fn run(&self) -> c_int {
+    fn run(&self, place: Option<Place<'_>>) -> c_int {
         if !self.context.bulk_tcp {
-            return self.run_uplink();
+            // An RDMA lane serves the channel its connection attached.
+            return place.map_or(-1, |place| self.run_cells(place));
         }
         loop {
             // SAFETY: wait observes retained channel and cancellation flag.
@@ -682,48 +622,200 @@ impl Engine<'_> {
             }
         }
     }
-    /// An RDMA lane: read control arrives as uplink frames on the lane's QP;
-    /// TLS carries metadata and doorbells.
-    fn run_uplink(&self) -> c_int {
-        // SAFETY: the connection posted U after the proof and retains the verbs
-        // projection, native table and TLS channel until return; this lane
-        // thread is the only consumer of its receive CQ.
-        let mut uplink = unsafe {
-            Lane::new(
-                self.context.verbs,
+    /// An RDMA lane over fixed-length cells: each REQUEST arrives as a
+    /// cell on the link's queue pair, and TLS carries metadata and
+    /// doorbells. The session is one channel of its link, under the
+    /// number its config named, and this thread is the session's: it
+    /// serves TLS and runs the operations.
+    ///
+    /// The link's own thread posts on the queue pair and polls it, for
+    /// every channel of the link (links.rs), and sleeps once the link has
+    /// been quiet for its keep-warm time. The session wakes it for the
+    /// cells it queues, and for a request read from TLS, a doorbell among
+    /// them, and holds it polling while a cell the session must take at
+    /// once may land (cells/server.rs, `End::need`). The link ends the
+    /// session's channel when it retires, and the session then ends as one
+    /// whose lane failed.
+    fn run_cells(&self, place: Place<'_>) -> c_int {
+        let Place { seat, link } = place;
+        let wake = cell_lane::Runner::Thread(Box::new(|| link.wake()));
+        // SAFETY: the connection retains the native table and the TLS
+        // channel until return.
+        let made = unsafe {
+            cell_lane::Lane::new(
+                seat,
                 self.io,
                 self.context.native,
                 self.context.timeout,
+                self.context.channel,
+                wake,
             )
         };
+        match made {
+            Ok(mut lane) => self.serve_cells(&mut lane),
+            Err(_) => -1,
+        }
+    }
+    /// The session's loop on its channel: every request the idle lane takes
+    /// passes the server's checks, admission, then its operation's own, and
+    /// a request those refuse gets one FINAL.
+    fn serve_cells(&self, lane: &mut cell_lane::Lane) -> c_int {
         loop {
-            let (frame, taken) = match uplink.idle() {
-                Ok(Idle::Frame(frame)) => (frame, Instant::now()),
-                Ok(Idle::Control) => match self.control_request() {
-                    Some(code) => return code,
-                    None => continue,
-                },
-                Ok(Idle::Stopped) => return 0,
-                Ok(Idle::Closed) | Err(_) => return -1,
+            let (id, request, taken) = match lane.idle() {
+                Ok(cell_lane::Idle::Event(cell_lane::Event::Request { id, request })) => {
+                    (id, request, Instant::now())
+                }
+                // An ACK or a DATA cell outside a transaction is a protocol
+                // error.
+                Ok(cell_lane::Idle::Event(cell_lane::Event::Data { slot, .. })) => {
+                    lane.free(&[slot]);
+                    return -1;
+                }
+                Ok(cell_lane::Idle::Event(cell_lane::Event::Ack { .. })) => return -1,
+                // The operation that served a request acts on its CANCEL.
+                // The lane hands one out only for a request it had open,
+                // whose FINAL it queued: nothing is left to do for it.
+                Ok(cell_lane::Idle::Event(cell_lane::Event::Cancel { .. })) => continue,
+                Ok(cell_lane::Idle::Control) => {
+                    // A doorbell says a cell follows it, and any request
+                    // says the client is at work: the link's thread wakes
+                    // and polls for its keep-warm time.
+                    lane.wake();
+                    match self.control_request() {
+                        Some(code) => return code,
+                        None => continue,
+                    }
+                }
+                Ok(cell_lane::Idle::Stopped) => return 0,
+                Ok(cell_lane::Idle::Closed) | Err(_) => return -1,
             };
-            let helpers = match frame.kind as u64 {
-                UPLINK_BATCH | UPLINK_READ => self.helpers(),
+            let operation = request.operation as u64;
+            let helpers = match operation {
+                CELL_BATCH | CELL_READ => self.helpers(),
                 _ => 0,
             };
             if !self.owner.0.admitted(self.owner.1) {
                 return -1;
             }
-            let served = match frame.kind as u64 {
-                UPLINK_BATCH => self.uplink_batch(&mut uplink, frame, taken, helpers),
-                UPLINK_READ => self.uplink_read(&mut uplink, frame, taken, helpers),
-                UPLINK_WRITE => self.uplink_write(&mut uplink, frame),
-                // An ACK outside a transaction is a protocol error.
+            let served = match operation {
+                // A write lane serves writes and nothing else: a read on it
+                // ends the lane, and with it the session.
+                CELL_BATCH | CELL_READ if self.context.write_lanes != 0 => Err(libc::EPROTO),
+                CELL_BATCH => {
+                    let admitted = self.admit_batch(id, request.entries());
+                    self.cell_read(lane, id, admitted, taken, helpers)
+                }
+                CELL_READ => {
+                    let admitted =
+                        self.admit_read(id, request.handle, request.offset, request.length);
+                    self.cell_read(lane, id, admitted, taken, helpers)
+                }
+                CELL_WRITE => self.cell_write(lane, id, &request),
+                // The lane hands out no other request.
                 _ => Err(libc::EPROTO),
             };
             if served.is_err() {
                 return -1;
             }
         }
+    }
+    /// Serves the BATCH or READ the idle lane took at `taken` as `id`, which
+    /// the server's checks admitted, and each batch its client opens behind a
+    /// batch in flight, until the lane serves no read; or answers the request
+    /// those checks refused with one FINAL, which leaves the lane as it was.
+    /// Only revoked admission (EACCES) also ends the lane; the client fails
+    /// its session on any refusal, and its teardown ends this lane. Err ends
+    /// the lane.
+    fn cell_read(
+        &self,
+        lane: &mut cell_lane::Lane,
+        id: u64,
+        admitted: Result<crate::read::Tx, c_int>,
+        taken: Instant,
+        helpers: u32,
+    ) -> Result<(), c_int> {
+        let error = match admitted {
+            Ok(tx) => {
+                // SAFETY: owned descriptor snapshots, the staging and the
+                // lane's registered slab remain live through the transfers
+                // and their failure quiescence.
+                return unsafe {
+                    cell_read::serve(
+                        self.context.read,
+                        lane,
+                        tx,
+                        taken,
+                        helpers,
+                        &mut CellHost(self),
+                    )
+                };
+            }
+            // A FINAL that refuses carries an errno.
+            Err(error) if error > 0 => error,
+            Err(_) => libc::EIO,
+        };
+        if let Err((failure, stage)) = cell_read::refuse(lane, id, error) {
+            // SAFETY: retained adapter and static diagnostic stage.
+            unsafe { (self.io.read_failure)(self.context.native, stage.as_ptr(), failure, id) };
+            return Err(failure);
+        }
+        if error == libc::EACCES {
+            Err(error)
+        } else {
+            Ok(())
+        }
+    }
+    /// Serves the WRITE the idle lane took as `id`: its DATA cells, then its
+    /// FINAL. A write the server's checks refuse gets its FINAL at once, and
+    /// the lane drops the DATA its client sent before it saw the refusal:
+    /// nothing is written, so the lane goes on. It goes on too after a write
+    /// its client cancelled, which has the lane's FINAL: what the write
+    /// committed before stays in the file, the share's generation moves on
+    /// for it, and the write is not counted.
+    fn cell_write(
+        &self,
+        lane: &mut cell_lane::Lane,
+        id: u64,
+        request: &cell::Request,
+    ) -> Result<(), c_int> {
+        let handle = request.handle;
+        let fd = match self.admit_write(handle) {
+            Ok(fd) => fd,
+            Err(error) => {
+                // A FINAL that refuses carries an errno.
+                let error = if error > 0 { error } else { libc::EIO };
+                return cell_write::finish(lane, id, true, &self.refused_write(id, error).0);
+            }
+        };
+        let served = (|| {
+            let result = cell_write::receive(
+                lane,
+                fd.as_raw_fd(),
+                id,
+                request.count as usize,
+                request.length,
+            );
+            // A lane that ended sends no FINAL.
+            status(result.transport_error)?;
+            if result.cancelled {
+                if result.written > 0 {
+                    // The file changed: the stat a later request answers
+                    // with is under a new generation. The client was told
+                    // of the cancellation, not of these attributes.
+                    let _ = self.commit(handle);
+                    self.start_writeback(&fd, result.written);
+                }
+                return Ok(());
+            }
+            let response = self.final_response(id, handle, result.status, result.written);
+            cell_write::finish(lane, id, false, &response.0)?;
+            self.written(&fd, &response, result.written, request.length)
+        })();
+        if served.is_err() {
+            // Some bytes may have landed: a resumed session must not replay.
+            self.no_resume();
+        }
+        served
     }
     /// One TLS request. None continues the loop; Some is the loop's result.
     fn control_request(&self) -> Option<c_int> {
@@ -751,15 +843,16 @@ impl Engine<'_> {
         let op = q.operation as u64;
         let rdma = !self.context.bulk_tcp;
         if op == protocol::TLShareOperationDoorbell as u64 {
-            // A doorbell has no body and no reply: the RDMA lane returns to
-            // idle(), which polls its uplink again. TCP has no uplink.
+            // A doorbell has no body and no reply: the RDMA lane woke its
+            // link's thread as TLS became readable, and returns to idle().
+            // TCP has no lane to wake.
             return if rdma { None } else { Some(-1) };
         }
         if rdma
             && (op == protocol::TLShareOperationRead as u64
                 || op == protocol::TLShareOperationWrite as u64)
         {
-            return Some(-1); // RDMA transfer control travels on the uplink.
+            return Some(-1); // An RDMA lane's transfers travel in cells.
         }
         let mut path = [0; protocol::TLShareMaximumPathBytes as usize];
         let mut second = [0; protocol::TLShareMaximumPathBytes as usize];
@@ -850,60 +943,32 @@ impl Engine<'_> {
         None
     }
 }
-/// The lane as its read loop sees it (read::Control): U, liveness and the
-/// clock through the uplink, a successor's checks and outcomes through the
-/// engine.
-struct LaneControl<'e, 'l, 'a, 'u> {
-    engine: &'e Engine<'a>,
-    lane: &'l mut Lane<'u>,
-}
-impl crate::read::Control for LaneControl<'_, '_, '_, '_> {
-    fn poll(&mut self) -> Result<Option<Uplink>, c_int> {
-        self.lane.take()
-    }
-    fn live(&self) -> Result<(), c_int> {
-        self.lane.live()
-    }
-    fn clock(&self) -> f64 {
-        self.lane.clock()
-    }
-    fn timeout(&self) -> f64 {
-        self.lane.timeout()
-    }
-    fn admit(&mut self, frame: &Uplink) -> Result<crate::read::Tx, c_int> {
-        self.engine.admit_batch(frame)
+/// The server as a lane's reads over cells see it (cell_read::Host): the
+/// checks of a successor BATCH or READ that follows one in flight, and each
+/// transaction's outcome, through the engine.
+struct CellHost<'e, 'a>(&'e Engine<'a>);
+impl cell_read::Host for CellHost<'_, '_> {
+    fn admit(&mut self, id: u64, request: &cell::Request) -> Result<crate::read::Tx, c_int> {
+        match request.operation {
+            protocol::TLShareCellOperationBatch => self.0.admit_batch(id, request.entries()),
+            protocol::TLShareCellOperationRead => {
+                let tx = self
+                    .0
+                    .admit_read(id, request.handle, request.offset, request.length)?;
+                if !self.0.owner.0.read_batch_admitted(self.0.owner.1) {
+                    return Err(libc::EACCES);
+                }
+                Ok(tx)
+            }
+            _ => Err(libc::EPROTO),
+        }
     }
     fn admitted(&self) -> bool {
-        let (server, role) = self.engine.owner;
+        let (server, role) = self.0.owner;
         server.read_batch_admitted(role)
     }
     fn finished(&mut self, outcome: &crate::read::Finished<'_>) {
-        crate::read_profile::record_server_read(
-            outcome.batch,
-            outcome.messages,
-            outcome.bytes,
-            outcome.failure.is_some(),
-            outcome.phases,
-        );
-        let native = self.engine.context.native;
-        match outcome.failure {
-            None => {
-                if let Some(page) = &self.engine.owner.0.telemetry {
-                    page.add_read(outcome.bytes);
-                }
-                let entries = if outcome.batch {
-                    outcome.messages as u32
-                } else {
-                    0
-                };
-                // SAFETY: whole-operation profile, no payload borrow escapes.
-                unsafe { (self.engine.io.read_profile)(native, outcome.bytes, entries) };
-            }
-            // SAFETY: retained adapter and static diagnostic stage.
-            Some((error, stage)) => unsafe {
-                (self.engine.io.read_failure)(native, stage.as_ptr(), error, outcome.id)
-            },
-        }
+        self.0.finished(outcome);
     }
 }
 fn batch_ranges(
@@ -966,11 +1031,20 @@ impl crate::tcp::Stream for Engine<'_> {
     }
 }
 
+/// Serves a connection's requests until its session ends, and returns its
+/// loop's result. `place` is an RDMA lane's place on its link, and None
+/// for a session over TCP.
+///
+/// # Safety
+/// The context's native table, channel and read context stay live through
+/// the call, and a place's channel is attached to its link under the
+/// context's channel number.
 pub(crate) unsafe fn run(
     context: &Context,
     session: &Session,
     owner: &crate::server::Server,
     role: crate::server::Role,
+    place: Option<Place<'_>>,
 ) -> c_int {
     // SAFETY: immutable native table retained by this connection until return.
     let io = unsafe { &*context.io };
@@ -984,7 +1058,7 @@ pub(crate) unsafe fn run(
         fast_reads: RefCell::new(Setting::new(io.fast_reads, context.native)),
         writeback: Arc::default(),
     }
-    .run()
+    .run(place)
 }
 
 #[cfg(test)]

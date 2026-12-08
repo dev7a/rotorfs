@@ -74,7 +74,9 @@ final class RotorFSHostedPeerControlRuntime: RotorFSHostedPeerControlHandle,
                         "peer control: \(message, privacy: .private)")
                 },
                 localNetworkPermissionRequired:
-                    context.localNetworkPermissionRequired)
+                    context.localNetworkPermissionRequired,
+                localNetworkPermissionRestored:
+                    context.localNetworkPermissionRestored)
             try RotorFSPeerControlServerEntry.serve(
                 store: TLProductStore(), identity: identity.secIdentity,
                 peerIdentity: identity.peerIdentity,

@@ -2,7 +2,7 @@
 import Foundation
 
 extension RotorFSReportCode {
-    static let rfs101 = Self(code: "RFS-101", message: "macOS registered a different copy of RotorFS on this Mac. Remove the other copies — an old build, or one on a mounted disk image — then retry.", recovery: "")
+    static let rfs101 = Self(code: "RFS-101", message: "macOS registered a different copy of RotorFS on this Mac. Remove the other copies — an old build, or one outside Applications — then retry.", recovery: "")
     static let rfs102 = Self(code: "RFS-102", message: "Share Folder needs this Mac's identity first.", recovery: "")
     static let rfs103 = Self(code: "RFS-103", message: "Other Macs unavailable.", recovery: "Paired Macs stay paired. This list returns when RotorFS can read it again.")
     static let rfs104 = Self(code: "RFS-104", message: "Plug the Macs together to finish pairing.", recovery: "")
@@ -175,6 +175,8 @@ extension RotorFSReportCode {
     static let rfs431 = Self(code: "RFS-431", message: "RotorFS cannot upgrade the connection to “<name>” while the folder stays connected. Eject it in Finder, then connect again.", recovery: "")
     static let rfs432 = Self(code: "RFS-432", message: "<Mac> is no longer paired with this Mac, so RotorFS cannot upgrade the connection to “<name>”.", recovery: "")
     static let rfs433 = Self(code: "RFS-433", message: "The connection to “<name>” ended before RotorFS could upgrade it.", recovery: "")
+    static let rfs434 = Self(code: "RFS-434", message: "Another app is using all the RDMA connections this Thunderbolt port allows, so RotorFS can’t use the faster link.", recovery: "Quit the app that uses RDMA on this port, then click Use Faster Link to upgrade the connection, or keep using the slower connection.")
+    static let rfs435 = Self(code: "RFS-435", message: "Reconciled peer trust <detail> is incomplete: <detail>; reconciliation will retry.", recovery: "")
 
     static let catalog: [Self] = [
         rfs101,
@@ -350,6 +352,8 @@ extension RotorFSReportCode {
         rfs431,
         rfs432,
         rfs433,
+        rfs434,
+        rfs435,
     ]
 
     static let recoveryVariants: [String] = [
@@ -377,6 +381,7 @@ extension RotorFSReportCode {
         "Check that the other Mac is awake and connected, then try again.",
         "Update RotorFS on both Macs and retry.",
         "Another Mac is using a folder this Mac shares. RotorFS finishes the update when that Mac ejects it.",
+        "Quit the app that uses RDMA on this port, then connect again.",
     ]
 
     static let shownAs: [String: String] = [
@@ -409,5 +414,6 @@ extension RotorFSReportCode {
         "RFS-350": "The connection to the other Mac failed.",
         "RFS-351": "RotorFS couldn’t confirm the other Mac’s identity.",
         "RFS-408": "This pairing can’t be cancelled any more.",
+        "RFS-435": "RotorFS hasn’t finished setting up the pairing with the other Mac. Try again in a moment.",
     ]
 }

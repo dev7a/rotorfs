@@ -1,7 +1,9 @@
 //! FSKit volume coordination. One std mutex and condition protect the volume's
 //! state, its namespace and its files' records; no mutable state reference
 //! survives a wait, user callback or executor turn. The serial executor and the
-//! foreground read workers are libdispatch's, at the read lanes' QoS class.
+//! foreground read workers are libdispatch's, at the read lanes' QoS class,
+//! and so is the flusher job that sends a batch beside the executor for a
+//! session with write lanes (volume_backend.rs, `launch`).
 //! Errors are plain values: native builds the NSError from one when it replies.
 #[path = "volume_backend.rs"]
 mod backend;
@@ -18,6 +20,7 @@ use crate::{
     file_state::Object,
     namespace::{Facts, FileRef},
     native, protocol,
+    write_profile::Wait,
 };
 #[cfg(test)]
 pub(crate) use backend::{CORE_LAYOUT as BACKEND_LAYOUT, NAMES_LAYOUT};
@@ -31,7 +34,7 @@ use std::{
     ptr,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, AtomicUsize},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -330,6 +333,20 @@ struct State {
     fences: BTreeMap<u64, u64>,
     stopping: bool,
     invalidated: bool,
+    /// The file whose batch a flusher job is sending beside the executor,
+    /// by its key (`Core::launch`): one batch travels at a time. The
+    /// executor starts no read of that file, no operation on it and no
+    /// operation on the whole volume before the batch settles.
+    flight: Option<u64>,
+    /// The last write the flush in progress sends: a flight's settle asks
+    /// the executor for the flush's next batch while one remains. Zero
+    /// with no such flush.
+    flush_through: u64,
+    /// The files a batch was travelling for, or settled for, since the
+    /// executor's unit of work began (`Core::begin_unit`): an answer that
+    /// unit gets about one of them may be older than the batch's own
+    /// (`Core::settled`).
+    crossed: BTreeSet<u64>,
     /// The delayed flush is armed.
     flush_scheduled: bool,
     /// An immediate flush is queued and has not started.
@@ -347,7 +364,11 @@ struct State {
     space: backend::Space,
     settled_growth: u64,
     sample_time: u64,
+    /// A sample of the share's space is asked for and not taken yet.
     sampling: bool,
+    /// The sample asked for found a batch travelling, and is taken once no
+    /// batch travels (`Core::sample_space`).
+    sample_waits: bool,
     writes: writes::Buffer,
     views: views::Views,
     reads: reads::State,
@@ -375,6 +396,12 @@ pub struct Core {
     /// The user's small-reads switch, as smallReads answered it last: only
     /// the serial executor reads it (volume_reads.rs).
     small_reads: UnsafeCell<crate::setting::Setting>,
+    /// True while a write flight travels (`State::flight.is_some()`) or
+    /// `State::crossed` is non-empty. Updated under `monitor` on every
+    /// `Core::state` call so `wait_flight` and `begin_unit` on the serial
+    /// executor skip locking `monitor` when no write flight or crossed entry
+    /// exists.
+    flight_or_crossed: AtomicBool,
     namespace: UnsafeCell<crate::namespace::Namespace>,
     state: UnsafeCell<State>,
     /// The user's folder-updates switch, as followChanges answered it last:
@@ -394,6 +421,11 @@ pub struct Core {
 }
 /// How long a wait for reads to retire sleeps before it looks again.
 const RETIREMENT_WAIT: Duration = Duration::from_secs(RotorFSVolumeAdmissionSeconds as u64);
+/// Whether a write flight is currently travelling or a settled flight's key
+/// remains in `crossed` until the next `begin_unit` clears it.
+fn flight_active(state: &State) -> bool {
+    state.flight.is_some() || !state.crossed.is_empty()
+}
 /// The raw monotonic clock in nanoseconds.
 fn monotonic() -> u64 {
     crate::clock::nanoseconds(libc::CLOCK_MONOTONIC_RAW)
@@ -408,6 +440,100 @@ impl Core {
     fn failed(&self) -> bool {
         // SAFETY: retained reader/session, atomic status supports unlocked query.
         unsafe { crate::session::RotorFSSessionFailed(self.reader().session()) }
+    }
+    /// Whether the volume's session has write lanes: its batches then
+    /// travel beside its reads. A session over TCP has none, and neither
+    /// has one whose family has ended.
+    fn duplex(&self) -> bool {
+        self.reader().writer_count() != 0
+    }
+    /// Waits, on the serial executor, until no batch travels for a file
+    /// whose key `covers` takes: the batch settles on its flusher job,
+    /// which never waits for the executor. Armed lanes dispatch before a
+    /// wait, as before the executor's every wait: a read of another file
+    /// that it admitted just before is asked meanwhile.
+    ///
+    /// # Safety
+    /// The caller is the serial executor and holds no condition.
+    unsafe fn wait_flight(&self, covers: impl Fn(u64) -> bool) {
+        if !self.flight_or_crossed.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: condition held at each look; no borrow crosses the wait.
+        let travelling = || unsafe { self.state(|s| s.flight.is_some_and(&covers)) };
+        let held = self.lock();
+        if !travelling() {
+            return;
+        }
+        drop(held);
+        // SAFETY: serial executor with no condition held, as for the wait.
+        unsafe { reads::dispatch_armed(self, true) };
+        let mut held = self.lock();
+        while travelling() {
+            held = self.wait_retirement(held);
+        }
+        drop(held);
+    }
+    /// Begins a unit of the executor's work, a job or a read's admission:
+    /// from here the answers it gets are told apart from a batch that
+    /// travels now or settles before the unit ends.
+    ///
+    /// # Safety
+    /// The caller is the serial executor and holds no condition.
+    unsafe fn begin_unit(&self) {
+        if !self.flight_or_crossed.load(Ordering::Acquire) {
+            return;
+        }
+        let held = self.lock();
+        // SAFETY: condition held.
+        unsafe {
+            self.state(|s| {
+                s.crossed.clear();
+                s.crossed.extend(s.flight);
+            })
+        };
+        drop(held);
+    }
+    /// The facts to keep for `file` from an answer that gave `facts`, and
+    /// whether a batch of the file crossed the answer: one that travelled
+    /// when the executor's unit of work began, or settled since. Such an
+    /// answer may be older than the batch's own, which the file's record
+    /// then holds or will hold, so the record's size, allocation and
+    /// modification time stand, and the caller leaves the record's
+    /// observation time alone. Without this an answer taken in the middle
+    /// of a batch could shorten the file after the batch's own answer
+    /// lengthened it. A null `file` is one the volume does not know yet.
+    ///
+    /// # Safety
+    /// The caller holds the condition and lends a live record or null.
+    unsafe fn settled(&self, file: *mut c_void, facts: &Facts) -> (Facts, bool) {
+        if file.is_null() {
+            return (*facts, false);
+        }
+        // SAFETY: the caller's condition and live record.
+        let (key, old) = unsafe {
+            (
+                self.file_reference(file).identifier,
+                self.record_locked(file).facts,
+            )
+        };
+        // SAFETY: condition held.
+        let crossed = unsafe { self.state(|s| s.crossed.contains(&key)) }
+            && old.identity == facts.identity
+            && old.kind == facts.kind;
+        if !crossed {
+            return (*facts, false);
+        }
+        (
+            Facts {
+                size: old.size,
+                allocated: old.allocated,
+                modified_seconds: old.modified_seconds,
+                modified_nanoseconds: old.modified_nanoseconds,
+                ..*facts
+            },
+            true,
+        )
     }
     /// Raw namespace access under the volume's condition. No namespace
     /// reference may survive an unlocking wait or reentrant platform callback.
@@ -462,7 +588,13 @@ impl Core {
     /// Caller holds the condition; closure cannot wait or reenter the owner.
     unsafe fn state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         // SAFETY: the condition provides exclusive access until closure ends.
-        f(unsafe { &mut *self.state.get() })
+        let state = unsafe { &mut *self.state.get() };
+        let result = f(state);
+        let active = flight_active(state);
+        if active != self.flight_or_crossed.load(Ordering::Relaxed) {
+            self.flight_or_crossed.store(active, Ordering::Release);
+        }
+        result
     }
     /// A new lease on a live native object the caller lends.
     unsafe fn keep(&self, pointer: *mut c_void) -> Object {
@@ -557,19 +689,19 @@ impl Core {
         }
         Some(*error)
     }
-    /// Whether a write of `length` bytes at `offset` of `object`, whose key
-    /// is `file`, waits: behind a global or file operation, a read it
-    /// conflicts with (read_conflict) or a full buffer.
+    /// What a write of `length` bytes at `offset` of `object`, whose key is
+    /// `file`, waits behind, if anything: a global or file operation, a read
+    /// it conflicts with (read_conflict) or a full buffer.
     unsafe fn write_waits(
         &self,
         file: u64,
         object: *mut c_void,
         offset: u64,
         length: usize,
-    ) -> bool {
+    ) -> Option<Wait> {
         // SAFETY: condition held, copy fence state without retaining a borrow.
         if unsafe { self.state(|s| s.global != 0 || s.holding || s.fences.contains_key(&file)) } {
-            return true;
+            return Some(Wait::Fenced);
         }
         // SAFETY: condition held; the caller retains the record.
         let size = unsafe { self.record_locked(object).facts.size };
@@ -584,11 +716,11 @@ impl Core {
                 )
             })
         } {
-            return true;
+            return Some(Wait::Reads);
         }
         // SAFETY: the condition serializes pending-write accounting.
         let (count, bytes) = unsafe { self.state(|s| (s.writes.count(), s.writes.bytes)) };
-        buffer_full(count, bytes, length)
+        buffer_full(count, bytes, length).then_some(Wait::Full)
     }
     /// Asks the broker to tell this volume when its session hands it over
     /// to another route, and watches for the answer. A volume with no
@@ -976,6 +1108,9 @@ enum Kind {
     /// and ends otherwise.
     LaneLoss(u64),
     Flush(bool),
+    /// The next batch of the flush through this write, which a flight's
+    /// settle asks for (`Core::launch`).
+    Continue(u64),
     Sample,
     /// The folder-change tick of this generation (volume_changes.rs).
     Changes(u64),
@@ -1050,9 +1185,32 @@ unsafe fn execute(core: &Core, kind: Kind) {
                 unsafe { core.wait_reads() };
             }
         }
+        // A session with write lanes sends a batch beside the reads of
+        // other files: the launch waits for the reads of its batch's file.
+        Kind::Flush(_) | Kind::Continue(_) if core.duplex() => {}
         _ => {
             // SAFETY: writes, stop and resume preserve the global read barrier.
             unsafe { core.wait_reads() };
+        }
+    }
+    // A batch that travels beside the executor settles before anything
+    // here touches its file: an operation on the file, and one on the
+    // whole volume. A flush decides for itself (`Core::flush`, `launch`).
+    // SAFETY: serial executor, no condition held.
+    unsafe {
+        match &kind {
+            Kind::Flush(_) | Kind::Continue(_) => {}
+            Kind::Operation { keys, global, .. } => {
+                core.wait_flight(|key| *global || keys.contains(&key));
+                core.begin_unit();
+            }
+            Kind::Stop(_) | Kind::Resume(_) | Kind::Handover { .. } => {
+                core.wait_flight(|_| true);
+                core.begin_unit();
+            }
+            Kind::Sample | Kind::Changes(_) | Kind::HoldExpired(_) | Kind::LaneLoss(_) => {
+                core.begin_unit();
+            }
         }
     }
     match kind {
@@ -1236,8 +1394,15 @@ unsafe fn execute(core: &Core, kind: Kind) {
             }
         }
         Kind::Sample => {
-            // SAFETY: admitted sampling runs serially, before stop finalization.
-            unsafe { core.sample_space() };
+            let held = core.lock();
+            // SAFETY: condition held. A sample taken since this one was
+            // asked for, between two batches or by an operation, answers it.
+            let asked = unsafe { core.state(|s| s.sampling) };
+            drop(held);
+            if asked {
+                // SAFETY: admitted sampling runs serially, before stop finalization.
+                unsafe { core.sample_space() };
+            }
         }
         Kind::Changes(generation) => {
             // SAFETY: serial executor, no condition held.
@@ -1257,7 +1422,30 @@ unsafe fn execute(core: &Core, kind: Kind) {
                 })
             };
             drop(held);
-            if active {
+            if active && core.duplex() {
+                let held = core.lock();
+                // SAFETY: condition held; the flush sends what was admitted
+                // before it.
+                let through = unsafe { core.state(|s| s.writes.last) };
+                drop(held);
+                // SAFETY: serial executor with no condition or state borrow held.
+                unsafe { core.launch(through) };
+            } else if active {
+                // SAFETY: serial flush with no condition or state borrow held.
+                unsafe { core.flush(ptr::null_mut()) };
+            }
+        }
+        Kind::Continue(through) => {
+            let held = core.lock();
+            // SAFETY: condition held.
+            let active = unsafe { core.state(|s| !s.invalidated) };
+            drop(held);
+            if active && core.duplex() {
+                // SAFETY: serial executor with no condition or state borrow held.
+                unsafe { core.launch(through) };
+            } else if active {
+                // The session lost its write lanes since the flight: what
+                // the flush has left goes out as any flush of such a session.
                 // SAFETY: serial flush with no condition or state borrow held.
                 unsafe { core.flush(ptr::null_mut()) };
             }
@@ -1341,6 +1529,7 @@ pub unsafe extern "C" fn RotorFSVolumeCreate(
         jobs: AtomicU64::new(0),
         arrival_gap: AtomicU64::new(u64::MAX),
         small_reads: UnsafeCell::new(crate::setting::Setting::new(io.small_reads, native)),
+        flight_or_crossed: AtomicBool::new(false),
         namespace: UnsafeCell::new(namespace),
         state: UnsafeCell::default(),
         follow_changes: UnsafeCell::new(crate::setting::Setting::new(io.follow_changes, native)),
@@ -1527,17 +1716,29 @@ pub unsafe extern "C" fn RotorFSVolumeWrite(
     // SAFETY: condition held.
     unsafe { core.hold_for_lane_loss(None) };
     let deadline = core.deadline();
-    while error.is_none()
+    // What the write first waited behind, and since when (write_profile).
+    let mut waited = None;
+    while error.is_none() {
         // SAFETY: each observation made under condition; no state reference crosses wait.
-        && unsafe {
-            !core.stopping() && core.write_waits(file.identifier, file.object, offset as u64, length)
-        }
-    {
+        let cause = unsafe {
+            if core.stopping() {
+                None
+            } else {
+                core.write_waits(file.identifier, file.object, offset as u64, length)
+            }
+        };
+        let Some(cause) = cause else {
+            break;
+        };
+        waited.get_or_insert_with(|| (Instant::now(), cause));
         let (again, signalled) = core.wait(held, deadline);
         held = again;
         if !signalled {
             error = Some(core.error(libc::EAGAIN as u64));
         }
+    }
+    if let Some((started, cause)) = waited {
+        crate::write_profile::record_wait(cause, crate::read_profile::elapsed_ns(started));
     }
     if error.is_none() {
         // SAFETY: locked state snapshot and native reader observation.
@@ -1593,6 +1794,7 @@ pub unsafe extern "C" fn RotorFSVolumeWrite(
                         .append(file, storage.into_boxed_slice(), offset as u64, length)
                 })
             });
+            crate::write_profile::record_write(length as u64);
             // SAFETY: locked state transition: one delayed flush armed at a
             // time, and an immediate one queued while the bytes not yet
             // sending fill a batch and none is queued already.

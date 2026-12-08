@@ -3,12 +3,14 @@
 //! and resource calls, so the static linker binds the resource module's and
 //! this module's calls to these definitions and no test reaches a device.
 //! They answer for the fixture the calling thread installs; with none, the
-//! device list cannot be read.
+//! device list cannot be read, a queue pair that moves is a made-up
+//! device's (ibv::fake), and so is an object a destructor takes.
 use super::*;
 use errno::{Errno, set_errno};
 use std::{
     cell::Cell,
     ffi::c_void,
+    slice,
     sync::{Mutex, PoisonError},
 };
 thread_local! { static ACTIVE: Cell<*mut Fixture> = const { Cell::new(ptr::null_mut()) }; }
@@ -125,10 +127,15 @@ pub(crate) fn with_devices<R>(fail: u32, body: impl FnOnce() -> R) -> R {
     ACTIVE.with(|p| p.set(ptr::null_mut()));
     result
 }
-/// The slab stays allocated while the queue pair or memory region can reach it.
+/// The slab stays allocated, or mapped when it is shared memory (slab.rs),
+/// while the queue pair or memory region can reach it.
 fn slab_live(f: &Fixture) {
-    // SAFETY: a size query of the slab the fixture saw registered.
-    assert!(unsafe { libc::malloc_size(f.slab) } >= BYTES);
+    // SAFETY: a size query of the slab the fixture saw registered, and
+    // advice that changes nothing and fails for a range that is not mapped.
+    let live = unsafe {
+        libc::malloc_size(f.slab) >= BYTES || libc::madvise(f.slab, BYTES, libc::MADV_NORMAL) == 0
+    };
+    assert!(live);
 }
 
 #[unsafe(no_mangle)]
@@ -245,6 +252,12 @@ unsafe extern "C" fn ibv_reg_mr(
     length: usize,
     access: c_int,
 ) -> *mut ibv::ibv_mr {
+    // With no fixture on this thread, an extent of a made-up device's slab
+    // (ibv::fake), which gets a key of its own.
+    if ACTIVE.with(|f| f.get().is_null()) {
+        assert_eq!(access, ibv::IBV_ACCESS_LOCAL_WRITE as c_int);
+        return ibv::fake::extent(slab.cast(), length);
+    }
     active(|f| {
         assert_eq!(pd.cast(), f.token(2));
         assert_eq!(
@@ -263,6 +276,13 @@ unsafe extern "C" fn ibv_reg_mr(
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ibv_dereg_mr(mr: *mut ibv::ibv_mr) -> c_int {
+    // With no fixture on this thread, a made-up device's memory region
+    // (ibv::fake), which no word ties to its device, or an extent's, which
+    // goes.
+    if ACTIVE.with(|f| f.get().is_null()) {
+        ibv::fake::forget(mr);
+        return 0;
+    }
     active(|f| {
         assert_eq!(f.live & (1 << 6), 0);
         slab_live(f);
@@ -282,14 +302,34 @@ unsafe extern "C" fn ibv_create_cq(
         assert_eq!(f.context(context), 0);
         assert_eq!(
             (entries, cq_context, channel, vector),
-            (11, ptr::null_mut(), ptr::null_mut(), 0)
+            (ENTRIES as c_int, ptr::null_mut(), ptr::null_mut(), 0)
         );
         f.resource(if f.live & (1 << 4) == 0 { 4 } else { 5 })
             .cast()
     })
 }
+/// The made-up device (ibv::fake) that owns `own`, the context word of its
+/// queue pair or of a completion queue: what a destructor is handed on a
+/// thread with no fixture, when an owner of such a device's objects retires
+/// (`fake::Device::created`).
+///
+/// # Safety
+/// `own` is the context word of an object of a live made-up device.
+unsafe fn made_up<'a>(own: *mut c_void) -> &'a ibv::fake::Device {
+    // SAFETY: the caller's live device.
+    unsafe { ibv::fake::Device::of(own) }
+}
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ibv_destroy_cq(cq: *mut ibv::ibv_cq) -> c_int {
+    if ACTIVE.with(|f| f.get().is_null()) {
+        // SAFETY: a made-up device's completion queue.
+        let device = unsafe { made_up((*cq).cq_context) };
+        return device.destroy(if ptr::eq(cq, &device.send) {
+            ibv::fake::SEND_QUEUE
+        } else {
+            ibv::fake::RECEIVE_QUEUE
+        });
+    }
     active(|f| {
         assert_eq!(f.live & 0b100_1000, 0);
         let bit = if cq.cast() == f.token(4) { 4 } else { 5 };
@@ -324,7 +364,7 @@ unsafe extern "C" fn ibv_create_qp(
                 cap.max_recv_sge,
                 cap.max_inline_data
             ),
-            (3, 3, 1, 1, 0)
+            (WORK_REQUESTS, WORK_REQUESTS, 1, 1, 0)
         );
         if !f.allocation() {
             return ptr::null_mut();
@@ -335,6 +375,10 @@ unsafe extern "C" fn ibv_create_qp(
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ibv_destroy_qp(qp: *mut ibv::ibv_qp) -> c_int {
+    if ACTIVE.with(|f| f.get().is_null()) {
+        // SAFETY: a made-up device's queue pair.
+        return unsafe { made_up((*qp).qp_context) }.destroy(ibv::fake::QUEUE_PAIR);
+    }
     active(|f| {
         assert!(ptr::eq(&f.qp, qp) && f.live & (1 << 6) != 0);
         slab_live(f);
@@ -344,12 +388,22 @@ unsafe extern "C" fn ibv_destroy_qp(qp: *mut ibv::ibv_qp) -> c_int {
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ibv_query_qp(
-    _: *mut ibv::ibv_qp,
+    qp: *mut ibv::ibv_qp,
     _: *mut ibv::ibv_qp_attr,
-    _: c_int,
-    _: *mut ibv::ibv_qp_init_attr,
+    mask: c_int,
+    initial: *mut ibv::ibv_qp_init_attr,
 ) -> c_int {
-    panic!("a reader's queue pair keeps the capacity it was created with")
+    // A link's capacity is read back: the queue pair grants what was asked.
+    active(|f| {
+        assert!(ptr::eq(&f.qp, qp) && f.live & (1 << 6) != 0);
+        assert_eq!(mask, ibv::IBV_QP_CAP as c_int);
+        // SAFETY: the caller's exclusive record.
+        unsafe {
+            (*initial).cap.max_send_wr = WORK_REQUESTS;
+            (*initial).cap.max_recv_wr = WORK_REQUESTS;
+        }
+        0
+    })
 }
 /// The moves of made-up queue pairs (ibv::fake) that peer proof and route
 /// probe tests connect with no fixture installed on their thread: each as
@@ -414,8 +468,13 @@ fn record(attributes: &ibv::ibv_qp_attr) -> &[u8] {
         )
     }
 }
-const DATA: usize = 4096 * 3 * crate::cache::TLRemoteReaderCacheBankCount as usize;
-const BYTES: usize = DATA + 2 * protocol::TLShareControlFrameBytes as usize;
+/// A link's slab, which is all cell slots.
+const DATA: usize = links::SLOTS * protocol::TLShareCellSlotBytes as usize;
+const BYTES: usize = DATA;
+/// A link's queues: the work requests each takes, and the entries of each
+/// completion queue.
+const WORK_REQUESTS: u32 = 1_020;
+const ENTRIES: u32 = 68;
 /// The local and remote records connect tests move a queue pair between.
 fn records() -> ([u8; PEER_BYTES], [u8; PEER_BYTES]) {
     let mut local = [0u8; PEER_BYTES];
@@ -473,10 +532,8 @@ fn selection_ownership_failures_retirement_fence_and_transitions() {
     let mut f = Box::new(Fixture::new());
     ACTIVE.with(|p| p.set(ptr::from_mut(f.as_mut())));
     let gid = [0x11; 16];
-    let create = || {
-        // SAFETY: a static terminated name.
-        unsafe { super::create(c"selected".as_ptr(), &gid, 4096, 3) }
-    };
+    // The endpoint of the end that makes a link, on the named device.
+    let create = || super::create_link(c"selected", &gid);
     for fault in 0..=6 {
         assert_eq!(resources::RotorFSReapRDMAResources().remaining, 0);
         *f = Fixture {
@@ -489,10 +546,7 @@ fn selection_ownership_failures_retirement_fence_and_transitions() {
             assert_eq!((result.error, result.stage), (0, 0));
             assert!(!result.created.owner.is_null());
             let view = result.created.view;
-            assert_eq!(
-                (view.data_bytes, view.slab_bytes, view.staging_bytes),
-                (DATA, BYTES, 0)
-            );
+            assert_eq!((view.data_bytes, view.slab_bytes), (DATA, BYTES));
             // SAFETY: static fixture name remains valid while the device list is owned.
             assert_eq!(unsafe { CStr::from_ptr(result.name) }, c"selected");
             assert_eq!(
@@ -511,10 +565,6 @@ fn selection_ownership_failures_retirement_fence_and_transitions() {
             assert_eq!(&result.peer[20..36], &gid);
             assert_eq!((f.closed, f.freed_lists), (1, 0));
             assert_eq!(view.slab, f.slab);
-            // SAFETY: the live owner creation returned.
-            let borrowed = unsafe { &*resources::RotorFSRDMAOwnerView(result.created.owner) };
-            assert_eq!((borrowed.qp, borrowed.slab), (view.qp, view.slab));
-            assert_eq!((borrowed.data_bytes, borrowed.slab_bytes), (DATA, BYTES));
             assert_eq!(
                 // SAFETY: sole owner; no outstanding CPU/DMA borrowers.
                 unsafe { resources::RotorFSDestroyRDMAOwner(result.created.owner) }.remaining,
@@ -532,17 +582,6 @@ fn selection_ownership_failures_retirement_fence_and_transitions() {
         assert_eq!((f.closed, f.live, f.freed_lists), (2, 0, 1));
     }
     *f = Fixture::new();
-    assert_eq!(
-        // SAFETY: a static terminated name; invalid geometry acquires nothing.
-        unsafe { super::create(c"selected".as_ptr(), &gid, u32::MAX, u32::MAX) }.error,
-        libc::EINVAL
-    );
-    assert_eq!(
-        // SAFETY: a null name is refused before anything is read.
-        unsafe { super::create(ptr::null(), &gid, 4096, 3) }.stage,
-        4
-    );
-    assert_eq!(f.lists, 0);
     f.missing_list = true;
     let result = create();
     assert_eq!(
@@ -628,10 +667,8 @@ fn selection_ownership_failures_retirement_fence_and_transitions() {
         gid,
         slab_bytes: BYTES,
         data_bytes: DATA,
-        staging_bytes: 0,
-        work_requests: 3,
-        entries: 11,
-        verify_capacity: false,
+        work_requests: WORK_REQUESTS,
+        entries: ENTRIES,
     };
     // SAFETY: a complete record with a static name and GID.
     let setup = unsafe { RotorFSCreateEndpoint(&config(c"selected".as_ptr(), gid.as_ptr())) };
@@ -688,6 +725,55 @@ fn selection_ownership_failures_retirement_fence_and_transitions() {
     ACTIVE.with(|p| p.set(ptr::null_mut()));
 }
 
+/// A route proof's endpoint for an access query: its two frames and nothing
+/// else, a work request for each on either queue, and the capacity read
+/// back.
+#[test]
+fn a_route_proof_takes_two_frames() {
+    let gid = [0x11; 16];
+    let config = proof_geometry(&gid);
+    assert_eq!((config.name, config.gid), (None, Some(&gid)));
+    assert_eq!((config.slab_bytes, config.data_bytes), (8_192, 8_192));
+    assert_eq!((config.work_requests, config.entries), (2, 10));
+}
+
+/// A server lane's endpoint: a slab of 524 cell slots and nothing else,
+/// 17 work requests on each queue for each of the 60 receives the lane
+/// keeps posted, eight more completion entries than those receives, and
+/// the capacity read back, on the device that carries the route's GID. The
+/// slab is sized for the channels of a link, those of the sessions it
+/// serves and those of the folders mounted through it, and the queues are
+/// not: they carry the same receives and SENDs however many channels share
+/// them.
+#[test]
+fn a_server_lane_takes_the_cell_geometry() {
+    let gid = [0x11; 16];
+    let config = server_geometry(&gid);
+    assert_eq!((config.name, config.gid), (None, Some(&gid)));
+    assert_eq!(
+        (config.slab_bytes, config.data_bytes),
+        (600 * 69_632, 41_779_200)
+    );
+    assert_eq!((config.work_requests, config.entries), (1_020, 68));
+}
+
+/// The end that makes a link takes the geometry of the server's end of one,
+/// on the device it names and that device's route.
+#[test]
+fn a_links_maker_takes_the_servers_geometry_on_the_named_device() {
+    let gid = [0x11; 16];
+    let (made, served) = (link_geometry(c"selected", &gid), server_geometry(&gid));
+    assert_eq!((made.name, made.gid), (Some(c"selected"), Some(&gid)));
+    assert_eq!(
+        (made.slab_bytes, made.data_bytes),
+        (served.slab_bytes, served.data_bytes)
+    );
+    assert_eq!(
+        (made.work_requests, made.entries),
+        (served.work_requests, served.entries)
+    );
+}
+
 /// A peer proof's and a route probe's endpoint: every slot data, one work
 /// request per frame of each slot on each queue, eight more completion
 /// entries than slots, and the capacity read back. The device must carry the
@@ -705,12 +791,10 @@ fn helper_endpoints_take_their_geometry_on_the_exact_device_and_route() {
             (
                 config.slab_bytes,
                 config.data_bytes,
-                config.staging_bytes,
                 config.work_requests,
                 config.entries,
-                config.verify_capacity,
             ),
-            (slab, slab, 0, work_requests, entries, true)
+            (slab, slab, work_requests, entries)
         );
     }
     assert!(helper_geometry(c"selected", None, 4096, u32::MAX).is_none());
@@ -750,4 +834,57 @@ fn helper_endpoints_take_their_geometry_on_the_exact_device_and_route() {
         }
         assert_eq!(create(c"selected", Some(&[0; 16])), (libc::EINVAL, 4, 0, 0));
     });
+}
+
+/// A peer proof's or route probe's endpoint fails with ENOMEM only when its
+/// device refused the queue pair itself with ENOMEM, which is how a port
+/// says that its queue pairs are taken: the probe's host answers that error
+/// alone by connecting the folder over a slower route. Another step of the
+/// creation that fails with ENOMEM, here the protection domain's, is
+/// ENOBUFS, and the same rule is the link's (`creation_error`).
+#[test]
+fn a_helpers_endpoint_is_enomem_only_for_a_refused_queue_pair() {
+    with_devices(1, || {
+        // The creation reports the step's own errno.
+        let setup = create_helper(c"selected", None, 4096, 2);
+        assert_eq!(
+            (setup.error, setup.created.error, setup.created.stage),
+            (libc::ENOMEM, libc::ENOMEM, 3)
+        );
+        active(|f| {
+            *f = Fixture {
+                fail: 1,
+                ..Fixture::new()
+            }
+        });
+        let opened = crate::helper::Endpoint::open(c"selected", None, 4096, 2);
+        assert_eq!(opened.err(), Some(libc::ENOBUFS));
+        active(|f| assert_eq!((f.live, f.opened), (0, f.closed)));
+    });
+    // What a creation that fails at each step reports, as a helper's
+    // creation does, with the step's own errno.
+    let failed = |error: c_int, stage: u32| Setup {
+        error,
+        stage: 5,
+        created: resources::Created {
+            error,
+            stage,
+            ..resources::Created::default()
+        },
+        ..Setup::default()
+    };
+    for stage in [1, 3, 4, 5, 6, 8, 9] {
+        assert_eq!(creation_error(&failed(libc::ENOMEM, stage)), libc::ENOBUFS);
+        assert_eq!(creation_error(&failed(libc::EBUSY, stage)), libc::EBUSY);
+    }
+    assert_eq!(
+        creation_error(&failed(libc::ENOMEM, QUEUE_PAIR_STAGE)),
+        libc::ENOMEM
+    );
+    assert_eq!(
+        creation_error(&failed(libc::EBUSY, QUEUE_PAIR_STAGE)),
+        libc::EBUSY
+    );
+    assert_eq!(elsewhere(libc::ENOMEM), libc::ENOBUFS);
+    assert_eq!(elsewhere(libc::EIO), libc::EIO);
 }

@@ -115,10 +115,13 @@ pub struct Snapshot {
     lane_group_jobs: u64,
     verified_replies: u64,
     verified_reply_lead_ns: u64,
+    pub(crate) event_waits: u64,
+    pub(crate) event_sleeps: u64,
+    pub(crate) event_sleep_ns: u64,
 }
 
 core_layout! {
-    RotorFSReadProfileSnapshot(Snapshot): size 400, align 8 {
+    RotorFSReadProfileSnapshot(Snapshot): size 424, align 8 {
         queuedReads = queued_reads: 0,
         queueWaitNS = queue_wait_ns: 8,
         executedReads = executed_reads: 16,
@@ -159,6 +162,9 @@ core_layout! {
         laneGroupJobs = lane_group_jobs: 376,
         verifiedReplies = verified_replies: 384,
         verifiedReplyLeadNS = verified_reply_lead_ns: 392,
+        eventWaits = event_waits: 400,
+        eventSleeps = event_sleeps: 408,
+        eventSleepNS = event_sleep_ns: 416,
     }
 }
 
@@ -267,6 +273,8 @@ pub(crate) fn record_verified_reply(lead_ns: u64) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn RotorFSReadProfileReadSnapshot() -> Snapshot {
+    // The extension's waits on its region's seats (region.rs).
+    let [event_waits, event_sleeps, event_sleep_ns] = crate::region::event_waits();
     Snapshot {
         queued_reads: QUEUED_READS.load(Relaxed),
         queue_wait_ns: QUEUE_WAIT_NS.load(Relaxed),
@@ -308,10 +316,13 @@ pub extern "C" fn RotorFSReadProfileReadSnapshot() -> Snapshot {
         lane_group_jobs: LANE_GROUP_JOBS.load(Relaxed),
         verified_replies: VERIFIED_REPLIES.load(Relaxed),
         verified_reply_lead_ns: VERIFIED_REPLY_LEAD_NS.load(Relaxed),
+        event_waits,
+        event_sleeps,
+        event_sleep_ns,
     }
 }
 
-const _: () = assert!(size_of::<Snapshot>() == 50 * size_of::<u64>());
+const _: () = assert!(size_of::<Snapshot>() == 53 * size_of::<u64>());
 
 /// One server read transaction, from becoming the lane's current one (taken
 /// at idle, or promoted from successor) until the next does or the lane is
@@ -319,13 +330,16 @@ const _: () = assert!(size_of::<Snapshot>() == 50 * size_of::<u64>());
 /// exclusive lane-thread time, charged per callback. Preparation includes
 /// speculative/retry and successor work on the lane thread; messages its
 /// helper threads prepare count only in helper_parts. SEND polling is the
-/// one-shot send CQ polls, plus the uplink polls made while a SEND was
-/// outstanding: the residual callback, not post-to-completion latency. ACK
-/// polling is the uplink polls made with no SEND outstanding, failed ones
-/// included. The successor counts and times and the cold first post time
-/// are no phases: they overlap the phases and the preflight. Clocks/counters
-/// never alter transfer decisions. Concurrent operation totals may exceed
-/// process wall time.
+/// session's polls of its channel made while a cell of it was queued or in
+/// flight, and ACK polling those made with none, failed ones included: a
+/// threaded front's poll reads its channel's version and the events that
+/// wait, and polls no queue, since the link's thread does. Overhead is the
+/// rest of the transaction's time. The successor counts and times and the
+/// cold first post time are no phases: they overlap the phases and the
+/// preflight. Neither are the waits below: the slot waits and the rests lie
+/// within overhead, and a take lies before its transaction began, or within
+/// the one it followed. Clocks/counters never alter transfer decisions.
+/// Concurrent operation totals may exceed process wall time.
 #[derive(Clone, Default)]
 pub(crate) struct ServerReadPhases {
     pub(crate) prepare_calls: u64,
@@ -355,6 +369,30 @@ pub(crate) struct ServerReadPhases {
     /// Batch entries or READ messages advised before their preads
     /// (read_advice.rs).
     pub(crate) advised: u64,
+    /// The requests the session took, at idle or as a successor, and the
+    /// time from each REQUEST's landing to its take; of those, the ones
+    /// that landed while the session slept.
+    pub(crate) takes: u64,
+    pub(crate) take_ns: u64,
+    pub(crate) takes_parked: u64,
+    /// The groups planned, and the time each took to get its pool slots
+    /// (`Lane::slots`), its fill's start included.
+    pub(crate) slot_waits: u64,
+    pub(crate) slot_wait_ns: u64,
+    /// The rests of the lane loop while no part could be queued
+    /// (`Lane::pace`), by how each ended, each kind with its time: those a
+    /// change ended while the loop watched the count, those a wake ended
+    /// once it parked, and those that rested their whole slice. Then the
+    /// rests of the last kind after which the loop at once found news that
+    /// moved no count: a part a helper prepared, an event or a group to
+    /// plan (`missed`), whose change came with no signal.
+    pub(crate) rests_watched: u64,
+    pub(crate) rest_watched_ns: u64,
+    pub(crate) rests_woken: u64,
+    pub(crate) rest_woken_ns: u64,
+    pub(crate) rests_slice: u64,
+    pub(crate) rest_slice_ns: u64,
+    pub(crate) rest_missed: u64,
 }
 
 impl ServerReadPhases {
@@ -367,6 +405,7 @@ impl ServerReadPhases {
 }
 
 /// One kind's totals, as the server's read profile lines report them.
+#[derive(Default)]
 #[repr(C)]
 pub(crate) struct ServerReadSnapshot {
     pub(crate) operations: u64,
@@ -391,6 +430,18 @@ pub(crate) struct ServerReadSnapshot {
     pub(crate) cold_first_post_ns: u64,
     pub(crate) helper_parts: u64,
     pub(crate) advised: u64,
+    pub(crate) takes: u64,
+    pub(crate) take_ns: u64,
+    pub(crate) takes_parked: u64,
+    pub(crate) slot_waits: u64,
+    pub(crate) slot_wait_ns: u64,
+    pub(crate) rests_watched: u64,
+    pub(crate) rest_watched_ns: u64,
+    pub(crate) rests_woken: u64,
+    pub(crate) rest_woken_ns: u64,
+    pub(crate) rests_slice: u64,
+    pub(crate) rest_slice_ns: u64,
+    pub(crate) rest_missed: u64,
 }
 
 struct ServerReadCounters {
@@ -416,6 +467,18 @@ struct ServerReadCounters {
     cold_first_post_ns: AtomicU64,
     helper_parts: AtomicU64,
     advised: AtomicU64,
+    takes: AtomicU64,
+    take_ns: AtomicU64,
+    takes_parked: AtomicU64,
+    slot_waits: AtomicU64,
+    slot_wait_ns: AtomicU64,
+    rests_watched: AtomicU64,
+    rest_watched_ns: AtomicU64,
+    rests_woken: AtomicU64,
+    rest_woken_ns: AtomicU64,
+    rests_slice: AtomicU64,
+    rest_slice_ns: AtomicU64,
+    rest_missed: AtomicU64,
 }
 impl ServerReadCounters {
     const fn new() -> Self {
@@ -442,6 +505,18 @@ impl ServerReadCounters {
             cold_first_post_ns: AtomicU64::new(0),
             helper_parts: AtomicU64::new(0),
             advised: AtomicU64::new(0),
+            takes: AtomicU64::new(0),
+            take_ns: AtomicU64::new(0),
+            takes_parked: AtomicU64::new(0),
+            slot_waits: AtomicU64::new(0),
+            slot_wait_ns: AtomicU64::new(0),
+            rests_watched: AtomicU64::new(0),
+            rest_watched_ns: AtomicU64::new(0),
+            rests_woken: AtomicU64::new(0),
+            rest_woken_ns: AtomicU64::new(0),
+            rests_slice: AtomicU64::new(0),
+            rest_slice_ns: AtomicU64::new(0),
+            rest_missed: AtomicU64::new(0),
         }
     }
     fn record(&self, entries: u64, bytes: u64, failed: bool, phases: &ServerReadPhases) {
@@ -471,6 +546,19 @@ impl ServerReadCounters {
             .fetch_add(phases.cold_first_post_ns, Relaxed);
         self.helper_parts.fetch_add(phases.helper_parts, Relaxed);
         self.advised.fetch_add(phases.advised, Relaxed);
+        self.takes.fetch_add(phases.takes, Relaxed);
+        self.take_ns.fetch_add(phases.take_ns, Relaxed);
+        self.takes_parked.fetch_add(phases.takes_parked, Relaxed);
+        self.slot_waits.fetch_add(phases.slot_waits, Relaxed);
+        self.slot_wait_ns.fetch_add(phases.slot_wait_ns, Relaxed);
+        self.rests_watched.fetch_add(phases.rests_watched, Relaxed);
+        self.rest_watched_ns
+            .fetch_add(phases.rest_watched_ns, Relaxed);
+        self.rests_woken.fetch_add(phases.rests_woken, Relaxed);
+        self.rest_woken_ns.fetch_add(phases.rest_woken_ns, Relaxed);
+        self.rests_slice.fetch_add(phases.rests_slice, Relaxed);
+        self.rest_slice_ns.fetch_add(phases.rest_slice_ns, Relaxed);
+        self.rest_missed.fetch_add(phases.rest_missed, Relaxed);
     }
     fn snapshot(&self) -> ServerReadSnapshot {
         ServerReadSnapshot {
@@ -496,6 +584,18 @@ impl ServerReadCounters {
             cold_first_post_ns: self.cold_first_post_ns.load(Relaxed),
             helper_parts: self.helper_parts.load(Relaxed),
             advised: self.advised.load(Relaxed),
+            takes: self.takes.load(Relaxed),
+            take_ns: self.take_ns.load(Relaxed),
+            takes_parked: self.takes_parked.load(Relaxed),
+            slot_waits: self.slot_waits.load(Relaxed),
+            slot_wait_ns: self.slot_wait_ns.load(Relaxed),
+            rests_watched: self.rests_watched.load(Relaxed),
+            rest_watched_ns: self.rest_watched_ns.load(Relaxed),
+            rests_woken: self.rests_woken.load(Relaxed),
+            rest_woken_ns: self.rest_woken_ns.load(Relaxed),
+            rests_slice: self.rests_slice.load(Relaxed),
+            rest_slice_ns: self.rest_slice_ns.load(Relaxed),
+            rest_missed: self.rest_missed.load(Relaxed),
         }
     }
 }
@@ -532,7 +632,7 @@ pub(crate) fn server_snapshot() -> ServerSnapshot {
     }
 }
 
-const _: () = assert!(size_of::<ServerReadSnapshot>() == 22 * size_of::<u64>());
+const _: () = assert!(size_of::<ServerReadSnapshot>() == 34 * size_of::<u64>());
 
 #[cfg(test)]
 mod tests {
@@ -544,8 +644,8 @@ mod tests {
         record_verified_reply(5);
         record_verified_reply(7);
         let after = RotorFSReadProfileReadSnapshot();
-        // SAFETY: a repr(C) struct of 50 u64 fields.
-        let words = |snapshot| unsafe { std::mem::transmute::<Snapshot, [u64; 50]>(snapshot) };
+        // SAFETY: a repr(C) struct of 53 u64 fields.
+        let words = |snapshot| unsafe { std::mem::transmute::<Snapshot, [u64; 53]>(snapshot) };
         let (before, after) = (words(before), words(after));
         assert_eq!((after[48] - before[48], after[49] - before[49]), (2, 12));
     }
@@ -576,6 +676,18 @@ mod server_tests {
             cold_first_post_ns: 15,
             helper_parts: 16,
             advised: 17,
+            takes: 18,
+            take_ns: 19,
+            takes_parked: 20,
+            slot_waits: 21,
+            slot_wait_ns: 22,
+            rests_watched: 23,
+            rest_watched_ns: 24,
+            rests_woken: 25,
+            rest_woken_ns: 26,
+            rests_slice: 27,
+            rest_slice_ns: 28,
+            rest_missed: 29,
         };
         counters.record(12, 4096, false, &phases);
         counters.record(12, 8192, true, &phases);
@@ -587,9 +699,9 @@ mod server_tests {
         assert_eq!(snapshot.successful_bytes, 4096);
         // Every phase field sums, in ServerReadSnapshot's order after the
         // five operation counts.
-        // SAFETY: a repr(C) struct of 22 u64 fields.
-        let words: [u64; 22] = unsafe { std::mem::transmute(snapshot) };
+        // SAFETY: a repr(C) struct of 34 u64 fields.
+        let words: [u64; 34] = unsafe { std::mem::transmute(snapshot) };
         assert_eq!(words[..5], [2, 1, 24, 12288, 4096]);
-        assert_eq!(words[5..], *(1..=17).map(|n| 2 * n).collect::<Vec<_>>());
+        assert_eq!(words[5..], *(1..=29).map(|n| 2 * n).collect::<Vec<_>>());
     }
 }

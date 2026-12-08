@@ -364,6 +364,14 @@ private func checkResumeTimingPolicy() {
           TLConnectionResumeTimingPolicy(laneCount: 5).reportWaitSeconds == 185 &&
           TLConnectionResumeTimingPolicy(laneCount: Int.max).reportWaitSeconds == 185,
           "an invalid family count cannot overflow or create an unbounded wait")
+    // A write lane has a credential exchange, a hello, a config and the
+    // attach's wait of its own, as an auxiliary read lane has.
+    check(TLConnectionResumeTimingPolicy(laneCount: 1, writeLaneCount: 1).reportWaitSeconds == 85 &&
+          TLConnectionResumeTimingPolicy(laneCount: 4, metadataControl: true,
+                                         writeLaneCount: 4).reportWaitSeconds == 425 &&
+          TLConnectionResumeTimingPolicy(laneCount: 2, writeLaneCount: Int.min).reportWaitSeconds == 85 &&
+          TLConnectionResumeTimingPolicy(laneCount: 2, writeLaneCount: Int.max).reportWaitSeconds == 285,
+          "each write lane adds a bounded wait, and an invalid count adds none past four lanes'")
     check(TLConnectionResumeTimingPolicy.credentialRequestDeadline(
             startingAt: UInt64.max - second) == UInt64.max &&
           TLConnectionResumeTimingPolicy(laneCount: 4).reportDeadline(
@@ -498,7 +506,7 @@ private func checkResumableCredentialBroker(in temporary: URL) throws {
     // module writes and reads.
     check(TLCredentialBroker.requestBytes == 24 &&
           TLCredentialBroker.resumeReportBytes == 28 &&
-          TLCredentialBroker.responseBytes == 964,
+          TLCredentialBroker.responseBytes == 1440,
           "a broker message size is not the module's")
 
     let root = temporary.appendingPathComponent(
@@ -809,6 +817,296 @@ private func checkResumableCredentialBroker(in temporary: URL) throws {
     check(Darwin.read(probed, &probeByte, 1) == 0,
           "the sweep's probe sent something instead of closing")
     Darwin.close(probed)
+}
+
+/// Creates an empty shared memory object of this user's alone, as the
+/// Agent creates a lane's region. `shm_open` is variadic, so Swift cannot
+/// import it: the Rust core calls it for these tests
+/// (`RotorFSSharedMemoryOpen`).
+private func makeTestSharedMemoryObject(_ name: String) {
+    let descriptor = name.withCString {
+        RotorFSSharedMemoryOpen($0, O_RDWR | O_CREAT | O_EXCL, 0o600)
+    }
+    check(descriptor >= 0,
+          "the test could not create a shared memory object: errno \(errno)")
+    Darwin.close(descriptor)
+}
+
+/// Whether a shared memory object is linked under `name`.
+private func testSharedMemoryObjectExists(_ name: String) -> Bool {
+    let descriptor = name.withCString {
+        RotorFSSharedMemoryOpen($0, O_RDONLY, 0)
+    }
+    guard descriptor < 0 else {
+        Darwin.close(descriptor)
+        return true
+    }
+    let failure = errno
+    check(failure == ENOENT,
+          "the test could not tell whether a shared memory object exists: errno \(failure)")
+    return false
+}
+
+/// The names of the Agent's shared regions. A build with no shared-memory
+/// group names a region `/rotorfs-` and 22 random characters; a build with
+/// one names it the group, a slash, and random characters to 31 bytes.
+private func checkLinkRegionNames() {
+    let alphabet = Set("abcdefghijklmnopqrstuvwxyz0123456789")
+    check(TLLinkRegionName.maximumBytes == 31 &&
+            TLLinkRegionName.unsandboxedPrefix == "/rotorfs-" &&
+            TLLinkRegionName.minimumRandomCharacters == 8,
+          "the region name bounds are not the ones a shared memory name holds")
+    guard let plain = TLLinkRegionName.make(group: nil),
+          let another = TLLinkRegionName.make(group: nil) else {
+        fatalError("a build with no group made no region name")
+    }
+    let plainRandom = plain.dropFirst("/rotorfs-".count)
+    check(plain.hasPrefix("/rotorfs-") && plain.utf8.count == 31 &&
+            plainRandom.count == 22 && plainRandom.allSatisfy(alphabet.contains),
+          "a region name with no group is not /rotorfs- and 22 random characters")
+    check(plain != another, "two region names were the same")
+    let group = "ABCDE12345.rotorfs"
+    check(TLLinkRegionName.prefix(group: group) == group + "/" &&
+            TLLinkRegionName.prefix(group: nil) == "/rotorfs-",
+          "a region name's prefix is not its group's")
+    check(TLLinkRegionName.isName(plain, group: nil) &&
+            !TLLinkRegionName.isName(plain, group: group),
+          "a region name with no group was not told from a group's")
+    guard let grouped = TLLinkRegionName.make(group: group) else {
+        fatalError("a build with a group made no region name")
+    }
+    let groupedRandom = grouped.dropFirst(group.count + 1)
+    check(grouped.hasPrefix(group + "/") && grouped.utf8.count == 31 &&
+            groupedRandom.count == 12 &&
+            groupedRandom.allSatisfy(alphabet.contains),
+          "a group's region name is not the group, a slash and 12 random characters")
+    check(TLLinkRegionName.isName(grouped, group: group) &&
+            !TLLinkRegionName.isName(grouped, group: nil) &&
+            !TLLinkRegionName.isName(grouped, group: "VWXYZ67890.rotorfs"),
+          "a group's region name was taken for another build's")
+    // A group of 22 bytes leaves the 8 random characters a name needs; one
+    // of 23 leaves 7, and names no region.
+    let roomiest = String(repeating: "g", count: 22)
+    check(TLLinkRegionName.make(group: roomiest).map {
+              $0.utf8.count == 31 && TLLinkRegionName.isName($0, group: roomiest)
+          } == true,
+          "a group that leaves 8 random characters named no region")
+    check(TLLinkRegionName.make(
+            group: String(repeating: "g", count: 23)) == nil &&
+          TLLinkRegionName.make(
+            group: String(repeating: "g", count: 30)) == nil,
+          "a group that leaves fewer than 8 random characters named a region")
+    check(!TLLinkRegionName.isName(
+            String(plain.dropLast()) + "A", group: nil),
+          "a region name with an upper-case letter was accepted")
+    check(!TLLinkRegionName.isName(plain + "a", group: nil) &&
+            !TLLinkRegionName.isName(String(plain.dropLast()), group: nil),
+          "a region name of the wrong length was accepted")
+    check(!TLLinkRegionName.isName(
+            "/rotorfs-" + String(plainRandom.dropLast()) + "/", group: nil) &&
+          !TLLinkRegionName.isName(
+            group + "/" + String(groupedRandom.dropFirst()) + "/",
+            group: group),
+          "a region name with a slash in its random part was accepted")
+}
+
+/// The record of a session directory's region names: one name a line in
+/// its file `r`, each recorded once, and gone with its last name.
+private func checkLinkRegionRecord(in temporary: URL) throws {
+    let directory = temporary.appendingPathComponent(
+        "link-region-record", isDirectory: true).path
+    try FileManager.default.createDirectory(
+        atPath: directory, withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700])
+    let record = TLLinkRegionRecord.path(inDirectory: directory)
+    check(record == directory + "/r",
+          "the region record is not the file r of its session directory")
+    guard let first = TLLinkRegionName.make(group: nil),
+          let second = TLLinkRegionName.make(group: nil) else {
+        fatalError("the test could not make region names")
+    }
+    check(TLLinkRegionRecord.names(inDirectory: directory, group: nil).isEmpty,
+          "a directory with no record answered region names")
+    try TLLinkRegionRecord.add(first, inDirectory: directory)
+    try TLLinkRegionRecord.add(second, inDirectory: directory)
+    try TLLinkRegionRecord.add(first, inDirectory: directory)
+    check(TLLinkRegionRecord.names(inDirectory: directory, group: nil) ==
+            [first, second],
+          "the record did not answer the names it was given, in order")
+    check(FileManager.default.contents(atPath: record) ==
+            Data((first + "\n" + second + "\n").utf8),
+          "a name recorded twice was written twice")
+    TLLinkRegionRecord.remove(first, inDirectory: directory)
+    check(TLLinkRegionRecord.names(inDirectory: directory, group: nil) ==
+            [second],
+          "taking one name off the record took another with it")
+    TLLinkRegionRecord.remove(second, inDirectory: directory)
+    check(!FileManager.default.fileExists(atPath: record),
+          "a record kept its file once its last name was taken off")
+    let absent = directory + "/absent"
+    TLLinkRegionRecord.remove(first, inDirectory: absent)
+    check(!FileManager.default.fileExists(atPath: absent),
+          "taking a name off a directory that is gone made something there")
+
+    // A line no build of this group could have written is not a name.
+    check(FileManager.default.createFile(
+        atPath: record,
+        contents: Data(([first, "not-a-region", first.uppercased(),
+                         "/tmp/elsewhere", second].joined(separator: "\n") +
+                        "\n").utf8),
+        attributes: [.posixPermissions: 0o600]),
+          "the test could not write a region record")
+    check(TLLinkRegionRecord.names(inDirectory: directory, group: nil) ==
+            [first, second],
+          "the record answered a line that is not a region name")
+    check(TLLinkRegionRecord.names(
+            inDirectory: directory, group: "ABCDE12345.rotorfs").isEmpty,
+          "the record answered names another build's group could not have written")
+    try FileManager.default.removeItem(atPath: record)
+
+    // Unlinking the recorded names takes away their shared memory objects
+    // and the record.
+    makeTestSharedMemoryObject(first)
+    makeTestSharedMemoryObject(second)
+    defer {
+        _ = first.withCString { shm_unlink($0) }
+        _ = second.withCString { shm_unlink($0) }
+    }
+    try TLLinkRegionRecord.add(first, inDirectory: directory)
+    try TLLinkRegionRecord.add(second, inDirectory: directory)
+    check(testSharedMemoryObjectExists(first) &&
+            testSharedMemoryObjectExists(second),
+          "the test's shared memory objects are not there")
+    check(TLLinkRegionRecord.unlinkRecordedNames(
+            inDirectory: directory, group: nil) == [first, second],
+          "unlinking the record did not answer the names it held")
+    check(!testSharedMemoryObjectExists(first) &&
+            !testSharedMemoryObjectExists(second),
+          "a recorded region outlived the unlink of its record")
+    check(!FileManager.default.fileExists(atPath: record),
+          "the record outlived the unlink of its names")
+    check(TLLinkRegionRecord.unlinkRecordedNames(
+            inDirectory: directory, group: nil).isEmpty,
+          "a directory with no record answered names to unlink")
+}
+
+/// Binds a Unix socket at `path` and listens on it, as a live broker does,
+/// and answers its descriptor.
+private func listenAsBroker(atPath path: String) -> Int32 {
+    var address = sockaddr_un()
+    address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    address.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(path.utf8CString)
+    check(pathBytes.count <= MemoryLayout.size(ofValue: address.sun_path),
+          "the test's broker socket path does not fit a Unix socket")
+    withUnsafeMutableBytes(of: &address.sun_path) { destination in
+        pathBytes.withUnsafeBytes { source in
+            destination.copyBytes(from: source)
+        }
+    }
+    let listener = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    check(listener >= 0, "the test could not make a broker listener")
+    let bound = withUnsafePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    check(bound == 0 && Darwin.listen(listener, 4) == 0,
+          "the test could not stand in for a live broker")
+    return listener
+}
+
+/// The sweep unlinks the region names a session directory records whenever
+/// no broker listens on its socket: with the directory when it takes it,
+/// and on their own when a volume still stands on it. A live broker's
+/// record and regions stay. An Agent that ended in the middle of writing a
+/// record left the file it was writing beside it: the sweep takes that
+/// file with the directory, whether the record is there or not, and it
+/// does not make a stranded directory one the sweep leaves.
+private func checkLinkRegionSweep() {
+    var rootTemplate = Array(
+        "/private/tmp/rotorfs-region-sweep.XXXXXX".utf8CString)
+    guard rootTemplate.withUnsafeMutableBufferPointer({ buffer in
+        mkdtemp(buffer.baseAddress)
+    }) != nil else {
+        fatalError("the test could not make a short broker sweep root")
+    }
+    let root = String(cString: rootTemplate)
+    defer { try? FileManager.default.removeItem(atPath: root) }
+    let directories = [
+        "OrPh11", "StAn22", "LiVe33", "s.rEg001", "CrSh44", "s.cRsh002",
+    ]
+    // The directories of an Agent that ended while it wrote the record: one
+    // with the record it was replacing, and one with none yet.
+    let interrupted = ["CrSh44": true, "s.cRsh002": false]
+    var regions: [String: String] = [:]
+    for name in directories {
+        do {
+            try FileManager.default.createDirectory(
+                atPath: root + "/" + name, withIntermediateDirectories: false,
+                attributes: [.posixPermissions: 0o700])
+        } catch {
+            fatalError("the test could not make a session directory: \(error)")
+        }
+        guard let region = TLLinkRegionName.make(group: nil) else {
+            fatalError("the test could not make a region name")
+        }
+        regions[name] = region
+        makeTestSharedMemoryObject(region)
+        if interrupted[name] != false {
+            do {
+                try TLLinkRegionRecord.add(
+                    region, inDirectory: root + "/" + name)
+            } catch {
+                fatalError("the test could not record a region name: \(error)")
+            }
+        }
+        if interrupted[name] != nil {
+            check(FileManager.default.createFile(
+                    atPath: root + "/" + name + "/" +
+                        TLLinkRegionRecord.temporaryFileName,
+                    contents: Data((region + "\n").utf8),
+                    attributes: [.posixPermissions: 0o600]),
+                  "the test could not stand in for a record cut short")
+        }
+    }
+    check(TLLinkRegionRecord.temporaryFileName == "r.new",
+          "a record is written to another file than the one a sweep takes")
+    defer {
+        for region in regions.values { _ = region.withCString { shm_unlink($0) } }
+    }
+    let listener = listenAsBroker(atPath: root + "/LiVe33/s")
+    defer { Darwin.close(listener) }
+
+    check(TLCredentialBroker.sweepOrphanedSessionDirectories(
+            inRoot: root, volumeStands: { $0 == "StAn22" }) ==
+            ["CrSh44", "OrPh11", "s.cRsh002", "s.rEg001"],
+          "the sweep took something other than the directories no broker or volume holds")
+    check(!FileManager.default.fileExists(atPath: root + "/CrSh44") &&
+            !testSharedMemoryObjectExists(regions["CrSh44"]!),
+          "a session directory with a record cut short, or its region, outlived the sweep")
+    // The file that was being written is never read: the record beside it
+    // is whole, and here there was none.
+    check(!FileManager.default.fileExists(atPath: root + "/s.cRsh002") &&
+            testSharedMemoryObjectExists(regions["s.cRsh002"]!),
+          "a stranded directory holding only a record cut short outlived the sweep, or the sweep read that file")
+    check(!FileManager.default.fileExists(atPath: root + "/OrPh11") &&
+            !testSharedMemoryObjectExists(regions["OrPh11"]!),
+          "an orphaned session directory or the region it recorded outlived the sweep")
+    check(!FileManager.default.fileExists(atPath: root + "/s.rEg001") &&
+            !testSharedMemoryObjectExists(regions["s.rEg001"]!),
+          "a stranded directory holding a region record, or its region, outlived the sweep")
+    check(FileManager.default.fileExists(atPath: root + "/StAn22"),
+          "the sweep took the directory a mounted volume still stands on")
+    check(!testSharedMemoryObjectExists(regions["StAn22"]!) &&
+            !FileManager.default.fileExists(
+                atPath: TLLinkRegionRecord.path(inDirectory: root + "/StAn22")),
+          "a region recorded where a volume stands with no broker outlived the sweep")
+    check(testSharedMemoryObjectExists(regions["LiVe33"]!) &&
+            TLLinkRegionRecord.names(
+                inDirectory: root + "/LiVe33", group: nil) ==
+            [regions["LiVe33"]!],
+          "the sweep unlinked a region a live broker answers for")
 }
 
 /// The relay a broker holds for its session records a loss once: a stop
@@ -1322,6 +1620,41 @@ private func checkConnectionLifecyclePolicies(in temporary: URL) throws {
         at: ownedPath, records: nil) else {
         fatalError("mount inspection treated an unavailable table as absence")
     }
+    // A mount point is compared by its spelling and its parent, with no
+    // question to the file system about the mount point itself: the volume
+    // mounted there answers that question, and one that is being handed
+    // over answers only after the session that asks has resumed. No test
+    // can make an `lstat` wait, so the answers are checked here and the
+    // hint that keeps `URL` from asking is pinned by text.
+    let real = root.appendingPathComponent("real", isDirectory: true)
+    try FileManager.default.createDirectory(
+        at: real.appendingPathComponent("folder", isDirectory: true),
+        withIntermediateDirectories: true)
+    try Data().write(to: real.appendingPathComponent("file"))
+    let link = root.appendingPathComponent("link")
+    try FileManager.default.createSymbolicLink(
+        at: link, withDestinationURL: real)
+    let realForm = TLMountSafety.comparisonPath(real.path)
+    check(
+        ["folder", "file", "missing"].allSatisfy { leaf in
+            let form = TLMountSafety.comparisonPath(
+                real.appendingPathComponent(leaf).path)
+            return form == realForm + "/" + leaf &&
+                form == TLMountSafety.comparisonPath(
+                    link.appendingPathComponent(leaf).path) &&
+                form == TLMountSafety.comparisonPath(
+                    real.path + "/./" + leaf + "/")
+        },
+        "a mount point compares by its resolved parent and its own name, whatever stands there")
+    let productCore = try String(
+        contentsOf: URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Product/TLProductCore.swift"),
+        encoding: .utf8)
+    check(
+        productCore.contains(
+            "let requested = URL(fileURLWithPath: path, isDirectory: true)"),
+        "the mount point comparison asks the mounted volume whether it is a directory")
     check(
         TLConnectionMountMonitoringPolicy.decide(
             inspection: .present(exactMount),
@@ -4890,6 +5223,341 @@ private func checkAuthenticatedTCPBrokerTimes(in temporary: URL) throws {
             fatalError("the broker served a TCP selection over \(change)")
         } catch TLProductError.invalidConfiguration { }
     }
+}
+
+// An RDMA data lane's credential names the region it shares with the
+// Agent and the ID of the Agent's link in its last 56 bytes: the name at
+// 964, zero padded to 996, the length big-endian at 996 and the link ID at
+// 1004. A credential with no region carries zeros there, and nothing else
+// in a credential changes with its region.
+private func checkBrokerCredentialRegion() throws {
+    let base = Date(timeIntervalSince1970: 1_700_800_000)
+    let cable = TLPeerRouteHint(
+        host: "fe80::a%en1", controlPort: 19_819,
+        directAddress: "fe80::a%en1", rdmaDevice: "rdma_en1",
+        authenticatedAt: base)
+    let trust = TLPeerTrust(
+        id: uuid(410), fingerprint: try fingerprint(410),
+        displayName: "Linked Mac", state: .active,
+        createdAt: base, activatedAt: base,
+        routeHints: [cable, networkRouteHint("wired.local", .ethernet, base)])
+    let mount = TLRemoteMountDefinition(
+        peerTrustID: trust.id, remoteShareID: uuid(411),
+        cachedPeerName: trust.displayName, cachedShareName: "Projects",
+        cachedPort: 19_820, cachedAccess: .readWrite,
+        catalogObservedAt: base)
+    let lane = TLConnectionTransportSelection(
+        kind: .rdma, host: "fe80::a%en1", rdmaDevice: "rdma_en1",
+        authenticatedAt: base,
+        rdmaRoute: TLProbedRDMARoute(
+            clientGID: Data(repeating: 0x01, count: 16),
+            serverGID: Data(repeating: 0x11, count: 16)))
+    let tcp = TLConnectionTransportSelection(
+        kind: .authenticatedTCP, host: "wired.local", rdmaDevice: nil,
+        authenticatedAt: base)
+    let linkID = [UInt8](repeating: 0x4c, count: 16)
+
+    let plain = try TLCredentialBroker.response(
+        for: mount, peerTrust: trust, selection: lane)
+    check(plain.count == 1440 && plain[964..<1020].allSatisfy { $0 == 0 },
+          "an RDMA credential with no region carries something in the region's bytes")
+    let plainTCP = try TLCredentialBroker.response(
+        for: mount, peerTrust: trust, selection: tcp)
+    check(plainTCP.count == 1440 &&
+            plainTCP[964..<1020].allSatisfy { $0 == 0 },
+          "a TCP credential carries something in the region's bytes")
+
+    guard let longest = TLLinkRegionName.make(group: nil) else {
+        fatalError("the test could not make a region name")
+    }
+    for name in ["/rfs.test", longest] {
+        let region = TLBrokerCredentialRegion(
+            name: name, bytes: 0x0000_000A_4000_4000, linkID: linkID)
+        let named = try TLCredentialBroker.response(
+            for: mount, peerTrust: trust, selection: lane, region: region)
+        let nameBytes = Array(name.utf8)
+        check(named.count == 1440 &&
+                Array(named[964..<(964 + nameBytes.count)]) == nameBytes &&
+                named[(964 + nameBytes.count)..<996].allSatisfy { $0 == 0 },
+              "a credential does not carry its region's name, zero padded, at 964")
+        check(Array(named[996..<1004]) ==
+                [0x00, 0x00, 0x00, 0x0A, 0x40, 0x00, 0x40, 0x00],
+              "a credential does not carry its region's length big-endian at 996")
+        check(Array(named[1004..<1020]) == linkID,
+              "a credential does not carry the link's ID at 1004")
+        check(named[0..<964] == plain[0..<964],
+              "naming a region changed the rest of the credential")
+    }
+
+    let valid = TLBrokerCredentialRegion(
+        name: "/rfs.test", bytes: 4_096, linkID: linkID)
+    let refusals: [(String, TLConnectionTransportSelection,
+                    TLBrokerCredentialRegion)] = [
+        ("a TCP credential", tcp, valid),
+        ("an empty name", lane, TLBrokerCredentialRegion(
+            name: "", bytes: 4_096, linkID: linkID)),
+        ("a name over 31 bytes", lane, TLBrokerCredentialRegion(
+            name: longest + "a", bytes: 4_096, linkID: linkID)),
+        ("a name with a NUL", lane, TLBrokerCredentialRegion(
+            name: "/rfs\u{0}test", bytes: 4_096, linkID: linkID)),
+        ("zero bytes", lane, TLBrokerCredentialRegion(
+            name: "/rfs.test", bytes: 0, linkID: linkID)),
+        ("a link ID of 15 bytes", lane, TLBrokerCredentialRegion(
+            name: "/rfs.test", bytes: 4_096,
+            linkID: [UInt8](repeating: 0x4c, count: 15))),
+        ("a link ID of 17 bytes", lane, TLBrokerCredentialRegion(
+            name: "/rfs.test", bytes: 4_096,
+            linkID: [UInt8](repeating: 0x4c, count: 17))),
+        ("an all-zero link ID", lane, TLBrokerCredentialRegion(
+            name: "/rfs.test", bytes: 4_096,
+            linkID: [UInt8](repeating: 0, count: 16))),
+    ]
+    for (refusal, selection, region) in refusals {
+        do {
+            _ = try TLCredentialBroker.response(
+                for: mount, peerTrust: trust, selection: selection,
+                region: region)
+            fatalError("the broker named a region with \(refusal)")
+        } catch TLProductError.invalidConfiguration { }
+    }
+}
+
+/// A broker answers a credential request within the time its module waits
+/// for it: the work is bounded from the moment the request is accepted, on
+/// the raw monotonic clock, and an attach to the Agent's link carries that
+/// bound as its deadline.
+private func checkCredentialAnswerBudget() {
+    // The deadline is a time of the clock the core reads its deadlines on.
+    let before = Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9
+    let accepted = TLCredentialAnswerPolicy.now()
+    let after = Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9
+    check(before <= accepted && accepted <= after,
+          "a request's deadline is not a time of the raw monotonic clock")
+    let budget = TLCredentialAnswerPolicy.budgetSeconds
+    check(TLCredentialAnswerPolicy.deadline(acceptedAt: 100) == 100 + budget,
+          "a request's deadline does not count from when it was accepted")
+    // The module waits 10 s for its credential and asks once
+    // (CoreRust/src/control.rs): the answer is written with time to spare.
+    // An attach that has to make the link has time for the lane's own
+    // connect, the link hello's connect and its proof, 2 s each.
+    check(budget <= 8 &&
+            budget >= 3 * Double(TLRouteProbePolicy.connectTimeoutSeconds),
+          "a broker's work on a request does not fit the time its module waits")
+}
+
+/// A Thunderbolt port that has no RDMA queue pair to give downgrades a
+/// connection instead of failing it, and says why under one report code. A
+/// refused attach is that refusal only for ENOMEM, which the core answers
+/// for nothing else, and any other errno fails as the lane's own connection
+/// does. A route whose probe is refused gives way to the next route in the
+/// walk, as any route that does not prove does; with no other route, the
+/// refusal is what the connection ends on, with the recovery of a folder
+/// that could not connect. A multi-link walk keeps the lanes that prove.
+private func checkQueuePairsUnavailable() throws {
+    guard let refused = TLAgentLinks.failure(code: ENOMEM)
+            as? RotorFSQueuePairsUnavailable, refused.step == .attach else {
+        fatalError("a link the port has no queue pair for is not told from another failure")
+    }
+    for code in [Int32(0), EIO, ENOBUFS, ETIMEDOUT, EACCES, ESTALE] {
+        guard case TLPinnedTLSError.connection(let detail) =
+                TLAgentLinks.failure(code: code) else {
+            fatalError("a refused attach did not fail as its lane's connection does: \(code)")
+        }
+        check(detail == "the RDMA link could not be made: " +
+                String(cString: strerror(code == 0 ? EIO : code)),
+              "a refused attach lost its errno: \(code)")
+    }
+
+    let message = RotorFSQueuePairsUnavailable.message
+    let entry = RotorFSReportCode.matching(refused.localizedDescription)
+    check(entry?.code == "RFS-434" && entry?.message == message &&
+            entry?.recovery == RotorFSQueuePairsUnavailable.recovery,
+          "the refusal is not the catalog's sentence")
+    check(RotorFSReportCode.recoveryVariants.contains(
+            RotorFSQueuePairsUnavailable.connectRecovery),
+          "the recovery of a folder that could not connect is not an authored one")
+    check(RotorFSReportCode.matching(
+            message + " " + RotorFSQueuePairsUnavailable.recovery)?.code == "RFS-434" &&
+            entry?.recoveryIn(
+                message + " " + RotorFSQueuePairsUnavailable.connectRecovery) ==
+                RotorFSQueuePairsUnavailable.connectRecovery,
+          "a row's sentence with its recovery lost its code or its recovery")
+    let command = RotorFSCommandErrorMapping.commandError(
+        refused, step: "connection_connect")
+    check(command.code == "rdma_queue_pairs_unavailable" &&
+            command.message == message &&
+            command.recovery == RotorFSQueuePairsUnavailable.connectRecovery,
+          "the refusal's command error is not the catalog's")
+    check(RotorFSQueuePairsUnavailable.matches(message) &&
+            RotorFSQueuePairsUnavailable.matches(" " + message + "\n") &&
+            !RotorFSQueuePairsUnavailable.matches(nil) &&
+            !RotorFSQueuePairsUnavailable.matches(message + " More."),
+          "a status detail is not matched by the sentence alone")
+
+    let base = Date(timeIntervalSince1970: 1_700_950_000)
+    var trust = TLPeerTrust(
+        id: uuid(430), fingerprint: try fingerprint(430),
+        displayName: "Busy Port Mac", state: .active,
+        createdAt: base, activatedAt: base, routeHints: [
+            TLPeerRouteHint(
+                host: "fe80::1%en5", controlPort: 19819,
+                directAddress: "fe80::1%en5", rdmaDevice: "rdma_en5",
+                authenticatedAt: base),
+            TLPeerRouteHint(
+                host: "busy-port.local", controlPort: 19819,
+                directAddress: nil, rdmaDevice: nil,
+                authenticatedAt: base, linkClass: .ethernet),
+        ])
+    let probed = RotorFSTestJournal()
+    let downgraded = try TLConnectionTransportSelector.select(
+        peerTrust: trust, activeRDMADevices: ["rdma_en5"], livePorts: ["en5"]
+    ) { candidate, _ in
+        probed.record(candidate.kind.rawValue)
+        if candidate.kind == .rdma {
+            throw RotorFSQueuePairsUnavailable(step: .probe)
+        }
+        return TLConnectionTransportProbeResult(
+            access: .readWrite, provedLinkClass: .ethernet)
+    }
+    check(downgraded.selection.kind == .authenticatedTCP &&
+            downgraded.selection.host == "busy-port.local" &&
+            downgraded.selection.rdmaRoute == nil &&
+            downgraded.access == .readWrite &&
+            probed.recorded == ["rdma", "authenticated_tcp"],
+          "a port with no queue pair did not downgrade the connection to the next route")
+
+    trust.routeHints.removeLast()
+    do {
+        _ = try TLConnectionTransportSelector.select(
+            peerTrust: trust, activeRDMADevices: ["rdma_en5"], livePorts: ["en5"]
+        ) { _, _ in throw RotorFSQueuePairsUnavailable(step: .probe) }
+        fatalError("a connection with no route that proves was selected")
+    } catch let error as RotorFSQueuePairsUnavailable {
+        check(error.step == .probe,
+              "the refusal a connection ends on is not its probe's")
+    }
+
+    trust.routeHints = (5...6).map { port in
+        TLPeerRouteHint(
+            host: "fe80::1%en\(port)", controlPort: 19819,
+            directAddress: "fe80::1%en\(port)", rdmaDevice: "rdma_en\(port)",
+            authenticatedAt: base)
+    }
+    let lanes = try TLConnectionTransportSelector.selectReadLanes(
+        peerTrust: trust, activeRDMADevices: ["rdma_en5", "rdma_en6"],
+        livePorts: ["en5", "en6"]
+    ) { candidate, _ in
+        guard candidate.rdmaDevice == "rdma_en6" else {
+            throw RotorFSQueuePairsUnavailable(step: .probe)
+        }
+        return TLConnectionTransportProbeResult(
+            access: .readOnly,
+            rdmaRoute: TLProbedRDMARoute(
+                clientGID: Data(repeating: 6, count: 16),
+                serverGID: Data(repeating: 16, count: 16)))
+    }
+    check(lanes.selections.map(\.rdmaDevice) == ["rdma_en6"] &&
+            lanes.failedRoutes.count == 1 &&
+            lanes.failedRoutes[0].error is RotorFSQueuePairsUnavailable,
+          "a port with no queue pair took the lane on the other port with it")
+}
+
+// A link the Agent has up to the peer proved its route when it was made, so
+// a probe of an RDMA route over that device runs no proof of its own: it
+// keeps only its pinned access query. With no link up the probe runs the
+// helper's proof.
+private func checkProvedLinkRouteProbe() throws {
+    check(TLAuthenticatedShareGrantProbe.provedLinkRoute(
+            peerFingerprint: String(repeating: "a", count: 64),
+            device: "rdma_en9") == nil,
+          "a process with no link up found a proved link route")
+    let identity = try TLSLoopbackIdentity()
+    // A port bound on loopback with no listener: the access query's
+    // connection is refused.
+    let reserved = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    check(reserved >= 0, "the test could not make a socket")
+    defer { Darwin.close(reserved) }
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    address.sin_port = 0
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let bound = withUnsafeMutablePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.bind(reserved, $0, length) == 0 &&
+                Darwin.getsockname(reserved, $0, &length) == 0
+        }
+    }
+    check(bound, "the test could not reserve a loopback port")
+    let port = UInt16(bigEndian: address.sin_port)
+
+    let base = Date(timeIntervalSince1970: 1_700_900_000)
+    let trust = TLPeerTrust(
+        id: uuid(420), fingerprint: try fingerprint(420),
+        displayName: "Linked Mac", state: .active,
+        createdAt: base, activatedAt: base, routeHints: [])
+    let mount = TLRemoteMountDefinition(
+        peerTrustID: trust.id, remoteShareID: uuid(421),
+        cachedPeerName: trust.displayName, cachedShareName: "Projects",
+        cachedPort: port, cachedAccess: .readWrite,
+        catalogObservedAt: base)
+    let selection = TLConnectionTransportSelection(
+        kind: .rdma, host: "127.0.0.1", rdmaDevice: "rdma_en9",
+        authenticatedAt: base)
+    let runs = RotorFSTestJournal()
+    let refusal = "This test runs no route proof."
+    let runner = TLShareRouteProbeRunner { command, _ in
+        runs.record("\(command.rdmaDevice) \(command.port)")
+        throw TLProductError.system(refusal)
+    }
+    let asked = RotorFSTestJournal()
+    let route = TLProbedRDMARoute(
+        clientGID: Data(repeating: 0x21, count: 16),
+        serverGID: Data(repeating: 0x31, count: 16))
+    do {
+        _ = try TLAuthenticatedShareGrantProbe.probe(
+            for: mount, peerTrust: trust, identity: identity.identity,
+            selection: selection, routeProbe: runner,
+            provedLinkRoute: { fingerprint, device in
+                asked.record(fingerprint + " " + device)
+                return route
+            },
+            cancellation: TLTransportProbeCancellation(
+                sessionStopRequested: { false }))
+        fatalError("a probe over a proved link answered with no server")
+    } catch TLProductError.system(let message) where message == refusal {
+        fatalError("a probe over a proved link ran the helper's proof")
+    } catch { }
+    check(asked.recorded == [trust.fingerprint.rawValue + " rdma_en9"],
+          "the probe did not ask for the link to the peer over its own device")
+    check(runs.recorded.isEmpty,
+          "a probe over a proved link ran the helper's proof")
+
+    do {
+        _ = try TLAuthenticatedShareGrantProbe.probe(
+            for: mount, peerTrust: trust, identity: identity.identity,
+            selection: selection, routeProbe: runner,
+            provedLinkRoute: { _, _ in nil },
+            cancellation: TLTransportProbeCancellation(
+                sessionStopRequested: { false }))
+        fatalError("a probe answered although its proof failed")
+    } catch TLProductError.system(let message) where message == refusal { }
+    check(runs.recorded == ["rdma_en9 \(port)"],
+          "a probe with no link up did not run the helper's proof once")
+}
+
+/// A Rust engine's stop flag reads zero until it is requested.
+private func checkEngineStopFlag() {
+    let flag = TLEngineStopFlag()
+    check(UnsafePointer<Int32>(flag.pointer).pointee == 0,
+          "a stop flag was set before anything requested it")
+    flag.request()
+    check(UnsafePointer<Int32>(flag.pointer).pointee != 0,
+          "a requested stop flag reads clear")
+    flag.request()
+    check(UnsafePointer<Int32>(flag.pointer).pointee != 0,
+          "a stop flag requested twice reads clear")
 }
 
 private func checkBoundedDirectCandidates() throws {
@@ -8669,14 +9337,14 @@ struct TLProductCoreTests {
             selectedTransport: .authenticatedTCP)
         var queryTrustID = mount.peerTrustID.uuid
         let queryTrustBytes = withUnsafeBytes(of: &queryTrustID) { Array($0) }
-        check(TLAuthenticatedShareGrantProbe.helloBytes == 128 &&
+        check(TLAuthenticatedShareGrantProbe.helloBytes == 144 &&
               TLAuthenticatedShareGrantProbe.configBytes == 204,
               "the access query or its answer is not the share protocol's hello or config size")
         check(query.count == TLAuthenticatedShareGrantProbe.helloBytes &&
               Array(query[8..<12]) == [0, 0, 0, 1 << 3] &&
               query[12..<16].allSatisfy({ $0 == 0 }) &&
               Array(query[32..<48]) == queryTrustBytes &&
-              query[48..<128].allSatisfy({ $0 == 0 }),
+              query[48..<144].allSatisfy({ $0 == 0 }),
               "access query binds the stable share and trust epoch identities")
         check(
             Array(directQuery[8..<12]) == [0, 0, 0, (1 << 3) | (1 << 4)],
@@ -8693,6 +9361,17 @@ struct TLProductCoreTests {
                 from: fullSlotServer, expectedShareID: mount.remoteShareID,
                 expectedTrustID: mount.peerTrustID)
             fatalError("v17 full-slot server passed the v19 mount preflight")
+        } catch TLProductError.invalidConfiguration { }
+        // A query serves no RDMA lane, so its answer names no link.
+        var linkedServer = grantResponse(
+            shareID: mount.remoteShareID, trustID: mount.peerTrustID,
+            access: .readOnly)
+        linkedServer[51] = 1
+        do {
+            _ = try TLAuthenticatedShareGrantProbe.access(
+                from: linkedServer, expectedShareID: mount.remoteShareID,
+                expectedTrustID: mount.peerTrustID)
+            fatalError("an access answer that names a link passed the mount preflight")
         } catch TLProductError.invalidConfiguration { }
         try check(try TLAuthenticatedShareGrantProbe.access(
             from: grantResponse(
@@ -9031,6 +9710,97 @@ struct TLProductCoreTests {
         check(noLane.selections.isEmpty && noLane.access == nil &&
               Set(noLane.failedRoutes.compactMap(\.route.rdmaDevice)) == laneDevices,
               "no proved lane leaves the connection to the ordinary route walk, with every failure kept")
+        // A port holds one cable to one Mac. A saved cable route on a port
+        // that has since proved a route to another Mac is from before the
+        // cable was moved, and trying it costs a connect timeout while a
+        // mounted volume waits. It is left out unless the browse has just
+        // found it again, and a route no later proof contradicts is tried.
+        let moved = route.authenticatedAt.addingTimeInterval(60)
+        var otherMac = activeEpoch
+        otherMac.id = uuid(9_701)
+        otherMac.fingerprint = try TLSPKIFingerprint(String(repeating: "7", count: 64))
+        otherMac.routeHints = [
+            TLPeerRouteHint(host: "fe80::9%en3", controlPort: 19819,
+                directAddress: "fe80::9%en3", rdmaDevice: "rdma_en3",
+                authenticatedAt: moved),
+            TLPeerRouteHint(host: "fe80::8%en3", controlPort: 19819,
+                directAddress: "fe80::8%en3", rdmaDevice: "rdma_en3",
+                authenticatedAt: moved.addingTimeInterval(-30)),
+            // A bridge address names no port, and an older proof moves none.
+            TLPeerRouteHint(host: "fe80::9%bridge0", controlPort: 19819,
+                directAddress: "fe80::9%bridge0", rdmaDevice: "rdma_en2",
+                authenticatedAt: moved),
+            TLPeerRouteHint(host: "fe80::9%en4", controlPort: 19819,
+                directAddress: "fe80::9%en4", rdmaDevice: "rdma_en4",
+                authenticatedAt: route.authenticatedAt.addingTimeInterval(-60)),
+        ]
+        var revokedMac = otherMac
+        revokedMac.id = uuid(9_703)
+        revokedMac.fingerprint = try TLSPKIFingerprint(String(repeating: "8", count: 64))
+        revokedMac.state = .revoked
+        revokedMac.routeHints[0].rdmaDevice = "rdma_en2"
+        revokedMac.routeHints[0].directAddress = "fe80::9%en2"
+        let otherMacsPorts = TLConnectionTransportSelector.cablePortsProvedForOtherMacs(
+            than: stripedTrust, among: [stripedTrust, otherMac, revokedMac],
+            browsed: laneDevices)
+        check(otherMacsPorts == [
+            "rdma_en3": moved,
+            "rdma_en4": route.authenticatedAt.addingTimeInterval(-60),
+        ], "a port's proof for another Mac is its latest cable route among the other active trusts")
+        // The browse is what overrules the rule, so a port it did not look
+        // at, or failed on, is answered for by no proof at all.
+        check(TLConnectionTransportSelector.cablePortsProvedForOtherMacs(
+            than: stripedTrust, among: [stripedTrust, otherMac, revokedMac],
+            browsed: ["rdma_en4"]) == [
+                "rdma_en4": route.authenticatedAt.addingTimeInterval(-60),
+            ] && TLConnectionTransportSelector.cablePortsProvedForOtherMacs(
+                than: stripedTrust, among: [stripedTrust, otherMac, revokedMac],
+                browsed: []).isEmpty,
+            "a port the browse did not look at keeps every saved route")
+        let laneProbe: @Sendable (RotorFSTestJournal) -> @Sendable (
+            TLConnectionTransportSelection, TLTransportProbeCancellation
+        ) throws -> TLConnectionTransportProbeResult = { journal in
+            { candidate, _ in
+                let device = candidate.rdmaDevice!
+                journal.record(device)
+                let index = UInt8(device.last!.wholeNumberValue!)
+                return TLConnectionTransportProbeResult(access: .readWrite,
+                    rdmaRoute: TLProbedRDMARoute(clientGID: Data(repeating: index, count: 16),
+                        serverGID: Data(repeating: index + 10, count: 16)))
+            }
+        }
+        let movedProbes = RotorFSTestJournal()
+        let afterMove = try TLConnectionTransportSelector.selectReadLanes(
+            peerTrust: stripedTrust, activeRDMADevices: laneDevices,
+            livePorts: laneLivePorts,
+            cablePortsProvedForOtherMacs: otherMacsPorts,
+            probe: laneProbe(movedProbes))
+        check(Set(movedProbes.recorded) == ["rdma_en2", "rdma_en4"] &&
+              Set(afterMove.selections.compactMap(\.rdmaDevice)) == ["rdma_en2", "rdma_en4"] &&
+              afterMove.failedRoutes.isEmpty,
+              "a saved cable route is not tried on a port that has since proved a route to another Mac")
+        let foundAgainProbes = RotorFSTestJournal()
+        let foundAgain = try TLConnectionTransportSelector.selectReadLanes(
+            peerTrust: stripedTrust, activeRDMADevices: laneDevices,
+            livePorts: laneLivePorts,
+            additionalDirectCandidates: [TLConnectionTransportSelection(
+                kind: .rdma, host: "fe80::1%en3", rdmaDevice: "rdma_en3",
+                authenticatedAt: moved.addingTimeInterval(60), linkClass: .thunderbolt)],
+            cablePortsProvedForOtherMacs: otherMacsPorts,
+            probe: laneProbe(foundAgainProbes))
+        check(Set(foundAgainProbes.recorded) == laneDevices &&
+              foundAgain.selections.first { $0.rdmaDevice == "rdma_en3" }?.authenticatedAt ==
+                route.authenticatedAt,
+              "a route the browse found again is tried, as the saved route it is")
+        let walkProbes = RotorFSTestJournal()
+        let afterMoveWalk = try TLConnectionTransportSelector.select(
+            peerTrust: stripedTrust, activeRDMADevices: ["rdma_en3", "rdma_en4"],
+            livePorts: laneLivePorts,
+            cablePortsProvedForOtherMacs: otherMacsPorts,
+            probe: laneProbe(walkProbes))
+        check(walkProbes.recorded == ["rdma_en4"] &&
+              afterMoveWalk.selection.rdmaDevice == "rdma_en4",
+              "the ordinary route walk leaves the same route out")
         // The ordinary walk takes those failures as known: it probes none
         // of them again and still reports the preferred route's failure.
         let reprobes = RotorFSTestCounter()
@@ -9133,7 +9903,7 @@ struct TLProductCoreTests {
             authenticatedAt: ipv6Hint.authenticatedAt, rdmaRoute: provedRoute)
         let ipv6Response = try TLCredentialBroker.response(
             for: mount, peerTrust: ipv6Trust, selection: ipv6Selection)
-        check(ipv6Response.count == 964 &&
+        check(ipv6Response.count == 1440 &&
               String(data: ipv6Response[32..<(32 + ipv6Selection.host.utf8.count)],
                      encoding: .ascii) == ipv6Selection.host &&
               ipv6Response[512..<528] == provedRoute.clientGID,
@@ -9177,7 +9947,7 @@ struct TLProductCoreTests {
                 let encoded = try TLCredentialBroker.response(
                     for: laneMount, peerTrust: activeEpoch,
                     selection: directSelection, readLaneSockets: paths)
-                check(encoded.count == 964 && encoded[15] == (access == .readWrite ? 1 : 0) &&
+                check(encoded.count == 1440 && encoded[15] == (access == .readWrite ? 1 : 0) &&
                       encoded.prefix(544) == singleLaneResponse.prefix(544) &&
                       Array(encoded[544..<548]) == [0, 0, 0, UInt8(auxiliaryCount + 1)],
                       "two- through four-lane credentials preserve authenticated access, exact primary identity and total lane count")
@@ -9201,7 +9971,7 @@ struct TLProductCoreTests {
             let metadataResponse = try TLCredentialBroker.response(
                 for: laneMount, peerTrust: activeEpoch, selection: directSelection,
                 readLaneSockets: [lanePaths[0]], metadataSocket: metadataPath)
-            check(metadataResponse.count == 964 &&
+            check(metadataResponse.count == 1440 &&
                   Array(metadataResponse[544..<548]) == [0, 0, 0, 2] &&
                   metadataResponse[15] == (access == .readWrite ? 1 : 0) &&
                   Array(metadataResponse[860..<(860 + metadataPath.utf8.count)]) == Array(metadataPath.utf8) &&
@@ -9209,6 +9979,9 @@ struct TLProductCoreTests {
                   "metadata control gets one separate terminated slot without changing data lanes or access")
             check(singleLaneResponse[860..<964].allSatisfy { $0 == 0 },
                   "a leaf credential has no nested metadata broker")
+            check(singleLaneResponse[964..<1020].allSatisfy { $0 == 0 } &&
+                  metadataResponse[964..<1020].allSatisfy { $0 == 0 },
+                  "a credential names no shared region and no link")
             let longestMetadata = try TLCredentialBroker.response(
                 for: laneMount, peerTrust: activeEpoch, selection: directSelection,
                 metadataSocket: longestLanePath)
@@ -9237,6 +10010,61 @@ struct TLProductCoreTests {
                         selection: directSelection, readLaneSockets: paths)
                     fatalError("broker encoded an invalid lane path list")
                 } catch TLProductError.invalidConfiguration { }
+            }
+            // The write lanes: one for each read lane of a session that
+            // writes, after the region and the link.
+            let writerPaths = (0...3).map { "/private/tmp/rotorfs-writer-\($0)/s" }
+            for auxiliaryCount in 0...3 {
+                let readers = Array(lanePaths.prefix(auxiliaryCount))
+                let writers = Array(writerPaths.prefix(auxiliaryCount + 1))
+                guard access == .readWrite else {
+                    do {
+                        _ = try TLCredentialBroker.response(
+                            for: laneMount, peerTrust: activeEpoch, selection: directSelection,
+                            readLaneSockets: readers, writeLaneSockets: writers)
+                        fatalError("broker listed write lanes for a session that may not write")
+                    } catch TLProductError.invalidConfiguration { }
+                    continue
+                }
+                let without = try TLCredentialBroker.response(
+                    for: laneMount, peerTrust: activeEpoch, selection: directSelection,
+                    readLaneSockets: readers)
+                let encoded = try TLCredentialBroker.response(
+                    for: laneMount, peerTrust: activeEpoch, selection: directSelection,
+                    readLaneSockets: readers, writeLaneSockets: writers)
+                check(without[1020...].allSatisfy { $0 == 0 },
+                      "a credential with no write lane leaves their count and their slots zero")
+                check(encoded.count == 1440 && encoded.prefix(1020) == without.prefix(1020) &&
+                      Array(encoded[1020..<1024]) == [0, 0, 0, UInt8(writers.count)],
+                      "the write lanes follow the region and the link and change nothing before them")
+                for index in 0..<4 {
+                    let start = 1024 + index * 104
+                    let slot = Array(encoded[start..<(start + 104)])
+                    let expected = index < writers.count ? Array(writers[index].utf8) : []
+                    check(Array(slot.prefix(expected.count)) == expected &&
+                          slot.dropFirst(expected.count).allSatisfy { $0 == 0 },
+                          "write-lane paths retain order and leave terminators, padding and unused slots zero")
+                }
+            }
+            if access == .readWrite {
+                let metadataPath = "/private/tmp/rotorfs-metadata/s"
+                let invalidWriters = [
+                    [writerPaths[0]], Array(writerPaths.prefix(3)),
+                    [writerPaths[0], writerPaths[0]], [writerPaths[0], lanePaths[0]],
+                    [writerPaths[0], metadataPath], [writerPaths[0], ""],
+                    [writerPaths[0], "relative/path"],
+                    [writerPaths[0], "/private/tmp/writer\0suffix"],
+                    [writerPaths[0], "/" + String(repeating: "x", count: 103)],
+                ]
+                for writers in invalidWriters {
+                    do {
+                        _ = try TLCredentialBroker.response(
+                            for: laneMount, peerTrust: activeEpoch, selection: directSelection,
+                            readLaneSockets: [lanePaths[0]], writeLaneSockets: writers,
+                            metadataSocket: metadataPath)
+                        fatalError("broker encoded an invalid write-lane path list")
+                    } catch TLProductError.invalidConfiguration { }
+                }
             }
         }
         // Changing the multi-link preference or the catalog grant cannot
@@ -10051,6 +10879,9 @@ struct TLProductCoreTests {
         try checkRuntimeLeaseReleasedDuringSpawn(in: temporary)
         try checkConnectionLifecyclePolicies(in: temporary)
         try checkResumableCredentialBroker(in: temporary)
+        checkLinkRegionNames()
+        try checkLinkRegionRecord(in: temporary)
+        checkLinkRegionSweep()
         checkBrokerRelayLossRecording()
         try checkBrokerReadsDepartedClients()
         try checkShareServerConfigurationValidation()
@@ -10063,6 +10894,11 @@ struct TLProductCoreTests {
         try checkStaleContactKeepsReproof(in: temporary)
         try checkUnscopedRouteCommitRefusals(in: temporary)
         try checkAuthenticatedTCPBrokerTimes(in: temporary)
+        try checkBrokerCredentialRegion()
+        try checkProvedLinkRouteProbe()
+        try checkQueuePairsUnavailable()
+        checkCredentialAnswerBudget()
+        checkEngineStopFlag()
         try checkBoundedDirectCandidates()
         try checkLivePortCandidates()
         try checkRacedTransportSelection()

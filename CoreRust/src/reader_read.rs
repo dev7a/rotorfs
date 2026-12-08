@@ -1,16 +1,20 @@
 //! Read admission, fixed transport selection, lane binding, cache consumption
-//! and worker range ownership. A read's errors are plain values; the lane's
-//! queue pair is posted and polled directly (verbs.rs).
+//! and worker range ownership. A read's errors are plain values; an RDMA
+//! lane's reads travel in cells, through its port to the Agent (the stream
+//! read of cells/port_read.rs, the batch read with its successor of
+//! cells/port_batch.rs).
 use super::*;
 use crate::{
     cache::{self, Cache, CopyView},
+    cells::{pool::Pool, port_batch, port_io, port_read},
     lanes,
     worker::{self, Worker},
 };
+pub(crate) use port_batch::Pending;
 use std::{
     cell::Cell,
     ffi::CStr,
-    sync::{MutexGuard, atomic::Ordering},
+    sync::{Arc, MutexGuard, atomic::Ordering},
 };
 #[derive(Clone, Copy)]
 struct Core {
@@ -54,6 +58,9 @@ fn outcome(success: bool, error: Option<Failure>) -> Outcome {
 }
 struct Runtime {
     core: Core,
+    /// The lane's port, held through the operation: the transport's slab is
+    /// the port's region.
+    port: Option<Arc<Port>>,
     transport: crate::verbs::Context,
     policy: Cell<super::policy::Policy>,
     prefetched_read: Cell<u64>,
@@ -79,10 +86,12 @@ impl Runtime {
         let owner = unsafe { &*reader };
         // SAFETY: retained opaque owner; storage views have the reader's lifetime.
         let storage = unsafe { (&*reader).storage() };
-        // SAFETY: the transport and fixed control are stable through this
-        // admitted operation.
-        let transport = unsafe { owner.verbs() };
+        let port = owner.port();
+        // SAFETY: the fixed control is stable through this admitted
+        // operation, and the runtime holds the port beside the context.
+        let transport = unsafe { owner.verbs(port.as_deref()) };
         Self {
+            port,
             core: Core {
                 reader,
                 session: storage.session,
@@ -167,6 +176,38 @@ impl Runtime {
         unsafe { cache::release_banks(self.core.cache, banks, count) };
         self.worker().condition().notify();
     }
+    /// The lane's slot pool, over its transport's slab: none without a slab
+    /// that holds the lane's slots.
+    fn pool(&self) -> Option<Arc<Pool>> {
+        let _lock = self.condition();
+        // SAFETY: condition serializes cache; the transport's slab is the
+        // lane's through this operation.
+        unsafe {
+            (&mut *self.core.cache).pool(
+                self.transport.slab,
+                self.transport.data,
+                self.transport.slot,
+            )
+        }
+    }
+    /// What one operation borrows of the lane: its port, the lane's control
+    /// for the doorbell, the `pool` over the port's slab, `doorbell`, which
+    /// draws a ring's request ID as a request's is drawn, and `live`, what
+    /// the port's waits ask of the lane (`port_io::liveness`). None for a
+    /// lane with no port, or no control.
+    ///
+    /// # Safety
+    /// The transport's control is null or live as long as the result is
+    /// used.
+    unsafe fn lend<'a>(
+        &'a self,
+        pool: &'a Pool,
+        doorbell: &'a dyn Fn() -> u64,
+        live: &'a dyn Fn() -> c_int,
+    ) -> Option<port_io::Io<'a>> {
+        // SAFETY: the caller's contract.
+        unsafe { lend(self.port.as_deref(), &self.transport, pool, doorbell, live) }
+    }
     fn prepare(&self, offset: u64, length: usize, error: &mut Option<Failure>) -> bool {
         // SAFETY: foreground monitor serializes pinned view; worker acquires its
         // condition internally and retains no mutable borrow while waiting.
@@ -184,6 +225,51 @@ impl Runtime {
         }
         code == 0
     }
+    fn prepare_selected(
+        &self,
+        select: Option<(&DemandRead, bool)>,
+        offset: u64,
+        length: usize,
+        error: &mut Option<Failure>,
+    ) -> bool {
+        let code = match select {
+            Some((read, reselect)) => {
+                // SAFETY: foreground monitor serializes pinned view; worker
+                // acquires its condition internally and retains no mutable
+                // borrow while waiting.
+                unsafe {
+                    worker::select_and_prepare(
+                        self.core.worker,
+                        read.entry.handle,
+                        read.size,
+                        offset,
+                        read.ahead,
+                        length,
+                        reselect,
+                        self.core.copy,
+                    )
+                }
+            }
+            None => {
+                // SAFETY: foreground monitor serializes pinned view; worker
+                // acquires its condition internally and retains no mutable
+                // borrow while waiting.
+                unsafe {
+                    worker::prepare(
+                        self.core.worker,
+                        self.file_size(),
+                        offset,
+                        length,
+                        self.core.copy,
+                    )
+                }
+            }
+        };
+        if code != 0 {
+            *error = self.stream_error(c"remote read cache unavailable", code);
+        }
+        code == 0
+    }
     // The asynchronous coordinator owns terminal family retirement. Existing
     // serial entrypoints may tear down immediately while their owner is held.
     fn cached(
@@ -194,10 +280,210 @@ impl Runtime {
         terminal: bool,
         error: &mut Option<Failure>,
     ) -> bool {
+        self.pinned(offset, Some(buffer), length, terminal, error)
+    }
+    /// `cached` for a run of entries, each `(offset, buffer, length)`
+    /// starting where the one before ends. Copies the entries that lie whole
+    /// in the pinned bank directly on the lane thread and credits the whole
+    /// run under one condition lock. For non-trailing runs (`has_misses` or
+    /// more entries after this bank), invokes `on_delivered(k, fresh)` as soon
+    /// as each entry's copy finishes (and after `credit_run` for the run's
+    /// last entry), overlapping FSKit replies with subsequent copies. Writes
+    /// each entry's consumed read-ahead bytes into `consumed[..together]` and
+    /// accumulates prepare/copy/credit time into `copy_ns`.
+    #[allow(clippy::too_many_arguments)]
+    fn cached_run(
+        &self,
+        select: Option<(&DemandRead, bool)>,
+        run: &[(u64, *mut u8, usize)],
+        consumed: &mut [u64],
+        remaining: usize,
+        has_misses: bool,
+        copy_ns: &mut u64,
+        error: &mut Option<Failure>,
+        mut on_delivered: impl FnMut(usize, u64),
+    ) -> Option<usize> {
+        let started = std::time::Instant::now();
+        let (offset, buffer, length) = run[0];
         let facts = self.facts();
+        let file_size = select.map_or_else(|| self.file_size(), |(read, _)| read.size);
         if !facts.control
             || !facts.qp
             || buffer.is_null()
+            || offset > file_size
+            || length as u64 > file_size - offset
+        {
+            *error = self.error(Some(c"invalid or disconnected remote read"), libc::EINVAL);
+            *copy_ns = copy_ns.saturating_add(crate::read_profile::elapsed_ns(started));
+            return None;
+        }
+        if !self.prepare_selected(select, offset, length, error) {
+            *copy_ns = copy_ns.saturating_add(crate::read_profile::elapsed_ns(started));
+            return None;
+        }
+        // SAFETY: as `pinned`: the monitor serializes the pin, and the
+        // view is a copy that borrows no cache state.
+        let view = unsafe { *self.core.copy };
+        let held = |&(offset, _, length): &(u64, *mut u8, usize)| {
+            offset
+                .checked_sub(view.offset)
+                .is_some_and(|at| at + length as u64 <= u64::from(view.length))
+        };
+        let together = run.iter().take_while(|entry| held(entry)).count();
+        let transport = &self.transport;
+        let port = self.port.as_deref();
+        if together > 0 {
+            // When this run finishes an all-hit group with no misses queued for
+            // the wire, let run_lane retire and reply to these jobs together
+            // right after releasing the monitor instead of spawning one GCD
+            // reply job per entry.
+            let trailing = !has_misses && together == remaining;
+            let mut consumed_rel = view.consumed;
+            let mut total_consumed = 0_u64;
+            let mut total_length = 0_usize;
+            let mut copy_started = started;
+            for (k, &(entry_offset, entry_buffer, entry_length)) in
+                run[..together].iter().enumerate()
+            {
+                // SAFETY: the bank stays pinned until this owner prepares
+                // another, so every entry's bytes are final while copied;
+                // the caller validated disjoint writable buffers.
+                if !unsafe {
+                    cache::copy_bytes(
+                        &view,
+                        port,
+                        transport.slab,
+                        transport.data,
+                        transport.slot,
+                        entry_offset,
+                        entry_buffer,
+                        entry_length,
+                    )
+                } {
+                    if k > 0 {
+                        self.credit_run(offset, total_length, total_consumed);
+                    }
+                    *error = self.error(Some(c"invalid cached RDMA payload"), libc::EPROTO);
+                    *copy_ns =
+                        copy_ns.saturating_add(crate::read_profile::elapsed_ns(copy_started));
+                    return None;
+                }
+                if k > 0 {
+                    crate::read_profile::record_cache_hit();
+                }
+                let fresh = if consumed_rel == u32::MAX {
+                    0
+                } else {
+                    let start_rel = (entry_offset - view.offset) as u32;
+                    let end_rel = start_rel + entry_length as u32;
+                    let fresh = end_rel.saturating_sub(start_rel.max(consumed_rel));
+                    consumed_rel = consumed_rel.max(end_rel);
+                    u64::from(fresh)
+                };
+                consumed[k] = fresh;
+                total_consumed += fresh;
+                total_length += entry_length;
+                if !trailing && k + 1 < together {
+                    *copy_ns =
+                        copy_ns.saturating_add(crate::read_profile::elapsed_ns(copy_started));
+                    on_delivered(k, fresh);
+                    copy_started = std::time::Instant::now();
+                }
+            }
+            self.credit_run(offset, total_length, total_consumed);
+            *copy_ns = copy_ns.saturating_add(crate::read_profile::elapsed_ns(copy_started));
+            if !trailing {
+                on_delivered(together - 1, consumed[together - 1]);
+            }
+            return Some(together);
+        }
+        // `run[0]` straddles a bank boundary: copy the prefix held by the
+        // already-pinned first bank, then finish the tail across subsequent
+        // banks through `cached`.
+        let available = view
+            .offset
+            .checked_add(u64::from(view.length))
+            .and_then(|end| end.checked_sub(offset));
+        let first_count = available.map_or(0, |n| length.min(n as usize));
+        if offset < view.offset
+            || first_count == 0
+            // SAFETY: bounded destination prefix and pinned bank.
+            || !unsafe {
+                cache::copy_bytes(
+                    &view,
+                    port,
+                    transport.slab,
+                    transport.data,
+                    transport.slot,
+                    offset,
+                    buffer,
+                    first_count,
+                )
+            }
+        {
+            *error = self.error(Some(c"invalid cached RDMA payload"), libc::EPROTO);
+            *copy_ns = copy_ns.saturating_add(crate::read_profile::elapsed_ns(started));
+            return None;
+        }
+        let before = self.prefetched_read.get();
+        self.credit(offset, first_count, offset + first_count as u64);
+        if first_count < length {
+            // SAFETY: caller validated `buffer` holds `length` writable bytes.
+            let rest = unsafe { buffer.add(first_count) };
+            if !self.cached(
+                offset + first_count as u64,
+                rest,
+                length - first_count,
+                false,
+                error,
+            ) {
+                *copy_ns = copy_ns.saturating_add(crate::read_profile::elapsed_ns(started));
+                return None;
+            }
+        }
+        let fresh = self.prefetched_read.get() - before;
+        consumed[0] = fresh;
+        *copy_ns = copy_ns.saturating_add(crate::read_profile::elapsed_ns(started));
+        if has_misses || remaining > 1 {
+            on_delivered(0, fresh);
+        }
+        Some(1)
+    }
+    /// Accounts for a contiguous run of entries copied from the single pinned
+    /// bank under one condition lock and lets read-ahead continue once for the
+    /// whole run.
+    fn credit_run(&self, offset: u64, length: usize, expected_consumed: u64) {
+        let _lock = self.condition();
+        // SAFETY: short value mutation ends before worker submit callback;
+        // no mutable Rust borrow spans that callback or eventual job.
+        unsafe {
+            let fresh = cache::consumed(self.core.cache, offset, length);
+            debug_assert_eq!(fresh, expected_consumed);
+            self.prefetched_read.set(self.prefetched_read.get() + fresh);
+            cache::read_progress(self.core.cache, offset + length as u64);
+            worker::begin_locked(
+                self.core.worker,
+                self.file_size(),
+                0,
+                0,
+                cache::RotorFSCachePrefetch as u32,
+            );
+        }
+    }
+    /// The bytes from `offset`, a bank at a time: pins the bank, copies its
+    /// part into `buffer`, when there is one, and accounts for it.
+    fn pinned(
+        &self,
+        offset: u64,
+        buffer: Option<*mut u8>,
+        length: usize,
+        terminal: bool,
+        error: &mut Option<Failure>,
+    ) -> bool {
+        let facts = self.facts();
+        if !facts.control
+            || !facts.qp
+            || buffer.is_some_and(|buffer| buffer.is_null())
             || offset > self.file_size()
             || length as u64 > self.file_size() - offset
         {
@@ -228,12 +514,12 @@ impl Runtime {
             if current < view.offset || count == 0
                 // SAFETY: bounded destination subrange and pinned bank; native
                 // copy can overlap fills of OTHER banks, never this pin.
-                || !unsafe {
+                || buffer.is_some_and(|buffer| !unsafe {
                     cache::copy_bytes(
-                        &view, transport.slab, transport.data, transport.slot,
-                        current, buffer.add(completed), count,
+                        &view, self.port.as_deref(), transport.slab, transport.data,
+                        transport.slot, current, buffer.add(completed), count,
                     )
-                }
+                })
             {
                 *error = self.error(Some(c"invalid cached RDMA payload"), libc::EPROTO);
                 if terminal {
@@ -242,24 +528,28 @@ impl Runtime {
                 return false;
             }
             completed += count;
-            let _lock = self.condition();
-            // SAFETY: short value mutation ends before worker submit callback;
-            // no mutable Rust borrow spans that callback or eventual job.
-            unsafe {
-                self.prefetched_read.set(
-                    self.prefetched_read.get() + cache::consumed(self.core.cache, current, count),
-                );
-                cache::read_progress(self.core.cache, offset + completed as u64);
-                worker::begin_locked(
-                    self.core.worker,
-                    self.file_size(),
-                    0,
-                    0,
-                    cache::RotorFSCachePrefetch as u32,
-                );
-            }
+            self.credit(current, count, offset + completed as u64);
         }
         true
+    }
+    /// Accounts for `count` bytes copied from the pinned bank at `current`,
+    /// with the read done as far as `progress`, and lets read-ahead go on.
+    fn credit(&self, current: u64, count: usize, progress: u64) {
+        let _lock = self.condition();
+        // SAFETY: short value mutation ends before worker submit callback;
+        // no mutable Rust borrow spans that callback or eventual job.
+        unsafe {
+            self.prefetched_read
+                .set(self.prefetched_read.get() + cache::consumed(self.core.cache, current, count));
+            cache::read_progress(self.core.cache, progress);
+            worker::begin_locked(
+                self.core.worker,
+                self.file_size(),
+                0,
+                0,
+                cache::RotorFSCachePrefetch as u32,
+            );
+        }
     }
     fn striped(
         &self,
@@ -832,13 +1122,13 @@ pub(crate) struct DemandRead {
 pub(crate) unsafe fn demand_batch(
     reader: *mut Reader,
     reads: &[DemandRead],
-    mut pending: Option<crate::client_read_batch::Pending>,
+    mut pending: Option<Pending>,
     mut successor: impl FnMut() -> Option<Vec<DemandRead>>,
     mut delivered: impl FnMut(usize, u64),
 ) -> (
     Outcome,
     [u64; protocol::TLShareReadBatchMaximum as usize],
-    Option<crate::client_read_batch::Pending>,
+    Option<Pending>,
 ) {
     // SAFETY: retained family and exclusive foreground lane ownership.
     let owner = unsafe { &*reader };
@@ -857,34 +1147,47 @@ pub(crate) unsafe fn demand_batch(
         {
             return Err(libc::EIO);
         }
-        if pending.is_none() {
+        let valid_read = |read: &DemandRead| {
+            let entry = &read.entry;
+            entry.handle != 0
+                && entry.length != 0
+                && entry.length as u64 <= protocol::TLSharePayloadBytes as u64
+                && !read.buffer.is_null()
+                && entry.offset <= read.size
+                && entry.length as u64 <= read.size - entry.offset
+                && read.size <= i64::MAX as u64
+        };
+        if pending.is_none() && reads.iter().all(valid_read) {
+            let _condition = r.condition();
+            // SAFETY: condition held for this bounded coverage/producer check.
+            // Checking without selecting leaves the frontier where the sorted
+            // copies below set it. A producer can publish other reserved banks;
+            // if one recycles this coverage, the copy demands it through it.
+            let cache = unsafe { &*r.core.cache };
             cached_only = reads.iter().all(|read| {
-                let entry = &read.entry;
-                if entry.handle == 0
-                    || entry.length == 0
-                    || entry.length as u64 > protocol::TLSharePayloadBytes as u64
-                    || read.buffer.is_null()
-                    || entry.offset > read.size
-                    || entry.length as u64 > read.size - entry.offset
-                    || read.size > i64::MAX as u64
-                {
-                    return false;
-                }
-                let _condition = r.condition();
-                // SAFETY: only already-published coverage qualifies. Checking
-                // without selecting leaves the frontier where the sorted copies
-                // below set it. A producer can publish other reserved banks; if
-                // one recycles this coverage, the copy demands it through it.
-                unsafe {
-                    (&*r.core.cache).covers_file(entry.handle, entry.offset, entry.length as usize)
-                }
+                cache.covers_file(
+                    read.entry.handle,
+                    read.entry.offset,
+                    read.entry.length as usize,
+                )
             });
-            if reads.len() == 1 && !cached_only {
-                let _condition = r.condition();
-                // A lone miss behind a stream range goes through that producer
-                // like an ordinary read, never waiting on the whole range.
-                // SAFETY: condition held for this single observation.
-                cached_only = unsafe { (&*r.core.cache).producing() };
+            if !cached_only && cache.producing() {
+                // A lone miss behind a stream range, or a group whose uncovered
+                // entries are already being fetched by the in-flight stream
+                // range, waits bank-by-bank through that producer instead of
+                // joining the entire 24 MiB range.
+                cached_only = reads.len() == 1
+                    || reads.iter().all(|read| {
+                        cache.covers_file(
+                            read.entry.handle,
+                            read.entry.offset,
+                            read.entry.length as usize,
+                        ) || cache.producing_covers(
+                            read.entry.handle,
+                            read.entry.offset,
+                            read.entry.length as usize,
+                        )
+                    });
             }
         }
         // A direct transaction owns this lane's CQ from the join (or a primed
@@ -926,49 +1229,100 @@ pub(crate) unsafe fn demand_batch(
                     (reads[index].entry.handle, reads[index].entry.offset)
                 });
             }
-            for &index in order.iter() {
+            let mut selected: Option<(u64, u64, u64)> = None;
+            let mut position = 0;
+            while position < order.len() {
+                let index = order[position];
                 let read = &reads[index];
                 let entry = &read.entry;
-                if entry.handle == 0 || entry.length == 0 || entry.length as u64 > protocol::TLSharePayloadBytes as u64
-                || read.buffer.is_null() || entry.offset > read.size
-                || entry.length as u64 > read.size - entry.offset
-                || read.size > i64::MAX as u64
-                // SAFETY: atomic revocation check before each cache copy.
-                || unsafe { crate::session::RotorFSSessionFailed(owner.session()) }
+                if !valid_read(read)
+                    // SAFETY: atomic revocation check before each cache copy.
+                    || unsafe { crate::session::RotorFSSessionFailed(owner.session()) }
                 {
                     return Err(libc::EIO);
                 }
-                // SAFETY: sole foreground owner; selected projection never changes
-                // an admitted producer handle or existing cache identities.
-                unsafe { select_batch_read(&r, read) };
-                let hit = {
+                let (select, hit) = if cached_only {
+                    let key = (entry.handle, read.size, read.ahead);
+                    let reselect = selected != Some(key);
+                    if reselect {
+                        // SAFETY: sole foreground owner; active/file_size are
+                        // observational atomics paired with worker selection.
+                        unsafe {
+                            if (*r.core.metadata).active.load(Ordering::Relaxed) != entry.handle {
+                                (*r.core.metadata)
+                                    .active
+                                    .store(entry.handle, Ordering::Relaxed);
+                                crate::read_profile::record_handle_switch(0);
+                            }
+                            (*r.core.metadata)
+                                .file_size
+                                .store(read.size, Ordering::Relaxed);
+                        }
+                        selected = Some(key);
+                    }
+                    (Some((read, reselect)), true)
+                } else {
+                    // SAFETY: sole foreground owner; selected projection never
+                    // changes an admitted producer handle or existing cache
+                    // identities.
+                    unsafe { select_batch_read(&r, read) };
                     let _condition = r.condition();
                     // SAFETY: bounded coverage walk, no borrow crosses I/O.
-                    unsafe { (&*r.core.cache).covers(entry.offset, entry.length as usize) }
+                    let hit =
+                        unsafe { (&*r.core.cache).covers(entry.offset, entry.length as usize) };
+                    (None, hit)
                 };
                 // A cache-only group lets its file's producer keep streaming. If
                 // that producer still recycles coverage checked above (a window
                 // far ahead, or another file's selection or read-ahead), cached()
                 // waits for or demands it through the producer, never the CQ.
-                if hit || cached_only {
-                    let before = r.prefetched_read.get();
-                    let started = std::time::Instant::now();
-                    let success = r.cached(
-                        entry.offset,
-                        read.buffer,
-                        entry.length as usize,
-                        false,
-                        &mut error,
-                    );
-                    phases.hit_copy_ns = phases
-                        .hit_copy_ns
-                        .saturating_add(crate::read_profile::elapsed_ns(started));
-                    if !success {
-                        return Err(libc::EIO);
+                if hit {
+                    // The entries after this one that go on from it in the
+                    // same file: one bank's worth of them copies directly on
+                    // the lane thread and credits together under one condition
+                    // lock.
+                    let mut run =
+                        [(0, ptr::null_mut(), 0); protocol::TLShareReadBatchMaximum as usize];
+                    let mut count = 0;
+                    let mut end = entry.offset;
+                    for &next in &order[position..] {
+                        let follower = &reads[next];
+                        let next = &follower.entry;
+                        if next.handle != entry.handle
+                            || follower.size != read.size
+                            || follower.ahead != read.ahead
+                            || next.offset != end
+                            || !valid_read(follower)
+                        {
+                            break;
+                        }
+                        run[count] = (next.offset, follower.buffer, next.length as usize);
+                        count += 1;
+                        end = next.offset + next.length as u64;
                     }
-                    consumed[index] = r.prefetched_read.get() - before;
-                    // Published bytes were verified when they landed.
-                    delivered(index, consumed[index]);
+                    let mut run_consumed = [0_u64; protocol::TLShareReadBatchMaximum as usize];
+                    let together = r.cached_run(
+                        select,
+                        &run[..count],
+                        &mut run_consumed,
+                        order.len() - position,
+                        !entries.is_empty(),
+                        &mut phases.hit_copy_ns,
+                        &mut error,
+                        |k, fresh| {
+                            let member = order[position + k];
+                            consumed[member] = fresh;
+                            // Published bytes were verified when they landed.
+                            delivered(member, fresh);
+                        },
+                    );
+                    let Some(together) = together else {
+                        return Err(libc::EIO);
+                    };
+                    for (k, &fresh) in run_consumed[..together].iter().enumerate() {
+                        consumed[order[position + k]] = fresh;
+                    }
+                    position += together;
                 } else {
                     crate::read_profile::record_cache_miss();
                     indices[entries.len()] = index;
@@ -977,6 +1331,7 @@ pub(crate) unsafe fn demand_batch(
                         offset: entry.offset,
                         length: entry.length,
                     });
+                    position += 1;
                 }
             }
         } else {
@@ -994,10 +1349,17 @@ pub(crate) unsafe fn demand_batch(
         if entries.is_empty() {
             return Ok(());
         }
+        // The batch's cells land in slots of the lane's pool: a lane
+        // without a slab has none.
+        let pool = r.pool().ok_or(libc::EINVAL)?;
+        let doorbell = || owner.accounting.next();
+        // SAFETY: the transport's stop flag, control and fence live through
+        // this operation.
+        let live = unsafe { port_io::liveness(&r.transport) };
         // SAFETY: monitor and retained family own the immutable transport.
-        let transport = unsafe { batch_transport(owner, &r) };
-        // Every entry copies inside the engine as soon as its group verified,
-        // while later groups (or a successor's first) are in flight.
+        let transport = unsafe { r.lend(&pool, &doorbell, &live) }.ok_or(libc::EINVAL)?;
+        // Every entry copies inside the engine as soon as its cells verified,
+        // while later entries' cells (or a successor's) are in flight.
         let mut outputs = [ptr::null_mut(); protocol::TLShareReadBatchMaximum as usize];
         for (output, &index) in outputs.iter_mut().zip(&indices[..entries.len()]) {
             *output = reads[index].buffer;
@@ -1017,6 +1379,9 @@ pub(crate) unsafe fn demand_batch(
             indices: &indices[..entries.len()],
             delivered: &mut delivered,
         };
+        // The slot of each of the batch's cells, by sequence, once its
+        // closing ACK left.
+        let mut slots = [0; port_batch::CELLS];
         let (banks, code) = if let Some(mut submitted) = pending.take() {
             if submitted.entries != entries {
                 return Err(libc::EIO);
@@ -1025,16 +1390,16 @@ pub(crate) unsafe fn demand_batch(
             // or monitor crossed the handoff and every bank remains reserved.
             // The coordinator retains each validated, disjoint output.
             let code = unsafe {
-                crate::client_read_batch::finish(
+                port_batch::finish(
                     &transport,
-                    &r,
                     &mut submitted,
+                    &mut slots,
                     &outputs[..entries.len()],
                     &mut early,
                     &mut deliveries,
                 )
             };
-            phases = submitted.phases;
+            phases = std::mem::take(&mut submitted.phases);
             (submitted.banks, code)
         } else {
             let banks = {
@@ -1046,12 +1411,12 @@ pub(crate) unsafe fn demand_batch(
             // SAFETY: all reserved banks stay owned until copies or QP teardown;
             // every output was validated above and outlives the transaction.
             let code = unsafe {
-                crate::client_read_batch::read(
+                port_batch::read(
                     &transport,
-                    &r,
                     owner.accounting.next(),
                     &entries,
                     &banks[..entries.len()],
+                    &mut slots,
                     &outputs[..entries.len()],
                     &mut phases,
                     &mut early,
@@ -1066,25 +1431,33 @@ pub(crate) unsafe fn demand_batch(
         }
         {
             let _condition = r.condition();
-            // SAFETY: final ACK and every receive retired; publish captured
-            // entry identities atomically, never the mutable selected handle.
-            if !unsafe { (&mut *r.core.cache).finish_batch(&entries, &banks[..entries.len()]) } {
+            // SAFETY: the closing ACK left and the batch's slots are this
+            // owner's; publish captured entry identities atomically, never
+            // the mutable selected handle. Each bank takes its entry's slots.
+            if !unsafe {
+                (&mut *r.core.cache).finish_batch_resolved(
+                    &entries,
+                    &banks[..entries.len()],
+                    &slots[..port_batch::table(&entries, entries.len() - 1).end],
+                    r.port.as_deref(),
+                )
+            } {
                 return Err(libc::EIO);
             }
         }
-        // The final ACK has retired. If no successor was collected while this
+        // The closing ACK has left. If no successor was collected while this
         // transaction ran, admit at most one already-prepared FIFO successor
         // while these Ready banks remain explicitly owned.
         if !collected && let Some(next) = successor() {
             // SAFETY: this same lane owner validates/reserves the next cohort;
             // its coordinator retains every input even after a partial submit.
-            unsafe { prime_batch(owner, &r, &transport, &next, &mut next_pending, None) }?;
+            unsafe { prime_batch(owner, &r, &transport, &next, &mut next_pending, false) }?;
         }
         if let Some(pending) = &mut next_pending {
-            // SAFETY: every copy of this transaction completed; this is still
-            // the sole lane/CQ owner. Never read payload or wait inside early
-            // progress.
-            let code = unsafe { crate::client_read_batch::progress(&transport, &r, pending) };
+            // Every copy of this transaction completed, and this is still
+            // the sole lane owner. Early progress never reads payload or
+            // waits.
+            let code = port_batch::progress(&transport, pending);
             if code != 0 {
                 return Err(code);
             }
@@ -1112,8 +1485,10 @@ pub(crate) unsafe fn demand_batch(
     }
     if let Err(code) = result {
         // SAFETY: lane monitor is held. Publish failure without destroying any
-        // family resource. Reservations and posted receives stay quarantined
-        // until the final family release, outside volume locks.
+        // family resource. Reservations, and the slots of the cells that
+        // landed, stay quarantined until the final family release, outside
+        // volume locks: the failed batch's request may still be open on the
+        // lane, which the next handshake starts anew.
         owner
             .session
             .defer_failure(!unsafe { owner.transport_failed() });
@@ -1131,25 +1506,12 @@ pub(crate) unsafe fn demand_batch(
     (outcome(result.is_ok(), error), consumed, next_pending)
 }
 
-unsafe fn batch_transport(owner: &Reader, r: &Runtime) -> crate::client_read::ReadContext {
-    // SAFETY: caller owns lane monitor and retained family transport.
-    unsafe {
-        crate::client_read::ReadContext {
-            control: owner.client(),
-            slab: r.transport.slab,
-            slab_bytes: r.transport.data,
-            slot_bytes: (*r.core.metadata).slot,
-            maximum_retries: (*r.core.metadata).retries,
-        }
-    }
-}
-
 /// Names the engine's delivered entries by their `reads` index.
 struct Deliveries<'a, D> {
     indices: &'a [usize],
     delivered: &'a mut D,
 }
-impl<D: FnMut(usize, u64)> crate::client_read_batch::Delivery for Deliveries<'_, D> {
+impl<D: FnMut(usize, u64)> port_batch::Delivery for Deliveries<'_, D> {
     fn delivered(&mut self, first: usize, end: usize) {
         for &index in &self.indices[first..end] {
             (self.delivered)(index, 0);
@@ -1161,37 +1523,18 @@ impl<D: FnMut(usize, u64)> crate::client_read_batch::Delivery for Deliveries<'_,
 struct Early<'a, F> {
     owner: &'a Reader,
     r: &'a Runtime,
-    transport: &'a crate::client_read::ReadContext,
+    transport: &'a port_io::Io<'a>,
     /// Not yet published: a successor overlapping it waits for the ACK.
     current: &'a [crate::protocol::ReadBatchEntry],
     successor: &'a mut F,
-    next: &'a mut Option<crate::client_read_batch::Pending>,
+    next: &'a mut Option<Pending>,
     /// The FIFO handed over its successor jobs: never collect again.
     collected: bool,
 }
-impl<F: FnMut() -> Option<Vec<DemandRead>>> crate::client_read_batch::Successor for Early<'_, F> {
-    fn request(&mut self, follows: u64, remaining: usize) -> Result<(), c_int> {
-        if let Some(pending) = self.next.as_mut() {
-            // Only an absorbed successor is unsent: it goes again.
-            if pending.sent {
-                return Ok(());
-            }
-            // SAFETY: the same lane owner, whose transaction the server
-            // accepted; the coordinator retains the successor's inputs.
-            return match unsafe {
-                crate::client_read_batch::request(
-                    self.transport,
-                    self.r,
-                    pending,
-                    follows,
-                    remaining,
-                )
-            } {
-                0 => Ok(()),
-                code => Err(code),
-            };
-        }
-        if self.collected {
+impl<F: FnMut() -> Option<Vec<DemandRead>>> port_batch::Successor for Early<'_, F> {
+    fn request(&mut self, _: u64, _: usize) -> Result<(), c_int> {
+        // A successor that is present was sent when it was collected.
+        if self.next.is_some() || self.collected {
             return Ok(());
         }
         let Some(reads) = (self.successor)() else {
@@ -1215,59 +1558,22 @@ impl<F: FnMut() -> Option<Vec<DemandRead>>> crate::client_read_batch::Successor 
         }
         // SAFETY: the same lane owner, whose transaction the server accepted;
         // its coordinator retains every collected input, even after an error.
-        unsafe {
-            prime_batch(
-                self.owner,
-                self.r,
-                self.transport,
-                &reads,
-                self.next,
-                Some((follows, remaining)),
-            )
-        }
-    }
-    fn post_first(&mut self) -> Result<(), c_int> {
-        match self.next.as_mut() {
-            Some(pending) if pending.sent && !pending.posted => {
-                // SAFETY: every receive of the pass ahead retired: nothing
-                // else can reach these banks first.
-                match unsafe {
-                    crate::client_read_batch::post_first(self.transport, self.r, pending)
-                } {
-                    0 => Ok(()),
-                    code => Err(code),
-                }
-            }
-            _ => Ok(()),
-        }
-    }
-    fn absorb(&mut self) -> Result<(), c_int> {
-        let Some(pending) = self.next.as_mut() else {
-            return Ok(());
-        };
-        let accounting = &self.owner.accounting;
-        // SAFETY: the same lane owner; the successor's frames land in its
-        // posted first group before the retried suffix.
-        match unsafe {
-            crate::client_read_batch::absorb(self.transport, self.r, pending, || accounting.next())
-        } {
-            0 => Ok(()),
-            code => Err(code),
-        }
+        unsafe { prime_batch(self.owner, self.r, self.transport, &reads, self.next, true) }
     }
 }
 
-/// `follows` names the transaction in flight and how many of its pass's
-/// frames are still to land: the successor is sent behind it, its first
-/// receives posted first only once that pass retired (`remaining` 0).
-/// Otherwise it is submitted as a standalone BATCH.
+/// Reserves the banks of the lane's next batch and sends its REQUEST: on the
+/// idle lane, or with `behind` while the transaction ahead of it is in
+/// flight, whose cells the server sends first. The lane then has two
+/// requests open, both batches: a stream READ never travels beside a batch,
+/// since the cache admits no stream range while a batch holds a reservation.
 unsafe fn prime_batch(
     owner: &Reader,
     r: &Runtime,
-    transport: &crate::client_read::ReadContext,
+    transport: &port_io::Io,
     reads: &[DemandRead],
-    next_pending: &mut Option<crate::client_read_batch::Pending>,
-    follows: Option<(u64, usize)>,
+    next_pending: &mut Option<Pending>,
+    behind: bool,
 ) -> Result<(), c_int> {
     // Only all-miss groups use early submission. Hits/mixed requests remain an
     // ordinary independent successor, without skipping the FIFO head.
@@ -1303,7 +1609,7 @@ unsafe fn prime_batch(
             length: entry.length,
         });
     }
-    // SAFETY: check revocation before posting any successor receive.
+    // SAFETY: check revocation before sending any successor REQUEST.
     if unsafe { crate::session::RotorFSSessionFailed(owner.session()) } {
         return Err(libc::EIO);
     }
@@ -1317,38 +1623,23 @@ unsafe fn prime_batch(
         Some(banks) => banks,
         // While a transaction is in flight its banks may leave too few free:
         // the collected jobs stay an ordinary successor.
-        None if follows.is_some() => return Ok(()),
+        None if behind => return Ok(()),
         None => return Err(libc::EIO),
     };
     for _ in &entries {
         crate::read_profile::record_cache_miss();
     }
     crate::read_profile::record_range(false, entries.iter().map(|e| e.length as u64).sum());
-    let mut pending = crate::client_read_batch::Pending {
-        id: owner.accounting.next(),
-        entries,
-        banks,
-        phases: crate::read_profile::BatchPhases::default(),
-        received: 0,
-        receive: crate::verbs::ReceiveProgress::default(),
-        sent: false,
-        posted: false,
-        refusal: 0,
-    };
-    // SAFETY: any partial post/send keeps every bank owned until final cleanup;
-    // caller errors the whole cohort and its collected successor on failure.
-    let code = unsafe {
-        match follows {
-            Some((follows, remaining)) => {
-                crate::client_read_batch::request(transport, r, &mut pending, follows, remaining)
-            }
-            None => crate::client_read_batch::submit(transport, r, &mut pending),
-        }
-    };
+    let mut pending = Pending::new(owner.accounting.next(), entries, banks);
+    // A REQUEST that may have left keeps every bank owned until final
+    // cleanup; the caller errors the whole cohort and its collected
+    // successor on failure.
+    let code = port_batch::submit(transport, &mut pending);
     *next_pending = Some(pending);
     if code != 0 {
-        // No fall back after a partial post. Banks stay quarantined and queued
-        // successor requests still hold family leases through terminal retirement.
+        // No fall back after a REQUEST that may have left. Banks stay
+        // quarantined and queued successor requests still hold family leases
+        // through terminal retirement.
         return Err(code);
     }
     Ok(())
@@ -1450,93 +1741,65 @@ pub(crate) unsafe fn stream(
     if !r.reserve(banks.as_mut_ptr(), count) {
         return (libc::EIO, Some(c"RDMA range has no complete reservation"));
     }
-    // SAFETY: admitted worker owns the copied handle until its transaction ends.
-    // Metadata barriers join it before close/rebind. Registered resources live
-    // through complete transaction; no Rust cache reference spans DMA/callbacks.
-    let code = unsafe {
-        // Copy only immutable configuration fields. A foreground file switch
-        // may update `active` while this worker runs, so no shared reference to
-        // the entire metadata state may cover this transaction.
-        let transport = crate::client_read::ReadContext {
-            control: (*r.core.reader).client(),
-            slab: r.transport.slab,
-            slab_bytes: r.transport.data,
-            slot_bytes: (*r.core.metadata).slot,
-            maximum_retries: (*r.core.metadata).retries,
-        };
-        crate::client_read::read(
-            &transport,
-            &r,
-            id,
-            handle,
-            offset,
-            length as usize,
-            &banks[..count as usize],
-        )
+    let code = match r.pool() {
+        // A lane without a slab has no slot for a cell.
+        None => libc::EINVAL,
+        // SAFETY: admitted worker owns the copied handle until its transaction ends.
+        // Metadata barriers join it before close/rebind. Registered resources live
+        // through complete transaction; no Rust cache reference spans DMA/callbacks.
+        Some(pool) => unsafe {
+            // SAFETY: the stream job holds the reader through return.
+            let reader = &*r.core.reader;
+            let doorbell = || reader.accounting.next();
+            let live = port_io::liveness(&r.transport);
+            match r.lend(&pool, &doorbell, &live) {
+                // A lane without a port, or without a control to ring its
+                // doorbell on, reads nothing.
+                None => libc::EINVAL,
+                Some(transport) => port_read::read(
+                    &transport,
+                    &r,
+                    id,
+                    handle,
+                    offset,
+                    length as usize,
+                    &banks[..count as usize],
+                ),
+            }
+        },
     };
     if code != 0 {
+        // A failed read leaves its request open on the lane, which keeps the
+        // slots of its unpublished cells. The worker publishes the failure,
+        // so the session admits nothing more on this lane and ends, and the
+        // next handshake starts the lane and its pool anew.
         r.release_banks(banks.as_ptr(), count);
         return (code, Some(c"RDMA read stream failed"));
     }
     (0, None)
 }
-impl crate::client_read::ReadState for Runtime {
+impl port_read::ReadState for Runtime {
     fn ready(&self) -> c_int {
         // SAFETY: the admitted producer's context stays live through worker
         // return.
         unsafe { crate::verbs::ready(&self.transport) }
     }
-    fn post(&self, id: u64, sequence: u64, bank: u32, slot: u32, lengths: &[u32]) -> c_int {
-        // SAFETY: admitted producer owns registered slots through DMA retirement.
-        unsafe { crate::verbs::post_receives(&self.transport, id, sequence, bank, slot, lengths) }
-    }
-    fn poll_progress(
-        &self,
-        id: u64,
-        first_sequence: u64,
-        lengths: &[u32],
-        progress: &mut crate::verbs::ReceiveProgress,
-        wait: bool,
-        until: usize,
-        slack: bool,
-    ) -> c_int {
-        // SAFETY: sole CQ consumer; progress owns only bounded values, and
-        // resources remain stable through worker return.
-        unsafe {
-            crate::verbs::poll_receive_progress(
-                &self.transport,
-                id,
-                first_sequence,
-                lengths,
-                progress,
-                wait,
-                until,
-                slack,
-            )
-        }
-    }
-    fn uplink(&self, frame: &mut crate::protocol::Uplink, starts: bool) -> c_int {
-        // SAFETY: the admitted lane owner retains its reader, whose uplink
-        // state, accounting and control outlive this synchronous send.
-        let reader = unsafe { &*self.core.reader };
-        // SAFETY: this owner holds the lane's CQ; transport binds its control.
-        unsafe {
-            crate::uplink::send(&reader.uplink, &self.transport, frame, starts, || {
-                reader.accounting.next()
-            })
-        }
-    }
-    fn publish(&self, bank: u32, offset: u64, length: u32) -> bool {
+    fn publish(&self, bank: u32, offset: u64, length: u32, slots: &[u16]) -> bool {
+        // Resolve the Agent's link-slab handovers and validate cell headers
+        // once off the worker condition lock, before publishing the bank.
+        let resolved = cache::resolve_bank(self.port.as_deref(), slots, length);
         let _condition = self.condition();
-        // SAFETY: condition serializes publication after DMA retirement. No
+        // SAFETY: condition serializes publication of cells that landed. No
         // cache reference lives across the notify.
         let published = unsafe {
-            cache::publish_bank(
+            cache::publish_bank_resolved(
                 self.core.cache,
                 bank,
                 offset,
                 length,
                 (*worker::stop_flag(self.core.worker)).load(Ordering::Acquire),
+                slots,
+                resolved,
             )
         };
         self.worker().condition().notify();
@@ -1549,6 +1812,28 @@ impl crate::client_read::ReadState for Runtime {
         let _condition = self.condition();
         // SAFETY: locked cache and immutable bounded list of unpublished banks.
         unsafe { cache::rearm_banks(self.core.cache, banks.as_ptr(), banks.len() as u32) }
+    }
+    fn stage_next(&self) -> Option<port_read::StagedRange> {
+        // SAFETY: stream job holds the reader/worker alive through return.
+        let (range, banks, bank_count) = unsafe { self.worker().stage_next() }?;
+        // SAFETY: retained reader; ID allocation is atomic and strictly ascending.
+        let id = unsafe { (*self.core.reader).accounting.next() };
+        Some(port_read::StagedRange {
+            id,
+            handle: range.handle,
+            offset: range.offset,
+            length: range.length,
+            banks,
+            bank_count,
+        })
+    }
+    fn promote_staged(&self) -> bool {
+        // SAFETY: stream job holds the reader/worker alive through return.
+        unsafe { self.worker().promote_staged() }
+    }
+    fn abort_staged(&self) {
+        // SAFETY: stream job holds the reader/worker alive through return.
+        unsafe { self.worker().abort_staged() };
     }
 }
 impl Runtime {
@@ -1580,17 +1865,46 @@ impl Runtime {
         // its own executor returns at once.
         unsafe {
             worker::worker_drain_reset(self.core.worker);
-            *self.core.copy = CopyView {
-                offset: 0,
-                length: 0,
-                bank: 0,
-            };
+            *self.core.copy = CopyView::default();
         }
     }
 }
 pub(super) unsafe fn drain(reader: *mut Reader) {
     // SAFETY: retained owner under its monitor, no competing foreground jobs.
     unsafe { Runtime::new(reader) }.drain();
+}
+/// Whether every slot of the lane's pool is free, as a drain leaves it: no
+/// bank holds a slot and no read left one with the lane. The lane holds
+/// none of its own: the Agent's link has a pool of its own.
+pub(super) unsafe fn drained(reader: *mut Reader) -> bool {
+    // SAFETY: retained owner under its monitor, as for drain().
+    let r = unsafe { Runtime::new(reader) };
+    let _lock = r.condition();
+    // SAFETY: condition serializes the cache.
+    unsafe { (&*r.core.cache).idle() }
+}
+/// What a write on the lane borrows of it, as Runtime::lend lends a read.
+pub(super) unsafe fn lend<'a>(
+    port: Option<&'a Port>,
+    context: &'a crate::verbs::Context,
+    pool: &'a Pool,
+    doorbell: &'a dyn Fn() -> u64,
+    live: &'a dyn Fn() -> c_int,
+) -> Option<port_io::Io<'a>> {
+    Some(port_io::Io {
+        port: port?,
+        pool,
+        // SAFETY: the caller's context, whose control is null or live as
+        // long as the result.
+        control: unsafe { context.control.as_ref() }?,
+        doorbell,
+        live,
+    })
+}
+/// The lane's slot pool, for a write on the lane.
+pub(super) unsafe fn pool(reader: *mut Reader) -> Option<Arc<Pool>> {
+    // SAFETY: retained owner under its monitor, as for drain().
+    unsafe { Runtime::new(reader) }.pool()
 }
 
 /// The volume has fenced existing reads and prevents new reads for this handle.

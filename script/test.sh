@@ -355,6 +355,29 @@ source "$SIGNING_POLICY_SCRIPT"
   write_policy_plist "$EXACT_ENTITLEMENTS" \
     '{"com.apple.developer.fskit.mount":true,"com.apple.security.application-groups":["ABCDE12345.com.dev7a.RotorFS.ipc"],"keychain-access-groups":["ABCDE12345.com.dev7a.RotorFS.identity"]}'
   /usr/bin/printf '%s\n' '{invalid' > "$MALFORMED_ENTITLEMENTS"
+  AGENT_GROUPS_ENTITLEMENTS="$POLICY_TEST_DIR/agent-groups.json"
+  SWAPPED_GROUPS_ENTITLEMENTS="$POLICY_TEST_DIR/swapped-groups.json"
+  EXTRA_GROUP_ENTITLEMENTS="$POLICY_TEST_DIR/extra-group.json"
+  OTHER_TEAM_GROUP_ENTITLEMENTS="$POLICY_TEST_DIR/other-team-group.json"
+  LONGER_GROUP_ENTITLEMENTS="$POLICY_TEST_DIR/longer-group.json"
+  KEYED_GROUPS_ENTITLEMENTS="$POLICY_TEST_DIR/keyed-groups.json"
+  SCALAR_GROUP_ENTITLEMENTS="$POLICY_TEST_DIR/scalar-group.json"
+  NO_GROUP_ENTITLEMENTS="$POLICY_TEST_DIR/no-group.json"
+  write_policy_plist "$AGENT_GROUPS_ENTITLEMENTS" \
+    '{"com.apple.security.application-groups":["ABCDE12345.com.dev7a.RotorFS.ipc","ABCDE12345.rotorfs"]}'
+  write_policy_plist "$SWAPPED_GROUPS_ENTITLEMENTS" \
+    '{"com.apple.security.application-groups":["ABCDE12345.rotorfs","ABCDE12345.com.dev7a.RotorFS.ipc"]}'
+  write_policy_plist "$EXTRA_GROUP_ENTITLEMENTS" \
+    '{"com.apple.security.application-groups":["ABCDE12345.com.dev7a.RotorFS.ipc","ABCDE12345.rotorfs","ABCDE12345.com.dev7a.RotorFS.other"]}'
+  write_policy_plist "$OTHER_TEAM_GROUP_ENTITLEMENTS" \
+    '{"com.apple.security.application-groups":["ABCDE12345.com.dev7a.RotorFS.ipc","OTHERTEAM1.rotorfs"]}'
+  write_policy_plist "$LONGER_GROUP_ENTITLEMENTS" \
+    '{"com.apple.security.application-groups":["ABCDE12345.com.dev7a.RotorFS.ipc","ABCDE12345.rotorfs.other"]}'
+  write_policy_plist "$KEYED_GROUPS_ENTITLEMENTS" \
+    '{"com.apple.security.application-groups":{"0":"ABCDE12345.com.dev7a.RotorFS.ipc","1":"ABCDE12345.rotorfs"}}'
+  write_policy_plist "$SCALAR_GROUP_ENTITLEMENTS" \
+    '{"com.apple.security.application-groups":"ABCDE12345.rotorfs"}'
+  write_policy_plist "$NO_GROUP_ENTITLEMENTS" '{}'
   write_policy_plist "$EXACT_KEYCHAIN_PROFILE" \
     '{"Entitlements":{"keychain-access-groups":["ABCDE12345.com.dev7a.RotorFS.identity"]}}'
   write_policy_plist "$WILDCARD_KEYCHAIN_PROFILE" \
@@ -415,6 +438,37 @@ source "$SIGNING_POLICY_SCRIPT"
   if rotorfs_signed_entitlements_are_non_debuggable \
        "$MALFORMED_ENTITLEMENTS"; then
     echo "Signing policy accepted malformed signed entitlements" >&2
+    exit 1
+  fi
+
+  # The Agent and the FSKit extension carry the IPC group and then the
+  # shared-memory group, and nothing else. EXACT_ENTITLEMENTS has the IPC
+  # group alone, as the App does.
+  if ! rotorfs_signed_entitlements_carry_agent_groups \
+       "$AGENT_GROUPS_ENTITLEMENTS" "$TEAM_ID_UNDER_TEST"; then
+    echo "Signing policy rejected the Agent's two App Groups" >&2
+    exit 1
+  fi
+  for rejected_group_entitlements in \
+    "$EXACT_ENTITLEMENTS" \
+    "$SWAPPED_GROUPS_ENTITLEMENTS" \
+    "$EXTRA_GROUP_ENTITLEMENTS" \
+    "$OTHER_TEAM_GROUP_ENTITLEMENTS" \
+    "$LONGER_GROUP_ENTITLEMENTS" \
+    "$KEYED_GROUPS_ENTITLEMENTS" \
+    "$SCALAR_GROUP_ENTITLEMENTS" \
+    "$NO_GROUP_ENTITLEMENTS" \
+    "$MALFORMED_ENTITLEMENTS" \
+    "$POLICY_TEST_DIR/missing-entitlements.json"; do
+    if rotorfs_signed_entitlements_carry_agent_groups \
+         "$rejected_group_entitlements" "$TEAM_ID_UNDER_TEST"; then
+      echo "Signing policy accepted the wrong App Groups: ${rejected_group_entitlements##*/}" >&2
+      exit 1
+    fi
+  done
+  if rotorfs_signed_entitlements_carry_agent_groups \
+       "$AGENT_GROUPS_ENTITLEMENTS" OTHERTEAM1; then
+    echo "Signing policy accepted another team's App Groups" >&2
     exit 1
   fi
 
@@ -548,6 +602,9 @@ if [[ "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' \
       "$(/usr/libexec/PlistBuddy -c \
       'Print :RotorFSIPCApplicationGroup' "$AGENT_INFO")" != \
         '$(AppIdentifierPrefix)com.dev7a.RotorFS.ipc' ||
+      "$(/usr/libexec/PlistBuddy -c \
+      'Print :RotorFSSharedMemoryGroup' "$AGENT_INFO")" != \
+        '$(AppIdentifierPrefix)rotorfs' ||
       "$(/usr/libexec/PlistBuddy -c 'Print :CFBundlePackageType' \
       "$AGENT_INFO")" != APPL ||
       "$(/usr/libexec/PlistBuddy -c 'Print :BundleProgram' \
@@ -630,8 +687,12 @@ if [[ "$(/usr/libexec/PlistBuddy -c \
       'Print :com.apple.security.application-groups:0' \
       "$AGENT_ENTITLEMENTS")" != \
         '$(AppIdentifierPrefix)com.dev7a.RotorFS.ipc' ]] ||
-   /usr/libexec/PlistBuddy -c \
+   [[ "$(/usr/libexec/PlistBuddy -c \
       'Print :com.apple.security.application-groups:1' \
+      "$AGENT_ENTITLEMENTS" 2>/dev/null || true)" != \
+        '$(AppIdentifierPrefix)rotorfs' ]] ||
+   /usr/libexec/PlistBuddy -c \
+      'Print :com.apple.security.application-groups:2' \
       "$AGENT_ENTITLEMENTS" >/dev/null 2>&1 ||
    [[ "$(/usr/libexec/PlistBuddy -c \
       'Print :keychain-access-groups:0' \
@@ -664,7 +725,7 @@ if [[ "$(/usr/libexec/PlistBuddy -c \
    /usr/libexec/PlistBuddy -c \
       'Print :com.apple.security.temporary-exception.iokit-user-client-class:1' \
       "$AGENT_ENTITLEMENTS" >/dev/null 2>&1; then
-  echo "RotorFSAgent must be sandboxed with exactly the RotorFS IPC App Group, identity Keychain group, FSKit mount, network, user-selected folder, and RDMA device entitlements" >&2
+  echo "RotorFSAgent must be sandboxed with exactly the RotorFS IPC App Group and then the shared-memory App Group, the identity Keychain group, and the FSKit mount, network, user-selected folder, and RDMA device entitlements" >&2
   exit 1
 fi
 # The App reaches the Agent through its group and accepts Finder-selected
@@ -687,7 +748,7 @@ if [[ "$(/usr/libexec/PlistBuddy -c \
       "$APP_ENTITLEMENTS" >/dev/null 2>&1 ||
    /usr/libexec/PlistBuddy -c 'Print :com.apple.developer.fskit.mount' \
       "$APP_ENTITLEMENTS" >/dev/null 2>&1; then
-  echo "RotorFS.app must be sandboxed with the RotorFS IPC App Group, user-selected folder access, and no identity or mount capability" >&2
+  echo "RotorFS.app must be sandboxed with the RotorFS IPC App Group alone, user-selected folder access, and no identity or mount capability" >&2
   exit 1
 fi
 PACKAGE_SCRIPT="$ROOT_DIR/script/package_dmg.sh"
@@ -719,6 +780,12 @@ if ! /usr/bin/grep -Fq \
 fi
 if ! /usr/bin/grep -Fq \
       '"$AGENT_SIGNED_ENTITLEMENTS" != *"$TEAM_ID.com.dev7a.RotorFS.ipc"*' \
+      "$ROOT_DIR/script/build_and_run.sh" ||
+   ! /usr/bin/grep -Fq \
+      '"$AGENT_SIGNED_ENTITLEMENTS" != *"<string>$TEAM_ID.rotorfs</string>"* ||' \
+      "$ROOT_DIR/script/build_and_run.sh" ||
+   ! /usr/bin/grep -Fq \
+      '"$EXTENSION_SIGNED_ENTITLEMENTS" != *"<string>$TEAM_ID.rotorfs</string>"* ]]; then' \
       "$ROOT_DIR/script/build_and_run.sh" ||
    ! /usr/bin/grep -Fq \
       '"$AGENT_SIGNED_ENTITLEMENTS" != *"$TEAM_ID.com.dev7a.RotorFS.identity"*' \
@@ -769,6 +836,22 @@ if ! /usr/bin/grep -Fq \
       '"$FILESYSTEM_EXTENSION" "com.dev7a.RotorFS.agent.filesystem" true true false' \
       "$PACKAGE_SCRIPT"; then
   echo "Artifact profile comparison is incomplete" >&2
+  exit 1
+fi
+# The packaged Agent and extension carry exactly their two App Groups, in
+# order, and the App the IPC group alone.
+if ! /usr/bin/grep -Fq 'rotorfs_signed_entitlements_carry_agent_groups' \
+      "$PACKAGE_SCRIPT" ||
+   ! /usr/bin/grep -Fxq \
+      'require_agent_application_groups "$AGENT_ENTITLEMENTS_PLIST" '"'Agent'" \
+      "$PACKAGE_SCRIPT" ||
+   ! /usr/bin/grep -Fxq \
+      '  "$EXTENSION_ENTITLEMENTS_PLIST" '"'FSKit extension'" \
+      "$PACKAGE_SCRIPT" ||
+   ! /usr/bin/grep -Fxq \
+      '  "$TEAM_ID.com.dev7a.RotorFS.ipc" '"'main app'" \
+      "$PACKAGE_SCRIPT"; then
+  echo "Artifact App Group validation is incomplete: $PACKAGE_SCRIPT" >&2
   exit 1
 fi
 
@@ -932,11 +1015,11 @@ fi
 APP_ENTRY="$ROOT_DIR/App/RotorFSApp.swift"
 APP_UI="$ROOT_DIR/App/UI"
 APP_REOPEN="$(swift_body 'func applicationShouldHandleReopen(' "$APP_ENTRY")"
-# A trust request that arrives with no window open opens the Map; the
+# A trust request that arrives with no window open opens one; the
 # store hears whether a window shows before the activation policy can
 # return early (a sheet raised on a hidden window blocked every verb);
 # hiding and occlusion count as a window going away; a Dock click asks
-# the lifecycle for the window; Share Folder… opens and activates the Map
+# the lifecycle for the window; Share Folder… opens and activates the window
 # before the share begins; nothing asks for notifications at launch; and
 # the code the app launched with is read at launch, so a copy an update
 # replaces can say so.
@@ -956,21 +1039,22 @@ if ! swift_has 'store.requestWindow = { [lifecycle] in
         NSApp.activate()
         store.beginShareFolder()' "$APP_ENTRY" ||
    /usr/bin/grep -Fq 'requestTrustNotificationAuthorization' "$APP_ENTRY" ||
-   /usr/bin/grep -Fq 'windowVisibilityChanged' "$APP_UI/RotorFSMapView.swift"; then
+   /usr/bin/grep -Fq 'windowVisibilityChanged' "$APP_UI/RotorFSPortsView.swift"; then
   echo "The App's entry point lost a hookup: the trust-request window, window presence, reopen, Share Folder…, asking for notifications only on request, or the replaced-app check" >&2
   exit 1
 fi
-# Reduce Motion holds the link's pulse, and so does a window nobody can
-# see; Settings' notification switch asks
+# Reduce Motion cuts the stage's camera to a Mac instead of gliding, and the
+# stage draws nothing in a window nobody can see; Settings' notification
+# switch asks
 # macOS when turned on, through the store; Settings… activates RotorFS
 # after opening the scene; a dismissal's error leaves with the interruption
 # or failure it was about; no row verb acts while the window is asking;
 # and Show in Finder activates RotorFS before yielding to Finder.
 APP_ROWS="$APP_UI/RotorFSRows.swift"
-if ! swift_has 'reduceMotion || !isOnScreen ? .held : .pulsing' \
-      "$APP_UI/RotorFSLinkView.swift" ||
-   ! swift_has 'guard nodeMotion == .pulsing else { return nil }' \
-      "$APP_UI/RotorFSLinkView.swift" ||
+if ! swift_has 'guard !appearance.reduceMotion, duration > 0 else {' \
+      "$ROOT_DIR/App/Ports/PortsStageScene.swift" ||
+   ! swift_has 'guard window?.occlusionState.contains(.visible) == true else { pause() return }' \
+      "$ROOT_DIR/App/Ports/PortsStageSurface.swift" ||
    ! swift_has 'if isEnabled { requestNotificationAuthorization() }' \
       "$APP_UI/RotorFSAppSettingsView.swift" ||
    ! swift_has 'requestNotificationAuthorization: {
@@ -1240,14 +1324,44 @@ if /usr/bin/grep -R -n -F 'privacy: .public' \
   exit 1
 fi
 
-# The Agent's and the App's entitlements are checked exactly above.
-if ! /usr/bin/grep -q 'com[.]dev7a[.]RotorFS[.]ipc' \
-    "$ROOT_DIR/Extension/RotorFSFileSystem.entitlements" ||
-   ! /usr/bin/grep -q 'com[.]dev7a[.]RotorFS[.]ipc' \
-    "$ROOT_DIR/Extension/Info.plist" ||
-   ! /usr/bin/grep -q 'com[.]dev7a[.]RotorFS[.]ipc' \
-    "$ROOT_DIR/App/Info.plist"; then
-  echo "RotorFS IPC App Group entitlement boundary is invalid" >&2
+# The Agent's and the App's entitlements are checked exactly above. The
+# extension holds the Agent's two App Groups, in the Agent's order, and its
+# Info.plist names both. The App holds the IPC group alone, so its Info.plist
+# names no shared-memory group.
+EXTENSION_ENTITLEMENTS="$ROOT_DIR/Extension/RotorFSFileSystem.entitlements"
+if [[ "$(/usr/libexec/PlistBuddy -c \
+      'Print :com.apple.security.application-groups:0' \
+      "$EXTENSION_ENTITLEMENTS" 2>/dev/null || true)" != \
+        '$(AppIdentifierPrefix)com.dev7a.RotorFS.ipc' ]] ||
+   [[ "$(/usr/libexec/PlistBuddy -c \
+      'Print :com.apple.security.application-groups:1' \
+      "$EXTENSION_ENTITLEMENTS" 2>/dev/null || true)" != \
+        '$(AppIdentifierPrefix)rotorfs' ]] ||
+   /usr/libexec/PlistBuddy -c \
+      'Print :com.apple.security.application-groups:2' \
+      "$EXTENSION_ENTITLEMENTS" >/dev/null 2>&1 ||
+   [[ "$(/usr/libexec/PlistBuddy -c 'Print :RotorFSIPCApplicationGroup' \
+      "$ROOT_DIR/Extension/Info.plist" 2>/dev/null || true)" != \
+        '$(AppIdentifierPrefix)com.dev7a.RotorFS.ipc' ]] ||
+   [[ "$(/usr/libexec/PlistBuddy -c 'Print :RotorFSSharedMemoryGroup' \
+      "$ROOT_DIR/Extension/Info.plist" 2>/dev/null || true)" != \
+        '$(AppIdentifierPrefix)rotorfs' ]] ||
+   [[ "$(/usr/libexec/PlistBuddy -c 'Print :RotorFSIPCApplicationGroup' \
+      "$ROOT_DIR/App/Info.plist" 2>/dev/null || true)" != \
+        '$(AppIdentifierPrefix)com.dev7a.RotorFS.ipc' ]] ||
+   /usr/libexec/PlistBuddy -c 'Print :RotorFSSharedMemoryGroup' \
+      "$ROOT_DIR/App/Info.plist" >/dev/null 2>&1; then
+  echo "RotorFS App Group entitlement boundary is invalid" >&2
+  exit 1
+fi
+# The extension opens no RDMA device: every RDMA lane runs through the
+# Agent's link, which owns the queue pair. Only the Agent carries an RDMA
+# device class, which is checked exactly above; the extension carries no
+# IOKit user-client exception at all.
+if /usr/libexec/PlistBuddy -c \
+    'Print :com.apple.security.temporary-exception.iokit-user-client-class' \
+    "$EXTENSION_ENTITLEMENTS" >/dev/null 2>&1; then
+  echo "The FSKit extension must carry no IOKit user-client exception: it opens no RDMA device" >&2
   exit 1
 fi
 
@@ -1496,15 +1610,17 @@ xcrun swiftc -j "$SWIFT_JOBS" \
 # faults, the broker client against real containers and sockets and under
 # socket faults, the reader's control socket over socketpairs under syscall
 # faults, its executor, condition and watch sources on libdispatch, the
-# reader's session over wire peers, an in-process broker and made-up verbs
-# (its control watch, terminal report, resume poll and its outcomes,
-# retirement after the stream's quiescence, the handshake's bounds, device
-# selection and route proof with its deadline, lane admission, the terminal
-# classes and refusals, a failure found while draining, a stream job's hold
-# on its owner, cleanup of a lane family, the striped scheduler, metadata
-# admission and projection, the RDMA cache with its retries and striped
-# assembly, TCP read-ahead, and a parallel write's assembly and accounting;
-# CoreRust/tests/reader_session), the RDMA device inventory, route list,
+# reader's session over wire peers, an in-process broker and an in-process
+# Agent whose links run on made-up verbs (its control watch, terminal report,
+# resume poll and its outcomes, retirement after the stream's quiescence, the
+# handshake's bounds, a lane whose credential names no region, lane
+# admission, the terminal classes and refusals, a failure found while
+# draining, a stream job's hold on its owner, cleanup of a lane family, the
+# striped scheduler, metadata admission and projection, the RDMA cache with
+# its retries and striped assembly, TCP read-ahead, a parallel write's
+# assembly and accounting, and an RDMA lane's attachment to the Agent's link,
+# its cells through its port, the loss of its link and its resume on a new
+# one; CoreRust/tests/reader_session), the RDMA device inventory, route list,
 # device selection, resource owner and queue-pair bring-up over made-up
 # devices and verbs, eight threads retiring and reaping resource groups among
 # them, the peer proof in
@@ -1610,14 +1726,22 @@ xcrun swiftc -j "$SWIFT_JOBS" \
 # metadata file barriers, among them a close with no metadata sibling that
 # retires the bank its file's producer filled, and in the concurrent-volume
 # mode the concurrent reads. The default mode also connects an RDMA primary
-# and a read lane through the extension's reader (RotorFSShareReader) over
-# made-up devices that check the route proof. The other readers are the
-# fixtures' own native owners of Rust readers whose transports run over
-# made-up verbs this executable defines (Tests/RotorFSVolumeVerbs.swift); it
+# and a read lane through the extension's reader (RotorFSShareReader), and
+# mounts several folders of one peer on one link: two share its queue pair,
+# one leaves while the other reads, the last one's leaving retires the link,
+# a lost link fails each and is made again once, five folders, more than a
+# port has queue pairs, read at once over one and leave one by one, and a
+# port that refuses the link's queue pair fails the attach with ENOMEM and
+# no other error. Every RDMA lane attaches
+# to the Agent's link, which the suite's broker hosts in the process through
+# the core's link entry points (Tests/RotorFSVolumeBroker.swift): the link's
+# queue pair is created over made-up devices that check the route proof, and
+# its cells run over made-up verbs this executable defines
+# (Tests/RotorFSVolumeVerbs.swift). No reader opens a device. The other
+# readers are the fixtures' own native owners of Rust readers; the suite
 # observes their cores' queues, watch sources, joins, closes and reads
 # (Tests/RotorFSVolumeConcurrencyHooks.swift) and the volume's condition and
-# executor (Tests/RotorFSVolumeStateHooks.swift), and their broker runs in the
-# process.
+# executor (Tests/RotorFSVolumeStateHooks.swift).
 xcrun swiftc -j "$SWIFT_JOBS" \
   -parse-as-library \
   -swift-version 5 \
@@ -1648,8 +1772,8 @@ xcrun swiftc -j "$SWIFT_JOBS" \
 # setup failure's error, the lifecycle's reservation and lifetimes, reentry,
 # and synthetic, TCP and RDMA mounts. Its mounts are real: the broker runs in
 # the process, a TCP share is the volume suites' fault proxy in front of the
-# Rust share server, and an RDMA share's lanes run over the concurrency
-# suite's made-up verbs. It replaces the App Group container lookup, the
+# Rust share server, and an RDMA share's lanes attach to the Agent's links,
+# which the broker makes over the concurrency suite's made-up verbs. It replaces the App Group container lookup, the
 # broker socket check and the reader's invalidation with
 # @_dynamicReplacement, so this compile alone makes every function
 # replaceable, and the packaging scripts refuse its binary.
@@ -1753,6 +1877,7 @@ xcrun swiftc -j "$SWIFT_JOBS" \
   "$ROOT_DIR/Shared/RotorFSLog.swift" \
   "$ROOT_DIR/Shared/RotorFSPeerControlContracts.swift" \
   "$ROOT_DIR/Service/RotorFSServiceProtocol.swift" \
+  "$ROOT_DIR/Service/RotorFSThunderboltPorts.swift" \
   "$ROOT_DIR/Product/TLIdentityStore.swift" \
   "$ROOT_DIR/Product/TLPinnedTLS.swift" \
   "$ROOT_DIR/Product/TLProductCore.swift" \
@@ -1808,6 +1933,7 @@ xcrun swiftc -j "$SWIFT_JOBS" \
   "$ROOT_DIR/Shared/RotorFSLog.swift" \
   "$ROOT_DIR/Shared/RotorFSPeerControlContracts.swift" \
   "$ROOT_DIR/Service/RotorFSServiceProtocol.swift" \
+  "$ROOT_DIR/Service/RotorFSThunderboltPorts.swift" \
   "$ROOT_DIR/Service/RotorFSCodeSigning.swift" \
   "$ROOT_DIR/Service/RotorFSServiceClient.swift" \
   "$ROOT_DIR/Service/RotorFSServiceRegistration.swift" \
@@ -1850,6 +1976,9 @@ xcrun swiftc -j "$SWIFT_JOBS" \
   "$ROOT_DIR/Shared/RotorFSPeerControlContracts.swift" \
   "$ROOT_DIR/Shared/RotorFSPerformanceModel.swift" \
   "$ROOT_DIR"/App/UI/*.swift \
+  "$ROOT_DIR"/App/Ports/*.swift \
+  "$ROOT_DIR"/App/Ports/Stage/*.swift \
+  "$ROOT_DIR"/App/Ports/Catalogue/*.swift \
   "$ROOT_DIR"/Service/*.swift \
   "$ROOT_DIR/Tests/RotorFSUIViewTests.swift" \
   -framework FSKit \
@@ -1870,6 +1999,9 @@ xcrun swiftc -typecheck -j "$SWIFT_JOBS" \
   "$ROOT_DIR"/Shared/*.swift \
   "$ROOT_DIR"/App/*.swift \
   "$ROOT_DIR"/App/UI/*.swift \
+  "$ROOT_DIR"/App/Ports/*.swift \
+  "$ROOT_DIR"/App/Ports/Stage/*.swift \
+  "$ROOT_DIR"/App/Ports/Catalogue/*.swift \
   "$ROOT_DIR"/Service/*.swift
 
 xcrun swiftc -j "$SWIFT_JOBS" \
@@ -1936,6 +2068,7 @@ xcrun swiftc -j "$SWIFT_JOBS" \
   "$ROOT_DIR/Shared/RotorFSLog.swift" \
   "$ROOT_DIR/Shared/RotorFSPeerControlContracts.swift" \
   "$ROOT_DIR/Service/RotorFSServiceProtocol.swift" \
+  "$ROOT_DIR/Service/RotorFSThunderboltPorts.swift" \
   "$ROOT_DIR/Service/RotorFSCodeSigning.swift" \
   "$ROOT_DIR/Product/TLIdentityStore.swift" \
   "$ROOT_DIR/Product/TLPinnedTLS.swift" \
@@ -2029,6 +2162,7 @@ xcrun swiftc -j "$SWIFT_JOBS" \
   "$ROOT_DIR/Product/RotorFSPeerCatalogService.swift" \
   "$ROOT_DIR/Product/RotorFSPeerTrustService.swift" \
   "$ROOT_DIR/Service/RotorFSServiceProtocol.swift" \
+  "$ROOT_DIR/Service/RotorFSThunderboltPorts.swift" \
   "$ROOT_DIR/Agent/RotorFSConnectionSession.swift" \
   "$ROOT_DIR/Tests/RotorFSTrustWorkflowTests.swift" \
   -framework CoreFoundation \

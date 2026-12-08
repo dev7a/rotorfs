@@ -415,7 +415,10 @@ unsafe fn execute_inner(
             result.total = response.u64(112);
             result.free = response.u64(120);
             result.block = response.u64(56);
-            // SAFETY: the monitor spans the server's sample and this snapshot.
+            // SAFETY: the monitor spans the server's sample and this
+            // snapshot. A write on the write lanes accounts beside it, so
+            // the volume samples only while none of its batches travels
+            // (`Core::sample_space`).
             result.counters = unsafe { (*owner).accounting.sample() };
         } else if operation == protocol::TLShareOperationClose as u64 {
             // SAFETY: request succeeded and monitor owns ledger.

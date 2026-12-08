@@ -22,6 +22,13 @@ pub(crate) enum Role {
     Primary(Reference),
     Lane(Reference, usize),
     Metadata(Reference),
+    /// A link hello's connection, admitted on the entry of its trust. It
+    /// makes a link and no session, so it is no part of the entry's
+    /// session: it takes none of the entry's places, and it is admitted for
+    /// as long as the entry is authorized, whatever session the entry runs.
+    /// It runs on its admission's thread and keeps the admission's place
+    /// until it ends.
+    Link(Reference),
 }
 #[derive(Clone, Copy)]
 pub(super) struct Identity {
@@ -114,6 +121,16 @@ pub(super) struct Lane {
     pub worker: Worker,
     pub stopping: bool,
 }
+/// The read lanes a session has beside its primary, at most.
+const READ_LANE_SLOTS: usize = protocol::TLShareMaximumReadLanes as usize - 1;
+/// The lanes a session has beside its primary, at most: its other read
+/// lanes, then its write lanes, one for each read lane, the primary
+/// included.
+pub(super) const LANE_SLOTS: usize = READ_LANE_SLOTS + protocol::TLShareMaximumReadLanes as usize;
+/// Where write lane `lane` is among a session's lanes.
+pub(super) fn write_lane_slot(lane: usize) -> usize {
+    READ_LANE_SLOTS + lane
+}
 pub(super) struct Entry {
     pub authorized: bool,
     pub identity: Identity,
@@ -128,7 +145,9 @@ pub(super) struct Entry {
     pub hello: Hello,
     pub session: Session,
     pub fence: Option<c_int>,
-    pub lanes: [Option<Lane>; protocol::TLShareMaximumReadLanes as usize - 1],
+    /// The session's lanes beside its primary: read lane `n`, from 1, at
+    /// `n - 1`, and write lane `n`, from 0, at `write_lane_slot(n)`.
+    pub lanes: [Option<Lane>; LANE_SLOTS],
     pub metadata: Option<Lane>,
 }
 impl Entry {
@@ -192,13 +211,18 @@ impl State {
                 .is_some_and(|e| e.authorized && e.identity.matches(id))
         })
     }
+    /// Authorizes `id`, named with `device`. A peer that is already
+    /// authorized and whose entry is busy, as it is while its session runs,
+    /// keeps the entry as it is, whichever device the add names: it is
+    /// admitted already, and its session runs over the links it has, which
+    /// may be on more than one device. An idle entry takes a new device with
+    /// a new generation, which ends what the old one admitted, a session
+    /// waiting to resume included. EBUSY is a peer whose removal has not
+    /// finished.
     pub(super) fn authorize(&mut self, id: Identity, device: [u8; 64]) -> Result<Reference, c_int> {
         if let Some(index) = self.find(&id) {
             let entry = self.entries[index].as_mut().unwrap();
-            if entry.device != device {
-                if entry.busy() {
-                    return Err(libc::EBUSY);
-                }
+            if entry.device != device && !entry.busy() {
                 entry.session.reset();
                 entry.generation = next(&mut self.next);
                 entry.device = device;
@@ -543,11 +567,24 @@ impl Server {
             if hello.metadata_only() {
                 return self.start_metadata(e, r, channel, hello);
             }
+            if hello.write_lane() {
+                return self.start_write_lane(e, r, channel, hello);
+            }
             if hello.striped() && hello.lane() != 0 {
                 return self.start_lane(e, r, channel, hello);
             }
             r
         };
+        if hello.linking() {
+            // A link hello asks for no session, so it neither waits for the
+            // entry's session to end, as a primary does, nor takes its
+            // place. Its connection runs here, on the thread of its
+            // admission, whose place it keeps until it ends: the
+            // admission's limits bound the link hellos a server serves at
+            // once, and the peers that hold them.
+            super::connection::run(self, Role::Link(r), channel, hello);
+            return Ok(());
+        }
         self.start_primary(r, identity, channel, hello)
     }
     fn start_primary(
@@ -618,7 +655,7 @@ impl Server {
             || e.session.epoch != r.generation
             || hello.trust() != e.identity.trust
             || !e.hello.striped()
-            || hello.flags() != e.hello.flags()
+            || hello.session_flags() != e.hello.session_flags()
             || e.session.writable != hello.writable()
             || e.hello.reserved() != ((count as u32) << 16)
             || index == 0
@@ -644,6 +681,78 @@ impl Server {
             hello: hello.clone(),
         })?;
         e.lanes[index - 1] = Some(Lane {
+            channel,
+            hello,
+            stopping: false,
+            worker: Worker {
+                thread: Some(thread),
+                running: true,
+                joining: false,
+            },
+        });
+        Ok(())
+    }
+    /// Starts write lane `hello.lane()` of the live writable RDMA session of
+    /// `e`: the hello carries the session's ID and secret, counts one write
+    /// lane for each of the session's read lanes, and is on the link of the
+    /// read lane of its number, by both GIDs and the link's ID. A read
+    /// lane's hello must be on a link no other lane of its session is on;
+    /// a write lane's must be on its read lane's.
+    fn start_write_lane(
+        &self,
+        e: &mut Entry,
+        r: Reference,
+        channel: Channel,
+        hello: Hello,
+    ) -> Result<(), c_int> {
+        let index = hello.lane() as usize;
+        let count = hello.lanes() as usize;
+        let readers = if e.hello.striped() {
+            e.hello.lanes() as usize
+        } else {
+            1
+        };
+        if !e.admitted(r)
+            || !e.connected
+            || !e.worker.running
+            || e.tcp
+            || e.session.filesystem.is_none()
+            || e.session.epoch != r.generation
+            || hello.trust() != e.identity.trust
+            || !hello.writable()
+            || !e.session.writable
+            || count != readers
+            || index >= count
+            || !credentials_equal(&hello.identifier(), &e.session.identifier)
+            || !credentials_equal(&hello.secret(), &e.session.secret)
+        {
+            return Err(libc::EACCES);
+        }
+        // The read lane of the write lane's number: the primary, or a lane
+        // that joined and still runs.
+        let reader = match index.checked_sub(1) {
+            None => &e.hello,
+            Some(slot) => match e.lanes[slot].as_ref() {
+                Some(lane) if !lane.stopping => &lane.hello,
+                _ => return Err(libc::EACCES),
+            },
+        };
+        if hello.client_gid() != reader.client_gid()
+            || hello.server_gid() != reader.server_gid()
+            || hello.link() != reader.link()
+        {
+            return Err(libc::EACCES);
+        }
+        let slot = write_lane_slot(index);
+        if e.lanes[slot].is_some() {
+            return Err(libc::EBUSY);
+        }
+        let thread = self.spawn(JobKind::Connection {
+            role: Role::Lane(r, slot),
+            channel,
+            hello: hello.clone(),
+        })?;
+        e.lanes[slot] = Some(Lane {
             channel,
             hello,
             stopping: false,
@@ -722,10 +831,21 @@ impl Server {
             && e.session.filesystem.is_some()
             && e.session.epoch == r.generation
             && l.hello.trust() == e.identity.trust
-            && l.hello.flags() == e.hello.flags()
+            // A read lane's hello asks for the session its primary's asked
+            // for; a write lane's is its own shape, and always writable.
+            && (l.hello.write_lane() || l.hello.session_flags() == e.hello.session_flags())
             && e.session.writable == l.hello.writable()
             && credentials_equal(&l.hello.identifier(), &e.session.identifier)
             && credentials_equal(&l.hello.secret(), &e.session.secret)
+    }
+    /// The fingerprint of the certificate that the peer of `role`'s session
+    /// presents on its TLS sessions, in lower case: the one the links to
+    /// that peer are kept under. None once the session's entry is gone.
+    pub(super) fn fingerprint(&self, role: Role) -> Option<[u8; 64]> {
+        let (Role::Primary(r) | Role::Lane(r, _) | Role::Metadata(r) | Role::Link(r)) = role;
+        let mut fingerprint = self.lock().resolve(r)?.identity.fingerprint;
+        fingerprint.make_ascii_lowercase();
+        Some(fingerprint)
     }
     pub(crate) fn admitted(&self, role: Role) -> bool {
         let s = self.lock();
@@ -738,6 +858,10 @@ impl Server {
             Role::Metadata(r) => s
                 .resolve(r)
                 .is_some_and(|e| Self::metadata_authorized(e, r)),
+            // The entry the hello was admitted on is still the one its
+            // trust is authorized on: a revocation, and a new device for
+            // the peer, end it.
+            Role::Link(r) => s.resolve(r).is_some_and(|e| e.authorized),
         }
     }
     fn stop_lanes(&self, r: Reference) -> Result<(), c_int> {
@@ -765,7 +889,7 @@ impl Server {
                 }
             }
         }
-        for index in 0..protocol::TLShareMaximumReadLanes as usize - 1 {
+        for index in 0..LANE_SLOTS {
             let thread = {
                 let s = self.lock();
                 s.resolve(r)
@@ -800,6 +924,9 @@ impl Server {
     }
     fn finish_connection(&self, role: Role) {
         match role {
+            // A link hello's connection holds nothing of its entry, and its
+            // admission closes its channel.
+            Role::Link(_) => {}
             Role::Metadata(r) => {
                 let cancellation = {
                     let mut s = self.lock();
@@ -890,7 +1017,14 @@ impl Server {
             )
         };
         if read == 0 {
-            let handoff = {
+            // A link hello's connection runs in `start`, on this thread.
+            // Its channel stays in the admission's slot, where a stop finds
+            // it to cancel, and the slot closes it below. Any other hello's
+            // channel leaves the slot for the connection `start` launches.
+            let linking = hello.linking();
+            let handoff = if linking {
+                Some(channel)
+            } else {
                 let mut s = self.lock();
                 s.admissions
                     .get_mut(r.index)
@@ -904,7 +1038,9 @@ impl Server {
                     if error == libc::EACCES {
                         super::connection::reject(self, ch, trust);
                     }
-                    self.close(ch);
+                    if !linking {
+                        self.close(ch);
+                    }
                 }
             }
         }
@@ -1336,13 +1472,27 @@ impl Server {
     pub(crate) fn poll_changes(&self, journal: u64, cursor: u64) -> Result<super::Poll, c_int> {
         self.changes.poll(journal, cursor, self.clock())
     }
+    /// The session of `role` is not to be resumed: an operation on it
+    /// failed after some of it may have taken effect, or was malformed. A
+    /// lane says so too: a write lane's session is resumable when it has
+    /// one read lane, and a write that failed on the lane must not be sent
+    /// again. A session with more read lanes than one is never resumable.
+    ///
+    /// A lane or the metadata sibling can say so after the primary left
+    /// and its resume grace began (`connection::disconnected`), since each
+    /// runs on a thread of its own. Nothing resumes the session then, and
+    /// no expiry would find it (`expire`): it ends here, as `disconnected`
+    /// ends a session that is not resumable.
     pub(crate) fn no_resume(&self, role: Role) {
         let r = match role {
-            Role::Primary(r) | Role::Metadata(r) => r,
-            Role::Lane(..) => return,
+            Role::Primary(r) | Role::Metadata(r) | Role::Lane(r, _) => r,
+            Role::Link(_) => return,
         };
         if let Some(e) = self.lock().resolve_mut(r) {
             e.session.resumable = false;
+            if e.session.deadline > 0. {
+                e.session.reset();
+            }
         }
     }
     pub(crate) fn lane_descriptor(
@@ -1368,7 +1518,7 @@ impl Server {
         let state = self.lock();
         let reference = match role {
             Role::Primary(reference) | Role::Lane(reference, _) => reference,
-            Role::Metadata(_) => return false,
+            Role::Metadata(_) | Role::Link(_) => return false,
         };
         !state.stopping
             && state.resolve(reference).is_some_and(|entry| {
@@ -1377,7 +1527,7 @@ impl Server {
                     && match role {
                         Role::Primary(_) => entry.admitted(reference),
                         Role::Lane(_, index) => Self::lane_authorized(entry, reference, index),
-                        Role::Metadata(_) => false,
+                        Role::Metadata(_) | Role::Link(_) => false,
                     }
             })
     }
@@ -1395,7 +1545,7 @@ impl Server {
             }
             let reference = match role {
                 Role::Primary(reference) | Role::Lane(reference, _) => reference,
-                Role::Metadata(_) => return Err(libc::EACCES),
+                Role::Metadata(_) | Role::Link(_) => return Err(libc::EACCES),
             };
             let entry = state
                 .resolve(reference)
@@ -1405,7 +1555,7 @@ impl Server {
                         && match role {
                             Role::Primary(_) => entry.admitted(reference),
                             Role::Lane(_, index) => Self::lane_authorized(entry, reference, index),
-                            Role::Metadata(_) => false,
+                            Role::Metadata(_) | Role::Link(_) => false,
                         }
                 })
                 .ok_or(libc::EACCES)?;
@@ -1490,16 +1640,44 @@ mod tests {
         assert_ne!(updated.generation, 0);
         assert!(s.resolve(replacement).is_none());
     }
+    /// A peer on two cables is named with whichever device its newest route
+    /// is on. An add that names another device than the one its entry holds
+    /// leaves a busy entry exactly as it is, whichever of its worker's states
+    /// or its fence makes it busy, and the entry takes the device once it is
+    /// idle.
+    #[test]
+    fn an_add_naming_another_device_leaves_a_busy_peer_alone() {
+        let mut s = State::new();
+        let r = s.authorize(identity(1), device(b"rdma_en4")).unwrap();
+        let busy: [fn(&mut Entry, bool); 4] = [
+            |e, on| e.worker.running = on,
+            |e, on| e.worker.thread = on.then(|| Thread(ptr::dangling_mut())),
+            |e, on| e.worker.joining = on,
+            |e, on| e.fence = on.then_some(libc::EDEADLK),
+        ];
+        for set in busy {
+            set(s.resolve_mut(r).unwrap(), true);
+            s.resolve_mut(r).unwrap().session.resumable = true;
+            assert_eq!(s.authorize(identity(1), device(b"rdma_en5")), Ok(r));
+            let e = s.resolve(r).unwrap();
+            assert!(e.authorized && e.session.resumable);
+            assert_eq!(e.device, device(b"rdma_en4"));
+            set(s.resolve_mut(r).unwrap(), false);
+        }
+        let moved = s.authorize(identity(1), device(b"rdma_en5")).unwrap();
+        assert_eq!(moved.index, r.index);
+        assert_ne!(moved.generation, r.generation);
+        assert!(s.resolve(r).is_none());
+        let e = s.resolve(moved).unwrap();
+        assert!(!e.session.resumable);
+        assert_eq!(e.device, device(b"rdma_en5"));
+    }
     #[test]
     fn failed_join_and_retained_lanes_prevent_slot_reuse() {
         let mut s = State::new();
         let r = s.authorize(identity(1), [0; 64]).unwrap();
         let token = Thread(ptr::dangling_mut());
         s.resolve_mut(r).unwrap().worker.thread = Some(token);
-        assert_eq!(
-            s.authorize(identity(1), device(b"rdma_en9")),
-            Err(libc::EBUSY)
-        );
         s.resolve_mut(r).unwrap().authorized = false;
         assert_eq!(s.authorize(identity(1), [0; 64]), Err(libc::EBUSY));
         let e = s.resolve_mut(r).unwrap();

@@ -106,10 +106,10 @@ private final class RotorFSHostDelegate: NSObject, NSApplicationDelegate {
         let launchMode = RotorFSLaunchMode.resolve(
             arguments: CommandLine.arguments,
             launchedAsLoginItem: launchedAsLoginItem)
-        // A launch the user asked for opens the Map, so the app stays the
+        // A launch the user asked for opens the window, so the app stays the
         // regular app its Info.plist declares (no LSUIElement: macOS never
         // activates an agent-style app at launch, and with the key set the
-        // Map opened behind Finder), and the launch activation brings the
+        // window opens behind Finder), and the launch activation brings the
         // window up in front. A login-item launch shows no window, so it
         // becomes an accessory here, before any window could appear.
         presence = launchMode == .manual || !RotorFSMenuBarPreference.isShown()
@@ -451,12 +451,32 @@ private final class RotorFSHostDelegate: NSObject, NSApplicationDelegate {
             case .notRegistered, .notFound:
                 RotorFSLog.host.error(
                     "The bundled per-user service could not be registered (\(state.rawValue, privacy: .public))")
+                monitorServiceAnswer()
             }
         } catch {
             RotorFSLog.host.error(
                 "Per-user service registration failed: \((error as NSError).domain, privacy: .public) \((error as NSError).code, privacy: .public) \(error.localizedDescription, privacy: .private)")
+            monitorServiceAnswer()
         }
         return false
+    }
+
+    /// Registration failed here, but the service can still answer: the
+    /// store registers the job again when it repairs a replaced copy.
+    /// Finder integration is asked about once it does, so its item never
+    /// stays on Checking… beside a service that runs.
+    private func monitorServiceAnswer() {
+        serviceApprovalMonitor?.cancel()
+        serviceApprovalMonitor = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled, let self else { return }
+                if self.store.snapshot.serviceAvailable {
+                    self.checkExtensionRegistration()
+                    return
+                }
+            }
+        }
     }
 
     private func monitorServiceApproval() {
@@ -478,6 +498,7 @@ private final class RotorFSHostDelegate: NSObject, NSApplicationDelegate {
                 case .notRegistered, .notFound:
                     RotorFSLog.host.error(
                         "Per-user service became unavailable while awaiting approval")
+                    self.monitorServiceAnswer()
                     return
                 }
             }
@@ -510,12 +531,12 @@ private final class RotorFSHostDelegate: NSObject, NSApplicationDelegate {
                 case .otherCopy:
                     // What FSKit has found is another copy of RotorFS
                     // somewhere on this Mac — an older build, or one
-                    // still on a mounted disk image — and the way out is
-                    // to take that copy away, which is what the text
-                    // names: an eject cures only the one case where the
-                    // copy is on an image.
+                    // outside Applications — and the way out is to take
+                    // that copy away, which is what the text names. A
+                    // mounted disk image is not named: macOS does not
+                    // register the extension of a copy on one.
                     self.store.setFileSystemExtensionState(.unavailable(
-                        "macOS registered a different copy of RotorFS on this Mac. Remove the other copies — an old build, or one on a mounted disk image — then retry."))
+                        "macOS registered a different copy of RotorFS on this Mac. Remove the other copies — an old build, or one outside Applications — then retry."))
                     RotorFSLog.host.error(
                         "FSKit registered a RotorFS extension outside the installed app")
                 }
@@ -596,8 +617,8 @@ private struct RotorFSHost: App {
                 performance: appDelegate.performance)
                 .background { RotorFSWindowTag(kind: .management) }
         }
-        // The 920 pt the Map's three columns take, and 640 pt of page under
-        // the 52 pt toolbar.
+        // The 920 pt the Macs view's sidebar and stage take, and 640 pt of
+        // page under the 52 pt toolbar.
         .defaultSize(width: 920, height: 692)
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
@@ -629,7 +650,7 @@ private struct RotorFSHost: App {
                 RotorFSShareFolderCommand(store: appDelegate.store)
             }
             // Folder and Mac: the rows' and the cards' own verbs, for
-            // whatever a click on the Map last selected.
+            // whatever a click in the Macs view last selected.
             CommandMenu("Folder") {
                 RotorFSMapCommands(
                     store: appDelegate.store,

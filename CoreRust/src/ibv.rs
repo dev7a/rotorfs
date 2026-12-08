@@ -335,6 +335,11 @@ pub const IBV_QP_CAP: u32 = 1 << 19;
 pub const IBV_QP_DEST_QPN: u32 = 1 << 20;
 pub const IBV_ACCESS_LOCAL_WRITE: u32 = 1;
 pub const IBV_WC_SUCCESS: u32 = 0;
+/// The status of a receive whose message was not of the receive's own
+/// length, which moves its queue pair to ERR. RotorFS compares no status with
+/// it: the made-up device of the library's tests (ibv_fake.rs) completes
+/// such a receive with it, as the Thunderbolt device does.
+pub const IBV_WC_LOC_LEN_ERR: u32 = 1;
 pub const IBV_WC_WR_FLUSH_ERR: u32 = 5;
 pub const IBV_WC_SEND: u32 = 0;
 pub const IBV_WC_RECV: u32 = 1 << 7;
@@ -1195,6 +1200,7 @@ pub(crate) const LAYOUT: &[(&str, usize, usize)] = &[
     ("IBV_QP_DEST_QPN", IBV_QP_DEST_QPN as usize, 1048576),
     ("IBV_ACCESS_LOCAL_WRITE", IBV_ACCESS_LOCAL_WRITE as usize, 1),
     ("IBV_WC_SUCCESS", IBV_WC_SUCCESS as usize, 0),
+    ("IBV_WC_LOC_LEN_ERR", IBV_WC_LOC_LEN_ERR as usize, 1),
     ("IBV_WC_WR_FLUSH_ERR", IBV_WC_WR_FLUSH_ERR as usize, 5),
     ("IBV_WC_SEND", IBV_WC_SEND as usize, 0),
     ("IBV_WC_RECV", IBV_WC_RECV as usize, 128),

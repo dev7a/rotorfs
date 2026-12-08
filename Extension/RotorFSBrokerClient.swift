@@ -112,6 +112,13 @@ struct RotorFSShareCredential: Sendable {
     /// The read lanes beside the primary, and the metadata sibling, if any.
     let readLaneSockets: [String]
     let metadataSocket: String?
+    /// The session's write lanes, in the read lanes' order, the primary's
+    /// first: none, or one for each read lane.
+    let writeLaneSockets: [String]
+    /// The region the lane shares with the Agent and the ID of the Agent's
+    /// link, as Rust decoded them: all zero for a credential that names no
+    /// region, a TCP lane's and the metadata sibling's.
+    let region: RotorFSReaderRegion
 
     /// The credential Rust decoded, whose texts it validated: the device is
     /// ASCII, the share name and socket paths UTF-8.
@@ -143,6 +150,19 @@ struct RotorFSShareCredential: Sendable {
         metadataSocket =
             value.metadataSocketLength == 0
             ? nil : text(value.metadataSocket, value.metadataSocketLength)
+        let writerLengths = withUnsafeBytes(of: value.writerLengths) {
+            Array($0.assumingMemoryBound(to: UInt16.self))
+        }
+        writeLaneSockets = withUnsafeBytes(of: value.writers) { writers in
+            (0..<Int(value.writerCount)).map { lane in
+                String(
+                    decoding: writers[
+                        lane * socketBytes..<lane * socketBytes + Int(writerLengths[lane])],
+                    as: UTF8.self)
+            }
+        }
+        region = RotorFSReaderRegion(
+            name: value.regionName, bytes: value.regionBytes, link: value.link)
     }
 }
 

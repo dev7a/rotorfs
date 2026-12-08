@@ -19,7 +19,8 @@
 //! The binary also defines the unified log's _os_log_impl, which the Rust
 //! core's log writer calls (oslog.rs): it checks the writer's one format and
 //! argument buffer and keeps each line, which `logged` returns, instead of
-//! logging it. In these tests only the watcher writes lines.
+//! logging it. The watcher writes lines, and in the library's tests the
+//! Agent's relay does too (relay.rs).
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -108,7 +109,7 @@ pub(crate) fn end_when_armed(rid: Option<i64>) {
 pub(crate) fn notification() -> Option<Notification> {
     model(|m| m.notification.clone())
 }
-/// The unified log's lines the watcher wrote that contain `text`, each with
+/// The unified log's lines the core wrote that contain `text`, each with
 /// its os_log type.
 pub(crate) fn logged(text: &str) -> Vec<(u8, String)> {
     LOGGED

@@ -40,13 +40,13 @@ private enum RotorFSPerformanceTests {
             "rates aggregate independent cumulative session deltas")
         check(model.state == .active, "nonzero deltas are active")
         check(
-            model.transportTitle ==
-                "Thunderbolt RDMA + Authenticated TCP",
+            model.transportShortTitle ==
+                "Thunderbolt + Network",
             "multiple current transports remain explicit")
 
-        let confirmedHistory = model.history
-        let confirmedReadBytes = model.recentReadBytes
-        let confirmedWrittenBytes = model.recentWrittenBytes
+        let confirmedHistory = model.minute.link.points
+        let confirmedReadBytes = model.minute.link.readBytes
+        let confirmedWrittenBytes = model.minute.link.writtenBytes
         model.markPollingFailure(
             "service unavailable", sampledAtNanoseconds: 2_500_000_000)
         check(
@@ -54,11 +54,11 @@ private enum RotorFSPerformanceTests {
                 "The last performance sample is stale: service unavailable") &&
                 model.readBytesPerSecond == 0 &&
                 model.writeBytesPerSecond == 0 &&
-                model.history == confirmedHistory &&
-                model.recentReadBytes == confirmedReadBytes &&
-                model.recentWrittenBytes == confirmedWrittenBytes &&
-                model.transportTitle ==
-                    "Thunderbolt RDMA + Authenticated TCP",
+                model.minute.link.points == confirmedHistory &&
+                model.minute.link.readBytes == confirmedReadBytes &&
+                model.minute.link.writtenBytes == confirmedWrittenBytes &&
+                model.transportShortTitle ==
+                    "Thunderbolt + Network",
             "polling failure clears current gauges while preserving confirmed history and context")
 
         model.consume(sample(
@@ -115,7 +115,7 @@ private enum RotorFSPerformanceTests {
             counters: [counter(
                 source: firstSource, session: firstSession,
                 read: 100, write: 50, transport: "rdma")]))
-        let staleTimestampHistory = staleTimestamp.history
+        let staleTimestampHistory = staleTimestamp.minute.link.points
         staleTimestamp.consume(sample(
             at: 2_000_000_000,
             counters: [counter(
@@ -126,10 +126,10 @@ private enum RotorFSPerformanceTests {
                 "The last performance sample is stale: its timestamp did not advance.") &&
                 staleTimestamp.readBytesPerSecond == 0 &&
                 staleTimestamp.writeBytesPerSecond == 0 &&
-                staleTimestamp.history == staleTimestampHistory &&
-                staleTimestamp.recentReadBytes == 100 &&
-                staleTimestamp.recentWrittenBytes == 50 &&
-                staleTimestamp.transportTitle == "Thunderbolt RDMA",
+                staleTimestamp.minute.link.points == staleTimestampHistory &&
+                staleTimestamp.minute.link.readBytes == 100 &&
+                staleTimestamp.minute.link.writtenBytes == 50 &&
+                staleTimestamp.transportShortTitle == "Thunderbolt",
             "a non-advancing sample clears current gauges without replacing history")
 
         let reconnect = RotorFSPerformanceModel()
@@ -143,7 +143,7 @@ private enum RotorFSPerformanceTests {
             state: .disconnected, counters: [], transports: [], detail: nil))
         check(
             reconnect.state == .disconnected &&
-                reconnect.transportTitle == "Not connected",
+                reconnect.transportShortTitle == "Not connected",
             "disconnect clears current rates and transport")
         reconnect.consume(sample(
             at: 3_000_000_000,
@@ -165,8 +165,8 @@ private enum RotorFSPerformanceTests {
                     transport: "rdma")]))
         }
         check(
-            bounded.history.count == 60 &&
-                bounded.history.first?.sampledAtNanoseconds == 6_000_000_000,
+            bounded.minute.link.points.count == 60 &&
+                bounded.minute.link.points.first?.sampledAtNanoseconds == 6_000_000_000,
             "normal one-second polling retains 60 complete history intervals")
 
         bounded.markPollingFailure(
@@ -174,16 +174,16 @@ private enum RotorFSPerformanceTests {
         check(
             bounded.state == .stale(
                 "The last performance sample is stale: service unavailable") &&
-                bounded.history.count == 59 &&
-                bounded.history.first?.sampledAtNanoseconds == 7_000_000_000 &&
-                bounded.transportTitle == "Thunderbolt RDMA",
+                bounded.minute.link.points.count == 59 &&
+                bounded.minute.link.points.first?.sampledAtNanoseconds == 7_000_000_000 &&
+                bounded.transportShortTitle == "Thunderbolt",
             "polling failure ages history while preserving last-known transport")
         bounded.markPollingFailure(
             "service unavailable", sampledAtNanoseconds: 125_000_000_000)
         check(
-            bounded.history.isEmpty && bounded.readBytesPerSecond == 0 &&
+            bounded.minute.link.points.isEmpty && bounded.readBytesPerSecond == 0 &&
                 bounded.writeBytesPerSecond == 0 &&
-                bounded.recentReadBytes == 0 && bounded.recentWrittenBytes == 0,
+                bounded.minute.link.readBytes == 0 && bounded.minute.link.writtenBytes == 0,
             "stale polling prunes samples once they leave the last 60 seconds")
 
         let unavailable = RotorFSPerformanceModel()
@@ -193,10 +193,10 @@ private enum RotorFSPerformanceTests {
             unavailable.state == .unavailable("no service") &&
                 unavailable.readBytesPerSecond == 0 &&
                 unavailable.writeBytesPerSecond == 0 &&
-                unavailable.history.isEmpty &&
-                unavailable.recentReadBytes == 0 &&
-                unavailable.recentWrittenBytes == 0 &&
-                unavailable.transportTitle == "Not connected",
+                unavailable.minute.link.points.isEmpty &&
+                unavailable.minute.link.readBytes == 0 &&
+                unavailable.minute.link.writtenBytes == 0 &&
+                unavailable.transportShortTitle == "Not connected",
             "failure before any sample is unavailable rather than stale")
         unavailable.consume(RotorFSServicePerformanceSnapshot(
             sampledAtNanoseconds: 1, state: .unavailable,
@@ -204,14 +204,14 @@ private enum RotorFSPerformanceTests {
             detail: "counter file invalid"))
         check(
             unavailable.state == .unavailable("counter file invalid") &&
-                unavailable.transportTitle == "Thunderbolt RDMA",
+                unavailable.transportShortTitle == "Thunderbolt",
             "counter failure preserves independent active transport truth")
         unavailable.markPollingFailure(
             "service stopped responding", sampledAtNanoseconds: 2_000_000_000)
         check(
             unavailable.state == .stale(
                 "The last performance sample is stale: service stopped responding") &&
-                unavailable.transportTitle == "Thunderbolt RDMA",
+                unavailable.transportShortTitle == "Thunderbolt",
             "polling failure retains transport confirmed by an unavailable sample")
 
         let shortSession = RotorFSPerformanceModel()
@@ -235,18 +235,18 @@ private enum RotorFSPerformanceTests {
         check(
             shortSession.readBytesPerSecond == 0 &&
                 shortSession.writeBytesPerSecond == 0 &&
-                shortSession.history.last?.readBytesPerSecond == 9_000 &&
-                shortSession.history.last?.writeBytesPerSecond == 4_000 &&
-                shortSession.recentReadBytes == 9_000 &&
-                shortSession.recentWrittenBytes == 4_000 &&
+                shortSession.minute.link.points.last?.readBytesPerSecond == 9_000 &&
+                shortSession.minute.link.points.last?.writeBytesPerSecond == 4_000 &&
+                shortSession.minute.link.readBytes == 9_000 &&
+                shortSession.minute.link.writtenBytes == 4_000 &&
                 shortSession.state == .disconnected &&
-                shortSession.transportTitle == "Not connected",
+                shortSession.transportShortTitle == "Not connected",
             "a finalized short session is recorded while disconnected remains truthful")
         shortSession.consume(RotorFSServicePerformanceSnapshot(
             sampledAtNanoseconds: 3_000_000_000,
             state: .disconnected, counters: [], transports: [], detail: nil))
         check(
-            shortSession.recentReadBytes == 9_000 &&
+            shortSession.minute.link.readBytes == 9_000 &&
                 shortSession.state == .disconnected,
             "disconnect preserves the final interval in recent history")
 
@@ -272,13 +272,13 @@ private enum RotorFSPerformanceTests {
             coalescedProducerTimes.state == .disconnected &&
                 coalescedProducerTimes.readBytesPerSecond == 0 &&
                 coalescedProducerTimes.writeBytesPerSecond == 0 &&
-                coalescedProducerTimes.recentReadBytes == 100 &&
-                coalescedProducerTimes.recentWrittenBytes == 200 &&
-                coalescedProducerTimes.history.count == 1 &&
-                coalescedProducerTimes.history[0].sampledAtNanoseconds ==
+                coalescedProducerTimes.minute.link.readBytes == 100 &&
+                coalescedProducerTimes.minute.link.writtenBytes == 200 &&
+                coalescedProducerTimes.minute.link.points.count == 1 &&
+                coalescedProducerTimes.minute.link.points[0].sampledAtNanoseconds ==
                     40_000_000_000 &&
-                coalescedProducerTimes.history[0].readBytesPerSecond == 10 &&
-                coalescedProducerTimes.history[0].writeBytesPerSecond == 20,
+                coalescedProducerTimes.minute.link.points[0].readBytesPerSecond == 10 &&
+                coalescedProducerTimes.minute.link.points[0].writeBytesPerSecond == 20,
             "distinct producer timestamps preserve a coalesced short transfer's rate and history placement")
 
         let finalInterval = RotorFSPerformanceModel()
@@ -297,10 +297,10 @@ private enum RotorFSPerformanceTests {
             counters: [finalIntervalCounter.counter],
             transports: [], detail: nil))
         check(
-            finalInterval.history.last?.readBytes == 3_000 &&
-                finalInterval.history.last?.writtenBytes == 4_000 &&
-                finalInterval.history.last?.readBytesPerSecond == 3_000 &&
-                finalInterval.history.last?.writeBytesPerSecond == 4_000,
+            finalInterval.minute.link.points.last?.readBytes == 3_000 &&
+                finalInterval.minute.link.points.last?.writtenBytes == 4_000 &&
+                finalInterval.minute.link.points.last?.readBytesPerSecond == 3_000 &&
+                finalInterval.minute.link.points.last?.writeBytesPerSecond == 4_000,
             "a disconnect snapshot preserves the last cumulative interval")
 
         let queuedShortSessions = RotorFSPerformanceModel()
@@ -334,9 +334,9 @@ private enum RotorFSPerformanceTests {
             ],
             transports: [], detail: nil))
         check(
-            queuedShortSessions.recentReadBytes == 400 &&
-                queuedShortSessions.recentWrittenBytes == 600 &&
-                queuedShortSessions.history.filter {
+            queuedShortSessions.minute.link.readBytes == 400 &&
+                queuedShortSessions.minute.link.writtenBytes == 600 &&
+                queuedShortSessions.minute.link.points.filter {
                     $0.readBytes != 0 || $0.writtenBytes != 0
                 }.count == 2,
             "multiple completed short sessions survive between UI polls")
@@ -353,9 +353,9 @@ private enum RotorFSPerformanceTests {
                 isFinal: true).counter],
             transports: [], detail: nil))
         check(
-            unbaselinedConnection.recentReadBytes == 0 &&
-                unbaselinedConnection.recentWrittenBytes == 0 &&
-                unbaselinedConnection.history.isEmpty,
+            unbaselinedConnection.minute.link.readBytes == 0 &&
+                unbaselinedConnection.minute.link.writtenBytes == 0 &&
+                unbaselinedConnection.minute.link.points.isEmpty,
             "an unbaselined connection final cannot contribute lifetime counters")
 
         let freshConnection = RotorFSPerformanceModel()
@@ -381,10 +381,10 @@ private enum RotorFSPerformanceTests {
                     isFinal: true).counter,
             ], transports: [], detail: nil))
         check(
-            freshConnection.recentReadBytes == 50 &&
-                freshConnection.recentWrittenBytes == 75 &&
-                freshConnection.history.count == 1 &&
-                freshConnection.history[0].sampledAtNanoseconds ==
+            freshConnection.minute.link.readBytes == 50 &&
+                freshConnection.minute.link.writtenBytes == 75 &&
+                freshConnection.minute.link.points.count == 1 &&
+                freshConnection.minute.link.points[0].sampledAtNanoseconds ==
                     60_000_000_000,
             "an in-window connection acquisition baseline contributes only its final delta")
 
@@ -427,13 +427,13 @@ private enum RotorFSPerformanceTests {
             freshShareEpochs.state == .disconnected &&
                 freshShareEpochs.readBytesPerSecond == 0 &&
                 freshShareEpochs.writeBytesPerSecond == 0 &&
-                freshShareEpochs.recentReadBytes == 50 &&
-                freshShareEpochs.recentWrittenBytes == 75 &&
-                freshShareEpochs.history.count == 1 &&
-                freshShareEpochs.history[0].sampledAtNanoseconds ==
+                freshShareEpochs.minute.link.readBytes == 50 &&
+                freshShareEpochs.minute.link.writtenBytes == 75 &&
+                freshShareEpochs.minute.link.points.count == 1 &&
+                freshShareEpochs.minute.link.points[0].sampledAtNanoseconds ==
                     60_000_000_000 &&
-                freshShareEpochs.history[0].readBytes == 50 &&
-                freshShareEpochs.history[0].writtenBytes == 75,
+                freshShareEpochs.minute.link.points[0].readBytes == 50 &&
+                freshShareEpochs.minute.link.points[0].writtenBytes == 75,
             "a fresh model records only the recent share epoch delta, never process-lifetime bytes")
 
         let changedShareCheckpoints = RotorFSPerformanceModel()
@@ -461,12 +461,12 @@ private enum RotorFSPerformanceTests {
                     isFinal: true).counter,
             ], transports: [], detail: nil))
         check(
-            changedShareCheckpoints.recentReadBytes == 150 &&
-                changedShareCheckpoints.recentWrittenBytes == 225 &&
-                changedShareCheckpoints.history.count == 2 &&
-                changedShareCheckpoints.history[0].sampledAtNanoseconds ==
+            changedShareCheckpoints.minute.link.readBytes == 150 &&
+                changedShareCheckpoints.minute.link.writtenBytes == 225 &&
+                changedShareCheckpoints.minute.link.points.count == 2 &&
+                changedShareCheckpoints.minute.link.points[0].sampledAtNanoseconds ==
                     60_000_000_000 &&
-                changedShareCheckpoints.history[1].sampledAtNanoseconds ==
+                changedShareCheckpoints.minute.link.points[1].sampledAtNanoseconds ==
                     61_000_000_000,
             "a boundary-starting checkpoint remains alongside a wholly recent checkpoint")
 
@@ -494,26 +494,26 @@ private enum RotorFSPerformanceTests {
             agedFinal.state == .disconnected &&
                 agedFinal.readBytesPerSecond == 0 &&
                 agedFinal.writeBytesPerSecond == 0 &&
-                agedFinal.history.last?.sampledAtNanoseconds == 2_000_000_000 &&
-                agedFinal.recentReadBytes == 900 &&
-                agedFinal.recentWrittenBytes == 400,
+                agedFinal.minute.link.points.last?.sampledAtNanoseconds == 2_000_000_000 &&
+                agedFinal.minute.link.readBytes == 900 &&
+                agedFinal.minute.link.writtenBytes == 400,
             "an in-window final is attributed to completion without changing current gauges")
         agedFinal.consume(RotorFSServicePerformanceSnapshot(
             sampledAtNanoseconds: 62_000_000_000,
             state: .disconnected, counters: [], transports: [], detail: nil))
         check(
-            agedFinal.recentReadBytes == 900 &&
-                agedFinal.recentWrittenBytes == 400 &&
-                agedFinal.history.contains(where: {
+            agedFinal.minute.link.readBytes == 900 &&
+                agedFinal.minute.link.writtenBytes == 400 &&
+                agedFinal.minute.link.points.contains(where: {
                     $0.sampledAtNanoseconds == 2_000_000_000
                 }),
             "a final remains when its start is exactly 60 seconds old")
         agedFinal.markPollingFailure(
             "poll delayed", sampledAtNanoseconds: 62_000_000_001)
         check(
-            agedFinal.recentReadBytes == 0 &&
-                agedFinal.recentWrittenBytes == 0 &&
-                !agedFinal.history.contains(where: {
+            agedFinal.minute.link.readBytes == 0 &&
+                agedFinal.minute.link.writtenBytes == 0 &&
+                !agedFinal.minute.link.points.contains(where: {
                     $0.sampledAtNanoseconds == 2_000_000_000
                 }),
             "a final expires one nanosecond beyond the start boundary")
@@ -549,10 +549,10 @@ private enum RotorFSPerformanceTests {
             agedFinalWithActive.state == .active &&
                 agedFinalWithActive.readBytesPerSecond == 100 &&
                 agedFinalWithActive.writeBytesPerSecond == 100 &&
-                agedFinalWithActive.recentReadBytes == 100 &&
-                agedFinalWithActive.recentWrittenBytes == 100 &&
-                agedFinalWithActive.history.count == 1 &&
-                agedFinalWithActive.history[0].sampledAtNanoseconds ==
+                agedFinalWithActive.minute.link.readBytes == 100 &&
+                agedFinalWithActive.minute.link.writtenBytes == 100 &&
+                agedFinalWithActive.minute.link.points.count == 1 &&
+                agedFinalWithActive.minute.link.points[0].sampledAtNanoseconds ==
                     63_000_000_000,
             "an aged same-session final advances only the active baseline and cannot inflate recent history")
 
@@ -573,8 +573,8 @@ private enum RotorFSPerformanceTests {
             ]))
         check(
             staleFinalThenActive.state == .idle &&
-                staleFinalThenActive.recentReadBytes == 0 &&
-                staleFinalThenActive.recentWrittenBytes == 0 &&
+                staleFinalThenActive.minute.link.readBytes == 0 &&
+                staleFinalThenActive.minute.link.writtenBytes == 0 &&
                 staleFinalThenActive.readBytesPerSecond == 0 &&
                 staleFinalThenActive.writeBytesPerSecond == 0,
             "an aged final advances a fresh same-session active baseline without entering recent history")
@@ -586,8 +586,8 @@ private enum RotorFSPerformanceTests {
                 kind: .share)]))
         check(
             staleFinalThenActive.state == .active &&
-                staleFinalThenActive.recentReadBytes == 50 &&
-                staleFinalThenActive.recentWrittenBytes == 75,
+                staleFinalThenActive.minute.link.readBytes == 50 &&
+                staleFinalThenActive.minute.link.writtenBytes == 75,
             "a recent active delta survives after an aged-final rebaseline")
 
         let staleInterval = RotorFSPerformanceModel()
@@ -613,8 +613,8 @@ private enum RotorFSPerformanceTests {
             staleInterval.state == .idle &&
                 staleInterval.readBytesPerSecond == 0 &&
                 staleInterval.writeBytesPerSecond == 0 &&
-                staleInterval.recentReadBytes == 0 &&
-                staleInterval.recentWrittenBytes == 0,
+                staleInterval.minute.link.readBytes == 0 &&
+                staleInterval.minute.link.writtenBytes == 0,
             "a multi-hour active interval rebaselines without emitting old bytes or a long-term rate")
         staleInterval.consume(RotorFSServicePerformanceSnapshot(
             sampledAtNanoseconds: 3_602_000_000_000,
@@ -628,10 +628,10 @@ private enum RotorFSPerformanceTests {
                 isFinal: true).counter],
             transports: [], detail: nil))
         check(
-            staleInterval.recentReadBytes == 50 &&
-                staleInterval.recentWrittenBytes == 75 &&
-                staleInterval.history.last?.readBytes == 50 &&
-                staleInterval.history.last?.writtenBytes == 75,
+            staleInterval.minute.link.readBytes == 50 &&
+                staleInterval.minute.link.writtenBytes == 75 &&
+                staleInterval.minute.link.points.last?.readBytes == 50 &&
+                staleInterval.minute.link.points.last?.writtenBytes == 75,
             "a recent final delta survives after a stale active interval rebaseline")
 
         let horizonRebaseline = RotorFSPerformanceModel()
@@ -651,8 +651,8 @@ private enum RotorFSPerformanceTests {
             ]))
         check(
             horizonRebaseline.state == .idle &&
-                horizonRebaseline.recentReadBytes == 0 &&
-                horizonRebaseline.recentWrittenBytes == 0,
+                horizonRebaseline.minute.link.readBytes == 0 &&
+                horizonRebaseline.minute.link.writtenBytes == 0,
             "an interval exactly at the 60-second horizon is rebaseline-only")
         horizonRebaseline.consume(sample(
             at: 62_000_000_000,
@@ -661,8 +661,8 @@ private enum RotorFSPerformanceTests {
                 read: 1_150, write: 2_275, transport: "rdma",
                 kind: .share)]))
         check(
-            horizonRebaseline.recentReadBytes == 50 &&
-                horizonRebaseline.recentWrittenBytes == 75,
+            horizonRebaseline.minute.link.readBytes == 50 &&
+                horizonRebaseline.minute.link.writtenBytes == 75,
             "a recent delta works after exact-horizon rebaselining")
 
         let baselineChurn = RotorFSPerformanceModel()
@@ -691,8 +691,8 @@ private enum RotorFSPerformanceTests {
                 kind: .share)]))
         check(
             baselineChurn.state == .idle &&
-                baselineChurn.recentReadBytes == 0 &&
-                baselineChurn.recentWrittenBytes == 0,
+                baselineChurn.minute.link.readBytes == 0 &&
+                baselineChurn.minute.link.writtenBytes == 0,
             "unique-source churn evicts an old inactive baseline instead of attributing its lifetime delta")
         baselineChurn.consume(sample(
             at: 302,
@@ -702,8 +702,8 @@ private enum RotorFSPerformanceTests {
                 kind: .share)]))
         check(
             baselineChurn.state == .active &&
-                baselineChurn.recentReadBytes == 50 &&
-                baselineChurn.recentWrittenBytes == 75,
+                baselineChurn.minute.link.readBytes == 50 &&
+                baselineChurn.minute.link.writtenBytes == 75,
             "baseline eviction preserves subsequent active-source delta math")
 
         // A share's last session leaves and a new one connects at the
@@ -740,10 +740,10 @@ private enum RotorFSPerformanceTests {
             sameSourceMixed.state == .active &&
                 sameSourceMixed.readBytesPerSecond == 100 &&
                 sameSourceMixed.writeBytesPerSecond == 100 &&
-                sameSourceMixed.recentReadBytes == 200 &&
-                sameSourceMixed.recentWrittenBytes == 300 &&
-                sameSourceMixed.history[1].readBytes == 100 &&
-                sameSourceMixed.history[2].readBytes == 100,
+                sameSourceMixed.minute.link.readBytes == 200 &&
+                sameSourceMixed.minute.link.writtenBytes == 300 &&
+                sameSourceMixed.minute.link.points[1].readBytes == 100 &&
+                sameSourceMixed.minute.link.points[2].readBytes == 100,
             "same-session final and active rates use their per-source checkpoint intervals")
 
         let sequentialSameBucket = RotorFSPerformanceModel()
@@ -769,12 +769,12 @@ private enum RotorFSPerformanceTests {
                 isFinal: true).counter],
             transports: [], detail: nil))
         check(
-            sequentialSameBucket.recentReadBytes == 100 &&
-                sequentialSameBucket.recentWrittenBytes == 50 &&
-                sequentialSameBucket.history.last?.sampledAtNanoseconds ==
+            sequentialSameBucket.minute.link.readBytes == 100 &&
+                sequentialSameBucket.minute.link.writtenBytes == 50 &&
+                sequentialSameBucket.minute.link.points.last?.sampledAtNanoseconds ==
                     1_750_000_000 &&
-                sequentialSameBucket.history.last?.readBytesPerSecond == 100 &&
-                sequentialSameBucket.history.last?.writeBytesPerSecond == 50,
+                sequentialSameBucket.minute.link.points.last?.readBytesPerSecond == 100 &&
+                sequentialSameBucket.minute.link.points.last?.writeBytesPerSecond == 50,
             "sequential same-source active and final intervals are duration-weighted within one bucket")
 
         let concurrentSameBucket = RotorFSPerformanceModel()
@@ -807,10 +807,10 @@ private enum RotorFSPerformanceTests {
                     read: 75, write: 50, transport: "rdma"),
             ]))
         check(
-            concurrentSameBucket.history.last?.readBytes == 125 &&
-                concurrentSameBucket.history.last?.writtenBytes == 75 &&
-                concurrentSameBucket.history.last?.readBytesPerSecond == 250 &&
-                concurrentSameBucket.history.last?.writeBytesPerSecond == 150,
+            concurrentSameBucket.minute.link.points.last?.readBytes == 125 &&
+                concurrentSameBucket.minute.link.points.last?.writtenBytes == 75 &&
+                concurrentSameBucket.minute.link.points.last?.readBytesPerSecond == 250 &&
+                concurrentSameBucket.minute.link.points.last?.writeBytesPerSecond == 150,
             "concurrent distinct-source rates still sum within one bucket")
 
         let durationWeightedBucket = RotorFSPerformanceModel()
@@ -844,13 +844,13 @@ private enum RotorFSPerformanceTests {
             sampledAtNanoseconds: 4_000_000_000,
             state: .disconnected, counters: [], transports: [], detail: nil))
         check(
-            durationWeightedBucket.recentReadBytes == 150 &&
-                durationWeightedBucket.history.count == 3 &&
-                durationWeightedBucket.history[1].sampledAtNanoseconds ==
+            durationWeightedBucket.minute.link.readBytes == 150 &&
+                durationWeightedBucket.minute.link.points.count == 3 &&
+                durationWeightedBucket.minute.link.points[1].sampledAtNanoseconds ==
                     1_750_000_000 &&
-                durationWeightedBucket.history[1].readBytes == 150 &&
-                durationWeightedBucket.history[1].readBytesPerSecond == 150 &&
-                durationWeightedBucket.history[2].sampledAtNanoseconds ==
+                durationWeightedBucket.minute.link.points[1].readBytes == 150 &&
+                durationWeightedBucket.minute.link.points[1].readBytesPerSecond == 150 &&
+                durationWeightedBucket.minute.link.points[2].sampledAtNanoseconds ==
                     4_000_000_000,
             "multiple sequential intervals stay duration-weighted with bounded timestamp buckets")
 
@@ -870,18 +870,18 @@ private enum RotorFSPerformanceTests {
         overlappingWindow.markPollingFailure(
             "poll delayed", sampledAtNanoseconds: 61_000_000_000)
         check(
-            overlappingWindow.history.map(\.sampledAtNanoseconds) == [
+            overlappingWindow.minute.link.points.map(\.sampledAtNanoseconds) == [
                 1_000_000_000, 60_000_000_000,
             ] &&
-                overlappingWindow.recentReadBytes == 5_900 &&
-                overlappingWindow.recentWrittenBytes == 2_950,
+                overlappingWindow.minute.link.readBytes == 5_900 &&
+                overlappingWindow.minute.link.writtenBytes == 2_950,
             "an endpoint-recent interval remains when its start equals the window boundary")
         overlappingWindow.markPollingFailure(
             "poll delayed", sampledAtNanoseconds: 61_000_000_001)
         check(
-            overlappingWindow.history.isEmpty &&
-                overlappingWindow.recentReadBytes == 0 &&
-                overlappingWindow.recentWrittenBytes == 0,
+            overlappingWindow.minute.link.points.isEmpty &&
+                overlappingWindow.minute.link.readBytes == 0 &&
+                overlappingWindow.minute.link.writtenBytes == 0,
             "an endpoint-recent interval expires one nanosecond beyond its start boundary")
         overlappingWindow.consume(sample(
             at: 62_000_000_000,
@@ -890,11 +890,11 @@ private enum RotorFSPerformanceTests {
                 read: 6_100, write: 3_050, transport: "rdma")]))
         check(
             overlappingWindow.state == .active &&
-                overlappingWindow.recentReadBytes == 200 &&
-                overlappingWindow.recentWrittenBytes == 100 &&
-                overlappingWindow.history.count == 1 &&
-                overlappingWindow.history[0].readBytesPerSecond == 100 &&
-                overlappingWindow.history[0].writeBytesPerSecond == 50,
+                overlappingWindow.minute.link.readBytes == 200 &&
+                overlappingWindow.minute.link.writtenBytes == 100 &&
+                overlappingWindow.minute.link.points.count == 1 &&
+                overlappingWindow.minute.link.points[0].readBytesPerSecond == 100 &&
+                overlappingWindow.minute.link.points[0].writeBytesPerSecond == 50,
             "baseline advancement preserves a subsequent wholly recent interval exactly")
 
         let unchangedFinal = RotorFSPerformanceModel()
@@ -920,12 +920,12 @@ private enum RotorFSPerformanceTests {
                 isFinal: true).counter],
             transports: [], detail: nil))
         check(
-            unchangedFinal.recentReadBytes == 100 &&
-                unchangedFinal.recentWrittenBytes == 50 &&
-                unchangedFinal.history.last?.sampledAtNanoseconds ==
+            unchangedFinal.minute.link.readBytes == 100 &&
+                unchangedFinal.minute.link.writtenBytes == 50 &&
+                unchangedFinal.minute.link.points.last?.sampledAtNanoseconds ==
                     1_750_000_000 &&
-                unchangedFinal.history.last?.readBytesPerSecond == 100 &&
-                unchangedFinal.history.last?.writeBytesPerSecond == 50,
+                unchangedFinal.minute.link.points.last?.readBytesPerSecond == 100 &&
+                unchangedFinal.minute.link.points.last?.writeBytesPerSecond == 50,
             "a zero-byte final retains elapsed duration and the final boundary timestamp")
 
         let equalTimestampFinal = RotorFSPerformanceModel()
@@ -946,10 +946,10 @@ private enum RotorFSPerformanceTests {
                 isFinal: true).counter],
             transports: [], detail: nil))
         check(
-            equalTimestampFinal.recentReadBytes == 50 &&
-                equalTimestampFinal.recentWrittenBytes == 75 &&
-                equalTimestampFinal.history.last?.readBytesPerSecond == 0 &&
-                equalTimestampFinal.history.last?.writeBytesPerSecond == 0,
+            equalTimestampFinal.minute.link.readBytes == 50 &&
+                equalTimestampFinal.minute.link.writtenBytes == 75 &&
+                equalTimestampFinal.minute.link.points.last?.readBytesPerSecond == 0 &&
+                equalTimestampFinal.minute.link.points.last?.writeBytesPerSecond == 0,
             "an equal-time final preserves byte deltas while its rate remains zero")
 
         let boundaryDeliveredFinal = RotorFSPerformanceModel()
@@ -972,20 +972,20 @@ private enum RotorFSPerformanceTests {
             ],
             transports: [], detail: nil))
         check(
-            boundaryDeliveredFinal.recentReadBytes == 50 &&
-                boundaryDeliveredFinal.recentWrittenBytes == 75 &&
-                boundaryDeliveredFinal.history.count == 1 &&
-                boundaryDeliveredFinal.history[0].sampledAtNanoseconds ==
+            boundaryDeliveredFinal.minute.link.readBytes == 50 &&
+                boundaryDeliveredFinal.minute.link.writtenBytes == 75 &&
+                boundaryDeliveredFinal.minute.link.points.count == 1 &&
+                boundaryDeliveredFinal.minute.link.points[0].sampledAtNanoseconds ==
                     2_000_000_000 &&
-                boundaryDeliveredFinal.history[0].readBytesPerSecond == 0 &&
-                boundaryDeliveredFinal.history[0].writeBytesPerSecond == 0,
+                boundaryDeliveredFinal.minute.link.points[0].readBytesPerSecond == 0 &&
+                boundaryDeliveredFinal.minute.link.points[0].writeBytesPerSecond == 0,
             "an equal-time final first delivered at 60 seconds remains visible with zero rates")
         boundaryDeliveredFinal.markPollingFailure(
             "poll delayed", sampledAtNanoseconds: 62_000_000_001)
         check(
-            boundaryDeliveredFinal.recentReadBytes == 0 &&
-                boundaryDeliveredFinal.recentWrittenBytes == 0 &&
-                boundaryDeliveredFinal.history.isEmpty,
+            boundaryDeliveredFinal.minute.link.readBytes == 0 &&
+                boundaryDeliveredFinal.minute.link.writtenBytes == 0 &&
+                boundaryDeliveredFinal.minute.link.points.isEmpty,
             "a boundary-delivered final expires one nanosecond later")
 
         let beyondBoundaryFinal = RotorFSPerformanceModel()
@@ -1006,9 +1006,9 @@ private enum RotorFSPerformanceTests {
             ],
             transports: [], detail: nil))
         check(
-            beyondBoundaryFinal.recentReadBytes == 0 &&
-                beyondBoundaryFinal.recentWrittenBytes == 0 &&
-                beyondBoundaryFinal.history.isEmpty,
+            beyondBoundaryFinal.minute.link.readBytes == 0 &&
+                beyondBoundaryFinal.minute.link.writtenBytes == 0 &&
+                beyondBoundaryFinal.minute.link.points.isEmpty,
             "a final first delivered beyond 60 seconds is excluded")
 
         let firstTrust = UUID()
@@ -1041,13 +1041,13 @@ private enum RotorFSPerformanceTests {
             mixedActiveAndFinal.state == .active &&
                 mixedActiveAndFinal.readBytesPerSecond == 100 &&
                 mixedActiveAndFinal.writeBytesPerSecond == 150 &&
-                mixedActiveAndFinal.recentReadBytes == 250 &&
-                mixedActiveAndFinal.recentWrittenBytes == 370 &&
-                mixedActiveAndFinal.history.map(\.sampledAtNanoseconds) == [
+                mixedActiveAndFinal.minute.link.readBytes == 250 &&
+                mixedActiveAndFinal.minute.link.writtenBytes == 370 &&
+                mixedActiveAndFinal.minute.link.points.map(\.sampledAtNanoseconds) == [
                     1_000_000_000, 2_000_000_000, 3_000_000_000,
                 ] &&
-                mixedActiveAndFinal.history[1].readBytes == 50 &&
-                mixedActiveAndFinal.history[2].readBytes == 200,
+                mixedActiveAndFinal.minute.link.points[1].readBytes == 50 &&
+                mixedActiveAndFinal.minute.link.points[2].readBytes == 200,
             "mixed active and final counters separate current gauges from recent totals")
         check(
             mixedActiveAndFinal.ratesByTrust == [
@@ -1072,8 +1072,8 @@ private enum RotorFSPerformanceTests {
         check(
             futureFinal.state == .unavailable(
                 "RotorFS returned invalid performance telemetry.") &&
-                futureFinal.recentReadBytes == 0 &&
-                futureFinal.recentWrittenBytes == 0,
+                futureFinal.minute.link.readBytes == 0 &&
+                futureFinal.minute.link.writtenBytes == 0,
             "a future completion timestamp is rejected without unsigned underflow")
 
         let collidingNamespaces = RotorFSPerformanceModel()
@@ -1119,18 +1119,17 @@ private enum RotorFSPerformanceTests {
                     10_000_000_000,
                 "read and write share one rounded gauge scale")
             check(
-                RotorFSPerformanceUnits.rateParts(7_190_000_000) == ("7.19", "GB/s") &&
-                    RotorFSPerformanceUnits.rateParts(203_400_000) == ("203.40", "MB/s") &&
-                    RotorFSPerformanceUnits.rateParts(512) == ("512", "B/s") &&
+                RotorFSPerformanceUnits.rate(7_190_000_000) == "7.19 GB/s" &&
+                    RotorFSPerformanceUnits.rate(512) == "512 B/s" &&
                     RotorFSPerformanceUnits.rate(203_400_000) == "203.40 MB/s" &&
                     RotorFSPerformanceUnits.compactRate(118_000_000) == "118 MB/s" &&
                     RotorFSPerformanceUnits.compactRate(512) == "512 B/s",
-                "a rate splits into the number and the unit the dial sets under it")
+                "a rate prints two decimals, a compact rate three significant digits")
             check(
                 RotorFSPerformanceUnits.compactRate(5_630_000_000) == "5.63 GB/s" &&
                     RotorFSPerformanceUnits.compactRate(12_400) == "12.4 kB/s" &&
                     RotorFSPerformanceUnits.rate(5_630_000_000) == "5.63 GB/s",
-                "the link and the menu share one compact rate of three significant digits; the gauges keep two decimals")
+                "the menu and Monitoring's dials and rows share one compact rate of three significant digits; the Macs view and the chart keep two decimals")
             check(
                 [0, 999, 1_000, 999_999, 1_000_000, 999_999_999, 1_000_000_000].map(
                     RotorFSPerformanceUnits.rate) ==
@@ -1163,7 +1162,7 @@ private enum RotorFSPerformanceTests {
         }
         RotorFSPerformanceUnits.$locale.withValue(Locale(identifier: "en_DE")) {
             check(
-                RotorFSPerformanceUnits.rateParts(7_190_000_000) == ("7,19", "GB/s") &&
+                RotorFSPerformanceUnits.rate(7_190_000_000) == "7,19 GB/s" &&
                     RotorFSPerformanceUnits.compactRate(12_400) == "12,4 kB/s" &&
                     RotorFSPerformanceUnits.rate(999_999) == "1.000,00 kB/s" &&
                     RotorFSPerformanceUnits.axisRate(2_500_000_000) == "2,5 GB/s" &&
@@ -1210,15 +1209,14 @@ private enum RotorFSPerformanceTests {
             ] &&
                 perTrust.unattributedRate == .zero &&
                 perTrust.readBytesPerSecond == 400 &&
-                perTrust.writeBytesPerSecond == 600 &&
-                perTrust.peakBytesPerSecond == 600,
-            "per-Mac rates split the link aggregate exactly, and the peak follows the gauges")
+                perTrust.writeBytesPerSecond == 600,
+            "per-Mac rates split the link aggregate exactly")
 
-        // The same split over the window, which is what a Map segment
-        // draws: each Mac's line is its own counters, and the link's is
-        // still every counter, second for second.
-        let firstLine = perTrust.history(for: firstTrust)
-        let secondLine = perTrust.history(for: secondTrust)
+        // The same split over the window, kept per Mac: each Mac's line is
+        // its own counters, and the link's is still every counter, second
+        // for second.
+        let firstLine = perTrust.minute.byTrust[firstTrust]?.points ?? []
+        let secondLine = perTrust.minute.byTrust[secondTrust]?.points ?? []
         check(
             firstLine.count == 2 && secondLine.count == 2 &&
                 firstLine.last?.readBytesPerSecond == 100 &&
@@ -1229,17 +1227,17 @@ private enum RotorFSPerformanceTests {
                 secondLine.last?.writeBytesPerSecond == 400 &&
                 secondLine.last?.readBytes == 600 &&
                 secondLine.last?.writtenBytes == 800 &&
-                perTrust.history.last?.readBytesPerSecond == 400 &&
-                perTrust.history.last?.writeBytesPerSecond == 600 &&
-                perTrust.history.last?.readBytes == 800 &&
-                perTrust.history.last?.writtenBytes == 1_200,
+                perTrust.minute.link.points.last?.readBytesPerSecond == 400 &&
+                perTrust.minute.link.points.last?.writeBytesPerSecond == 600 &&
+                perTrust.minute.link.points.last?.readBytes == 800 &&
+                perTrust.minute.link.points.last?.writtenBytes == 1_200,
             "a Mac's history is its own counters, and the link's is every counter")
         check(
-            perTrust.peakBytesPerSecond(for: firstTrust) == 200 &&
-                perTrust.peakBytesPerSecond(for: secondTrust) == 400 &&
-                perTrust.peakBytesPerSecond == 600 &&
-                perTrust.history(for: UUID()).isEmpty,
-            "a segment's sparkline is scaled by its own Mac's peak, not the link's")
+            perTrust.minute.byTrust[firstTrust]?.peak == 200 &&
+                perTrust.minute.byTrust[secondTrust]?.peak == 400 &&
+                perTrust.minute.link.peak == 600 &&
+                perTrust.minute.byTrust[UUID()] == nil,
+            "a Mac's peak is its own, not the link's")
 
         let sharedShare = RotorFSPerformanceModel()
         sharedShare.consume(sample(
@@ -1275,15 +1273,15 @@ private enum RotorFSPerformanceTests {
                 sharedShare.writeBytesPerSecond == 820,
             "a share with two sessions reaches the aggregate but no Mac")
         check(
-            sharedShare.historyByTrust.count == 1 &&
-                sharedShare.history(for: firstTrust).last?
+            sharedShare.minute.byTrust.count == 1 &&
+                sharedShare.minute.byTrust[firstTrust]?.points.last?
                     .readBytesPerSecond == 10 &&
-                sharedShare.history.last?.readBytesPerSecond == 710,
-            "a share serving two Macs draws on the link and on no segment")
+                sharedShare.minute.link.points.last?.readBytesPerSecond == 710,
+            "a share serving two Macs reaches the link's history and no Mac's")
 
         // A recorded checkpoint names no Mac, even where the counter that
-        // carries it does: the bytes up to a change of owner are the
-        // link's, which is what the gauges and the popover already say.
+        // carries it does: the bytes up to a change of owner count in the
+        // link's total and in no Mac's, like every byte no Mac owns.
         let checkpointed = RotorFSPerformanceModel()
         checkpointed.consume(RotorFSServicePerformanceSnapshot(
             sampledAtNanoseconds: 1_000_000_000,
@@ -1305,9 +1303,9 @@ private enum RotorFSPerformanceTests {
             ],
             transports: [], detail: nil))
         check(
-            checkpointed.history.last?.readBytesPerSecond == 900 &&
-                checkpointed.history.last?.writeBytesPerSecond == 400 &&
-                checkpointed.historyByTrust.isEmpty,
+            checkpointed.minute.link.points.last?.readBytesPerSecond == 900 &&
+                checkpointed.minute.link.points.last?.writeBytesPerSecond == 400 &&
+                checkpointed.minute.byTrust.isEmpty,
             "the bytes a checkpoint closes stay the link's and reach no Mac's line")
 
         // One Mac's source ends and comes back while the other carries on:
@@ -1350,23 +1348,23 @@ private enum RotorFSPerformanceTests {
                     trustID: secondTrust),
             ]))
         check(
-            reconnectedMac.history(for: firstTrust).last?.beginsEpoch == true &&
-                reconnectedMac.history(for: secondTrust)
+            reconnectedMac.minute.byTrust[firstTrust]?.points.last?.beginsEpoch == true &&
+                (reconnectedMac.minute.byTrust[secondTrust]?.points ?? [])
                     .allSatisfy({ !$0.beginsEpoch }) &&
-                reconnectedMac.history.last?.beginsEpoch == false,
+                reconnectedMac.minute.link.points.last?.beginsEpoch == false,
             "a Mac's reconnection breaks its own line and no one else's")
 
         // A disconnection a minute later ages every contribution out of
         // the window: the link keeps the zero it records for itself, and
-        // no Mac is left with a line under its own cable.
+        // no Mac is left with a line of its own.
         reconnectedMac.consume(RotorFSServicePerformanceSnapshot(
             sampledAtNanoseconds: 200_000_000_000,
             state: .disconnected, counters: [], transports: [], detail: nil))
         check(
-            reconnectedMac.historyByTrust.isEmpty &&
-                reconnectedMac.history.count == 1 &&
-                reconnectedMac.history(for: firstTrust).isEmpty,
-            "a window every Mac has aged out of leaves no segment a line")
+            reconnectedMac.minute.byTrust.isEmpty &&
+                reconnectedMac.minute.link.points.count == 1 &&
+                reconnectedMac.minute.byTrust[firstTrust] == nil,
+            "a window every Mac has aged out of leaves no Mac a line")
 
 
         let rebaselined = RotorFSPerformanceModel()
@@ -1429,8 +1427,8 @@ private enum RotorFSPerformanceTests {
                 ownershipNarrowed.unattributedRate == .zero &&
                 ownershipNarrowed.readBytesPerSecond == 0 &&
                 ownershipNarrowed.writeBytesPerSecond == 0 &&
-                ownershipNarrowed.recentReadBytes == 0 &&
-                ownershipNarrowed.recentWrittenBytes == 0,
+                ownershipNarrowed.minute.link.readBytes == 0 &&
+                ownershipNarrowed.minute.link.writtenBytes == 0,
             "a share narrowing from several sessions to one Mac re-baselines instead of charging that Mac for the shared interval")
         ownershipNarrowed.consume(sample(
             at: 3_000_000_000,
@@ -1445,8 +1443,8 @@ private enum RotorFSPerformanceTests {
             ] &&
                 ownershipNarrowed.readBytesPerSecond == 50 &&
                 ownershipNarrowed.writeBytesPerSecond == 60 &&
-                ownershipNarrowed.recentReadBytes == 50 &&
-                ownershipNarrowed.recentWrittenBytes == 60,
+                ownershipNarrowed.minute.link.readBytes == 50 &&
+                ownershipNarrowed.minute.link.writtenBytes == 60,
             "the next same-owner sample charges the sole Mac exactly")
 
         let ownerChanged = RotorFSPerformanceModel()
@@ -1474,9 +1472,9 @@ private enum RotorFSPerformanceTests {
                 ownerChanged.unattributedRate == .zero &&
                 ownerChanged.readBytesPerSecond == 0 &&
                 ownerChanged.writeBytesPerSecond == 0 &&
-                ownerChanged.recentReadBytes == 100 &&
-                ownerChanged.recentWrittenBytes == 200 &&
-                ownerChanged.history.allSatisfy({ !$0.beginsEpoch }),
+                ownerChanged.minute.link.readBytes == 100 &&
+                ownerChanged.minute.link.writtenBytes == 200 &&
+                ownerChanged.minute.link.points.allSatisfy({ !$0.beginsEpoch }),
             "a share whose sole session moves to another Mac re-baselines instead of charging the new Mac for the old interval, and the link's history runs on through it")
         ownerChanged.consume(sample(
             at: 4_000_000_000,
@@ -1491,8 +1489,8 @@ private enum RotorFSPerformanceTests {
             ] &&
                 ownerChanged.readBytesPerSecond == 10 &&
                 ownerChanged.writeBytesPerSecond == 20 &&
-                ownerChanged.recentReadBytes == 110 &&
-                ownerChanged.recentWrittenBytes == 220,
+                ownerChanged.minute.link.readBytes == 110 &&
+                ownerChanged.minute.link.writtenBytes == 220,
             "the next same-owner sample charges the new Mac exactly")
 
         let widened = RotorFSPerformanceModel()
@@ -1511,7 +1509,7 @@ private enum RotorFSPerformanceTests {
             widened.ratesByTrust.isEmpty &&
                 widened.unattributedRate == .zero &&
                 widened.readBytesPerSecond == 0 &&
-                widened.recentReadBytes == 0,
+                widened.minute.link.readBytes == 0,
             "a share widening from one Mac to several re-baselines its unattributed rate")
 
         let checkpointThenOwned = RotorFSPerformanceModel()
@@ -1534,7 +1532,7 @@ private enum RotorFSPerformanceTests {
                     readBytesPerSecond: 200, writeBytesPerSecond: 400),
             ] &&
                 checkpointThenOwned.readBytesPerSecond == 200 &&
-                checkpointThenOwned.recentReadBytes == 100,
+                checkpointThenOwned.minute.link.readBytes == 100,
             "a recorded checkpoint names no Mac, so the first live counter continues from it")
 
         // A share owned by one Mac at both samples that passed through two
@@ -1574,14 +1572,14 @@ private enum RotorFSPerformanceTests {
                 ownerCycledThroughShared.unattributedRate == .zero &&
                 ownerCycledThroughShared.readBytesPerSecond == 400 &&
                 ownerCycledThroughShared.writeBytesPerSecond == 400 &&
-                ownerCycledThroughShared.recentReadBytes == 400 &&
-                ownerCycledThroughShared.recentWrittenBytes == 600 &&
-                ownerCycledThroughShared.history.count == 2 &&
-                ownerCycledThroughShared.history[0].readBytes == 300 &&
-                ownerCycledThroughShared.history[0].writtenBytes == 500 &&
-                ownerCycledThroughShared.history[0].readBytesPerSecond == 400 &&
-                ownerCycledThroughShared.history[1].readBytes == 100 &&
-                ownerCycledThroughShared.history[1].readBytesPerSecond == 400,
+                ownerCycledThroughShared.minute.link.readBytes == 400 &&
+                ownerCycledThroughShared.minute.link.writtenBytes == 600 &&
+                ownerCycledThroughShared.minute.link.points.count == 2 &&
+                ownerCycledThroughShared.minute.link.points[0].readBytes == 300 &&
+                ownerCycledThroughShared.minute.link.points[0].writtenBytes == 500 &&
+                ownerCycledThroughShared.minute.link.points[0].readBytesPerSecond == 400 &&
+                ownerCycledThroughShared.minute.link.points[1].readBytes == 100 &&
+                ownerCycledThroughShared.minute.link.points[1].readBytesPerSecond == 400,
             "a share that passed from one Mac through several and back within one interval charges that Mac only from the last checkpoint, while every segment reaches the aggregate history")
 
         // The same Mac at both samples, with another Mac alone in between:
@@ -1631,13 +1629,13 @@ private enum RotorFSPerformanceTests {
                 ownerCycledThroughOther.unattributedRate == .zero &&
                 ownerCycledThroughOther.readBytesPerSecond == 800 &&
                 ownerCycledThroughOther.writeBytesPerSecond == 800 &&
-                ownerCycledThroughOther.recentReadBytes == 400 &&
-                ownerCycledThroughOther.recentWrittenBytes == 600 &&
-                ownerCycledThroughOther.history.count == 2 &&
-                ownerCycledThroughOther.history[0].readBytes == 300 &&
-                ownerCycledThroughOther.history[0].writtenBytes == 500 &&
-                ownerCycledThroughOther.history[1].readBytes == 100 &&
-                ownerCycledThroughOther.history[1].writtenBytes == 100,
+                ownerCycledThroughOther.minute.link.readBytes == 400 &&
+                ownerCycledThroughOther.minute.link.writtenBytes == 600 &&
+                ownerCycledThroughOther.minute.link.points.count == 2 &&
+                ownerCycledThroughOther.minute.link.points[0].readBytes == 300 &&
+                ownerCycledThroughOther.minute.link.points[0].writtenBytes == 500 &&
+                ownerCycledThroughOther.minute.link.points[1].readBytes == 100 &&
+                ownerCycledThroughOther.minute.link.points[1].writtenBytes == 100,
             "a share that passed from one Mac to another and back within one interval charges the first Mac only from its new session's checkpoint; the other Mac's bytes reach the aggregate history alone")
 
         // One Mac hands the share to another within the interval: the new
@@ -1674,8 +1672,8 @@ private enum RotorFSPerformanceTests {
                     readBytesPerSecond: 200, writeBytesPerSecond: 400),
             ] &&
                 ownerHandedOver.readBytesPerSecond == 200 &&
-                ownerHandedOver.recentReadBytes == 150 &&
-                ownerHandedOver.recentWrittenBytes == 300,
+                ownerHandedOver.minute.link.readBytes == 150 &&
+                ownerHandedOver.minute.link.writtenBytes == 300,
             "a share handed from one Mac to another within one interval charges the new Mac from its checkpoint and keeps the old Mac's bytes in the aggregate")
 
         // A checkpoint older than the history window still re-baselines but
@@ -1705,8 +1703,8 @@ private enum RotorFSPerformanceTests {
             staleCheckpoint.state == .idle &&
                 staleCheckpoint.ratesByTrust == [firstTrust: .zero] &&
                 staleCheckpoint.readBytesPerSecond == 0 &&
-                staleCheckpoint.recentReadBytes == 0 &&
-                staleCheckpoint.recentWrittenBytes == 0,
+                staleCheckpoint.minute.link.readBytes == 0 &&
+                staleCheckpoint.minute.link.writtenBytes == 0,
             "a checkpoint older than the history window is ignored")
 
         // The final checkpoint was consumed and the new epoch's baseline
@@ -1735,18 +1733,18 @@ private enum RotorFSPerformanceTests {
             transports: [], detail: nil))
         check(
             endedThenLive.state == .disconnected &&
-                endedThenLive.recentReadBytes == 100 &&
-                endedThenLive.recentWrittenBytes == 200 &&
-                endedThenLive.history.count == 1 &&
-                endedThenLive.history[0].sampledAtNanoseconds ==
+                endedThenLive.minute.link.readBytes == 100 &&
+                endedThenLive.minute.link.writtenBytes == 200 &&
+                endedThenLive.minute.link.points.count == 1 &&
+                endedThenLive.minute.link.points[0].sampledAtNanoseconds ==
                     1_500_000_000 &&
-                endedThenLive.history[0].readBytesPerSecond == 200,
+                endedThenLive.minute.link.points[0].readBytesPerSecond == 200,
             "the final checkpoint's segment reaches the history before the checkpoint is lost")
         endedThenLive.consume(RotorFSServicePerformanceSnapshot(
             sampledAtNanoseconds: 3_000_000_000,
             state: .unavailable, counters: [], transports: ["rdma"],
             detail: "Performance telemetry is unavailable for Renders."))
-        let endedHistory = endedThenLive.history
+        let endedHistory = endedThenLive.minute.link.points
         endedThenLive.consume(sample(
             at: 4_000_000_000,
             counters: [counter(
@@ -1759,17 +1757,17 @@ private enum RotorFSPerformanceTests {
                 endedThenLive.writeBytesPerSecond == 0 &&
                 endedThenLive.ratesByTrust == [firstTrust: .zero] &&
                 endedThenLive.unattributedRate == .zero &&
-                endedThenLive.recentReadBytes == 100 &&
-                endedThenLive.recentWrittenBytes == 200 &&
-                endedThenLive.history.count == endedHistory.count + 1 &&
-                endedThenLive.history.last?.sampledAtNanoseconds ==
+                endedThenLive.minute.link.readBytes == 100 &&
+                endedThenLive.minute.link.writtenBytes == 200 &&
+                endedThenLive.minute.link.points.count == endedHistory.count + 1 &&
+                endedThenLive.minute.link.points.last?.sampledAtNanoseconds ==
                     4_000_000_000 &&
-                endedThenLive.history.last?.readBytes == 0 &&
-                endedThenLive.history.last?.writtenBytes == 0 &&
-                endedThenLive.history.last?.readBytesPerSecond == 0 &&
-                endedThenLive.history.last?.writeBytesPerSecond == 0 &&
-                endedThenLive.history.last?.beginsEpoch == true &&
-                endedThenLive.history.dropLast().allSatisfy({
+                endedThenLive.minute.link.points.last?.readBytes == 0 &&
+                endedThenLive.minute.link.points.last?.writtenBytes == 0 &&
+                endedThenLive.minute.link.points.last?.readBytesPerSecond == 0 &&
+                endedThenLive.minute.link.points.last?.writeBytesPerSecond == 0 &&
+                endedThenLive.minute.link.points.last?.beginsEpoch == true &&
+                endedThenLive.minute.link.points.dropLast().allSatisfy({
                     !$0.beginsEpoch
                 }),
             "an ended source never bridges into a later live counter: the same source and session re-baseline with no delta, no rate, and no history bytes, and the re-baselined point begins a new epoch")
@@ -1788,11 +1786,11 @@ private enum RotorFSPerformanceTests {
                 endedThenLive.unattributedRate == .zero &&
                 endedThenLive.readBytesPerSecond == 50 &&
                 endedThenLive.writeBytesPerSecond == 75 &&
-                endedThenLive.recentReadBytes == 150 &&
-                endedThenLive.recentWrittenBytes == 275 &&
-                endedThenLive.history.last?.readBytes == 50 &&
-                endedThenLive.history.last?.readBytesPerSecond == 50 &&
-                endedThenLive.history.last?.beginsEpoch == false,
+                endedThenLive.minute.link.readBytes == 150 &&
+                endedThenLive.minute.link.writtenBytes == 275 &&
+                endedThenLive.minute.link.points.last?.readBytes == 50 &&
+                endedThenLive.minute.link.points.last?.readBytesPerSecond == 50 &&
+                endedThenLive.minute.link.points.last?.beginsEpoch == false,
             "the sample after the re-baseline is measured from the re-baseline alone, and continues its epoch")
 
         // A capture failure discards the checkpoints the Agent was
@@ -1827,12 +1825,12 @@ private enum RotorFSPerformanceTests {
                 discardedCheckpoints.writeBytesPerSecond == 0 &&
                 discardedCheckpoints.ratesByTrust == [firstTrust: .zero] &&
                 discardedCheckpoints.unattributedRate == .zero &&
-                discardedCheckpoints.recentReadBytes == 0 &&
-                discardedCheckpoints.recentWrittenBytes == 0 &&
-                discardedCheckpoints.history.last?.sampledAtNanoseconds ==
+                discardedCheckpoints.minute.link.readBytes == 0 &&
+                discardedCheckpoints.minute.link.writtenBytes == 0 &&
+                discardedCheckpoints.minute.link.points.last?.sampledAtNanoseconds ==
                     3_000_000_000 &&
-                discardedCheckpoints.history.last?.readBytes == 0 &&
-                discardedCheckpoints.history.allSatisfy({
+                discardedCheckpoints.minute.link.points.last?.readBytes == 0 &&
+                discardedCheckpoints.minute.link.points.allSatisfy({
                     !$0.beginsEpoch
                 }),
             "a sample whose checkpoints the Agent discarded strands every baseline: the counter after it re-baselines, charges nobody for the interval, and breaks no run")
@@ -1848,8 +1846,8 @@ private enum RotorFSPerformanceTests {
                     firstTrust: RotorFSPerformanceRate(
                         readBytesPerSecond: 500, writeBytesPerSecond: 400),
                 ] &&
-                discardedCheckpoints.recentReadBytes == 500 &&
-                discardedCheckpoints.recentWrittenBytes == 400,
+                discardedCheckpoints.minute.link.readBytes == 500 &&
+                discardedCheckpoints.minute.link.writtenBytes == 400,
             "the interval after the discarded checkpoints is measured from the re-baseline alone")
 
         // The other unavailable samples keep what the Agent held, so they
@@ -1879,9 +1877,9 @@ private enum RotorFSPerformanceTests {
                         readBytesPerSecond: 2_000,
                         writeBytesPerSecond: 3_000),
                 ] &&
-                keptCheckpoints.recentReadBytes == 4_000 &&
-                keptCheckpoints.recentWrittenBytes == 6_000 &&
-                keptCheckpoints.history.allSatisfy({ !$0.beginsEpoch }),
+                keptCheckpoints.minute.link.readBytes == 4_000 &&
+                keptCheckpoints.minute.link.writtenBytes == 6_000 &&
+                keptCheckpoints.minute.link.points.allSatisfy({ !$0.beginsEpoch }),
             "an unavailable sample that kept its checkpoints is no break: the counter after it measures the bytes that moved across it")
 
         // Only a snapshot that reports nothing discards the checkpoints
@@ -1954,19 +1952,19 @@ private enum RotorFSPerformanceTests {
                 endedThenLiveTogether.readBytesPerSecond == 0 &&
                 endedThenLiveTogether.writeBytesPerSecond == 0 &&
                 endedThenLiveTogether.ratesByTrust == [firstTrust: .zero] &&
-                endedThenLiveTogether.recentReadBytes == 100 &&
-                endedThenLiveTogether.recentWrittenBytes == 200 &&
-                endedThenLiveTogether.history.count == 3 &&
-                endedThenLiveTogether.history[1].sampledAtNanoseconds ==
+                endedThenLiveTogether.minute.link.readBytes == 100 &&
+                endedThenLiveTogether.minute.link.writtenBytes == 200 &&
+                endedThenLiveTogether.minute.link.points.count == 3 &&
+                endedThenLiveTogether.minute.link.points[1].sampledAtNanoseconds ==
                     2_000_000_000 &&
-                endedThenLiveTogether.history[1].readBytes == 100 &&
-                endedThenLiveTogether.history[1].readBytesPerSecond == 100 &&
-                endedThenLiveTogether.history[2].sampledAtNanoseconds ==
+                endedThenLiveTogether.minute.link.points[1].readBytes == 100 &&
+                endedThenLiveTogether.minute.link.points[1].readBytesPerSecond == 100 &&
+                endedThenLiveTogether.minute.link.points[2].sampledAtNanoseconds ==
                     3_000_000_000 &&
-                endedThenLiveTogether.history[2].readBytes == 0 &&
-                endedThenLiveTogether.history[2].readBytesPerSecond == 0 &&
-                !endedThenLiveTogether.history[1].beginsEpoch &&
-                endedThenLiveTogether.history[2].beginsEpoch,
+                endedThenLiveTogether.minute.link.points[2].readBytes == 0 &&
+                endedThenLiveTogether.minute.link.points[2].readBytesPerSecond == 0 &&
+                !endedThenLiveTogether.minute.link.points[1].beginsEpoch &&
+                endedThenLiveTogether.minute.link.points[2].beginsEpoch,
             "a final delivered with a live counter of the same session, and no checkpoint between them, keeps the final's segment and re-baselines the live counter into a new epoch")
 
         // The same pair inside one second: the old epoch's final lands at
@@ -1998,21 +1996,21 @@ private enum RotorFSPerformanceTests {
         check(
             returnedInsideTheFinalSecond.state == .idle &&
                 returnedInsideTheFinalSecond.readBytesPerSecond == 0 &&
-                returnedInsideTheFinalSecond.history.count == 2 &&
-                !returnedInsideTheFinalSecond.history[0].beginsEpoch &&
-                returnedInsideTheFinalSecond.history[1]
+                returnedInsideTheFinalSecond.minute.link.points.count == 2 &&
+                !returnedInsideTheFinalSecond.minute.link.points[0].beginsEpoch &&
+                returnedInsideTheFinalSecond.minute.link.points[1]
                     .sampledAtNanoseconds == 2_500_000_000 &&
-                returnedInsideTheFinalSecond.history[1].readBytes == 100 &&
-                returnedInsideTheFinalSecond.history[1]
+                returnedInsideTheFinalSecond.minute.link.points[1].readBytes == 100 &&
+                returnedInsideTheFinalSecond.minute.link.points[1]
                     .readBytesPerSecond == 100 &&
-                returnedInsideTheFinalSecond.history[1]
+                returnedInsideTheFinalSecond.minute.link.points[1]
                     .writeBytesPerSecond == 200 &&
-                returnedInsideTheFinalSecond.history[1].beginsEpoch,
+                returnedInsideTheFinalSecond.minute.link.points[1].beginsEpoch,
             "a session that returns inside the same second as the old epoch's final begins that second's epoch, keeping the final's own segment in it")
         // The Mac's own minute carries the same boundary: the final's
         // bytes are the link's, so only the live contribution reaches it.
         check(
-            returnedInsideTheFinalSecond.history(for: firstTrust).last?
+            returnedInsideTheFinalSecond.minute.byTrust[firstTrust]?.points.last?
                 .beginsEpoch == true,
             "the returning Mac's own history begins its epoch in that second too")
         returnedInsideTheFinalSecond.consume(sample(
@@ -2022,9 +2020,9 @@ private enum RotorFSPerformanceTests {
                 read: 500, write: 700, transport: "rdma", kind: .share,
                 trustID: firstTrust)]))
         check(
-            returnedInsideTheFinalSecond.history.count == 3 &&
-                returnedInsideTheFinalSecond.history[2].readBytes == 100 &&
-                !returnedInsideTheFinalSecond.history[2].beginsEpoch,
+            returnedInsideTheFinalSecond.minute.link.points.count == 3 &&
+                returnedInsideTheFinalSecond.minute.link.points[2].readBytes == 100 &&
+                !returnedInsideTheFinalSecond.minute.link.points[2].beginsEpoch,
             "the second after it continues the epoch the reconnection opened")
 
         // A whole connection inside one second — its epoch opened by the
@@ -2064,12 +2062,12 @@ private enum RotorFSPerformanceTests {
             ],
             transports: [], detail: nil))
         check(
-            wholeSessionInOneSecond.history.count == 2 &&
-                !wholeSessionInOneSecond.history[0].beginsEpoch &&
-                wholeSessionInOneSecond.history[1]
+            wholeSessionInOneSecond.minute.link.points.count == 2 &&
+                !wholeSessionInOneSecond.minute.link.points[0].beginsEpoch &&
+                wholeSessionInOneSecond.minute.link.points[1]
                     .sampledAtNanoseconds == 3_800_000_000 &&
-                wholeSessionInOneSecond.history[1].readBytes == 300 &&
-                wholeSessionInOneSecond.history[1].beginsEpoch,
+                wholeSessionInOneSecond.minute.link.points[1].readBytes == 300 &&
+                wholeSessionInOneSecond.minute.link.points[1].beginsEpoch,
             "a session that connected and ended inside one second begins that second's epoch from its own checkpoint")
 
         // An unobserved link drops and comes back between two five-second
@@ -2099,15 +2097,15 @@ private enum RotorFSPerformanceTests {
                 read: 0, write: 0, transport: "rdma", kind: .share,
                 trustID: secondTrust)]))
         check(
-            reconnected.history.count == 3 &&
-                reconnected.history[1].sampledAtNanoseconds ==
+            reconnected.minute.link.points.count == 3 &&
+                reconnected.minute.link.points[1].sampledAtNanoseconds ==
                     1_000_000_000 &&
-                reconnected.history[1].readBytes == 1_000 &&
-                !reconnected.history[0].beginsEpoch &&
-                !reconnected.history[1].beginsEpoch &&
-                reconnected.history[2].sampledAtNanoseconds ==
+                reconnected.minute.link.points[1].readBytes == 1_000 &&
+                !reconnected.minute.link.points[0].beginsEpoch &&
+                !reconnected.minute.link.points[1].beginsEpoch &&
+                reconnected.minute.link.points[2].sampledAtNanoseconds ==
                     5_000_000_000 &&
-                reconnected.history[2].beginsEpoch,
+                reconnected.minute.link.points[2].beginsEpoch,
             "a session that begins after the link reported nothing connected opens a new epoch, four seconds after the final checkpoint of the last one")
         reconnected.consume(sample(
             at: 6_000_000_000,
@@ -2122,10 +2120,10 @@ private enum RotorFSPerformanceTests {
                 read: 600, write: 800, transport: "rdma", kind: .share,
                 trustID: secondTrust)]))
         check(
-            reconnected.history.count == 5 &&
-                reconnected.history[3].readBytesPerSecond == 300 &&
-                reconnected.history[4].readBytesPerSecond == 300 &&
-                reconnected.history.filter({ $0.beginsEpoch }).count == 1,
+            reconnected.minute.link.points.count == 5 &&
+                reconnected.minute.link.points[3].readBytesPerSecond == 300 &&
+                reconnected.minute.link.points[4].readBytesPerSecond == 300 &&
+                reconnected.minute.link.points.filter({ $0.beginsEpoch }).count == 1,
             "a continuous series never begins an epoch: the one boundary is the point that followed the downtime")
 
         // The plainest disconnect the Agent reports: nothing connected and
@@ -2150,12 +2148,12 @@ private enum RotorFSPerformanceTests {
                 read: 0, write: 0, transport: "rdma", kind: .share,
                 trustID: secondTrust)]))
         check(
-            silentDrop.history.count == 3 &&
-                !silentDrop.history[0].beginsEpoch &&
-                !silentDrop.history[1].beginsEpoch &&
-                silentDrop.history[2].sampledAtNanoseconds ==
+            silentDrop.minute.link.points.count == 3 &&
+                !silentDrop.minute.link.points[0].beginsEpoch &&
+                !silentDrop.minute.link.points[1].beginsEpoch &&
+                silentDrop.minute.link.points[2].sampledAtNanoseconds ==
                     5_000_000_000 &&
-                silentDrop.history[2].beginsEpoch,
+                silentDrop.minute.link.points[2].beginsEpoch,
             "a disconnected sample carrying no counter at all ends the epoch: the session that follows it begins a new one")
 
         // The same silent drop, and the counter that returns names the
@@ -2179,13 +2177,13 @@ private enum RotorFSPerformanceTests {
                 read: 4_000, write: 6_000, transport: "rdma", kind: .share,
                 trustID: firstTrust)]))
         check(
-            silentDropSameSession.history.count == 3 &&
-                silentDropSameSession.history[2].beginsEpoch &&
-                silentDropSameSession.history[2].readBytes == 0 &&
-                silentDropSameSession.history[2].writtenBytes == 0 &&
-                silentDropSameSession.history[2].readBytesPerSecond == 0 &&
-                silentDropSameSession.recentReadBytes == 0 &&
-                silentDropSameSession.recentWrittenBytes == 0 &&
+            silentDropSameSession.minute.link.points.count == 3 &&
+                silentDropSameSession.minute.link.points[2].beginsEpoch &&
+                silentDropSameSession.minute.link.points[2].readBytes == 0 &&
+                silentDropSameSession.minute.link.points[2].writtenBytes == 0 &&
+                silentDropSameSession.minute.link.points[2].readBytesPerSecond == 0 &&
+                silentDropSameSession.minute.link.readBytes == 0 &&
+                silentDropSameSession.minute.link.writtenBytes == 0 &&
                 silentDropSameSession.readBytesPerSecond == 0 &&
                 silentDropSameSession.ratesByTrust == [firstTrust: .zero],
             "a counter that returns after the link reported nothing connected re-baselines, even naming the session that was live before it, and begins a new epoch")
@@ -2196,10 +2194,10 @@ private enum RotorFSPerformanceTests {
                 read: 4_500, write: 6_500, transport: "rdma", kind: .share,
                 trustID: firstTrust)]))
         check(
-            silentDropSameSession.history.count == 4 &&
-                !silentDropSameSession.history[3].beginsEpoch &&
-                silentDropSameSession.history[3].readBytes == 500 &&
-                silentDropSameSession.history[3].readBytesPerSecond == 500,
+            silentDropSameSession.minute.link.points.count == 4 &&
+                !silentDropSameSession.minute.link.points[3].beginsEpoch &&
+                silentDropSameSession.minute.link.points[3].readBytes == 500 &&
+                silentDropSameSession.minute.link.points[3].readBytesPerSecond == 500,
             "the sample after that re-baseline is measured from the re-baseline alone")
 
         // The link returns inside the second the poller reported it gone:
@@ -2224,11 +2222,11 @@ private enum RotorFSPerformanceTests {
                 read: 0, write: 0, transport: "rdma", kind: .share,
                 trustID: secondTrust)]))
         check(
-            returnedSameSecond.history.count == 2 &&
-                !returnedSameSecond.history[0].beginsEpoch &&
-                returnedSameSecond.history[1].sampledAtNanoseconds ==
+            returnedSameSecond.minute.link.points.count == 2 &&
+                !returnedSameSecond.minute.link.points[0].beginsEpoch &&
+                returnedSameSecond.minute.link.points[1].sampledAtNanoseconds ==
                     5_400_000_000 &&
-                returnedSameSecond.history[1].beginsEpoch,
+                returnedSameSecond.minute.link.points[1].beginsEpoch,
             "a link that returns in the same second as the report of its loss still begins a new epoch there")
 
         // The link returns and the share's first session is checkpointed
@@ -2264,17 +2262,17 @@ private enum RotorFSPerformanceTests {
                         writeBytesPerSecond: 500_000),
                 ] &&
                 checkpointAfterDrop.unattributedRate == .zero &&
-                checkpointAfterDrop.recentReadBytes == 1_000_000 &&
-                checkpointAfterDrop.recentWrittenBytes == 500_000 &&
-                checkpointAfterDrop.history.count == 2 &&
-                !checkpointAfterDrop.history[0].beginsEpoch &&
-                checkpointAfterDrop.history[1].sampledAtNanoseconds ==
+                checkpointAfterDrop.minute.link.readBytes == 1_000_000 &&
+                checkpointAfterDrop.minute.link.writtenBytes == 500_000 &&
+                checkpointAfterDrop.minute.link.points.count == 2 &&
+                !checkpointAfterDrop.minute.link.points[0].beginsEpoch &&
+                checkpointAfterDrop.minute.link.points[1].sampledAtNanoseconds ==
                     3_000_000_000 &&
-                checkpointAfterDrop.history[1].readBytes == 1_000_000 &&
-                checkpointAfterDrop.history[1].writtenBytes == 500_000 &&
-                checkpointAfterDrop.history[1].readBytesPerSecond ==
+                checkpointAfterDrop.minute.link.points[1].readBytes == 1_000_000 &&
+                checkpointAfterDrop.minute.link.points[1].writtenBytes == 500_000 &&
+                checkpointAfterDrop.minute.link.points[1].readBytesPerSecond ==
                     1_000_000 &&
-                checkpointAfterDrop.history[1].beginsEpoch,
+                checkpointAfterDrop.minute.link.points[1].beginsEpoch,
             "a live counter measured from the checkpoint of its own new session keeps that interval's rate and bytes, and begins the epoch there")
         checkpointAfterDrop.consume(sample(
             at: 4_000_000_000,
@@ -2286,11 +2284,11 @@ private enum RotorFSPerformanceTests {
             checkpointAfterDrop.state == .active &&
                 checkpointAfterDrop.readBytesPerSecond == 500_000 &&
                 checkpointAfterDrop.writeBytesPerSecond == 300_000 &&
-                checkpointAfterDrop.recentReadBytes == 1_500_000 &&
-                checkpointAfterDrop.recentWrittenBytes == 800_000 &&
-                checkpointAfterDrop.history.count == 3 &&
-                !checkpointAfterDrop.history[2].beginsEpoch &&
-                checkpointAfterDrop.history[2].readBytes == 500_000,
+                checkpointAfterDrop.minute.link.readBytes == 1_500_000 &&
+                checkpointAfterDrop.minute.link.writtenBytes == 800_000 &&
+                checkpointAfterDrop.minute.link.points.count == 3 &&
+                !checkpointAfterDrop.minute.link.points[2].beginsEpoch &&
+                checkpointAfterDrop.minute.link.points[2].readBytes == 500_000,
             "the sample after that continues the new epoch")
 
         // A checkpoint whose own segment spans the report instead: its
@@ -2326,16 +2324,16 @@ private enum RotorFSPerformanceTests {
             checkpointSpansDrop.state == .active &&
                 checkpointSpansDrop.readBytesPerSecond == 250 &&
                 checkpointSpansDrop.writeBytesPerSecond == 300 &&
-                checkpointSpansDrop.recentReadBytes == 500 &&
-                checkpointSpansDrop.recentWrittenBytes == 600 &&
-                checkpointSpansDrop.history.count == 3 &&
-                !checkpointSpansDrop.history[0].beginsEpoch &&
-                !checkpointSpansDrop.history[1].beginsEpoch &&
-                checkpointSpansDrop.history[2].sampledAtNanoseconds ==
+                checkpointSpansDrop.minute.link.readBytes == 500 &&
+                checkpointSpansDrop.minute.link.writtenBytes == 600 &&
+                checkpointSpansDrop.minute.link.points.count == 3 &&
+                !checkpointSpansDrop.minute.link.points[0].beginsEpoch &&
+                !checkpointSpansDrop.minute.link.points[1].beginsEpoch &&
+                checkpointSpansDrop.minute.link.points[2].sampledAtNanoseconds ==
                     4_000_000_000 &&
-                checkpointSpansDrop.history[2].readBytes == 500 &&
-                checkpointSpansDrop.history[2].readBytesPerSecond == 250 &&
-                checkpointSpansDrop.history[2].beginsEpoch,
+                checkpointSpansDrop.minute.link.points[2].readBytes == 500 &&
+                checkpointSpansDrop.minute.link.points[2].readBytesPerSecond == 250 &&
+                checkpointSpansDrop.minute.link.points[2].beginsEpoch,
             "a checkpoint recorded after the report of nothing connected, from a baseline taken before it, moves no bytes across the downtime and opens the new epoch for the counter that follows it")
 
         // A reconnection whose whole return lands in one second: the
@@ -2378,20 +2376,20 @@ private enum RotorFSPerformanceTests {
             returnWithinOneSecond.state == .active &&
                 returnWithinOneSecond.readBytesPerSecond == 10_000 &&
                 returnWithinOneSecond.writeBytesPerSecond == 5_000 &&
-                returnWithinOneSecond.recentReadBytes == 4_000 &&
-                returnWithinOneSecond.recentWrittenBytes == 2_000 &&
-                returnWithinOneSecond.history.count == 3 &&
-                !returnWithinOneSecond.history[0].beginsEpoch &&
-                !returnWithinOneSecond.history[1].beginsEpoch &&
-                returnWithinOneSecond.history[2].sampledAtNanoseconds ==
+                returnWithinOneSecond.minute.link.readBytes == 4_000 &&
+                returnWithinOneSecond.minute.link.writtenBytes == 2_000 &&
+                returnWithinOneSecond.minute.link.points.count == 3 &&
+                !returnWithinOneSecond.minute.link.points[0].beginsEpoch &&
+                !returnWithinOneSecond.minute.link.points[1].beginsEpoch &&
+                returnWithinOneSecond.minute.link.points[2].sampledAtNanoseconds ==
                     2_900_000_000 &&
-                returnWithinOneSecond.history[2].readBytes == 4_000 &&
-                returnWithinOneSecond.history[2].writtenBytes == 2_000 &&
-                returnWithinOneSecond.history[2].readBytesPerSecond ==
+                returnWithinOneSecond.minute.link.points[2].readBytes == 4_000 &&
+                returnWithinOneSecond.minute.link.points[2].writtenBytes == 2_000 &&
+                returnWithinOneSecond.minute.link.points[2].readBytesPerSecond ==
                     8_000 &&
-                returnWithinOneSecond.history[2].writeBytesPerSecond ==
+                returnWithinOneSecond.minute.link.points[2].writeBytesPerSecond ==
                     4_000 &&
-                returnWithinOneSecond.history[2].beginsEpoch,
+                returnWithinOneSecond.minute.link.points[2].beginsEpoch,
             "two checkpoints of the returning session and the live counter that follows them, all inside one second, still begin that second's epoch")
         returnWithinOneSecond.consume(sample(
             at: 3_900_000_000,
@@ -2401,11 +2399,11 @@ private enum RotorFSPerformanceTests {
                 kind: .share, trustID: firstTrust)]))
         check(
             returnWithinOneSecond.readBytesPerSecond == 6_000 &&
-                returnWithinOneSecond.history.count == 4 &&
-                returnWithinOneSecond.history[3].readBytes == 6_000 &&
-                returnWithinOneSecond.history[3].readBytesPerSecond ==
+                returnWithinOneSecond.minute.link.points.count == 4 &&
+                returnWithinOneSecond.minute.link.points[3].readBytes == 6_000 &&
+                returnWithinOneSecond.minute.link.points[3].readBytesPerSecond ==
                     6_000 &&
-                !returnWithinOneSecond.history[3].beginsEpoch,
+                !returnWithinOneSecond.minute.link.points[3].beginsEpoch,
             "the second after that reconnection continues its epoch rather than beginning another")
 
         // Two shares are lost together and come back a sample apart. The
@@ -2437,11 +2435,11 @@ private enum RotorFSPerformanceTests {
                 trustID: firstTrust)]))
         check(
             staggeredReturn.readBytesPerSecond == 0 &&
-                staggeredReturn.recentReadBytes == 0 &&
-                staggeredReturn.history.count == 3 &&
-                staggeredReturn.history[2].sampledAtNanoseconds ==
+                staggeredReturn.minute.link.readBytes == 0 &&
+                staggeredReturn.minute.link.points.count == 3 &&
+                staggeredReturn.minute.link.points[2].sampledAtNanoseconds ==
                     2_000_000_000 &&
-                staggeredReturn.history[2].beginsEpoch,
+                staggeredReturn.minute.link.points[2].beginsEpoch,
             "the first share back re-baselines and begins the new epoch")
         staggeredReturn.consume(sample(
             at: 3_000_000_000,
@@ -2464,14 +2462,14 @@ private enum RotorFSPerformanceTests {
                         writeBytesPerSecond: 100),
                     secondTrust: .zero,
                 ] &&
-                staggeredReturn.recentReadBytes == 200 &&
-                staggeredReturn.recentWrittenBytes == 100 &&
-                staggeredReturn.history.count == 4 &&
-                staggeredReturn.history[3].sampledAtNanoseconds ==
+                staggeredReturn.minute.link.readBytes == 200 &&
+                staggeredReturn.minute.link.writtenBytes == 100 &&
+                staggeredReturn.minute.link.points.count == 4 &&
+                staggeredReturn.minute.link.points[3].sampledAtNanoseconds ==
                     3_000_000_000 &&
-                staggeredReturn.history[3].readBytes == 200 &&
-                staggeredReturn.history[3].readBytesPerSecond == 200 &&
-                !staggeredReturn.history[3].beginsEpoch,
+                staggeredReturn.minute.link.points[3].readBytes == 200 &&
+                staggeredReturn.minute.link.points[3].readBytesPerSecond == 200 &&
+                !staggeredReturn.minute.link.points[3].beginsEpoch,
             "a share that returns a sample after the first still re-baselines: its bytes never cross the downtime, and the second it lands in is no boundary because the other share carried on through it")
 
         check(
@@ -2500,7 +2498,7 @@ private enum RotorFSPerformanceTests {
             sampledAtNanoseconds: 1_000_000_000,
             state: .disconnected, counters: [], transports: [], detail: nil))
         check(
-            frozen.history.count == 1,
+            frozen.minute.link.points.count == 1,
             "a disconnected sample leaves one zero point in the history")
         // The model prunes against CLOCK_MONOTONIC_RAW, which counts from
         // boot, so a sample stamped at its first second is past the minute
@@ -2510,7 +2508,7 @@ private enum RotorFSPerformanceTests {
         check(frozen.observerCount == 1, "the first observer is counted")
         if awake >= 62_000_000_000 {
             check(
-                frozen.history.isEmpty,
+                frozen.minute.link.points.isEmpty,
                 "the first observer expires the history the idle poller left behind")
         } else {
             print("Skipped the first observer's expiry: this Mac has been awake for under 62 seconds, so no sample can be older than the model's minute yet")
@@ -2576,7 +2574,7 @@ private enum RotorFSPerformanceTests {
         await monitorTask.value
         check(
             cancellation.values == (count: 1, sawCancellation: true) &&
-                canceledMonitor.state == .loading && canceledMonitor.history.isEmpty,
+                canceledMonitor.state == .loading && canceledMonitor.minute.link.points.isEmpty,
             "a canceled monitor cancels its worker and rejects a late fetch result")
 
         testMonitoringRanges()
@@ -2617,8 +2615,8 @@ private enum RotorFSPerformanceTests {
                 (projection.byTrust[peer]?.points.count ?? 0) <= 241,
                 "an hour has bounded rendering work")
         }
-        check(recorder.history.count <= 61 && recorder.recentReadBytes == 9000,
-            "Map and Activity retain their separate minute")
+        check(recorder.minute.link.points.count <= 61 && recorder.minute.link.readBytes == 9000,
+            "the live minute stays separate from the hour the ranges read")
         check(recorder.projection(seconds: 42).seconds == 60,
             "unsupported wire ranges use the default minute")
 
@@ -2639,8 +2637,9 @@ private enum RotorFSPerformanceTests {
         let reopened = RotorFSPerformanceModel()
         reopened.consume(decoded)
         check(reopened.monitoring?.link.readBytes == 540_000 &&
-            reopened.recentReadBytes == 9000 && reopened.readBytesPerSecond == 150,
-            "a newly opened UI hydrates hour history, separate minute totals, and current speed over the wire")
+            reopened.historyWindowEndNanoseconds == decoded.minute?.endNanoseconds &&
+            reopened.readBytesPerSecond == 150,
+            "a newly opened UI hydrates hour history, the minute's end, and current speed over the wire")
         reopened.markPollingFailure("fixture failure", sampledAtNanoseconds: 4610_000_000_000)
         check(reopened.monitoring == nil && reopened.readBytesPerSecond == 0,
             "a failed UI fetch cannot leave an old range or speed labelled current")
@@ -2656,22 +2655,20 @@ private enum RotorFSPerformanceTests {
                 readBytesPerSecond: 0, writeBytesPerSecond: 0))
         let resumed = RotorFSPerformanceModel()
         resumed.consume(disconnectedReply)
-        check(resumed.monitoring != nil && resumed.recentReadBytes == 9000,
-            "the disconnected Agent reply retains its last measured windows")
+        check(resumed.monitoring != nil,
+            "the disconnected Agent reply retains its last measured window")
         resumed.beginObserving()
-        check(resumed.monitoring == nil && resumed.recentReadBytes == 0 &&
-            resumed.recentWrittenBytes == 0 && resumed.history.isEmpty &&
-            resumed.historyByTrust.isEmpty,
-            "the first observer clears frozen Agent windows before the next request completes")
+        check(resumed.monitoring == nil,
+            "the first observer clears the frozen Agent window before the next request completes")
         resumed.consume(disconnectedReply)
         resumed.beginObserving()
-        check(resumed.monitoring != nil && resumed.recentReadBytes == 9000,
-            "an additional observer preserves the refreshed Agent windows")
+        check(resumed.monitoring != nil,
+            "an additional observer preserves the refreshed Agent window")
         resumed.endObserving()
         resumed.endObserving()
         resumed.beginObserving()
-        check(resumed.monitoring == nil && resumed.recentReadBytes == 0,
-            "resuming after all observers leave invalidates the projections again")
+        check(resumed.monitoring == nil,
+            "resuming after all observers leave invalidates the projection again")
 
         // The range boundary cuts a 1.5-second measured interval: exclude
         // it wholly instead of inventing the bytes in its final half second.
@@ -2793,4 +2790,10 @@ private enum RotorFSPerformanceTests {
     ) {
         guard condition() else { fatalError("Failed: \(message)") }
     }
+}
+
+/// The minute the Agent sends the App, as the model projects it from its
+/// own samples.
+extension RotorFSPerformanceModel {
+    fileprivate var minute: RotorFSMonitoringHistory { projection(seconds: 60) }
 }

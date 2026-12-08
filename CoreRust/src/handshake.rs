@@ -1,21 +1,43 @@
 //! Client authentication, fixed-transport handshake, lane admission and the
-//! metadata sibling. The reader's identity, the control socket, its watch, the
-//! verbs and the broker requests are the core's own; native keeps the RDMA
-//! route and the owner's custody and builds lane readers (RotorFSReaderNativeIO).
-//! Every entry here runs under the reader's monitor, and no mutable Rust state
-//! reference spans a callback or teardown.
+//! metadata sibling. The reader's identity, the control socket, its watch
+//! and the broker requests are the core's own; native keeps the RDMA route
+//! and builds lane readers (RotorFSReaderNativeIO). Every entry here runs
+//! under the reader's monitor, and no mutable Rust state reference spans a
+//! callback or teardown.
+//!
+//! An RDMA lane attaches to the link the Agent made, which its credential
+//! names with the region the lane shares with the Agent. The handshake maps
+//! the region before it sends its hello, which carries Attach and the
+//! link's ID. The config must name that link, and any channel. The lane
+//! creates no queue pair and proves no route: the server answers Accepted
+//! at once, with no nonce. The Agent, whose relay the config passes, binds
+//! the lane's channel to the region before it lets Accepted through. With
+//! Accepted's first byte the relay passes the slab of the lane's link, the
+//! end of the Agent's pipe that the lane keeps while it maps that slab, and
+//! the folder's bell; the lane's port takes them (cells/port.rs). A write
+//! lane's relay passes the bell alone. The handshake ends once the region
+//! reads attached, which it waits for until `verbs::TIMEOUT` seconds after
+//! its hello. A credential for an RDMA lane that names no region is refused
+//! with EPROTO before anything is sent.
+//!
+//! The Agent watches the lane's link, and the lane learns from its region
+//! that it lost its transport. Which link's peer went, and when, each
+//! process notes for itself: an attaching lane's handshake starts the link
+//! watcher of this process (link_watch.rs) before it maps its region, so a
+//! session over more than one link can tell a pulled cable, with another
+//! left to carry the folder, from any other failure (Reader::lane_lost).
 use crate::{
     big_endian::{put_u32, u32_at},
     broker::{self, Credential},
+    cells::port::Port,
     file_state::Object,
     protocol,
-    reader::{Bytes, Config, Failure, Lane, NativeFailure, Reader, Route, Text, export},
+    reader::{Bytes, Config, Failure, Lane, NativeFailure, Reader, Route, Shared, Text, export},
 };
 use std::{
-    ffi::{CStr, CString, c_int},
-    os::fd::IntoRawFd,
+    ffi::{CStr, c_int},
+    os::fd::{IntoRawFd, OwnedFd},
     ptr,
-    sync::{Mutex, PoisonError},
 };
 /// What a handshake asks the server for: the share and trust it names, the
 /// route, a lane's parent session, and the access and transport.
@@ -27,6 +49,9 @@ pub(crate) struct Input {
     pub(crate) server: Bytes,
     pub(crate) parent_id: Bytes,
     pub(crate) parent_secret: Bytes,
+    /// The region an RDMA lane shares with the Agent, as its credential
+    /// named it, with the Agent's link the lane attaches to.
+    pub(crate) region: Shared,
     pub(crate) count: u32,
     pub(crate) index: u32,
     pub(crate) trust_present: bool,
@@ -34,6 +59,9 @@ pub(crate) struct Input {
     pub(crate) device_present: bool,
     pub(crate) tcp: bool,
     pub(crate) write: bool,
+    /// The lane is a write lane of its parent session: `count` counts the
+    /// session's write lanes, from 1, and `index` is its number among them.
+    pub(crate) write_lane: bool,
 }
 fn equal(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len()
@@ -43,67 +71,62 @@ fn equal(left: &[u8], right: &[u8]) -> bool {
             .fold(0, |difference, (a, b)| difference | (a ^ b))
             == 0
 }
-/// What an endpoint that could not be created reports, by the step that
-/// failed; a device that cannot serve is named as `device`, the one asked for.
-fn setup_failure(setup: &crate::endpoint::Setup, device: Option<&CStr>) -> Failure {
-    const ALLOCATION: [&CStr; 10] = [
-        c"RDMA allocation failed at stage 0",
-        c"RDMA allocation failed at stage 1",
-        c"RDMA allocation failed at stage 2",
-        c"RDMA allocation failed at stage 3",
-        c"RDMA allocation failed at stage 4",
-        c"RDMA allocation failed at stage 5",
-        c"RDMA allocation failed at stage 6",
-        c"RDMA allocation failed at stage 7",
-        c"RDMA allocation failed at stage 8",
-        c"RDMA allocation failed at stage 9",
-    ];
-    let message = match setup.stage {
-        1 => c"prior RDMA resources have not completed teardown",
-        2 => c"ibv_get_device_list failed",
-        3 => selected_device(device),
-        5 => ALLOCATION
-            .get(setup.created.stage as usize)
-            .copied()
-            .unwrap_or(c"RDMA allocation failed"),
-        _ => c"invalid RDMA buffer geometry",
-    };
-    Failure::new(message, setup.error)
+/// Whether `accepted` is the record a server answers an attaching hello
+/// with once the lane's channel is open on its link: a proof's Accepted for
+/// the route between `client` and `server`, with no nonce, since no queue
+/// pair was proved (server/connection.rs, `attached`). `protocol::rdma_proof`
+/// takes only a record with a nonce, which a proved queue pair's has.
+fn attach_accepted(accepted: &[u8; 80], client: &[u8], server: &[u8]) -> bool {
+    u32_at(accepted, 0) as u64 == protocol::TLShareRDMAProofMagic as u64
+        && u32_at(accepted, 4) as u64 == protocol::TLShareRDMAProofVersion as u64
+        && u32_at(accepted, 8) as u64 == protocol::TLShareRDMAProofAccepted as u64
+        && u32_at(accepted, 12) == 0
+        && accepted[16..48].iter().all(|&b| b == 0)
+        && protocol::gid_valid(client)
+        && protocol::gid_valid(server)
+        && equal(&accepted[48..64], client)
+        && equal(&accepted[64..80], server)
 }
-/// The words for a selected device that cannot serve, naming `device`. Each
-/// name's words are made once and kept for the life of the process, so they
-/// are static text like every other failure's; a Mac has a handful of RDMA
-/// devices, and past `NAMED` distinct names the words name none.
-fn selected_device(device: Option<&CStr>) -> &'static CStr {
-    const UNNAMED: &CStr =
-        c"Selected RDMA device is inactive, inaccessible, or its GID is changed or ambiguous";
-    const NAMED: usize = 32;
-    static NAMES: Mutex<Vec<&'static CStr>> = Mutex::new(Vec::new());
-    let Some(text) = device.and_then(|device| {
-        CString::new(format!(
-            "Selected RDMA device '{}' is inactive, inaccessible, or its GID is changed or ambiguous",
-            device.to_string_lossy()
-        ))
-        .ok()
-    }) else {
-        return UNNAMED;
-    };
-    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(known) = names.iter().find(|known| **known == text.as_c_str()) {
-        return known;
+/// Whether a config's `channel` and `link` are those of a session over TCP,
+/// which has neither, or of an RDMA lane that attaches to the link `named`:
+/// a channel number, whatever it is, and that link's ID.
+fn placed(channel: u32, link: &[u8; 16], named: Option<&[u8; 16]>) -> bool {
+    match named {
+        None => channel == 0 && *link == [0; 16],
+        Some(named) => channel != 0 && *link != [0; 16] && equal(link, named),
     }
-    if names.len() >= NAMED {
-        return UNNAMED;
-    }
-    let text: &'static CStr = Box::leak(text.into_boxed_c_str());
-    names.push(text);
-    text
+}
+// A region's name fits a credential's field for it with its terminator.
+const _: () = assert!(
+    crate::region::TLRegionNameBytes as usize + 1
+        == broker::TLConnectionBrokerRegionNameBytes as usize
+);
+/// The region `region` names, mapped: the port of a lane that attaches.
+fn map(region: &Shared) -> Result<Port, Failure> {
+    let failed = |code| Failure::new(c"shared lane region is unavailable", code);
+    let name = CStr::from_bytes_until_nul(&region.name).map_err(|_| failed(libc::EINVAL))?;
+    let bytes = usize::try_from(region.bytes).map_err(|_| failed(libc::EINVAL))?;
+    Port::map(name, bytes).map_err(failed)
 }
 struct Handshake<'a> {
     reader: &'a Reader,
     input: Input,
 }
 impl Handshake<'_> {
+    /// Reads all of `bytes` from the control socket, untimed, as `transfer`
+    /// does, and keeps the descriptor that came with the first of them, if
+    /// one did: whether the read succeeded, and that descriptor.
+    fn receive_rights(&self, bytes: &mut [u8]) -> (bool, Vec<OwnedFd>) {
+        // SAFETY: the reader's control, which the monitor keeps for the
+        // whole of the synchronous read, or none.
+        match unsafe { self.reader.client().control.as_ref() } {
+            Some(control) => {
+                let (code, rights) = control.receive_rights(bytes, None);
+                (code == 0, rights)
+            }
+            None => (false, Vec::new()),
+        }
+    }
     fn transfer(&self, bytes: &mut [u8], writing: bool, deadline: Option<f64>) -> bool {
         // SAFETY: an initialized local record retained throughout the
         // synchronous transfer, exclusively borrowed for a read.
@@ -134,7 +157,12 @@ impl Handshake<'_> {
             || i.count as u64 > protocol::TLShareMaximumReadLanes as u64
             || i.index >= i.count
             || (i.count > 1 && i.tcp)
-            || (i.index > 0 && (i.parent_id.length != 16 || i.parent_secret.length != 32))
+            // A lane that joins a session carries its ID and secret: every
+            // read lane but the first, and every write lane, which writes
+            // and runs over RDMA.
+            || ((i.index > 0 || i.write_lane)
+                && (i.parent_id.length != 16 || i.parent_secret.length != 32))
+            || (i.write_lane && (i.tcp || !i.write))
         {
             return Err(Failure::new(
                 c"invalid trust or share identity",
@@ -150,6 +178,29 @@ impl Handshake<'_> {
         {
             return Err(Failure::new(c"invalid selected RDMA route", libc::EPROTO));
         }
+        // An RDMA lane attaches to the Agent's link, which its credential
+        // names with the region the two share: a credential that names
+        // none is refused. The lane maps the region before its hello, since
+        // the Agent unlinks the region's name once the server's config
+        // binds the lane's channel.
+        let attaching = !i.tcp;
+        let port = if attaching {
+            if !i.region.present() || i.region.link == [0; 16] {
+                return Err(Failure::new(c"invalid shared lane region", libc::EPROTO));
+            }
+            // The lane's link and its queue pair are the Agent's, and the
+            // Agent's link watcher is in the Agent's process. This process
+            // notes for itself which link's peer goes, and when, from the
+            // lane's first step on: a session over more than one link asks
+            // for it once it failed (Reader::lane_lost).
+            crate::link_watch::start();
+            Some(map(&i.region)?)
+        } else {
+            None
+        };
+        // An attaching lane waits until then for the Agent to bind its
+        // channel: a time from its hello.
+        let attach_deadline = crate::control::monotonic() + crate::verbs::TIMEOUT;
         let mut hello = [0; size_of::<protocol::TLShareHelloWire>()];
         put_u32(&mut hello, 0, protocol::TLShareHelloMagic as u32);
         put_u32(&mut hello, 4, protocol::TLShareProtocolVersion as u32);
@@ -161,16 +212,24 @@ impl Handshake<'_> {
             protocol::TLShareFlagBulkTCP as u64
         } else {
             0
-        } | if i.count > 1 {
+        } | if i.write_lane {
+            protocol::TLShareFlagWriteLane as u64
+        } else if i.count > 1 {
             protocol::TLShareFlagStripedRead as u64
+        } else {
+            0
+        } | if attaching {
+            protocol::TLShareFlagAttach as u64
         } else {
             0
         };
         put_u32(&mut hello, 8, flags as u32);
+        // A session's read lanes are counted from two, and its write lanes
+        // from one.
         put_u32(
             &mut hello,
             12,
-            if i.count > 1 {
+            if i.count > 1 || i.write_lane {
                 (i.count << 16) | i.index
             } else {
                 0
@@ -178,13 +237,18 @@ impl Handshake<'_> {
         );
         hello[16..32].copy_from_slice(&i.share);
         hello[32..48].copy_from_slice(&i.trust);
-        if i.index > 0 {
+        if i.index > 0 || i.write_lane {
             hello[48..64].copy_from_slice(&i.parent_id.bytes[..16]);
             hello[64..96].copy_from_slice(&i.parent_secret.bytes);
         }
         if !i.tcp {
             hello[96..112].copy_from_slice(&i.client.bytes[..16]);
             hello[112..128].copy_from_slice(&i.server.bytes[..16]);
+        }
+        if attaching {
+            // The link the lane attaches to, which only an attaching hello
+            // names.
+            hello[128..144].copy_from_slice(&i.region.link);
         }
         let mut config = [0; size_of::<protocol::TLShareConfigWire>()];
         if !self.transfer(&mut hello, true, None)
@@ -205,6 +269,8 @@ impl Handshake<'_> {
             u32_at(&config, 28),
         );
         let transport = u32_at(&config, 116) as u64;
+        let channel = u32_at(&config, 120);
+        let link: [u8; 16] = config[36..52].try_into().unwrap();
         // SAFETY: owned scalar fields under the reader monitor. Preserve
         // publication order on rejected configurations as well as successful
         // initialization.
@@ -214,16 +280,34 @@ impl Handshake<'_> {
             state.depth = depth;
             state.retries = retries;
         };
+        // An RDMA lane's messages are cells of one length, and each end
+        // keeps a fixed number of receives posted for them; a TCP session's
+        // config names the frames TCP carries.
+        let (cell, receives) = if i.tcp {
+            (
+                protocol::TLShareSlotBytes as u64,
+                protocol::TLShareDepth as u64,
+            )
+        } else {
+            (
+                protocol::TLShareCellBytes as u64,
+                protocol::TLShareCellReceiveDepth as u64,
+            )
+        };
         if status != 0
             || name_length == 0
             || name_length > 64
-            || slot as u64 != protocol::TLShareSlotBytes as u64
-            || depth as u64 != protocol::TLShareDepth as u64
+            || slot as u64 != cell
+            || depth as u64 != receives
             || retries == 0
             || retries as u64 > protocol::TLShareMaximumRetries as u64
             || ack as u64 != protocol::TLShareAckEveryBatches as u64
             || !equal(&config[124..140], &i.share)
             || !equal(&config[140..156], &i.trust)
+            // An RDMA lane is on the link its credential named, on
+            // whichever channel the server drew, and a TCP session has
+            // neither.
+            || !placed(channel, &link, attaching.then_some(&i.region.link))
             || transport
                 != if i.tcp {
                     protocol::TLShareTransportTCP as u64
@@ -251,7 +335,7 @@ impl Handshake<'_> {
                 .writable
                 .store(writable, std::sync::atomic::Ordering::Relaxed)
         };
-        if i.count > 1
+        if (i.count > 1 || i.write_lane)
             && (writable != i.write
                 || config[156..172].iter().all(|b| *b == 0)
                 || config[172..204].iter().all(|b| *b == 0))
@@ -280,95 +364,85 @@ impl Handshake<'_> {
             reader.set_device_name(b"authenticated_tcp");
             return Ok(());
         }
-        // SAFETY: native keeps the requested device's name through setup.
-        let device = unsafe { (reader.native_io.device)(reader.native) };
-        // SAFETY: immutable negotiated configuration under the monitor.
-        let (slot, depth) = unsafe {
-            let state = &*reader.metadata.get();
-            (state.slot, state.depth)
-        };
-        // SAFETY: a complete input GID and the retained name; the endpoint
-        // owns every acquired resource and fences failed retirement itself.
-        let setup = unsafe {
-            crate::endpoint::create(
-                device,
-                i.client.bytes[..16].try_into().unwrap(),
-                slot,
-                depth,
-            )
-        };
-        if setup.error != 0 {
-            // SAFETY: native keeps the name, when it gave one, through setup.
-            let requested = (!device.is_null()).then(|| unsafe { CStr::from_ptr(device) });
-            return Err(setup_failure(&setup, requested));
+        match port {
+            Some(port) => self.attach(port, channel, attach_deadline),
+            // A config that passed for a lane with no region is a TCP
+            // session's, which returned above.
+            None => Err(Failure::new(
+                c"unsafe share-server configuration",
+                libc::EPROTO,
+            )),
         }
-        // SAFETY: the name lives as long as the owner's device list.
-        let name = unsafe { CStr::from_ptr(setup.name) }.to_bytes();
-        reader.set_device_name(name);
-        // From here until cleanup retires the queue pair, the link watcher
-        // fences the lane once its device loses its peer.
-        reader.watch_link(name);
-        // SAFETY: the unique owner transfers to native, which keeps it until
-        // cleanup takes it back after the reader's workers join.
-        unsafe { (reader.native_io.publish)(reader.native, &setup) };
-        let deadline = crate::control::monotonic() + crate::verbs::TIMEOUT;
-        let mut local = setup.peer;
-        if u16::from_be_bytes(local[10..12].try_into().unwrap()) != 1
-            || !equal(&local[20..36], &i.client.bytes[..16])
-        {
+    }
+    /// The rest of an RDMA lane's handshake, once its config passed and
+    /// named `channel` on the Agent's link: the server's Accepted, then the
+    /// wait, until `deadline`, for the Agent to bind the lane's channel to
+    /// the region `port` maps. The lane has no queue pair: nothing is
+    /// created, watched, exchanged or proved, and its device is the one its
+    /// route names, which the Agent's link is on.
+    fn attach(&self, mut port: Port, channel: u32, deadline: f64) -> Result<(), Failure> {
+        let (reader, i) = (self.reader, &self.input);
+        reader.set_device_name(reader.route().device.value());
+        let unattached = |code| Failure::new(c"shared lane region was not attached", code);
+        // Accepted follows the config with nothing asked in between, so it
+        // waits as the config did. The Agent's relay passes the slab of
+        // the lane's link, the end of the pipe the lane keeps while it maps
+        // that slab, and then the folder's bell, with its first byte
+        // (relay.rs). A write lane reads no cell in the slab: its relay
+        // passes the bell alone.
+        let mut accepted = [0; 80];
+        let (read, rights) = self.receive_rights(&mut accepted);
+        let mut rights = rights.into_iter();
+        let (slab, held) = if i.write_lane {
+            (None, None)
+        } else {
+            (rights.next(), rights.next())
+        };
+        let bell = rights.next();
+        if !read || !attach_accepted(&accepted, &i.client.bytes[..16], &i.server.bytes[..16]) {
+            // An Agent that could bind no channel lets no Accepted through
+            // and ends the channel: the region then says why. A region
+            // that is still pending, or attached, says nothing.
+            return Err(match port.attached(crate::control::monotonic()) {
+                Err(code) if code != libc::ETIMEDOUT => unattached(code),
+                _ => Failure::new(c"share lane attachment was not accepted", libc::EPROTO),
+            });
+        }
+        // The Agent bound the channel before it let Accepted through, so
+        // the region reads attached already unless the lane's relay is not
+        // the Agent's own. A region the Agent failed or let go carries its
+        // errno.
+        port.attached(deadline).map_err(unattached)?;
+        // The Agent takes the channel's number from the config as it passes
+        // its relay: the same bytes this handshake read.
+        if port.channel() != channel {
             return Err(Failure::new(
-                c"selected local RDMA route changed",
+                c"shared lane region is bound to another channel",
                 libc::EPROTO,
             ));
         }
-        put_u32(&mut local, 0, protocol::TLSharePeerMagic as u32);
-        put_u32(&mut local, 4, protocol::TLShareProtocolVersion as u32);
-        let mut remote = [0; size_of::<protocol::TLSharePeerWire>()];
-        if !self.transfer(&mut local, true, Some(deadline))
-            || !self.transfer(&mut remote, false, Some(deadline))
-            || u32_at(&remote, 0) as u64 != protocol::TLSharePeerMagic as u64
-            || u32_at(&remote, 4) as u64 != protocol::TLShareProtocolVersion as u64
-            || u16::from_be_bytes(remote[10..12].try_into().unwrap()) != 1
-            || !equal(&remote[20..36], &i.server.bytes[..16])
-        {
-            return Err(Failure::new(
-                c"share RDMA peer exchange failed",
-                libc::EPROTO,
-            ));
+        // The lane reads the cells of its reads in the link's slab, which
+        // the port maps from the descriptor the relay passed. A lane whose
+        // relay passed none has nowhere to read them. A write lane reads
+        // none, and maps no slab.
+        let unmapped = |code| Failure::new(c"shared lane slab was not mapped", code);
+        if !i.write_lane {
+            let (Some(slab), Some(held)) = (slab, held) else {
+                return Err(unmapped(libc::EPROTO));
+            };
+            port.take_slab(slab, held).map_err(unmapped)?;
         }
-        put_u32(&mut remote, 0, protocol::TLRangePeerMagic as u32);
-        put_u32(&mut remote, 4, protocol::TLRangeProtocolVersion as u32);
-        // SAFETY: the new queue pair, in INIT with no posted work; no file
-        // operation runs until the handshake returns.
-        let connection =
-            unsafe { crate::endpoint::connect(setup.created.view.qp, &setup.peer, &remote) };
-        if let Err(refusal) = connection {
-            return Err(Failure::new(refusal.message(), refusal.lane_error()));
+        // The port says at once that it holds the bell, and rings it from
+        // its first request on. A lane whose relay passed none pushes all
+        // the same.
+        if let Some(bell) = bell {
+            port.take_bell(bell);
         }
-        // SAFETY: native published the view of the owner it now holds, and
-        // the reader's monitor excludes any other operation.
-        let mut transport = unsafe { reader.verbs() };
-        transport.control = control;
-        // SAFETY: new registered ring, fixed control and complete GID inputs;
-        // failed proof leaves DMA storage owned until cleanup retires the QP.
-        let proof = unsafe {
-            crate::endpoint::prove(
-                &transport,
-                i.client.bytes.as_ptr(),
-                i.server.bytes.as_ptr(),
-                deadline,
-            )
-        };
-        if proof.error != 0 {
-            // SAFETY: endpoint diagnostics have static terminated lifetime.
-            return Err(Failure::new(
-                unsafe { CStr::from_ptr(proof.message) },
-                proof.error,
-            ));
-        }
-        // The server posted its uplink receive before Accepted: this QP's
-        // uplink starts at sequence 1, and its first step rings the doorbell.
-        reader.uplink.reset();
+        // The region's slab is the lane's from here: the cache's pool over
+        // it starts full, and the lane's first request rings the doorbell.
+        // SAFETY: the monitor is held, and no job or copy runs before the
+        // handshake returns.
+        unsafe { reader.start_port(port) };
         Ok(())
     }
 }
@@ -385,11 +459,30 @@ fn lane_admissible(
     !credential.tcp
         && credential.writable == writable
         && credential.lane_count == 0
+        && credential.writer_count == 0
         && share.named_by(credential)
         && !route.overlaps(credential)
         && admitted
             .iter()
             .all(|prior| !Route::of(prior).overlaps(credential))
+}
+/// Whether a write lane's `credential` is one a primary serving `share` can
+/// admit on the link of the read lane whose route is `route`: a lane of its
+/// own share that writes, over RDMA, on exactly that route, and on the link
+/// that read lane's region names.
+fn write_lane_admissible(
+    share: &crate::reader::Share,
+    route: &Route,
+    credential: &Credential,
+) -> bool {
+    !credential.tcp
+        && credential.writable
+        && credential.lane_count == 0
+        && credential.writer_count == 0
+        && share.named_by(credential)
+        && route.matches(credential)
+        && route.region.link != [0; 16]
+        && Route::of(credential).region.link == route.region.link
 }
 impl Reader {
     fn assert_held(&self) {
@@ -408,7 +501,9 @@ impl Reader {
             input: *input,
         }
         .establish(descriptor)?;
-        if input.index == 0 {
+        // The session's first read lane watches its control. A write lane's
+        // number 0 is no primary's.
+        if input.index == 0 && !input.write_lane {
             // SAFETY: the monitor is held; the watch starts only after a
             // successful handshake.
             unsafe { self.start_watch() }.map_err(|(message, code)| Failure::new(message, code))?;
@@ -456,65 +551,12 @@ impl Reader {
                         libc::EPROTO,
                     ));
                 }
-                // SAFETY: the monitor protects the session secrets the lane
-                // presents to its server.
-                let (id, secret) = unsafe {
-                    let state = &*self.metadata.get();
-                    (
-                        Bytes::of(&state.session_id),
-                        Bytes::of(&state.session_secret),
-                    )
-                };
-                let broker = self.broker.as_ref();
-                let text = |bytes: Option<&[u8]>| Text {
-                    bytes: bytes.map_or(ptr::null(), <[u8]>::as_ptr),
-                    length: bytes.map_or(0, <[u8]>::len),
-                };
-                let config = Config {
-                    trust: grant.value.trust,
-                    share: grant.value.share,
-                    connection: broker.map_or([0; 16], |broker| broker.connection),
-                    parent_id: id,
-                    parent_secret: secret,
-                    broker_socket: text(broker.and_then(|broker| broker.socket.as_deref())),
-                    broker_root: text(broker.and_then(|broker| broker.root.as_deref())),
-                    telemetry: ptr::null(),
-                    broker_pid: broker.map_or(0, |broker| broker.pid),
-                    lanes: count,
-                    lane: lane as u32 + 1,
-                    trust_present: true,
-                    share_present: true,
-                    broker_present: broker.is_some(),
-                    write: writable,
-                    tcp: false,
-                };
-                let lane_route = Route::of(&grant.value);
-                let mut failure = NativeFailure::NONE;
-                // SAFETY: the configuration's bytes live through the call;
-                // native consumes the descriptor and returns a +1 owner.
-                let child = unsafe {
-                    (self.native_io.child)(
-                        self.native,
-                        &config,
-                        &lane_route,
-                        grant.control.map_or(-1, IntoRawFd::into_raw_fd),
-                        &mut failure,
-                    )
-                };
-                admitted.push(grant.value);
-                if child.native.is_null() {
-                    // SAFETY: a lane reader's failure is one its connect gave,
-                    // whose text is static.
-                    return Err(unsafe { failure.static_failure() });
-                }
-                assert!(!child.core.is_null(), "a connected lane reader has a core");
-                children.push(Lane {
-                    _native: Object {
-                        pointer: child.native,
-                        release: self.native_io.release,
-                    },
-                    reader: child.core,
-                });
+                // SAFETY: the monitor is held, as this admission's caller
+                // holds it.
+                let (child, credential) =
+                    unsafe { self.connect_lane(grant, count, lane as u32 + 1, writable, false) };
+                admitted.push(credential);
+                children.push(child?);
             }
             Ok(())
         })();
@@ -534,6 +576,160 @@ impl Reader {
         self.record_links(links);
         // SAFETY: the monitor is held; ownership moves into the family.
         unsafe { self.publish_children(children) };
+        Ok(())
+    }
+    /// Has native connect a lane reader over `grant`'s control, as lane
+    /// `lane` of `lanes`, a write lane's count and number when
+    /// `write_lane`, with this session's ID and secret as its parent's: the
+    /// lane, or its connect's failure, and the grant's credential, which
+    /// the caller keeps while it admits the lanes after it.
+    ///
+    /// # Safety
+    /// The caller holds the reader's monitor.
+    unsafe fn connect_lane(
+        &self,
+        grant: broker::Grant,
+        lanes: u32,
+        lane: u32,
+        writable: bool,
+        write_lane: bool,
+    ) -> (Result<Lane, Failure>, Box<Credential>) {
+        // SAFETY: the monitor protects the session secrets the lane
+        // presents to its server.
+        let (id, secret) = unsafe {
+            let state = &*self.metadata.get();
+            (
+                Bytes::of(&state.session_id),
+                Bytes::of(&state.session_secret),
+            )
+        };
+        let broker = self.broker.as_ref();
+        let text = |bytes: Option<&[u8]>| Text {
+            bytes: bytes.map_or(ptr::null(), <[u8]>::as_ptr),
+            length: bytes.map_or(0, <[u8]>::len),
+        };
+        let config = Config {
+            trust: grant.value.trust,
+            share: grant.value.share,
+            connection: broker.map_or([0; 16], |broker| broker.connection),
+            parent_id: id,
+            parent_secret: secret,
+            broker_socket: text(broker.and_then(|broker| broker.socket.as_deref())),
+            broker_root: text(broker.and_then(|broker| broker.root.as_deref())),
+            telemetry: ptr::null(),
+            broker_pid: broker.map_or(0, |broker| broker.pid),
+            lanes,
+            lane,
+            trust_present: true,
+            share_present: true,
+            broker_present: broker.is_some(),
+            write: writable,
+            tcp: false,
+            write_lane,
+        };
+        let lane_route = Route::of(&grant.value);
+        let mut failure = NativeFailure::NONE;
+        // SAFETY: the configuration's bytes live through the call; native
+        // consumes the descriptor and returns a +1 owner.
+        let child = unsafe {
+            (self.native_io.child)(
+                self.native,
+                &config,
+                &lane_route,
+                grant.control.map_or(-1, IntoRawFd::into_raw_fd),
+                &mut failure,
+            )
+        };
+        if child.native.is_null() {
+            // SAFETY: a lane reader's failure is one its connect gave, whose
+            // text is static.
+            return (Err(unsafe { failure.static_failure() }), grant.value);
+        }
+        assert!(!child.core.is_null(), "a connected lane reader has a core");
+        let lane = Lane {
+            _native: Object {
+                pointer: child.native,
+                release: self.native_io.release,
+            },
+            reader: child.core,
+        };
+        (Ok(lane), grant.value)
+    }
+    /// Admits the session's write lanes, whose broker sockets are
+    /// `sockets`, one for each read lane, in the read lanes' order: asks
+    /// the broker for each lane's credential, checks that it names the
+    /// route and the link of the read lane of its number, and has native
+    /// connect a lane reader over it. Publishes all of them or none; a
+    /// failure fails the session terminally. With no socket the session has
+    /// no write lane, as when it runs over TCP, and a reader that does not
+    /// write connects none, whatever its credential lists. The read lanes
+    /// are admitted first.
+    pub(crate) unsafe fn admit_write_lanes_locked(
+        &self,
+        sockets: &[Vec<u8>],
+    ) -> Result<(), Failure> {
+        self.assert_held();
+        self.set_writer_sockets(sockets);
+        // SAFETY: the monitor protects the lane configuration.
+        let (count, index, writable, tcp) = unsafe {
+            let state = &*self.metadata.get();
+            (
+                state.lanes,
+                state.lane,
+                state.writable.load(std::sync::atomic::Ordering::Relaxed),
+                state.tcp,
+            )
+        };
+        if sockets.is_empty() || !writable {
+            return Ok(());
+        }
+        // SAFETY: the monitor protects membership throughout admission.
+        let family = unsafe { self.family() };
+        if sockets.len() != count as usize
+            || family.children.len() + 1 != count as usize
+            || !family.writers.is_empty()
+            || index != 0
+            || self.write_lane()
+            || tcp
+        {
+            return Err(Failure::new(c"invalid write lane assembly", libc::EINVAL));
+        }
+        let mut writers = Vec::new();
+        let result = (|| -> Result<(), Failure> {
+            for (lane, socket) in sockets.iter().enumerate() {
+                let grant = self.credential(Some(socket), true)?;
+                let name = self.share_name();
+                let share = crate::reader::Share {
+                    name: &name,
+                    trust: self.trust(),
+                    share: self.share(),
+                };
+                // SAFETY: the snapshot keeps each read lane's reader.
+                let route = unsafe { &*family.reader(lane) }.route();
+                if !write_lane_admissible(&share, &route, &grant.value) {
+                    return Err(Failure::new(
+                        c"write lanes are not on their read lanes' links",
+                        libc::EPROTO,
+                    ));
+                }
+                // SAFETY: the monitor is held, as this admission's caller
+                // holds it.
+                let (child, _credential) =
+                    unsafe { self.connect_lane(grant, count, lane as u32, true, true) };
+                writers.push(child?);
+            }
+            Ok(())
+        })();
+        if let Err(failure) = result {
+            for child in &writers {
+                // SAFETY: each connected child stays owned through invalidation.
+                unsafe { &*child.reader }.session().invalidate();
+            }
+            self.session().terminal_locked();
+            return Err(failure);
+        }
+        // SAFETY: the monitor is held; ownership moves into the family.
+        unsafe { self.publish_writers(writers) };
         Ok(())
     }
     /// A credential from the broker socket `socket` for this reader's access.
@@ -567,6 +763,7 @@ impl Reader {
                 || self
                     .lane_sockets()
                     .iter()
+                    .chain(&self.writer_sockets())
                     .any(|relay| broker::same_socket(socket, relay)))
         {
             return Err(Failure::new(
@@ -595,6 +792,8 @@ impl Reader {
                 && self.route().matches(credential)
                 && credential.lane_count == 0
                 && credential.metadata().is_empty()
+                // The sibling carries no cells, so it shares no region.
+                && !credential.shared()
             {
                 let mut input = self.input(writable, false);
                 // SAFETY: the monitor protects the session secrets.
@@ -641,6 +840,7 @@ impl Reader {
             if channel.attached()
                 || state.tcp
                 || state.lane != 0
+                || self.write_lane()
                 || !i.trust_present
                 || !i.share_present
                 || i.tcp
@@ -697,6 +897,8 @@ impl Reader {
             let name = u32_at(&config, 32) as usize;
             if u32_at(&config, 12) as u64 != protocol::TLShareFlagMetadataOnly as u64 | access
                 || u32_at(&config, 116) as u64 != protocol::TLShareTransportTCP as u64
+                || u32_at(&config, 120) != 0
+                || config[36..52].iter().any(|b| *b != 0)
                 || u32_at(&config, 16) as u64 != protocol::TLShareSlotBytes as u64
                 || u32_at(&config, 20) as u64 != protocol::TLShareDepth as u64
                 || u32_at(&config, 24) as u64 != protocol::TLShareMaximumRetries as u64
@@ -786,6 +988,28 @@ pub unsafe extern "C" fn RotorFSReaderAdmitLanes(
     // SAFETY: the monitor is held.
     unsafe { export(reader.admit_locked(&sockets), failure) }
 }
+/// Admits the session's write lanes at `count` broker sockets, one for each
+/// read lane, or none (Core/RotorFSCore.h).
+///
+/// # Safety
+/// As for RotorFSReaderConnect; `sockets` is readable for `count` texts.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn RotorFSReaderAdmitWriteLanes(
+    reader: *const Reader,
+    sockets: *const Text,
+    count: usize,
+    failure: *mut NativeFailure,
+) -> bool {
+    // SAFETY: the caller's contract.
+    let reader = unsafe { &*reader };
+    let sockets: Vec<Vec<u8>> = (0..count)
+        // SAFETY: the caller's readable texts.
+        .map(|index| unsafe { (*sockets.add(index)).bytes() }.map_or_else(Vec::new, <[u8]>::to_vec))
+        .collect();
+    let _held = reader.session().monitor();
+    // SAFETY: the monitor is held.
+    unsafe { export(reader.admit_write_lanes_locked(&sockets), failure) }
+}
 /// Attaches the metadata sibling at the broker socket `socket`, a UTF-8 path
 /// borrowed for the call, empty for none.
 ///
@@ -805,9 +1029,6 @@ pub unsafe extern "C" fn RotorFSReaderAttachMetadata(
     // SAFETY: the monitor is held.
     unsafe { export(reader.attach_metadata_locked(&socket), failure) }
 }
-const _: () =
-    assert!(size_of::<protocol::TLSharePeerWire>() == size_of::<protocol::TLRangePeerWire>());
-
 #[cfg(test)]
 #[path = "handshake_tests.rs"]
 mod tests;

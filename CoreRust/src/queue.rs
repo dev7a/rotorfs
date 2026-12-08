@@ -1,14 +1,13 @@
 //! One queue pair's posts and completion polls on the share server's side:
-//! a lane's read SENDs, write ring receives and uplink frames, and a peer
-//! proof's or route probe's frames. Each post is one unchained work request
-//! through the SDK's inline dispatch (ibv.rs), built by send() or receive(),
-//! which a client lane's posts use too, and each poll one call of the
-//! completion queue's own poll; nothing here allocates, locks or makes a
-//! system call per message. Completion records live uninitialized on the
-//! caller's stack, and a failed completion's status is the only member read.
-//! Every post first loads its lane's fence (fence.rs) and posts nothing once
-//! it is set.
-use crate::{fence::Fence, ibv, protocol, resources};
+//! a lane's cells, and a peer proof's or route probe's frames. Each post is
+//! one unchained work request through the SDK's inline dispatch (ibv.rs),
+//! built by send() or receive(), which a client lane's posts use too, and
+//! each poll one call of the completion queue's own poll; nothing here
+//! allocates, locks or makes a system call per message. Completion records
+//! live uninitialized on the caller's stack, and a failed completion's status
+//! is the only member read. Every post first loads its lane's fence
+//! (fence.rs) and posts nothing once it is set.
+use crate::{fence::Fence, ibv, resources};
 use errno::{Errno, errno, set_errno};
 use std::{
     ffi::{CStr, c_int},
@@ -47,7 +46,6 @@ pub(crate) const COMPLETION_TIMEOUT: f64 = 10.;
 pub(crate) const CHECK_POLLS: u32 = 1024;
 /// The completions a peer proof's wait takes per poll.
 const PROOF_POLL: usize = 16;
-const DEPTH: usize = protocol::TLShareDepth as usize;
 
 /// errno, or `missing` when it is zero.
 pub(crate) fn errno_or(missing: c_int) -> c_int {
@@ -192,6 +190,12 @@ pub(crate) struct Queue {
     pub(crate) data_bytes: usize,
     pub(crate) message_bytes: u32,
     pub(crate) fence: *const Fence,
+    /// The keys of the extents the owner registered behind the slab, each
+    /// `extent` bytes, or null for a queue pair with none
+    /// (resources::Owner::extend). A post that lies past the slab goes
+    /// under its extent's key.
+    extents: *const resources::Keys,
+    extent: usize,
 }
 impl Queue {
     /// The view's queue pair, completion queues and slab, with the key of
@@ -216,7 +220,31 @@ impl Queue {
             data_bytes: view.data_bytes,
             message_bytes,
             fence,
+            extents: ptr::null(),
+            extent: 0,
         }
+    }
+    /// The queue, which also posts in the extents of `extent` bytes that
+    /// its owner registers behind the slab, under the keys in `keys`.
+    ///
+    /// # Safety
+    /// `keys` stays live while the queue or any copy of it is used.
+    pub(crate) unsafe fn extending(mut self, keys: *const resources::Keys, extent: usize) -> Self {
+        self.extents = keys;
+        self.extent = extent;
+        self
+    }
+    /// The key that registered `bytes`: the slab's, or its extent's.
+    #[inline]
+    fn key(&self, bytes: *const u8) -> u32 {
+        let past = (bytes as usize).wrapping_sub(self.slab as usize);
+        if past < self.slab_bytes || self.extents.is_null() {
+            return self.lkey;
+        }
+        // SAFETY: `extending`'s caller keeps the keys live.
+        let keys = unsafe { &*self.extents };
+        keys.get((past - self.slab_bytes) / self.extent)
+            .map_or(self.lkey, |key| key.load(Ordering::Acquire))
     }
     #[inline]
     fn fence_ref(&self) -> &Fence {
@@ -253,7 +281,16 @@ impl Queue {
     #[inline]
     unsafe fn send(&self, bytes: *const u8, length: u32, id: u64) -> c_int {
         // SAFETY: the caller's live queue pair and registered range.
-        unsafe { send(self.qp, self.lkey, self.fence_ref(), bytes, length, id) }
+        unsafe {
+            send(
+                self.qp,
+                self.key(bytes),
+                self.fence_ref(),
+                bytes,
+                length,
+                id,
+            )
+        }
     }
     /// One receive of `length` bytes into `bytes` with work ID `id`.
     ///
@@ -262,14 +299,22 @@ impl Queue {
     #[inline]
     unsafe fn receive(&self, bytes: *mut u8, length: u32, id: u64) -> c_int {
         // SAFETY: the caller's live queue pair and registered range.
-        unsafe { receive(self.qp, self.lkey, self.fence_ref(), bytes, length, id) }
+        unsafe {
+            receive(
+                self.qp,
+                self.key(bytes),
+                self.fence_ref(),
+                bytes,
+                length,
+                id,
+            )
+        }
     }
     /// One unchained, signaled SEND per slot: messages `first`.. from slot
-    /// `first_slot` on, each of its full slot, or with `lengths`, one per
-    /// message, of the length it names. Err leaves errno: EINVAL, before
-    /// anything is posted, for slots that do not all lie in the data slots;
-    /// otherwise what librdma's refusal left, or ENOTCONN once the lane is
-    /// fenced, named on stderr, with the requests before it posted.
+    /// `first_slot` on, each of its full slot. Err leaves errno: EINVAL,
+    /// before anything is posted, for slots that do not all lie in the data
+    /// slots; otherwise what librdma's refusal left, or ENOTCONN once the
+    /// lane is fenced, named on stderr, with the requests before it posted.
     ///
     /// # Safety
     /// The queue pair, memory region and slab are live, and the slots hold
@@ -280,7 +325,6 @@ impl Queue {
         first: u64,
         count: u32,
         first_slot: u32,
-        lengths: Option<&[u32]>,
     ) -> Result<(), ()> {
         let data = if self.data_bytes == 0 {
             self.slab_bytes
@@ -294,31 +338,18 @@ impl Queue {
             set_errno(Errno(libc::EINVAL));
             return Err(());
         }
-        let post = |index: u32, length: u32| {
+        for index in 0..count {
             // SAFETY: a checked data slot holding a complete frame.
             let result = unsafe {
                 self.send(
                     self.slot(first_slot + index),
-                    length,
+                    self.message_bytes,
                     first.wrapping_add(index as u64),
                 )
             };
             if result != 0 {
                 self.post_failed("ibv_post_send");
                 return Err(());
-            }
-            Ok(())
-        };
-        match lengths {
-            Some(lengths) => {
-                for (index, &length) in (0..count).zip(lengths) {
-                    post(index, length)?;
-                }
-            }
-            None => {
-                for index in 0..count {
-                    post(index, self.message_bytes)?;
-                }
             }
         }
         Ok(())
@@ -344,34 +375,6 @@ impl Queue {
                 self.post_failed("ibv_post_recv");
                 return Err(());
             }
-        }
-        Ok(())
-    }
-    /// The write ring's receive for message `sequence`: the first `length`
-    /// bytes of slot `sequence % depth`, the message's exact length, which
-    /// TN3205 requires the SEND to match. Thunderbolt holds the client's
-    /// SEND until this receive exists, so posting a slot again the moment its
-    /// message is committed is the only flow control the write stream needs.
-    /// EIO, also left in errno, when librdma refuses it or the lane is
-    /// fenced, named on stderr.
-    ///
-    /// # Safety
-    /// As for post_receives(), for that slot; `depth` is not zero and
-    /// `length` is at most a slot.
-    #[inline]
-    pub(crate) unsafe fn post_ring_receive(
-        &self,
-        sequence: u64,
-        depth: u32,
-        length: u32,
-    ) -> Result<(), c_int> {
-        let slot = (sequence % depth as u64) as u32;
-        debug_assert!(length <= self.message_bytes);
-        // SAFETY: the caller's idle slot.
-        if unsafe { self.receive(self.slot(slot), length, sequence) } != 0 {
-            self.post_failed("ibv_post_recv for write stream");
-            set_errno(Errno(libc::EIO));
-            return Err(libc::EIO);
         }
         Ok(())
     }
@@ -452,37 +455,6 @@ impl Queue {
         *seen |= bit(id);
         true
     }
-    /// One poll of the send CQ for up to TLShareDepth completions, never
-    /// waiting: each must be a successful SEND of the `count` messages from
-    /// `first`, at most TLShareDepth, whose bit in `seen` is clear, which it
-    /// sets. EINVAL for a count of zero or above TLShareDepth; EIO for a
-    /// failed poll, which fences the lane, or any other completion, named on
-    /// stderr.
-    ///
-    /// # Safety
-    /// The send CQ is live and this thread is its only consumer.
-    #[inline]
-    pub(crate) unsafe fn poll_sends(&self, first: u64, count: u32, seen: &mut u32) -> c_int {
-        if count == 0 || count as usize > DEPTH {
-            return libc::EINVAL;
-        }
-        let mut completions = [const { MaybeUninit::<ibv::ibv_wc>::uninit() }; DEPTH];
-        // SAFETY: the caller's live queue, and room for DEPTH records.
-        let found =
-            unsafe { ibv::poll_cq(self.send, DEPTH as c_int, completions.as_mut_ptr().cast()) };
-        if found < 0 || found as usize > DEPTH {
-            self.fence();
-            report(format_args!("ibv_poll_cq failed"));
-            return libc::EIO;
-        }
-        for record in &completions[..found as usize] {
-            // SAFETY: a record the poll returned.
-            if !unsafe { self.accept(record.as_ptr(), first, count, false, seen) } {
-                return libc::EIO;
-            }
-        }
-        0
-    }
     /// Waits until each of work requests `first`..`first + count`, at most
     /// 32, completed once, on the receive CQ when `receive` and otherwise on
     /// the send CQ, polling sixteen at a time. It fails with EINTR in errno
@@ -556,8 +528,6 @@ impl Queue {
         Ok(())
     }
 }
-
-const _: () = assert!(protocol::TLShareDepth <= 32);
 
 #[cfg(test)]
 #[path = "queue_tests.rs"]

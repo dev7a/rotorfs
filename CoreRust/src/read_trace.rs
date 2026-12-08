@@ -17,8 +17,8 @@ pub(crate) const REQUEST: u8 = 4;
 // 5 is unused: RDMA reads have no control response; a transaction's first
 // GROUP marks the server's acceptance.
 pub(crate) const GROUP: u8 = 6;
-// A successor's first group's receives were posted.
-pub(crate) const FIRST: u8 = 7;
+// 7 is unused: a successor posts no receive of its own, since its cells
+// land in the receives the lane's link keeps posted.
 pub(crate) const ACK: u8 = 8;
 pub(crate) const DISPATCH: u8 = 9;
 pub(crate) const DONE: u8 = 10;
@@ -156,6 +156,8 @@ mod tests {
 
     /// The ring and its drain position are process-global.
     static SERIAL: Mutex<()> = Mutex::new(());
+    /// A kind no writer records, for events only these tests make.
+    const FIRST: u8 = 7;
 
     #[test]
     fn events_drain_in_order_with_lane_and_value() {

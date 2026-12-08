@@ -210,9 +210,11 @@ fn code(error: c_int) -> Result<(), c_int> {
 }
 /// Runs `step` over the channel `native` names, through `io`, and the queue
 /// pair of an endpoint's view, whose slab's first two frames the proof uses
-/// whatever its slots, with no admission check: the route probe's side of
-/// the exchange and the proof. Every post loads the endpoint's `fence`,
-/// which the link watcher sets once the endpoint's device loses its peer.
+/// whatever its slots: the route probe's side of the exchange and the
+/// proof, with no admission check, and a share server's, whose `admission`
+/// is checked while each completion is awaited. Every post loads the
+/// endpoint's `fence`, which the link watcher sets once the endpoint's
+/// device loses its peer.
 ///
 /// # Safety
 /// `view` is a live endpoint view whose resources belong exclusively to the
@@ -227,6 +229,7 @@ pub(crate) unsafe fn over(
     local: &[u8; size_of::<protocol::TLRangePeerWire>()],
     hello: &[u8; size_of::<protocol::TLShareHelloWire>()],
     deadline: f64,
+    admission: Option<&dyn Fn() -> c_int>,
     step: impl FnOnce(&Route<'_>) -> Result<(), c_int>,
 ) -> Result<(), c_int> {
     // SAFETY: the view's live memory region, and the caller's fence, which
@@ -240,11 +243,9 @@ pub(crate) unsafe fn over(
         data: view.data_bytes,
         slab_bytes: view.slab_bytes,
         slot: 0,
-        depth: 0,
         stop: ptr::null(),
         control: ptr::null(),
         fence,
-        posts: std::ptr::null(),
     };
     let context = Context {
         native,
@@ -257,7 +258,7 @@ pub(crate) unsafe fn over(
         io,
         hello,
         deadline,
-        admission: None,
+        admission,
     })
 }
 
