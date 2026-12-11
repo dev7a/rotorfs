@@ -230,6 +230,8 @@ enum RotorFSPeerControlTests {
         try testStoredHintClassOrder()
         try testSavedRouteOnMovedPortIsSkipped()
         try testSavedRouteOffTheCableIsStillDialled()
+        try testCableReachStaysOnTheCable()
+        try testCableDiscoveryBrowsesOnlyTheCable()
         try testTrustedRevocationFailsOverToWiFi()
         try testRacedTrustedRouteWalk()
         try testLocalNetworkDenialShortCircuitsRoutes()
@@ -552,6 +554,180 @@ enum RotorFSPeerControlTests {
                 "moved.local.", "current.local.", "stored.local.",
             ],
             "a board that could not be read is no evidence that a cable moved, and costs the walk none of its saved routes")
+    }
+
+    // A walk held to the cable, as an unpairing notice is once its day on
+    // Ethernet and Wi-Fi has passed, names a cable interface for every
+    // candidate it dials, which the connection must leave by: a saved
+    // link-local route its own port, a saved IPv4 route with an RDMA device
+    // the bridge it was paired on, and a record the cable browse found the
+    // interface it was found on. A stored host name, a saved address that
+    // names no device and a record that names no interface are never
+    // dialled. The same peer walked on any link dials all of them, and
+    // binds only what discovery bound.
+    private static func testCableReachStaysOnTheCable() throws {
+        let peer = trustedPeer(state: .revoked, routeHints: [
+            RotorFSPeerRouteHint(
+                host: "direct.local.", controlPort: 19_819,
+                directAddress: "fe80::1%en2", rdmaDevice: "rdma_en2",
+                authenticatedAt: now.addingTimeInterval(20)),
+            RotorFSPeerRouteHint(
+                host: "bridge.local.", controlPort: 19_819,
+                directAddress: "fe80::2%bridge0", rdmaDevice: nil,
+                authenticatedAt: now.addingTimeInterval(10)),
+            RotorFSPeerRouteHint(
+                host: "wired.local.", controlPort: 19_819,
+                directAddress: "192.168.1.40", rdmaDevice: nil,
+                authenticatedAt: now, linkClass: .ethernet),
+            RotorFSPeerRouteHint(
+                host: "ipv4-direct.local.", controlPort: 19_819,
+                directAddress: "10.0.20.1", rdmaDevice: "rdma_en3",
+                authenticatedAt: now.addingTimeInterval(30)),
+        ])
+        func walked(
+            _ reach: RotorFSPeerControlRouteReach
+        ) throws -> [String] {
+            let attempts = RotorFSPeerControlJournal<
+                RotorFSPeerControlTrustedRouteCandidate>()
+            do {
+                _ = try RotorFSPeerControlClient(
+                    trustedPeer: peer, requireActive: false, reach: reach,
+                    racePolicy: serialRacePolicy,
+                    livePorts: { ["en2"] },
+                    candidateDiscovery: {
+                        [
+                            bound(endpoint(
+                                id: UUID(uuidString:
+                                    "40000000-0000-4000-8000-000000000001")!,
+                                name: "Cable", address: "fe80::3%en2",
+                                interfaceIndex: 41, linkClass: .thunderbolt),
+                                to: "en2"),
+                            endpoint(
+                                id: UUID(uuidString:
+                                    "40000000-0000-4000-8000-000000000002")!,
+                                name: "Wireless", address: "192.168.1.50",
+                                interfaceIndex: 9, linkClass: .wifi),
+                            bound(endpoint(
+                                id: UUID(uuidString:
+                                    "40000000-0000-4000-8000-000000000003")!,
+                                name: "Bridge IPv4", address: "10.0.20.9",
+                                interfaceIndex: 27, linkClass: .thunderbolt),
+                                to: "bridge0"),
+                            endpoint(
+                                id: UUID(uuidString:
+                                    "40000000-0000-4000-8000-000000000004")!,
+                                name: "Unbound", address: "10.0.20.8",
+                                interfaceIndex: 27, linkClass: .thunderbolt),
+                        ]
+                    },
+                    transportFactory: { candidate, _, _ in
+                        attempts.record(candidate)
+                        throw TLPinnedTLSError.connection(candidate.host)
+                    })
+                throw RotorFSPeerControlTestFailure(
+                    description: "all failing routes were accepted")
+            } catch let error as TLPinnedTLSError {
+                guard case .connection = error else { throw error }
+            }
+            return attempts.recorded.map {
+                $0.host + "|" + ($0.requiredInterface ?? "-")
+            }
+        }
+        let cable = try walked(.cable)
+        try check(
+            cable.count == 4 && Set(cable) == [
+                "fe80::1%en2|en2", "10.0.20.1|bridge0",
+                "fe80::3%en2|en2", "10.0.20.9|bridge0",
+            ],
+            "a walk held to the cable dialled a candidate without the cable interface it must leave by, a host name, an address that names no device or a record that names no interface")
+        let anyLink = try walked(.anyLink)
+        try check(
+            anyLink.count == 12 && Set(anyLink) == [
+                "fe80::1%en2|-", "10.0.20.1|-", "fe80::3%en2|en2",
+                "10.0.20.9|bridge0", "10.0.20.8|-", "192.168.1.50|-",
+                "direct.local.|-", "fe80::2%bridge0|-", "bridge.local.|-",
+                "192.168.1.40|-", "wired.local.|-", "ipv4-direct.local.|-",
+            ],
+            "a walk on any link left out a route it always dialled")
+    }
+
+    // The browse behind a walk held to the cable asks the Thunderbolt
+    // Bridge and each standalone Thunderbolt port, one at a time, and
+    // never every interface at once, which would ask Ethernet and Wi-Fi
+    // too. Each record it keeps names the interface it was found on as
+    // the one to leave by, an IPv4 address on the bridge included, and a
+    // record scoped to another interface is dropped. What it keeps is the
+    // cable, whatever the interface's type says. A browse that fails on one
+    // port leaves the others to answer; a refusal of Local Network access
+    // refuses them all.
+    private static func testCableDiscoveryBrowsesOnlyTheCable() throws {
+        let browsed = RotorFSPeerControlJournal<UInt32>()
+        let standalone = [
+            RotorFSThunderboltInterfaceEvidence(
+                interfaceName: "en2", interfaceIndex: 41,
+                address: "fe80::9%en2", linkLayerAddress: "36:a0:02:0c:0d:42"),
+            RotorFSThunderboltInterfaceEvidence(
+                interfaceName: "en3", interfaceIndex: 42,
+                address: "fe80::8%en3", linkLayerAddress: "36:a0:02:0c:0d:43"),
+        ]
+        func system(
+            failing: RotorFSPeerDiscoveryError
+        ) -> RotorFSPeerDiscoverySystem {
+            var system = RotorFSPeerDiscoverySystem(
+                interfaceIndex: {
+                    $0 == RotorFSPeerControlConstants.bridgeInterface ? 27 : 0
+                },
+                browse: { index, _, _, _, identity in
+                    browsed.record(index)
+                    try check(
+                        identity == .trusted(fingerprint: fingerprint),
+                        "the cable browse did not look for the trusted Mac's tag")
+                    if index == 41 { throw failing }
+                    return [
+                        endpoint(
+                            id: discoveryID, name: "Bridge",
+                            address: "fe80::2%bridge0", interfaceIndex: 27),
+                        endpoint(
+                            id: discoveryID, name: "Bridge IPv4",
+                            address: "169.254.10.2", interfaceIndex: 27),
+                        endpoint(
+                            id: discoveryID, name: "Port",
+                            address: "fe80::3%en3", interfaceIndex: 42),
+                        endpoint(
+                            id: discoveryID, name: "Other Scope",
+                            address: "fe80::4%en5", interfaceIndex: 42),
+                        endpoint(
+                            id: discoveryID, name: "Wireless",
+                            address: "192.168.1.50", interfaceIndex: 9),
+                    ]
+                },
+                commandOutput: { _, _ in nil },
+                activeRDMADevices: { nil },
+                linkClass: { $0 == 9 ? .wifi : .ethernet })
+            system.standaloneInterfaces = { standalone }
+            return system
+        }
+        let found = try RotorFSPeerDiscovery(
+            system: system(failing: .browseFailed(-65_563)))
+            .cableTrustedCandidates(fingerprint: fingerprint)
+        try check(
+            browsed.recorded == [27, 41, 42],
+            "the cable browse asked an interface that is not the bridge or a standalone port")
+        try check(
+            Set(found.map { $0.address + "|" + ($0.requiredInterface ?? "-") })
+                == [
+                    "fe80::2%bridge0|bridge0", "169.254.10.2|bridge0",
+                    "fe80::3%en3|en3",
+                ] && found.count == 3 &&
+                found.allSatisfy { $0.linkClass == .thunderbolt },
+            "the cable browse kept a record from another link or one scoped elsewhere, did not bind a record to the interface it was found on, lost one after a failed port, or did not count its records as the cable")
+        do {
+            _ = try RotorFSPeerDiscovery(
+                system: system(failing: .localNetworkDenied))
+                .cableTrustedCandidates(fingerprint: fingerprint)
+            throw RotorFSPeerControlTestFailure(
+                description: "the cable browse hid a Local Network refusal")
+        } catch RotorFSPeerDiscoveryError.localNetworkDenied {}
     }
 
     // A scope names a cable's port only where the route's own RDMA device
@@ -2667,6 +2843,14 @@ enum RotorFSPeerControlTests {
             interfaceIndex: interfaceIndex,
             linkLayerAddresses: linkLayerAddresses,
             hardwareModel: hardwareModel, linkClass: linkClass)
+    }
+
+    private static func bound(
+        _ endpoint: RotorFSPeerServiceEndpoint, to interface: String
+    ) -> RotorFSPeerServiceEndpoint {
+        var bound = endpoint
+        bound.requiredInterface = interface
+        return bound
     }
 
     private static func rdmaOutput(active devices: [String]) -> String {

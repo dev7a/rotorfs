@@ -363,6 +363,7 @@ struct RotorFSPeerControlServerTests {
         if try runHelperIfRequested() { return }
         try testMetadataAndListenerPolicy()
         try testScopedLinkLocalInterfaceRequirement()
+        try testNamedInterfaceRequirement()
         try testStandaloneThunderboltEvidenceAndDiscovery()
         try testInterfaceSnapshotReadsOneList()
         try testInterfaceAddressFlagsRequest()
@@ -389,6 +390,7 @@ struct RotorFSPeerControlServerTests {
         try testActivationRecoveryAfterLostReplyAndRuntimeFailure()
         try testRevocationMaintenanceRotatesPendingPeers()
         try testRevocationMaintenanceLeavesAMacTrustedAgain()
+        try testRevocationNoticeKeepsToTheCableAfterADay()
         try testSimultaneousRevocationMaintenanceIsSingleFlight()
         try testSimultaneousRevocationIsIdempotent()
         try testResolveAndRevokeShareOneEpochOperation()
@@ -557,7 +559,7 @@ struct RotorFSPeerControlServerTests {
                     revokedRuntimes.withLock { $0.append(id) }
                 },
                 trustDidBecomeActive: { _ in }),
-            remoteRevoke: { _, _ in
+            remoteRevoke: { _, _, _ in
                 remoteAttempts.withLock { $0 += 1 }
                 throw RotorFSPeerControlServerTestFailure(
                     description: "startup reconciliation contacted the remote peer")
@@ -579,7 +581,7 @@ struct RotorFSPeerControlServerTests {
                         description: "fixture runtime removal failed")
                 },
                 trustDidBecomeActive: { _ in }),
-            remoteRevoke: { _, _ in
+            remoteRevoke: { _, _, _ in
                 throw RotorFSPeerControlServerTestFailure(
                     description: "startup reconciliation contacted the remote peer")
             })
@@ -671,7 +673,7 @@ struct RotorFSPeerControlServerTests {
             store: store,
             runtimeLifecycle: RotorFSPeerControlRuntimeLifecycle(
                 activate: { _ in }, revoke: { _ in }),
-            remoteRevoke: { peer, _ in
+            remoteRevoke: { peer, _, _ in
                 asked.withLock { $0.append(peer.id) }
                 throw RotorFSPeerControlServerTestFailure(
                     description: "fixture peer does not know the epoch")
@@ -684,6 +686,74 @@ struct RotorFSPeerControlServerTests {
                 (try store.peerTrust(id: oldTrustID).state) == .revoked &&
                 (try store.peerTrust(id: newTrustID).state) == .active,
             "maintenance asked a Mac trusted again about its old epoch, or stopped asking about a Mac that is not")
+    }
+
+    // The notice of a removal goes out on every link for the day this
+    // Mac's Ethernet and Wi-Fi listeners stay open for it, and on the
+    // cable alone after that. A Mac that never answers, because it was
+    // erased or RotorFS was removed from it, is then not browsed for and
+    // dialled on every network every thirty seconds, while the pass still
+    // asks for it on the cable, where the two Macs meet again.
+    private static func testRevocationNoticeKeepsToTheCableAfterADay()
+        throws
+    {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "rotorfs-revocation-cable-after-a-day-\(UUID().uuidString)",
+                isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date()
+        let window =
+            RotorFSPeerControlStoreService.unacknowledgedRemovalWindow
+        let recentID = rotorFSTestUUID(9_701)
+        let oldID = rotorFSTestUUID(9_702)
+        func revoked(
+            _ id: UUID = UUID(), _ character: Character = "a",
+            ago: TimeInterval?
+        ) throws -> TLPeerTrust {
+            let revokedAt = now.addingTimeInterval(-(ago ?? 0))
+            return TLPeerTrust(
+                id: id,
+                fingerprint: try TLSPKIFingerprint(
+                    String(repeating: character, count: 64)),
+                displayName: "Mac", state: .revoked,
+                createdAt: revokedAt.addingTimeInterval(-2),
+                activatedAt: revokedAt.addingTimeInterval(-1),
+                revokedAt: ago == nil ? nil : revokedAt)
+        }
+        let url = root.appendingPathComponent("config.json")
+        try writeRotorFSTestConfiguration(
+            TLProductConfiguration(version: 7, peerTrusts: [
+                try revoked(recentID, "a", ago: 60),
+                try revoked(oldID, "b", ago: window + 60),
+            ]),
+            to: url)
+        let store = TLProductStore(configurationURL: url)
+        _ = try store.load()
+        let asked = RotorFSPeerControlServerTestBox(
+            [UUID: RotorFSPeerControlRouteReach]())
+        let maintainer = RotorFSPeerRevocationMaintainer(
+            store: store,
+            runtimeLifecycle: RotorFSPeerControlRuntimeLifecycle(
+                activate: { _ in }, revoke: { _ in }),
+            remoteRevoke: { peer, _, reach in
+                asked.withLock { $0[peer.id] = reach }
+                throw RotorFSPeerControlServerTestFailure(
+                    description: "fixture peer stays offline")
+            },
+            rotationSlot: { 0 })
+        maintainer.runPending()
+        try check(
+            asked.get() == [recentID: .anyLink, oldID: .cable],
+            "a removal under a day old was held to the cable, or one past it still went out on every network")
+        try check(
+            RotorFSPeerRevocationMaintainer.noticeCrossesNetworks(
+                try revoked(ago: window - 1), at: now) &&
+                !RotorFSPeerRevocationMaintainer.noticeCrossesNetworks(
+                    try revoked(ago: window), at: now) &&
+                !RotorFSPeerRevocationMaintainer.noticeCrossesNetworks(
+                    try revoked(ago: nil), at: now),
+            "the notice's day on Ethernet and Wi-Fi is not the listeners' day")
     }
 
     // Revocation forgets that epoch's saved connections, so a Mac
@@ -828,7 +898,7 @@ struct RotorFSPeerControlServerTests {
             runtimeLifecycle: RotorFSPeerControlRuntimeLifecycle(
                 activate: { _ in },
                 revoke: { _ in runtimeRevocations.withLock { $0 += 1 } }),
-            remoteRevoke: { _, _ in Date() },
+            remoteRevoke: { _, _, _ in Date() },
             rotationSlot: { 0 })
         _ = try maintainer.attempt(trustID: trustID)
         try check(
@@ -2593,6 +2663,39 @@ struct RotorFSPeerControlServerTests {
             contentsOf: repository.appendingPathComponent(relativePath),
             encoding: .utf8
         ).filter { !$0.isWhitespace }
+    }
+
+    // A dial held to one named interface, as a walk held to the cable
+    // holds each of its candidates, binds an IPv4 address and an IPv6
+    // address alike to that interface. A host name, an address scoped to
+    // another interface and an interface this Mac does not have are
+    // refused, never dialled over another link. lo0 stands in for a
+    // Thunderbolt interface; nothing here opens a connection.
+    private static func testNamedInterfaceRequirement() throws {
+        let index = if_nametoindex("lo0")
+        try check(index != 0, "the loopback interface is unavailable")
+        for host in ["192.0.2.1", "2001:db8::1", "fe80::1%lo0"] {
+            let interface = try TLPinnedTLSConnection.requiredInterface(
+                host: host, named: "lo0")
+            try check(
+                interface.name == "lo0" && interface.index == Int(index),
+                "an address was not held to the interface it was named with")
+        }
+        try check(
+            if_nametoindex("rotorfsabsent0") == 0,
+            "the absent-interface name is unexpectedly live")
+        for (host, name) in [
+            ("peer.local", "lo0"), ("192.0.2.1", "rotorfsabsent0"),
+            ("fe80::1%lo0", "rotorfsabsent0"), ("fe80::1%en0", "lo0"),
+            ("192.0.2.1%lo0%lo0", "lo0"),
+        ] {
+            do {
+                _ = try TLPinnedTLSConnection.requiredInterface(
+                    host: host, named: name)
+                throw RotorFSPeerControlServerTestFailure(
+                    description: "\(host) was held to \(name) anyway")
+            } catch TLPinnedTLSError.configuration(_) {}
+        }
     }
 
     // The other half of a standalone port's scope: the client requires
@@ -4730,7 +4833,7 @@ struct RotorFSPeerControlServerTests {
                     throw RotorFSPeerControlServerTestFailure(
                         description: "maintenance repeated completed runtime removal")
                 }),
-            remoteRevoke: { _, transactionID in
+            remoteRevoke: { _, transactionID, _ in
                 let attempt = maintenanceTransactions.withLock { values -> Int in
                     values.append(transactionID)
                     return values.count
@@ -4971,7 +5074,7 @@ struct RotorFSPeerControlServerTests {
                     description: "a revoked peer repeated runtime removal")
             })
         let remote: RotorFSPeerRevocationMaintainer.RemoteRevoke = {
-            peer, _ in
+            peer, _, _ in
             attempts.withLock { $0.append(peer.id) }
             throw RotorFSPeerControlServerTestFailure(
                 description: "fixture peer stays offline")
@@ -5035,7 +5138,7 @@ struct RotorFSPeerControlServerTests {
                     throw RotorFSPeerControlServerTestFailure(
                         description: "a revoked epoch repeated runtime removal")
                 }),
-            remoteRevoke: { _, transactionID in
+            remoteRevoke: { _, transactionID, _ in
                 let call = remoteCalls.withLock { value -> Int in
                     value += 1
                     return value

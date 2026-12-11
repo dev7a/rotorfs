@@ -361,10 +361,50 @@ final class TLPinnedTLSConnection: @unchecked Sendable {
         return "path \(path.status)/\(reason), local interface \(localInterface)"
     }
 
+    /// The live interface `name` that a connection to the numeric `host`
+    /// is required to leave by, whatever the routing table holds for the
+    /// address. It holds a dial to one link where the address alone does
+    /// not name one, as an IPv4 address never does. A host name, a scope
+    /// that names another interface and an interface this Mac does not
+    /// have are refused, so the attempt never leaves by another link.
+    static func requiredInterface(
+        host: String, named name: String
+    ) throws -> NWInterface {
+        let pieces = host.split(
+            separator: "%", omittingEmptySubsequences: false)
+        guard pieces.count <= 2,
+              pieces.count == 1 || pieces[1] == Substring(name) else {
+            throw TLPinnedTLSError.configuration(
+                "the address is scoped to another interface")
+        }
+        let address = String(pieces[0])
+        guard IPv4Address(address) != nil || IPv6Address(address) != nil else {
+            throw TLPinnedTLSError.configuration(
+                "only a numeric address can be held to one interface")
+        }
+        let interface: NWInterface?
+        switch NWEndpoint.Host(address + "%" + name) {
+        case .ipv4(let parsed): interface = parsed.interface
+        case .ipv6(let parsed): interface = parsed.interface
+        default: interface = nil
+        }
+        let index = if_nametoindex(name)
+        guard index != 0, let interface, interface.name == name,
+              interface.index == Int(index) else {
+            throw TLPinnedTLSError.configuration(
+                TLPinnedTLSError.scopedInterfaceUnavailable)
+        }
+        return interface
+    }
+
+    /// `requiredInterfaceName`, when given, is the interface the
+    /// connection must leave by (`requiredInterface(host:named:)`);
+    /// otherwise a scoped link-local host binds its own scope.
     init(
         host: String, port: UInt16, identity: SecIdentity,
         expectedPeer: TLSPKIFingerprint, timeoutSeconds: Int,
         keepalive: TLPinnedTLSKeepalivePolicy,
+        requiredInterfaceName: String? = nil,
         stopRequested: () -> Bool = { false }
     ) throws {
         viabilityWatch = TLPinnedTLSViabilityWatch(keepalive: keepalive)
@@ -396,7 +436,10 @@ final class TLPinnedTLSConnection: @unchecked Sendable {
             throw TLPinnedTLSError.configuration("invalid TCP port")
         }
         let endpointHost = NWEndpoint.Host(host)
-        if let scopedInterface = try Self.requiredInterface(
+        if let requiredInterfaceName {
+            parameters.requiredInterface = try Self.requiredInterface(
+                host: host, named: requiredInterfaceName)
+        } else if let scopedInterface = try Self.requiredInterface(
             host: host, parsedHost: endpointHost) {
             parameters.requiredInterface = scopedInterface
         }

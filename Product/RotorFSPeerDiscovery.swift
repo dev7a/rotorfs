@@ -692,6 +692,10 @@ struct RotorFSPeerServiceEndpoint: Equatable, Sendable {
     /// interface it arrived on has been classified; `.unknown` until then
     /// and wherever the interface has no name of its own.
     var linkClass: RotorFSLinkClass
+    /// The interface a connection to this endpoint must leave by, set by
+    /// a browse of the cable alone (`cableTrustedCandidates`): the one it
+    /// was found on. Nil wherever the kernel may route it.
+    var requiredInterface: String?
 
     init(
         discoveryID: UUID, displayName: String, serviceName: String,
@@ -713,6 +717,7 @@ struct RotorFSPeerServiceEndpoint: Equatable, Sendable {
             RotorFSPeerLinkLayerAddress.canonical))).sorted()
         self.hardwareModel = hardwareModel
         self.linkClass = linkClass
+        requiredInterface = nil
     }
 }
 
@@ -1004,6 +1009,62 @@ struct RotorFSPeerDiscovery: Sendable {
                 return $0.linkClass.rank < $1.linkClass.rank
             }
             return Self.endpointOrder($0, $1)
+        }
+    }
+
+    /// The records of the trusted Mac with this fingerprint on the cable
+    /// alone: browsed on the Thunderbolt Bridge and on each verified
+    /// standalone Thunderbolt port, the links this Mac announces itself on
+    /// whatever it trusts, and on no Ethernet or Wi-Fi interface. Each
+    /// record it keeps names the interface it was found on as the one a
+    /// connection to it must leave by, so an IPv4 address on the bridge is
+    /// dialled over the bridge however the routing table would send it. A
+    /// record scoped to another interface is dropped. A browse on one
+    /// interface that fails leaves the others to answer, except a refusal
+    /// of Local Network access, which refuses them all.
+    func cableTrustedCandidates(
+        fingerprint: String
+    ) throws -> [RotorFSPeerServiceEndpoint] {
+        let bridge = system.interfaceIndex(
+            RotorFSPeerControlConstants.bridgeInterface)
+        var interfaces = [(index: UInt32, name: String)]()
+        if bridge != 0 {
+            interfaces.append(
+                (index: bridge, name: RotorFSPeerControlConstants.bridgeInterface))
+        }
+        for interface in system.standaloneInterfaces()
+            where interface.interfaceIndex != 0 &&
+                !interfaces.contains(where: {
+                    $0.index == interface.interfaceIndex
+                }) {
+            interfaces.append(
+                (index: interface.interfaceIndex, name: interface.interfaceName))
+        }
+        var found = [RotorFSPeerServiceEndpoint]()
+        for interface in interfaces {
+            do {
+                found += try trustedCandidates(
+                    fingerprint: fingerprint, interfaceIndex: interface.index
+                ).compactMap {
+                    if let separator = $0.address.lastIndex(of: "%"),
+                       $0.address[$0.address.index(after: separator)...] !=
+                        Substring(interface.name) {
+                        return nil
+                    }
+                    var bound = $0
+                    bound.requiredInterface = interface.name
+                    return bound
+                }
+            } catch RotorFSPeerDiscoveryError.localNetworkDenied {
+                throw RotorFSPeerDiscoveryError.localNetworkDenied
+            } catch {
+                continue
+            }
+        }
+        return found.map {
+            var cable = $0
+            cable.linkClass = .thunderbolt
+            return cable
         }
     }
 

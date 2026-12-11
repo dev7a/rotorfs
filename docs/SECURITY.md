@@ -347,17 +347,27 @@ its reply reaches the other Mac, which retries every thirty seconds until one
 does, so those five minutes let a reply lost on its way back be tried again. A
 Mac that was reset or erased, or no longer runs RotorFS, never acknowledges,
 and the 24 hours keep its removal from holding those listeners open for good.
-After them the Agent still reaches out to finish the removal: over the cable,
-or over a network where the other Mac listens, which it does for as long as it
-still trusts this Mac. The removal of a Mac this Mac has paired with again no
-longer counts: the Agent stops asking that Mac about it, and the new trust is
-what keeps the listeners open. A Mac that is paired with no other Mac and is
-finishing no removal leaves port `19819` closed on those networks and
-announces nothing there. The Agent reads its trust records again whenever it
-reads its interfaces, at least every ten seconds, so the first pairing opens
-those listeners within about ten seconds, and they close within about ten
-seconds of the moment no trust record needs them. A read of the trust records
-that fails keeps the previous answer.
+The removal notice, which the Agent sends every thirty seconds until the other
+Mac acknowledges it, keeps to the same 24 hours off the cable. During them the
+Agent looks for that Mac on every interface and dials the addresses it saved
+for it. After them it looks only on the cable: it browses the Thunderbolt
+Bridge and each verified standalone Thunderbolt port, where this Mac announces
+itself whatever it trusts, and requires every connection it opens to leave by
+one of those interfaces: the one a record was found on, the port a saved
+link-local route names, or the bridge for a saved IPv4 route. So no attempt
+goes out over Ethernet or Wi-Fi, however the routing table would send its
+address, and it dials no host name. A Mac that never comes back then costs
+this Mac nothing on those networks. One that does learns of the removal the
+next time a cable joins the two Macs, or when someone chooses **Unpair…** for
+this Mac there. Until then it keeps a trust that this Mac refuses. The removal
+of a Mac that this Mac pairs with again stops counting: the Agent stops
+asking that Mac about it, and the new trust is what keeps the listeners open.
+A Mac that is paired with no other Mac and is finishing no removal leaves port
+`19819` closed on those networks and announces nothing there. The Agent reads
+its trust records again whenever it reads its interfaces, at least every ten
+seconds, so the first pairing opens those listeners within about ten seconds,
+and they close within about ten seconds of the moment no trust record needs
+them. A read of the trust records that fails keeps the previous answer.
 
 A running share listens on its own port on every interface, whether or not
 the Mac is paired with another Mac, and admits only a paired Mac. It

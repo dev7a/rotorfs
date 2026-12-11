@@ -2598,8 +2598,11 @@ struct RotorFSPeerRevocationMaintenanceAttempt {
 }
 
 final class RotorFSPeerRevocationMaintainer: @unchecked Sendable {
+    /// Sends the revoke notice for this epoch under this transaction, over
+    /// the links the reach allows, and returns when the other Mac
+    /// acknowledged it.
     typealias RemoteRevoke = @Sendable (
-        TLPeerTrust, UUID
+        TLPeerTrust, UUID, RotorFSPeerControlRouteReach
     ) throws -> Date
 
     private let store: TLProductStore
@@ -2677,8 +2680,12 @@ final class RotorFSPeerRevocationMaintainer: @unchecked Sendable {
             }
             let transactionID = RotorFSPeerRevocationTransactionID.make(
                 for: peer.id)
+            let reach: RotorFSPeerControlRouteReach =
+                Self.noticeCrossesNetworks(peer, at: Date())
+                    ? .anyLink : .cable
             do {
-                let acknowledgedAt = try remoteRevoke(peer, transactionID)
+                let acknowledgedAt = try remoteRevoke(
+                    peer, transactionID, reach)
                 peer = try store.acknowledgePeerRevocation(
                     id: peer.id, at: acknowledgedAt)
                 return RotorFSPeerRevocationMaintenanceAttempt(
@@ -2764,6 +2771,28 @@ final class RotorFSPeerRevocationMaintainer: @unchecked Sendable {
             !trustedAgain.contains(trust.fingerprint)
     }
 
+    /// Whether the notice of this removal still goes out on Ethernet and
+    /// Wi-Fi as well as the cable: for
+    /// `RotorFSPeerControlStoreService.unacknowledgedRemovalWindow` after
+    /// this Mac revoked it, the time its listeners there stay open for
+    /// it. After that the pass offers the notice on the cable alone,
+    /// where this Mac announces itself whatever it trusts. A Mac that was
+    /// reset or erased, or that RotorFS was removed from, never
+    /// acknowledges, and without the bound this Mac would browse every
+    /// network for it, and dial its saved addresses there, every thirty
+    /// seconds for good, which tells anyone listening that it runs RotorFS
+    /// while it trusts no Mac at all. The other Mac still learns of the
+    /// removal the next time a cable joins the two, or when someone
+    /// unpairs this Mac there.
+    /// A removal with no revocation time is past it.
+    static func noticeCrossesNetworks(
+        _ trust: TLPeerTrust, at now: Date
+    ) -> Bool {
+        guard let revokedAt = trust.revokedAt else { return false }
+        return now.timeIntervalSince(revokedAt) <
+            RotorFSPeerControlStoreService.unacknowledgedRemovalWindow
+    }
+
     static func live(
         store: TLProductStore, identity: SecIdentity,
         localFingerprint: TLSPKIFingerprint,
@@ -2774,10 +2803,11 @@ final class RotorFSPeerRevocationMaintainer: @unchecked Sendable {
         let identity = RotorFSPeerControlIdentityBox(identity)
         return RotorFSPeerRevocationMaintainer(
             store: store, runtimeLifecycle: runtimeLifecycle,
-            remoteRevoke: { peer, transactionID in
+            remoteRevoke: { peer, transactionID, reach in
                 let client = try RotorFSPeerControlClient(
                     trustedPeer: RotorFSPeerControlStoreService.wirePeer(peer),
-                    identity: identity.value, requireActive: false)
+                    identity: identity.value, requireActive: false,
+                    reach: reach)
                 defer { client.cancel() }
                 let remote = try client.revoke(
                     RotorFSPeerControlRevokeRequest(
@@ -2984,13 +3014,13 @@ final class RotorFSPeerControlStoreService: @unchecked Sendable {
     static let acknowledgedRemovalGrace: TimeInterval = 5 * 60
 
     /// How long a removal the other Mac has not acknowledged keeps
-    /// Ethernet and Wi-Fi open, from the moment it was revoked here. A Mac
-    /// that was reset, erased or given away never acknowledges, and
-    /// without a bound this Mac would announce itself and answer on port
-    /// 19819 on every network for good while trusting no Mac. Closing them
-    /// costs only the other Mac's way in: the maintenance pass still
-    /// reaches out to finish the removal, and the other Mac keeps its own
-    /// listeners open while it still trusts this one.
+    /// Ethernet and Wi-Fi open, from the moment it was revoked here, and
+    /// keeps the maintenance pass asking for it there. A Mac that was
+    /// reset, erased or given away never acknowledges, and without a bound
+    /// this Mac would announce itself, answer on port 19819 and ask for
+    /// that Mac on every network for good while trusting no Mac. After it
+    /// the pass offers the notice on the cable alone
+    /// (`RotorFSPeerRevocationMaintainer.noticeCrossesNetworks`).
     static let unacknowledgedRemovalWindow: TimeInterval = 24 * 60 * 60
 
     /// The trusts as `admitsPeersOffCable` last read them. A pass that
@@ -3038,11 +3068,10 @@ final class RotorFSPeerControlStoreService: @unchecked Sendable {
                     return now.timeIntervalSince(acknowledged) <
                         acknowledgedRemovalGrace
                 }
-                guard RotorFSPeerRevocationMaintainer.awaitsAcknowledgment(
-                        trust, trustedAgain: trustedAgain),
-                      let revokedAt = trust.revokedAt else { return false }
-                return now.timeIntervalSince(revokedAt) <
-                    unacknowledgedRemovalWindow
+                return RotorFSPeerRevocationMaintainer.awaitsAcknowledgment(
+                        trust, trustedAgain: trustedAgain) &&
+                    RotorFSPeerRevocationMaintainer.noticeCrossesNetworks(
+                        trust, at: now)
             }
         }
     }
