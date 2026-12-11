@@ -35,6 +35,10 @@ struct RotorFSPeerControlTrustedRouteCandidate: Equatable, Sendable {
     /// wherever an RDMA device names it, otherwise what discovery or the
     /// stored hint knows.
     let linkClass: RotorFSLinkClass
+    /// The interface the connection must leave by, which a walk held to
+    /// the cable names for every candidate it dials. Nil where the host
+    /// alone decides: a scoped link-local address binds its own scope.
+    var requiredInterface: String? = nil
 
     /// This candidate as the connection to it proved it: the link the
     /// transport was measured to run over replaces the one the hint
@@ -49,16 +53,28 @@ struct RotorFSPeerControlTrustedRouteCandidate: Equatable, Sendable {
         return Self(
             host: host, port: port, source: source, rdmaDevice: rdmaDevice,
             trustID: trustID, expectedFingerprint: expectedFingerprint,
-            linkClass: measured)
+            linkClass: measured, requiredInterface: requiredInterface)
     }
 }
 
 typealias RotorFSPeerControlTrustedCandidateDiscovery =
     () throws -> [RotorFSPeerServiceEndpoint]
 
+/// The links a walk to a trusted Mac may take. `cable` keeps it to the
+/// Thunderbolt links: every candidate it dials names the Thunderbolt
+/// Bridge or a Thunderbolt port as the interface its connection must leave
+/// by, so no attempt goes out over Ethernet or Wi-Fi however the routing
+/// table would send its address. It dials no host name. Its discovery
+/// browses the cable alone, so the walk sends nothing on those networks.
+enum RotorFSPeerControlRouteReach: Equatable, Sendable {
+    case anyLink
+    case cable
+}
+
 private struct RotorFSPeerControlTrustedRouteState {
     private let trustID: UUID
     private let expectedFingerprint: String
+    private let reach: RotorFSPeerControlRouteReach
     private let discovery: RotorFSPeerControlTrustedCandidateDiscovery
     private let stored: [RotorFSPeerControlTrustedRouteCandidate]
     private var direct: [RotorFSPeerControlTrustedRouteCandidate]
@@ -80,10 +96,12 @@ private struct RotorFSPeerControlTrustedRouteState {
     init(
         trustedPeer: RotorFSTrustedPeer,
         livePorts: Set<String>?,
+        reach: RotorFSPeerControlRouteReach,
         discovery: @escaping RotorFSPeerControlTrustedCandidateDiscovery
     ) {
         trustID = trustedPeer.id
         expectedFingerprint = trustedPeer.fingerprint
+        self.reach = reach
         self.discovery = discovery
         let hints = Self.ordered(trustedPeer.routeHints)
         direct = hints.compactMap { hint in
@@ -93,12 +111,16 @@ private struct RotorFSPeerControlTrustedRouteState {
                   Self.isOnLivePort(
                     address, rdmaDevice: hint.rdmaDevice, livePorts: livePorts)
             else { return nil }
+            let cable = Self.cableInterface(
+                address, rdmaDevice: hint.rdmaDevice)
+            guard reach == .anyLink || cable != nil else { return nil }
             return Self.candidate(
                 host: address, source: .directRDMA,
                 rdmaDevice: hint.rdmaDevice,
                 trustID: trustedPeer.id,
                 fingerprint: trustedPeer.fingerprint,
-                linkClass: .thunderbolt)
+                linkClass: .thunderbolt,
+                requiredInterface: reach == .cable ? cable : nil)
         }
         stored = hints.flatMap { hint -> [
             RotorFSPeerControlTrustedRouteCandidate
@@ -112,9 +134,12 @@ private struct RotorFSPeerControlTrustedRouteState {
             return hosts.filter {
                 Self.isOnLivePort(
                     $0, rdmaDevice: hint.rdmaDevice, livePorts: livePorts)
-            }.map { host in
+            }.compactMap { host in
                 let device = host == hint.directAddress
                     ? hint.rdmaDevice : nil
+                let cable = device == nil ? nil :
+                    Self.cableInterface(host, rdmaDevice: device)
+                guard reach == .anyLink || cable != nil else { return nil }
                 // A stored route reached over its RDMA device is the cable
                 // by construction. The link a hint recorded is the link to
                 // the address it authenticated over, so a hint that holds
@@ -133,7 +158,8 @@ private struct RotorFSPeerControlTrustedRouteState {
                     rdmaDevice: device,
                     trustID: trustedPeer.id,
                     fingerprint: trustedPeer.fingerprint,
-                    linkClass: link)
+                    linkClass: link,
+                    requiredInterface: reach == .cable ? cable : nil)
             }
         }
     }
@@ -180,7 +206,14 @@ private struct RotorFSPeerControlTrustedRouteState {
                     }
                     bonjour = Self.bonjourCandidates(
                         discovered, trustID: trustID,
-                        expectedFingerprint: expectedFingerprint)
+                        expectedFingerprint: expectedFingerprint
+                    ).filter {
+                        // Cable discovery names the interface each record
+                        // was found on.
+                        reach == .anyLink ||
+                            ($0.linkClass == .thunderbolt &&
+                                $0.requiredInterface != nil)
+                    }
                 }
                 if bonjourIndex < bonjour.count {
                     candidate = bonjour[bonjourIndex]
@@ -275,6 +308,34 @@ private struct RotorFSPeerControlTrustedRouteState {
         return livePorts.contains(scope)
     }
 
+    /// The interface a walk held to the cable requires a saved route's
+    /// connection to leave by: the scope of a link-local address on the
+    /// Thunderbolt Bridge or on the port its RDMA device names, and the
+    /// Thunderbolt Bridge for an IPv4 or unscoped IPv6 address, where a
+    /// route with an RDMA device and such an address was paired, since a
+    /// standalone port's address is link-local. A route on the bridge
+    /// whose address the bridge doesn't hold then fails there rather
+    /// than leaving over Ethernet or Wi-Fi. Nil for a host name or another
+    /// scope, which that walk does not dial.
+    private static func cableInterface(
+        _ host: String, rdmaDevice: String?
+    ) -> String? {
+        let bridge = RotorFSPeerControlConstants.bridgeInterface
+        guard let separator = host.lastIndex(of: "%") else {
+            var ipv4 = in_addr()
+            var ipv6 = in6_addr()
+            return inet_pton(AF_INET, host, &ipv4) == 1 ||
+                inet_pton(AF_INET6, host, &ipv6) == 1 ? bridge : nil
+        }
+        let scope = String(host[host.index(after: separator)...])
+        guard RotorFSThunderboltInterfaces.scopedLinkLocalAddress(
+                host, interfaceName: scope) != nil,
+              scope == bridge || rdmaDevice == "rdma_" + scope else {
+            return nil
+        }
+        return scope
+    }
+
     private static func bonjourCandidates(
         _ endpoints: [RotorFSPeerServiceEndpoint], trustID: UUID,
         expectedFingerprint: String
@@ -300,7 +361,8 @@ private struct RotorFSPeerControlTrustedRouteState {
         }.map {
             candidate(
                 host: $0.address, source: .bonjour, trustID: trustID,
-                fingerprint: expectedFingerprint, linkClass: $0.linkClass)
+                fingerprint: expectedFingerprint, linkClass: $0.linkClass,
+                requiredInterface: $0.requiredInterface)
         }
     }
 
@@ -308,12 +370,13 @@ private struct RotorFSPeerControlTrustedRouteState {
         host: String, source: RotorFSPeerControlTrustedRouteSource,
         rdmaDevice: String? = nil,
         trustID: UUID, fingerprint: String,
-        linkClass: RotorFSLinkClass
+        linkClass: RotorFSLinkClass, requiredInterface: String? = nil
     ) -> RotorFSPeerControlTrustedRouteCandidate {
         RotorFSPeerControlTrustedRouteCandidate(
             host: host, port: RotorFSPeerControlConstants.controlPort,
             source: source, rdmaDevice: rdmaDevice, trustID: trustID,
-            expectedFingerprint: fingerprint, linkClass: linkClass)
+            expectedFingerprint: fingerprint, linkClass: linkClass,
+            requiredInterface: requiredInterface)
     }
 
     private static func endpointKey(
@@ -472,7 +535,9 @@ final class RotorFSPeerControlClient {
 
     convenience init(
         trustedPeer: RotorFSTrustedPeer, identity: SecIdentity,
-        requireActive: Bool = true, timeoutSeconds: Int = 5,
+        requireActive: Bool = true,
+        reach: RotorFSPeerControlRouteReach = .anyLink,
+        timeoutSeconds: Int = 5,
         stopRequested: @escaping @Sendable () -> Bool = { false },
         livePorts: @escaping @Sendable () -> Set<String>? = {
             RotorFSThunderboltInterfaces.livePortNames()
@@ -486,11 +551,18 @@ final class RotorFSPeerControlClient {
         let trustID = trustedPeer.id
         try self.init(
             trustedPeer: trustedPeer, requireActive: requireActive,
+            reach: reach,
             timeoutSeconds: timeoutSeconds, stopRequested: stopRequested,
             livePorts: livePorts,
             candidateDiscovery: {
-                try RotorFSPeerDiscovery().trustedCandidates(
-                    fingerprint: fingerprint.rawValue)
+                switch reach {
+                case .anyLink:
+                    return try RotorFSPeerDiscovery().trustedCandidates(
+                        fingerprint: fingerprint.rawValue)
+                case .cable:
+                    return try RotorFSPeerDiscovery().cableTrustedCandidates(
+                        fingerprint: fingerprint.rawValue)
+                }
             },
             transportFactory: { candidate, boundedTimeout, stopped in
                 guard candidate.trustID == trustID,
@@ -509,12 +581,14 @@ final class RotorFSPeerControlClient {
                     keepalive: candidate.source == .directRDMA
                         ? .cable
                         : .authenticatedTCP(over: candidate.linkClass),
+                    requiredInterfaceName: candidate.requiredInterface,
                     stopRequested: stopped)
             })
     }
 
     init(
         trustedPeer: RotorFSTrustedPeer, requireActive: Bool = true,
+        reach: RotorFSPeerControlRouteReach = .anyLink,
         timeoutSeconds: Int = 5,
         racePolicy: TLConnectionTransportRacePolicy = .standard,
         stopRequested: @escaping @Sendable () -> Bool = { false },
@@ -535,7 +609,7 @@ final class RotorFSPeerControlClient {
         // them again between candidates would answer for one route on a
         // board it no longer holds for the next.
         var routes = RotorFSPeerControlTrustedRouteState(
-            trustedPeer: trustedPeer, livePorts: livePorts(),
+            trustedPeer: trustedPeer, livePorts: livePorts(), reach: reach,
             discovery: candidateDiscovery)
         let connected = try Self.connectNext(
             routes: &routes, factory: transportFactory,

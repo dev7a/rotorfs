@@ -22,63 +22,63 @@
 <h2 id="what-you-need">What you need</h2>
 <ul>
   <li><strong>Two or more Macs with Thunderbolt 5</strong>, each running macOS 27. The <a href="../#requirements">requirements</a> list which Macs have Thunderbolt 5.</li>
-  <li><strong>A Thunderbolt cable</strong> between the two Macs. They pair over the cable the first time. After that they can also connect over Ethernet or Wi-Fi.</li>
+  <li><strong>A Thunderbolt cable</strong> between the Macs. Two Macs pair over a cable the first time. After that, they can also connect over Ethernet or Wi-Fi.</li>
   <li><strong>The same release of RotorFS on every Mac.</strong> Macs on different releases can’t always connect.</li>
   <li><strong>Someone logged in on the sharing Mac.</strong> RotorFS shares folders only while the person who shared them is logged in.</li>
 </ul>
 
 <h2 id="turn-on-rdma">Turn on RDMA over Thunderbolt</h2>
-<p>RotorFS moves data with RDMA over Thunderbolt, a macOS feature that is off until you turn it on.</p>
+<p>RotorFS moves data with RDMA over Thunderbolt, a macOS feature that’s off until you turn it on.</p>
 <ol>
-  <li>Open <strong>System Settings</strong>, then go to <strong>Privacy &amp; Security → Developer Tools</strong>.</li>
+  <li>Open <strong>System Settings</strong> and go to <strong>Privacy &amp; Security → Developer Tools</strong>.</li>
   <li>Turn on <strong>RDMA over Thunderbolt</strong>.</li>
   <li>Restart the Mac.</li>
 </ol>
-<p class="more">Apple’s <a href="https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt">TN3205: Low-latency communication with RDMA over Thunderbolt</a> explains the feature, including how to turn it on from macOS Recovery with <code>rdma_ctl enable</code>.</p>
+<p class="more">Apple’s <a href="https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt">TN3205: Low-latency communication with RDMA over Thunderbolt</a> explains the feature, and how to turn it on from macOS Recovery with <code>rdma_ctl enable</code>.</p>
 
 <h2 id="install">Install RotorFS</h2>
 <ol>
-  <li>Download the disk image of the latest release from <a href="https://github.com/dev7a/rotorfs/releases">GitHub Releases</a> and open it.</li>
+  <li>Download the latest disk image from <a href="https://github.com/dev7a/rotorfs/releases">GitHub Releases</a> and open it.</li>
   <li>Drag <strong>RotorFS</strong> onto <strong>Applications</strong>, then eject the disk image.</li>
-  <li>Open RotorFS from your Applications folder. RotorFS runs only from there: if you open a copy from anywhere else, it asks you to move it to Applications.</li>
+  <li>Open RotorFS from your Applications folder. It runs only from there: a copy opened anywhere else asks you to move it to Applications.</li>
 </ol>
 
 <h2 id="finish-setup">Finish setup</h2>
-<p>The first time you open RotorFS, the <strong>This Mac</strong> card says <strong>Welcome to RotorFS</strong> above a short checklist, and each item says what it’s for. <strong>Identity</strong> completes on its own; the rest needs you once.</p>
+<p>The first time you open RotorFS, <strong>This Mac</strong>, at the top of the window’s sidebar, says <strong>Welcome to RotorFS</strong> above a short checklist. <strong>Identity</strong> finishes on its own. Each of these needs you once:</p>
 <ul>
-  <li><strong>Finder integration.</strong> Click <strong>Open System Settings…</strong> and turn RotorFS on under <strong>General → Login Items &amp; Extensions → File System Extensions</strong>. Until you do, this Mac can’t open folders from other Macs: <strong>Connect</strong> is dimmed.</li>
-  <li><strong>Background sharing.</strong> If it asks for approval, click its <strong>Open System Settings…</strong> button, scroll to <strong>Background App Activity</strong> and turn RotorFS on, so sharing keeps running after you close the window. Until you do, the other two items may say <strong>Waiting for Background sharing</strong>.</li>
-  <li><strong>Local network.</strong> When macOS asks whether RotorFS may find devices on your local network, click <strong>Allow</strong>. Without it the Macs can’t find each other, over Thunderbolt included. If you dismissed the prompt, turn <strong>RotorFSAgent</strong>, the name RotorFS has in that list, on under <strong>System Settings → Privacy &amp; Security → Local Network</strong>. Once the Macs are paired or joined by a cable, <strong>Background sharing</strong> says RotorFS is waiting for Local Network permission, and its <strong>Open System Settings…</strong> button opens that page.</li>
+  <li><strong>Finder integration.</strong> Click <strong>Open System Settings…</strong> and turn on RotorFS under <strong>General → Login Items &amp; Extensions → File System Extensions</strong>. Until you do, <strong>Connect</strong> is dimmed and this Mac can’t open folders from other Macs.</li>
+  <li><strong>Background sharing.</strong> If it says <strong>Not allowed yet</strong>, click <strong>Open System Settings…</strong>, scroll to <strong>Background App Activity</strong> and turn on RotorFS. This keeps your folders shared after you close the window. Until you do, the other items may say <strong>Waiting for Background sharing</strong>.</li>
+  <li><strong>Local network.</strong> When macOS asks whether RotorFS may find devices on your local network, click <strong>Allow</strong>. Without it, the Macs can’t find each other, even over a Thunderbolt cable. If you dismissed the prompt, turn on <strong>RotorFSAgent</strong>, RotorFS’s name in the list under <strong>System Settings → Privacy &amp; Security → Local Network</strong>. Once the Macs are paired or joined by a cable, <strong>Background sharing</strong> reminds you, and its <strong>Open System Settings…</strong> button opens that page.</li>
 </ul>
-<p>The card shows <strong>Ready</strong> when setup is done. It shows the checklist until every item is done, then the folders this Mac shares.</p>
+<p>When every item is done, <strong>This Mac</strong> says <strong>Ready</strong> and lists the folders this Mac shares in place of the checklist.</p>
 
 <h2 id="share-and-open">Share a folder and open it</h2>
-<p>Connect the two Macs with a Thunderbolt cable and wait until both show <strong>Ready</strong>. In these steps, the <strong>sharing Mac</strong> has the folder and <strong>your Mac</strong> opens it.</p>
+<p>Join the two Macs with a Thunderbolt cable and wait until both say <strong>Ready</strong>. In these steps, the <strong>sharing Mac</strong> has the folder and <strong>your Mac</strong> opens it.</p>
 <ol>
-  <li>On the sharing Mac, click <strong>Share Folder…</strong> in the RotorFS window’s toolbar and pick a folder, or drag the folder from Finder onto the window. Choose <strong>Read Only</strong> or <strong>Read &amp; Write</strong>, then click <strong>Share</strong>.</li>
-  <li>On each Mac, click the other Mac in the Macs view. Its panel shows a six-character pairing code. Check that both screens show the same code. If they don’t, the Mac on the cable isn’t the one you expect, so don’t pair with it.</li>
-  <li>On your Mac, click <strong>Pair…</strong> in the sharing Mac’s panel, then click <strong>Pair</strong>.</li>
-  <li>On the sharing Mac, a request to pair appears with the same code. Check it, then click <strong>Pair</strong>.</li>
-  <li>Back on your Mac, click <strong>Connect</strong> next to the folder. RotorFS opens it in Finder as a volume.</li>
+  <li>On the sharing Mac, click <strong>Share Folder…</strong> in the toolbar and pick a folder, or drag a folder from Finder onto the RotorFS window. Choose <strong>Read Only</strong> or <strong>Read &amp; Write</strong> and click <strong>Share</strong>. The folder appears under <strong>Shared from this Mac</strong>.</li>
+  <li>On each Mac, click the other Mac in the Macs view. Its panel opens with a six-character pairing code. Check that both Macs show the same code. If they don’t, the Mac on the cable isn’t the one you expect: don’t pair with it.</li>
+  <li>On your Mac, click <strong>Pair…</strong> in the sharing Mac’s panel, then click <strong>Pair</strong>. Your Mac waits for the sharing Mac to confirm.</li>
+  <li>On the sharing Mac, a pairing request appears with the same code. Check the code and click <strong>Pair</strong>. On your Mac, the sharing Mac’s panel then lists its folders.</li>
+  <li>On your Mac, click <strong>Connect</strong> next to the folder. It opens in Finder as a volume.</li>
 </ol>
-<p>From now on, either Mac can open any folder the other shares, including folders it shares later, over the cable or over Ethernet or Wi-Fi. When you’re done with a folder, eject it in Finder as you would an external disk.</p>
-<p>If the sharing Mac declines, or nobody answers within five minutes, click <strong>Try Again</strong> on your Mac. <a href="../guide/#pair">Pairing</a> in the guide explains the other answers.</p>
+<p>The two Macs stay paired. Either one can open any folder the other shares, now or later, over the cable, Ethernet or Wi-Fi. When you’re done with a folder, eject it in Finder, as you would an external disk.</p>
+<p>If the sharing Mac declines, or nobody answers within five minutes, click <strong>Try Again</strong> on your Mac. <a href="../guide/#pair">Pair two Macs</a> in the guide has more.</p>
 
 <h2 id="more-cables">Use more than one cable</h2>
 <p>With two to four cables between the same two Macs, RotorFS reads and writes over all of them at once. Reads get faster with each cable; writes gain less.</p>
-<p>One cable works with Thunderbolt Bridge, which macOS sets up by default. More cables need standalone ports outside the bridge, because parallel cables on a bridge form a network loop. RotorFS doesn’t change network settings itself: <a href="https://github.com/dev7a/rdmalink">RDMALink</a>, a separate app, sets up the ports on each Mac.</p>
+<p>One cable needs nothing more: it works over Thunderbolt Bridge, which macOS sets up by default. More cables need standalone ports outside the bridge, because parallel cables on a bridge form a network loop. RotorFS doesn’t change network settings itself. Use <a href="https://github.com/dev7a/rdmalink">RDMALink</a>, a separate app, to set up the ports on each Mac.</p>
 <p class="more"><a href="https://github.com/dev7a/rotorfs/blob/main/docs/THUNDERBOLT_IPV6.md">Thunderbolt connections with IPv6</a> explains how the ports are set up and how to check them.</p>
 
 <h2 id="check-download">Check a download</h2>
-<p>Releases are signed with Developer ID and notarized by Apple. To check a disk image yourself, save the release’s <code>SHA256SUMS</code> file next to it and run these commands in that folder, with the disk image’s file name in place of <code>&lt;disk image&gt;</code>:</p>
+<p>Releases are signed with Developer ID and notarized by Apple. To check a disk image yourself, save the release’s <code>SHA256SUMS</code> file in the same folder as the disk image. Then run these two commands in Terminal, in that folder, with the disk image’s file name in place of <code>&lt;disk image&gt;</code>:</p>
 <pre><code>shasum -a 256 -c SHA256SUMS
 spctl --assess --type open --context context:primary-signature -vv &lt;disk image&gt;</code></pre>
-<p>The first command checks the disk image against its published checksum. The second asks Gatekeeper to assess its signature and notarization. Each release also carries <code>release.json</code>, which names the commit and tag it was built from.</p>
+<p>The first compares the disk image with its published checksum and prints <code>OK</code> after its name. The second asks Gatekeeper to check the signature and notarization, and prints <code>accepted</code> and <code>source=Notarized Developer ID</code>. Each release also carries <code>release.json</code>, which names the commit and tag it was built from.</p>
 
 <h2 id="next">Next steps</h2>
 <ul>
   <li><a href="../guide/">The guide</a> covers sharing, opening folders, settings, updates and removing RotorFS.</li>
-  <li><a href="../troubleshooting/">Troubleshooting</a> has fixes for the problems people run into most.</li>
+  <li><a href="../troubleshooting/">Troubleshooting</a> has fixes for the most common problems.</li>
 </ul>
 
   </article>

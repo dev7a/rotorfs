@@ -279,7 +279,7 @@ pre code { padding: 0; background: none; font-size: .86rem; }
 .see.is-live .see-spot { display: block; position: absolute; opacity: 0; border-radius: 10px; box-shadow: 0 0 0 1.5px var(--cyan), 0 0 26px color-mix(in srgb, var(--cyan) 35%, transparent), 0 0 0 4000px var(--spot-dim); transition: left .9s var(--ease), top .9s var(--ease), width .9s var(--ease), height .9s var(--ease), opacity .5s ease; }
 .see.is-live .see-chip { display: block; position: absolute; opacity: 0; width: max-content; max-width: 90%; margin: 0; padding: 7px 11px; border-radius: 8px; background: color-mix(in srgb, var(--bg) 92%, transparent); border: 1px solid color-mix(in srgb, var(--cyan) 55%, transparent); color: var(--ink); font: 500 .8rem/1.2 var(--mono); transition: opacity .3s ease; }
 
-/* The drawing comes from the README's dark version; these rules repaint it as a blueprint on the page:
+/* The drawing comes from docs/images/lab-dark.svg; these rules repaint it as a blueprint on the page:
    frosted models with white edges, or blue ones in the light theme. Only the cables glow: cyan for RDMA,
    lilac for the storage's Thunderbolt cable. The cables are the groups of round-capped strokes. */
 .lab-art [stroke="#9eefff"], .lab-art [stroke="#c6bdff"], .lab-art [stroke="#b9afff"] { stroke: #ffffff; }

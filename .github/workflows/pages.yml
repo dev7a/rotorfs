@@ -3,12 +3,15 @@ name: GitHub Pages
 # The website in site/, published to https://dev7a.github.io/rotorfs/.
 # Modelled on dev7a/rdmalink .github/workflows/pages.yml.
 #
-# Event flow: a pull request that touches the site, or the images the site
-# takes from docs/images, builds and checks it and publishes nothing. A push
-# to main that touches them, or a manual run on main, builds and checks the
-# site and, in dev7a/rotorfs only, uploads site/dist as this run's Pages
-# artifact; the deploy job then hands that artifact to GitHub Pages. In any
-# other repository, and on any other branch, the run only builds and checks.
+# Event flow: a pull request that touches the site, the images the site
+# takes from docs/images, or the README's copies of the site's hero
+# (docs/images/lab-blueprint-*.svg, which site/check.py compares with the
+# hero), builds and checks the site and publishes nothing. A push to main
+# that touches them, or a manual run on main, builds and checks the site and,
+# in dev7a/rotorfs only, uploads site/dist as this run's Pages artifact; the
+# deploy job then hands that artifact to GitHub Pages, so a push that changes
+# only the README's copies publishes the same site again. In any other
+# repository, and on any other branch, the run only builds and checks.
 # The if: conditions below are not the guard against deploying another ref,
 # because a manual run on a branch runs that branch's copy of this file: the
 # github-pages environment in dev7a/rotorfs must allow only main, set in the
@@ -29,6 +32,7 @@ on:
       - 'docs/images/lab-dark.svg'
       - 'docs/images/macs-*.png'
       - 'docs/images/monitoring-*.png'
+      - 'docs/images/lab-blueprint-*.svg'
       - '.github/workflows/pages.yml'
   push:
     branches: [main]
@@ -37,6 +41,7 @@ on:
       - 'docs/images/lab-dark.svg'
       - 'docs/images/macs-*.png'
       - 'docs/images/monitoring-*.png'
+      - 'docs/images/lab-blueprint-*.svg'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 

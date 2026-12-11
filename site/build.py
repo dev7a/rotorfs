@@ -20,6 +20,8 @@ Everything in src is copied as it is, except dotfiles and src/_partials. On the 
   blueprint;
 - the screenshots in IMAGES, which the guide shows, are copied from docs/images into dist/assets/shots;
 - dist/sitemap.xml lists every page but 404.html.
+readme_drawing() makes the same hero, blueprint and all, as one SVG file for the README; tools/readme_lab.py writes
+it into docs/images, and check.py fails while it's out of date.
 SITE_URL is the one place the site's address is written; moving the site to its own domain means
 changing it here. Standard library only, and the same input always gives byte-identical output.
 """
@@ -36,6 +38,24 @@ DIST = SITE / "dist"
 PARTIALS = SRC / "_partials"
 LAB = REPO / "docs/images/lab-dark.svg"
 IMAGES = ["macs-dark.png", "macs-light.png"]
+# The home page's hero for the README, which readme_drawing() makes and site/tools/readme_lab.py writes.
+README_DRAWINGS = {theme: REPO / f"docs/images/lab-blueprint-{theme}.svg" for theme in ("dark", "light")}
+# GitHub's page color in each theme, behind the README's drawing. The labels' outlines are painted in it, so
+# they show on GitHub's other themes, such as Dark dimmed.
+README_BACKGROUND = {"dark": "#0d1117", "light": "#ffffff"}
+# The properties that place the page's layers, which the README's drawing stacks in one SVG instead.
+PAGE_LAYOUT = {"position", "inset", "width", "height", "aspect-ratio", "pointer-events", "mask-image"}
+# A rule in styles.css for the hero's classes, the drawing's, the floor plan's and the pulses'.
+HERO_RULE = r"\.(?:lab-art|lab-plan|lab-pulses)\b|\.(?:plan|pulse)-"
+# The rules for the hero that are the page's alone: the drawing's place on the page, the Pause button and the
+# dive, and reduced motion, which hides the pulses as the README's drawing does. A change to one stops the build
+# until readme_drawing() follows, as does any other rule for the hero that it can't read.
+PAGE_ONLY = {
+    ".lab-art { position: relative; display: block; width: 100%; overflow: visible; }",
+    ".see-art:is(.is-paused, .is-diving) :is(.b-led, .b-breathe, .b-load, .lab-pulses path, .lab-sweep span) "
+    "{ animation-play-state: paused !important; }",
+    ".pause, .lab-pulses, .ra-pulse, .pair-cable .flow { display: none !important; }",
+}
 
 PLACEHOLDER = re.compile(r"<!-- build:([a-z-]+) -->")
 TITLE = re.compile(r"<title>([^<]+)</title>")
@@ -61,8 +81,11 @@ def lab_drawing():
     svg = svg.replace('<?xml version="1.0" encoding="UTF-8"?>\n', "", 1)
     root = one(r"<svg [^>]*>", svg, "<svg> start tag in the drawing")
     viewbox = one(r'viewBox="[^"]+"', root.group(0), "viewBox on the drawing").group(0)
-    svg = svg.replace(root.group(0), f'<svg class="lab-art" {viewbox} role="img" aria-labelledby="lab-title">', 1)
-    svg = svg.replace(one(r'<title id="t">', svg, "drawing title").group(0), '<title id="lab-title">', 1)
+    title = one(r'<title id="t">([^<]+)</title>', svg, "drawing title")
+    # An SVG <title> shows as a tooltip over the whole drawing, so the page names it with aria-label instead.
+    label = title.group(1).replace('"', "&quot;")
+    svg = svg.replace(root.group(0), f'<svg class="lab-art" {viewbox} role="img" aria-label="{label}">', 1)
+    svg = svg.replace(title.group(0), "", 1)
     # The page is the backdrop, and its heading replaces the drawing's frame and caption.
     for pattern, what in [
         (r'<rect width="1200" height="700" fill="url\(#b-bg\)"></rect>\n', "drawing backdrop"),
@@ -97,6 +120,90 @@ def lab_drawing():
                r'stroke=)"#4de3ff"( stroke-opacity="0.16" stroke-width="1"></path>\n</g>)', svg, "floor's grid")
     svg = svg.replace(grid.group(0), f'<g aria-hidden="true">\n{grid.group(1)}"url(#b-grid)"{grid.group(2)}', 1)
     return svg.strip()
+
+
+def readme_drawing(theme, background=None):
+    """The home page's hero as one SVG file for the README, in the "dark" or "light" theme.
+
+    The page stacks the hero from four parts: the floor plan in index.html, the drawing from lab_drawing(), the
+    pulses in index.html, and the rules in styles.css that repaint the drawing as a blueprint and style the plan
+    and the pulses. This stacks the same parts in one SVG, with those rules in its <style>. In the light theme
+    the page's rules for light mode follow the others, as they do on the page, and each var() that the page's
+    :root sets takes its value for the theme, except --bg, which is `background`, by default README_BACKGROUND:
+    the labels knock the plan out in the color of the page behind the drawing. PAGE_LAYOUT properties, which
+    place the page's layers, are left out, and the plan's mask-image becomes an SVG mask with the same numbers.
+    The light sweep across the floor is the page's alone.
+
+    It reads styles.css a line at a time: a rule for the hero has to be on one line, at the top level or in a
+    block of rules for light mode, and start with one of the hero's classes. Any other rule for the hero stops
+    the build, unless it's in PAGE_ONLY, so the drawing can't fall behind the page unseen."""
+    css = re.sub(r"/\*.*?\*/", "", (SRC / "styles.css").read_text(encoding="utf-8"), flags=re.S)
+    page = (SRC / "index.html").read_text(encoding="utf-8")
+    for rule in PAGE_ONLY:
+        one(re.escape(rule), css, "rule for the hero that is the page's alone")
+    variables, rules, media = {}, [], None
+    for line in map(str.rstrip, css.splitlines()):
+        if line.strip() in PAGE_ONLY:
+            continue
+        if line.startswith("@media ") and line.endswith("{"):
+            media = line
+        elif line == "}":
+            media = None
+        elif media in (None, "@media (prefers-color-scheme: light) {"):
+            applies = media is None or theme == "light"
+            setting = re.fullmatch(r"\s*(--[a-z0-9-]+): (.+);", line)
+            rule = re.fullmatch(rf"\s*((?:{HERO_RULE})[^{{]*?) \{{ (.*) \}}", line)
+            if setting and applies:
+                variables[setting.group(1)] = setting.group(2)
+            if rule:
+                declarations = [part.strip() for part in rule.group(2).split(";") if part.strip()]
+                kept = [part for part in declarations if part.split(":")[0] not in PAGE_LAYOUT]
+                if kept and applies:
+                    rules.append(f"{rule.group(1)}{{{';'.join(kept)}}}")
+                continue
+        if re.search(HERO_RULE, line):
+            fail(f"styles.css has a rule for the hero that the README's drawing can't take: {line.strip()}")
+    variables["--bg"] = background or README_BACKGROUND[theme]
+    rules += one(r"@keyframes pulse-out \{[^\n]*\}\n@keyframes pulse-in \{[^\n]*\}", css,
+                 "pulses' keyframes").group(0).splitlines()
+    rules.append("@media (prefers-reduced-motion:reduce){.lab-pulses{display:none}}")
+    style = re.sub(r"var\((--[a-z0-9-]+)\)", lambda m: variables.get(m.group(1), m.group(0)), "\n".join(rules))
+    unset = sorted(set(re.findall(r"var\((--[a-z0-9-]+)", style)) - {"--pulse-delay"})
+    if unset:
+        fail(f"the README's drawing has no value for {', '.join(unset)}")
+    # The plan fades out by this mask on the page; the SVG mask below has its numbers, so a change to them stops
+    # the build until it follows. The ellipse is 600 × 607.5 around (600, 270.7), in the plan's coordinates.
+    one(r"\.lab-plan \{[^\n]*mask-image: radial-gradient\(50% 75% at 50% 47%, #000 60%, transparent\);", css,
+        "floor plan's mask")
+    plan = one(r'<svg class="lab-plan" viewBox="0 -110 1200 810" aria-hidden="true" focusable="false">\n(.*?)\n\s*'
+               r'</svg>', page, "floor plan", re.S).group(1).strip()
+    pulses = one(r'<svg class="lab-pulses" viewBox="0 0 1200 700" aria-hidden="true" focusable="false">\n(.*?)\n\s*'
+                 r'</svg>', page, "pulses", re.S).group(1)
+    pulses = re.sub(r"\s*<!--.*?-->", "", pulses, flags=re.S).strip()
+    font = one(r'font-family="[^"]+"', one(r"<svg [^>]*>", LAB.read_text(encoding="utf-8"), "<svg> start tag in the "
+               "drawing").group(0), "font-family on the drawing").group(0)
+    drawing = lab_drawing()
+    root = one(r'<svg class="lab-art" viewBox="0 0 1200 700" role="img" aria-label="([^"]+)">', drawing,
+               "<svg> start tag of the page's drawing")
+    title = root.group(1).replace("&quot;", '"')
+    drawing = drawing.replace(
+        root.group(0), '<svg class="lab-art" width="1200" height="700" viewBox="0 0 1200 700" overflow="visible">', 1)
+    return "\n".join([
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -110 1200 810" width="1200" height="810" {font} '
+        f'role="img" aria-labelledby="t"><title id="t">{title}</title>',
+        f"<style>{style}</style>",
+        '<defs><radialGradient id="plan-fade" cx="600" cy="270.7" r="600" gradientUnits="userSpaceOnUse" '
+        'gradientTransform="translate(0 -3.38) scale(1 1.0125)"><stop offset="0.6" stop-color="#fff"></stop>'
+        '<stop offset="1" stop-color="#fff" stop-opacity="0"></stop></radialGradient>'
+        '<mask id="plan-mask"><rect x="0" y="-110" width="1200" height="810" fill="url(#plan-fade)"></rect></mask>'
+        '</defs>',
+        f'<g class="lab-plan" mask="url(#plan-mask)" aria-hidden="true">\n{plan}\n</g>',
+        drawing,
+        f'<g class="lab-pulses" aria-hidden="true">\n{pulses}\n</g>',
+        "</svg>",
+        "",
+    ])
 
 
 def toc(page, text):
