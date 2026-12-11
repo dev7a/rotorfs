@@ -229,10 +229,15 @@ RotorFS uses TCP with TLS 1.3. Every Mac needs macOS 27 and Thunderbolt 5.
   unpairing from one, and then only with a random tag that its paired Macs
   recognize. Over their authenticated connection, a paired Mac also gets a
   list of this Mac's Thunderbolt ports, with where each one is, its hardware
-  address and whether it's off for RotorFS.
+  address and whether it's off for RotorFS. RotorFS also asks the network
+  for other Macs that run it: on every network for 2 seconds at login, on
+  the cable while it looks for a Mac to pair with, on every network while
+  the Mac is paired, and after an unpairing until the other Mac confirms
+  it, on every network for the first 24 hours and then only on the cable.
 - RotorFS sends nothing to its developer or to any server: no analytics, no
   crash reports and no update checks. It logs only to the macOS log, where
-  the names of Macs, folders and files show as `<private>`.
+  the names of Macs, folders and files show as `<private>` unless a
+  configuration profile on that Mac tells macOS to record private data.
 - A per-user background service shares folders and keeps connections open from
   login to logout, also while the window is closed and after you quit RotorFS.
   The first time you choose **Quit RotorFS**, or press ⌘Q, while a folder is

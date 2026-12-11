@@ -68,7 +68,7 @@ bottom of the stage names the kinds drawn now:
 - A Mac reached over Ethernet or Wi-Fi has a dotted line on the floor to
   this Mac. While it's reached over Ethernet, a cable also runs from this
   Mac's Ethernet port.
-- A Mac that's away is drawn faint.
+- A Mac that RotorFS can't reach right now is drawn faint.
 
 To open another Mac, click it, its name or its row in **Other Macs**. From
 the keyboard, press Tab until the stage is selected, move between Macs with
@@ -341,6 +341,11 @@ the folder stays in the panel until you forget it. The folder's row then
 offers **Show in Finder**, and **Copy Path** in the folder's **…** menu
 copies where the volume is on your Mac.
 
+Apps use the volume as they would a local disk. They can list folders, read
+file information and free space, create, delete, truncate and atomically
+rename files, and use symbolic links. The README's
+[Limitations](../README.md#limitations) lists the exceptions.
+
 **Connect**, **Connect All** and **Reconnect** need Finder integration. While
 it isn't on, they're dimmed, and
 [When the checklist comes back](#when-the-checklist-comes-back) explains how
@@ -582,7 +587,9 @@ off its switch; to close a folder from another Mac, eject it in Finder.
 
 ### Finishing an update
 
-The README's [Update](../README.md#update) section has the steps. While you
+The README's [Update](../README.md#update) section has the steps. Your
+shares, saved connections and paired Macs carry over, and RotorFS updates
+them for you if a new release stores them differently. While you
 update a Mac, other Macs that have its folders open keep using them: the
 background service from the old copy keeps those folders available until the
 other Macs eject them, then restarts as the new version on its own. A RotorFS

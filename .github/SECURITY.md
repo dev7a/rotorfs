@@ -4,7 +4,8 @@
 
 Please report security problems privately, through GitHub's
 [private vulnerability reporting](https://github.com/dev7a/rotorfs/security/advisories/new),
-not in a public issue. Only the developer can read a private report.
+not in a public issue. Only you, the developer and anyone the developer
+invites to help fix it can see the report.
 
 Include what you can of:
 
