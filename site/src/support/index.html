@@ -11,7 +11,7 @@
 <main id="main" class="wrap doc">
   <header class="doc-head">
     <h1>Support</h1>
-    <p>RotorFS is developed by Alessandro Bologna (dev7a). Questions, problems and ideas go through the project on GitHub.</p>
+    <p>RotorFS is made by Alessandro Bologna (dev7a). Questions, problem reports and ideas are all welcome on GitHub.</p>
   </header>
   <nav class="toc" aria-label="On this page">
     <p class="toc-title">On this page</p>
@@ -21,31 +21,31 @@
 
 <h2 id="start-here">Start here</h2>
 <ul>
-  <li><a href="../get-started/">Get started</a> walks through setting up two Macs.</li>
+  <li><a href="../get-started/">Get started</a> takes you through setting up two Macs.</li>
   <li><a href="../guide/">The guide</a> covers sharing, pairing, settings, updates and uninstalling.</li>
-  <li><a href="../troubleshooting/">Troubleshooting</a> has fixes for the problems people run into most.</li>
+  <li><a href="../troubleshooting/">Troubleshooting</a> has fixes for the most common problems.</li>
 </ul>
 
 <h2 id="contact">Ask a question or report a problem</h2>
-<p>Open an issue on <a href="https://github.com/dev7a/rotorfs/issues">GitHub Issues</a>. You need a free GitHub account. Issues are public, so don’t include anything you wouldn’t want others to read, such as personal names in your Macs’ names or folder paths.</p>
-<p>To help us find the cause, include:</p>
+<p>Open an issue on <a href="https://github.com/dev7a/rotorfs/issues">GitHub Issues</a>. You’ll need a free GitHub account. Anyone can read an issue, so leave out anything private, such as a personal name in a Mac’s name or a folder path.</p>
+<p>Please include:</p>
 <ul>
-  <li>the RotorFS build, from <strong>Settings → Status</strong>, on each Mac involved;</li>
+  <li>the RotorFS build on each Mac involved, from <strong>Settings → Status</strong>;</li>
   <li>the macOS version and the model of each Mac;</li>
-  <li>how the Macs are connected: how many Thunderbolt cables, and whether they also share Ethernet or Wi-Fi;</li>
-  <li>what you did, what you expected and what happened instead, with the exact text of any message RotorFS showed. If the message has a report code under it, a small chip that starts with <code>RFS-</code>, click the chip to copy the report and paste it. The report includes the Mac’s name.</li>
+  <li>how the Macs are connected: how many Thunderbolt cables, and whether they’re also on the same Ethernet or Wi-Fi network;</li>
+  <li>what you did, what you expected and what happened instead, with the exact wording of any message RotorFS showed. If the message has a small chip under it with a code that starts with <code>RFS-</code>, click the chip to copy a report, then paste it into the issue. The report includes the Mac’s name.</li>
 </ul>
 
 <h2 id="logs">Collect logs</h2>
-<p>If we ask for logs, run this in Terminal on each Mac soon after the problem happens. It saves the last 30 minutes of RotorFS’s entries in the macOS log to a file on your desktop:</p>
+<p>If you’re asked for logs, run this in Terminal on each Mac, soon after the problem happens. It saves the last 30 minutes of RotorFS’s entries in the macOS log to a file on your desktop:</p>
 <pre><code>log show --last 30m --info --predicate 'subsystem == "com.dev7a.RotorFS"' &gt; ~/Desktop/rotorfs.log</code></pre>
-<p>macOS hides the names of your Macs, folders and files in these entries as <code>&lt;private&gt;</code>. Read the file before you attach it to an issue.</p>
+<p>macOS replaces the names of your Macs, folders and files in these entries with <code>&lt;private&gt;</code>. Still, read the file before you attach it to an issue.</p>
 
 <h2 id="security">Report a security problem</h2>
-<p>Don’t report security problems in a public issue. Use GitHub’s <a href="https://github.com/dev7a/rotorfs/security/advisories/new">private vulnerability reporting</a> instead, which only the developer can see. The <a href="https://github.com/dev7a/rotorfs/security/policy">security policy</a> says what to include.</p>
+<p>Please don’t report a security problem in a public issue. Use GitHub’s <a href="https://github.com/dev7a/rotorfs/security/advisories/new">private vulnerability reporting</a> instead: only you, the developer and anyone the developer invites to help fix it can see it. The <a href="https://github.com/dev7a/rotorfs/security/policy">security policy</a> says what to include.</p>
 
 <h2 id="expect">What to expect</h2>
-<p>RotorFS is a free, open-source project with one developer, who answers issues as time allows. Fixes ship in new releases on <a href="https://github.com/dev7a/rotorfs/releases">GitHub Releases</a>, and the <a href="https://github.com/dev7a/rotorfs/blob/main/CHANGELOG.md">changelog</a> lists what changed in each one. Support covers the latest release.</p>
+<p>RotorFS is a free, open-source project with one developer, who answers issues as time allows. Fixes ship in new releases on <a href="https://github.com/dev7a/rotorfs/releases">GitHub Releases</a>, and the <a href="https://github.com/dev7a/rotorfs/blob/main/CHANGELOG.md">changelog</a> lists what changed in each. Support covers the latest release.</p>
 
   </article>
 </main>

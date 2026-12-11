@@ -4,7 +4,7 @@
 
 Follow [Test](docs/DEVELOPMENT.md#test) in the development guide, and run `./script/test.sh`, the complete test suite, before you commit. The [development guide](docs/DEVELOPMENT.md) also covers the requirements, signing, building, installing a build and repairing its registration.
 
-A commit that changes only Markdown files or images, such as `README.md`, the guides in `docs/` or `docs/images/`, needs no full run: check that its relative links and anchors resolve instead. A commit that changes only the website in `site/` needs no full run either: run `python3 site/build.py && python3 site/check.py`, as [site/README.md](site/README.md) describes, and do the same when you change the images in `docs/images/` that the site uses. Two files are exceptions:
+A commit that changes only Markdown files or images, such as `README.md`, the guides in `docs/` or `docs/images/`, needs no full run: check that its relative links and anchors resolve instead. A commit that changes only the website in `site/` needs no full run either: run `python3 site/build.py && python3 site/check.py`, as [site/README.md](site/README.md) describes, and do the same when you change the images in `docs/images/` that the site uses or checks. Two files are exceptions:
 
 - `docs/DESIGN.md`: `script/generate_report_codes.py` generates the report catalog from its "Report codes" table. Run `python3 script/generate_report_codes.py --check`, and run the full suite if the table changes.
 - `CHANGELOG.md`: it feeds the release notes. Run `python3 -m unittest script/release/test_release.py`.

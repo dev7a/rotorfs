@@ -37,7 +37,8 @@ Then open <http://localhost:8000/>.
   those with it, and when either page moves.
 
 `.github/workflows/pages.yml` runs the same build and check on every pull
-request that touches the site, and on `main` in dev7a/rotorfs it publishes
+request that touches the site, the images it takes from `docs/images` or the
+README's copies of its hero, and on `main` in dev7a/rotorfs it publishes
 `site/dist` to GitHub Pages.
 
 ## What is where
@@ -47,6 +48,7 @@ site/
   build.py              src → dist, standard library only
   check.py              the checks above
   tools/og.html, og.sh  the link preview image, rendered with Google Chrome
+  tools/readme_lab.py   writes the README's copies of the home page's hero
   src/
     _partials/          the head, header and footer every page shares
     index.html          the home page
@@ -70,12 +72,19 @@ site/
 ```
 
 The drawing and the guide's screenshots come from `docs/images`, where the
-README uses them too, so the two stay the same. The home page's tour has
-screenshots of its own, `assets/shots/tour-*.png`, taken on the Mac Studio
-with M3 Ultra. `styles.css` repaints the drawing for light mode, from the same
-colors as `docs/images/lab-light.svg`.
+README shows the same screenshots. The home page's tour has screenshots of its
+own, `assets/shots/tour-*.png`, taken on the Mac Studio with M3 Ultra.
+`styles.css` repaints the drawing as a blueprint, in dark and light mode.
 
-The home page's motion is fitted to those images. The pulses in `index.html`
+The README can't use the page's styles, so it shows the hero from copies of
+its own, `docs/images/lab-blueprint-dark.svg` and `lab-blueprint-light.svg`.
+`readme_drawing()` in `build.py` makes each one from the same drawing, floor
+plan, pulses and `styles.css` rules as the page. After changing any of them,
+run `python3 site/tools/readme_lab.py`; `check.py` fails until the copies
+match.
+
+The home page's motion is fitted to the drawing and the screenshots.
+The pulses in `index.html`
 retrace the drawing's cables and are clipped out of its label boxes, and
 `site.js` maps the screenshot of the Macs view onto the drawing's MacBook Pro
 screen; `check.py` fails if the drawing stops matching any of them, or
@@ -111,8 +120,8 @@ python3 script/strip_png_metadata.py site/src/assets/icon-*.png
 The last step removes the EXIF and XMP metadata that macOS's image tools
 write into the files, which changes nothing on screen. Then run
 `site/tools/og.sh`, which renders the link preview image with the new icon.
-Run it again whenever `docs/images/lab-dark.svg` changes, since the preview
-shows the same drawing.
+Run it again whenever the hero changes, after `site/tools/readme_lab.py`:
+the preview shows the README's dark copy of the hero.
 
 ## Writing for the site
 

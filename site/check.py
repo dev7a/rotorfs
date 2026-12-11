@@ -27,6 +27,8 @@ Exits 1 with one line per problem unless all of these hold:
 - The pulses on the drawing follow paths it draws, their clip leaves out exactly its label boxes, and
   the MacBook Pro screen that site.js maps the screenshot of the Macs view onto (SCREEN and LIFT) is
   the one the drawing draws.
+- The README's drawings, docs/images/lab-blueprint-dark.svg and lab-blueprint-light.svg, are the home page's hero
+  as build.py's readme_drawing() makes it now; site/tools/readme_lab.py writes them again.
 Standard library only.
 """
 import html.parser
@@ -40,7 +42,7 @@ SITE = pathlib.Path(__file__).resolve().parent
 DIST = SITE / "dist"
 sys.dont_write_bytecode = True  # no __pycache__ in the checkout
 sys.path.insert(0, str(SITE))
-from build import SITE_URL  # noqa: E402
+from build import README_DRAWINGS, REPO, SITE_URL, readme_drawing  # noqa: E402
 
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
        "font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'")
@@ -326,6 +328,18 @@ def check_lab():
             problem("site.js's SCREEN and LIFT aren't the MacBook Pro's screen in the drawing")
 
 
+def check_readme_drawings():
+    """The README shows the home page's hero from files of its own, which have to keep up with the page."""
+    for theme, path in README_DRAWINGS.items():
+        try:
+            drawing = readme_drawing(theme)
+        except SystemExit as error:
+            problem(f"can't make the README's drawings: {error}")
+            return
+        if not path.is_file() or path.read_bytes() != drawing.encode("utf-8"):
+            problem(f"{path.relative_to(REPO)} isn't the home page's hero: run python3 site/tools/readme_lab.py")
+
+
 def png_size(path):
     data = path.read_bytes()[:24]
     if data[:8] != b"\x89PNG\r\n\x1a\n":
@@ -351,6 +365,7 @@ def main():
                 if re.search(r"https?://|[\"'`]//", script):
                     problem(f"{name} has an absolute or protocol-relative URL")
     check_lab()
+    check_readme_drawings()
 
     for image in sorted(i for i in og_images if i):
         path = DIST / image[len(SITE_URL):] if image.startswith(SITE_URL) else None

@@ -11,7 +11,7 @@
 <main id="main" class="wrap doc">
   <header class="doc-head">
     <h1>Using RotorFS</h1>
-    <p>The window, sharing and opening folders, pairing, settings, updates and removing RotorFS. As in <a href="../get-started/">Get started</a>, the <strong>sharing Mac</strong> has the folder and <strong>your Mac</strong> opens it. A Mac can be either one, depending on the folder.</p>
+    <p>How to use RotorFS day to day, once it’s installed. As in <a href="../get-started/">Get started</a>, the <strong>sharing Mac</strong> has the folder and <strong>your Mac</strong> opens it. Any Mac can be either, depending on the folder.</p>
   </header>
   <nav class="toc" aria-label="On this page">
     <p class="toc-title">On this page</p>
@@ -21,83 +21,156 @@
 
 <h2 id="window">The window and the menu bar</h2>
 <p>The window has two views, <strong>Macs</strong> and <strong>Monitoring</strong>. To switch, click the control in the middle of the toolbar, or choose <strong>View → Macs</strong> (⌘1) or <strong>View → Monitoring</strong> (⌘2). <strong>Share Folder…</strong> is at the end of the toolbar in both views.</p>
+<h3 id="macs-view">The Macs view</h3>
+<p>The Macs view draws this Mac and every Mac RotorFS knows on a 3D stage, each as its own model. Every Thunderbolt cable runs between the two ports it’s plugged into. The sidebar on the right holds this Mac’s work:</p>
 <ul>
-  <li>The Macs view draws this Mac and every Mac RotorFS knows in three dimensions, each as its model, with every Thunderbolt cable between the two ports it is plugged into. The sidebar on the right holds this Mac’s work. At its top, <strong>This Mac</strong> shows the setup checklist until every item is done, then lists the folders this Mac shares, under <strong>Shared from this Mac</strong>. If a setup item needs you again later, such as Finder integration after an update, the checklist comes back until it’s done: your folders stay shared meanwhile, but the sidebar doesn’t list them, <strong>Share Folder…</strong> is dimmed, and <strong>Connect</strong> is dimmed while Finder integration is off. Under it, <strong>Ports</strong> lists this Mac’s Thunderbolt ports, each with a <strong>Use for RotorFS</strong> switch, the same one Settings has, and <strong>Other Macs</strong> lists the other Macs, each with a line such as <strong>Thunderbolt · 1 of 2 folders open</strong> and its read and write rates while a folder is open.</li>
-  <li><strong>Monitoring</strong> shows reads and writes over a time range from one minute to an hour, which you choose in the toolbar. Two gauges show the current rates, each against the highest rate its direction reached in the range. Under the chart, one sentence gives the totals. <strong>Using this Mac’s folders now</strong> lists the Macs that have this Mac’s folders open right now.</li>
+  <li><strong>This Mac</strong> lists the folders this Mac shares, under <strong>Shared from this Mac</strong>. Until setup is done, it shows the setup checklist instead.</li>
+  <li><strong>Ports</strong> lists this Mac’s Thunderbolt ports. Each has a <strong>Use for RotorFS</strong> switch, the same one Settings has.</li>
+  <li><strong>Other Macs</strong> lists the other Macs. Each row has a line such as <strong>Thunderbolt · 1 of 2 folders open</strong>, and the read and write rates while a folder is open.</li>
 </ul>
-<p>In the Macs view, a cable that carries folders is solid and brightens in steps while its Mac reads or writes. A cable that’s off for RotorFS is gray, one to a Mac that isn’t paired is dashed gray, and one whose connection is coming back is dashed orange. A Mac reached over Ethernet or Wi-Fi has a dotted line on the floor, and a Mac that’s away is drawn faint.</p>
-<p>To use another Mac’s folders, click the Mac, its name or its row in <strong>Other Macs</strong>, or press Tab until the stage is selected, move between Macs with the Left and Right Arrow keys and press Return. The view turns to that Mac and its panel opens at the top left, with the folders it shares, <strong>Connect All</strong> and <strong>Details…</strong>, or, for a Mac that isn’t paired yet, its pairing code and <strong>Pair…</strong>. Press Esc, click <strong>×</strong> or click the empty floor to close it. Click a port to open that port’s panel, with the other end of its cable and, for this Mac’s ports, the switch. Drag to turn the view and scroll to zoom. To move the view, drag with two fingers pressed on the trackpad, with a mouse’s right button, or with Shift held. The Fit button, or <strong>View → Fit All Macs</strong>, brings every Mac back into view, and <strong>View → Stack Desktop Macs</strong> stacks Mac Studio and Mac mini computers.</p>
-<p>The <strong>Folder</strong> and <strong>Mac</strong> menus have the commands for the open Mac and the folder you click, such as <strong>Connect</strong>, <strong>Change Access…</strong>, <strong>Connect All</strong> and <strong>Unpair…</strong>. Each folder’s row also has a <strong>…</strong> button with that folder’s commands.</p>
-<p>Click <strong>Details…</strong> in a paired Mac’s panel to see when the two Macs were paired, the route, the pairing code and how many of its folders you have open. <strong>Fingerprints</strong> shows both Macs’ identity fingerprints.</p>
-<p>Where RotorFS reports a problem, a small gray chip under the sentence shows a report code that starts with <code>RFS-</code>. Click the chip to copy a report to paste when you <a href="../support/">ask for help</a>.</p>
-<p>You can close the window: your shares and open folders keep working, and the menu bar item lists the same Macs and folders. A badge on the menu bar icon means the background service needs attention or a Mac is asking to pair with this one. Quitting RotorFS closes the app but leaves sharing on; the first time you quit while a folder is shared or open, an alert says so.</p>
+<p>If a setup item needs you again later, such as Finder integration after an update, the checklist comes back until you finish it. Your folders stay shared meanwhile, but the sidebar doesn’t list them and <strong>Share Folder…</strong> is dimmed. While Finder integration is off, <strong>Connect</strong> is dimmed too.</p>
+<p>The cables show what’s going on:</p>
+<ul>
+  <li>Solid: the cable carries folders. It brightens in steps while its Mac reads or writes.</li>
+  <li>Gray: the port at either end is off for RotorFS.</li>
+  <li>Dashed gray: the cable goes to a Mac that isn’t paired.</li>
+  <li>Dashed orange: the cable’s connection is coming back.</li>
+</ul>
+<p>A Mac reached over Ethernet or Wi-Fi has a dotted line on the floor. A Mac that RotorFS can’t reach right now is drawn faint.</p>
 <figure class="shot">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="../assets/shots/macs-light.png">
-    <img src="../assets/shots/macs-dark.png" width="1640" height="1163" loading="lazy" alt="The RotorFS window showing the Macs view on a Mac Studio, seen from the front: each Mac drawn as its model, a second Mac Studio stacked on this one and a MacBook Pro beside them, with the MacBook Pro’s cable in this Mac’s front right port; the two cables to the other Mac Studio are in rear ports, out of view. The sidebar lists the folders this Mac shares, its six Thunderbolt ports and the other Macs. This Mac shares Documents read only and Downloads read and write. The other Mac Studio’s name shows the read and write rates.">
+    <img src="../assets/shots/macs-dark.png" width="1640" height="1163" loading="lazy" alt="RotorFS’s Macs view on a Mac Studio, seen from the front. A second Mac Studio sits on top of it and a MacBook Pro stands beside them, with its cable in this Mac’s front right port. The sidebar lists this Mac’s shared folders, Documents (read only) and Downloads (read and write), its six Thunderbolt ports and the other Macs. The other Mac Studio’s name shows its read and write rates.">
   </picture>
-  <figcaption>The Macs view on a Mac Studio that shares its own <code>Documents</code> and <code>Downloads</code> folders, as it reads from and writes into a second Mac Studio’s <code>Downloads</code> at the same time.</figcaption>
+  <figcaption>The Macs view on a Mac Studio that shares its <code>Documents</code> and <code>Downloads</code> folders, while it reads from and writes to a second Mac Studio’s <code>Downloads</code> folder.</figcaption>
 </figure>
+<p>To use another Mac’s folders, click the Mac, its name or its row in <strong>Other Macs</strong>. From the keyboard, press Tab until the stage is selected, pick a Mac with the Left and Right Arrow keys, then press Return.</p>
+<p>The view turns to that Mac, and its panel opens at the top left. A paired Mac’s panel lists the folders it shares, with <strong>Connect All</strong> and <strong>Details…</strong>. A Mac that isn’t paired yet shows its pairing code and <strong>Pair…</strong>. To close the panel, press Esc, click <strong>×</strong> or click the empty floor.</p>
+<p>Click a port to open its panel. It shows where the other end of the cable is and, for this Mac’s ports, the <strong>Use for RotorFS</strong> switch.</p>
+<p>To look around the stage:</p>
+<ul>
+  <li>Drag to turn the view, and scroll to zoom.</li>
+  <li>To move the view, drag with two fingers pressed on the trackpad, with the right mouse button, or with Shift held.</li>
+  <li>Click the Fit button, or choose <strong>View → Fit All Macs</strong>, to bring every Mac back into view.</li>
+  <li>Choose <strong>View → Stack Desktop Macs</strong> to stack Mac Studio and Mac mini computers.</li>
+</ul>
+<p>The <strong>Folder</strong> and <strong>Mac</strong> menus act on the open Mac and the folder you click, with commands such as <strong>Connect</strong>, <strong>Change Access…</strong>, <strong>Connect All</strong> and <strong>Unpair…</strong>. Each folder’s row also has a <strong>…</strong> button with that folder’s commands.</p>
+<p>Click <strong>Details…</strong> in a paired Mac’s panel to see when the two Macs were paired, the route, the pairing code and how many of its folders you have open. Click <strong>Fingerprints</strong> there to see both Macs’ identity fingerprints.</p>
+<p>When RotorFS reports a problem, a small gray chip under the message shows a report code that starts with <code>RFS-</code>. Click the chip to copy a report, and paste it when you <a href="../support/">ask for help</a>.</p>
+<h3 id="monitoring">Monitoring</h3>
+<p><strong>Monitoring</strong> shows reads and writes over a time range you choose in the toolbar, from one minute to an hour.</p>
+<ul>
+  <li>Two gauges show the current read and write rates. Each gauge is full at the highest rate reached in that direction during the range.</li>
+  <li>A chart draws both rates over the range, and the sentence under it gives the totals.</li>
+  <li><strong>Using this Mac’s folders now</strong> lists the Macs that have this Mac’s folders open.</li>
+</ul>
+<h3 id="menu-bar">The menu bar</h3>
+<p>You can close the window. Your shares and open folders keep working, and the menu bar item lists the same Macs and folders.</p>
+<p>A badge on the menu bar icon means the background service needs attention, or a Mac is asking to pair with this one.</p>
+<p>Quitting RotorFS closes the app but leaves sharing on. The first time you quit while a folder is shared or open, an alert tells you so.</p>
 
 <h2 id="share">Share a folder</h2>
-<p>Click <strong>Share Folder…</strong> in the RotorFS window’s toolbar or in the menu bar, or choose <strong>File → Share Folder…</strong> (⌘N). Pick a folder, choose its access and click <strong>Share</strong>. A share is named after its folder, and several Macs can have it open at once.</p>
-<p>To share a folder you’re looking at in Finder, drag it onto the RotorFS window or onto RotorFS’s icon in the Dock, one folder at a time. You can also Control-click it and choose <strong>Services → Share with RotorFS…</strong>. If the item is missing, turn it on under <strong>System Settings → Keyboard → Keyboard Shortcuts → Services</strong>.</p>
+<p>Click <strong>Share Folder…</strong> in the window’s toolbar or in the menu bar, or choose <strong>File → Share Folder…</strong> (⌘N). Pick a folder, choose its access, and click <strong>Share</strong>.</p>
+<p>The share takes its folder’s name. Several Macs can have it open at once.</p>
+<p>From Finder, drag a folder onto the RotorFS window or onto RotorFS’s icon in the Dock, one folder at a time. Or Control-click the folder and choose <strong>Services → Share with RotorFS…</strong>. If that item is missing, turn it on in <strong>System Settings → Keyboard → Keyboard Shortcuts → Services</strong>.</p>
 <h3 id="access">Access</h3>
-<p>Each share is <strong>Read Only</strong> or <strong>Read &amp; Write</strong>, for every paired Mac; you can’t set access per Mac. To change it, click the <strong>…</strong> button next to the folder and choose <strong>Change Access…</strong>. RotorFS briefly stops that share and disconnects the Macs using it.</p>
+<p>Each share is <strong>Read Only</strong> or <strong>Read &amp; Write</strong>. The setting applies to every paired Mac: you can’t set it per Mac.</p>
+<p>To change it, click the <strong>…</strong> button next to the folder and choose <strong>Change Access…</strong>. RotorFS briefly stops the share, which disconnects the Macs using it.</p>
 <h3 id="stop-sharing">Stop sharing or remove a share</h3>
-<p>To stop sharing a folder for a while, turn off its switch. The switch stays off, even after you log in again, until you turn it back on. To remove the share, click <strong>…</strong> and choose <strong>Remove Share…</strong>. Either way, Macs that have the folder open are disconnected, and the folder and its files stay where they are.</p>
-<p>While another Mac has the folder open, its row says so, for example <strong>MacBook Pro is using it.</strong> RotorFS then asks before it stops or removes the share, and the alert says which Mac, or how many Macs, will be disconnected.</p>
+<p>To stop sharing a folder for a while, turn off its switch. It stays off, even after you log out and back in, until you turn it on again.</p>
+<p>To remove the share, click <strong>…</strong> next to it and choose <strong>Remove Share…</strong>.</p>
+<p>Either way, every Mac that has the folder open is disconnected. The folder and its files stay where they are.</p>
+<p>While another Mac has the folder open, its row says so, for example <strong>MacBook Pro is using it.</strong> RotorFS then asks before it stops or removes the share, and says which Mac, or how many Macs, it will disconnect.</p>
 
 <h2 id="pair">Pair two Macs</h2>
-<p>Two Macs pair once, over a Thunderbolt cable. Pairing covers both directions and every share, and each share keeps its own access.</p>
-<p>With the cable plugged in, each Mac shows the other in the Macs view, with <strong>On the cable, not paired</strong> under its name. Click it to open its panel, which shows a six-character pairing code and a <strong>Pair…</strong> button. Both Macs work out the code from their two identities, so the same two Macs always get the same code. If the codes don’t match, the Mac on the cable isn’t the one you expect: click <strong>Cancel</strong> on the Mac that asked and <strong>Decline</strong> on the other.</p>
+<p>You pair two Macs once, over a Thunderbolt cable. Pairing works in both directions and covers every share. Each share keeps its own access.</p>
+<p>Plug in the cable. Each Mac shows the other in the Macs view, with <strong>On the cable, not paired</strong> under its name. Click the other Mac to open its panel, which shows a six-character pairing code and a <strong>Pair…</strong> button.</p>
+<p>Both Macs work out the code from their two identities, so the same two Macs always get the same code. If the codes don’t match, the Mac on the cable isn’t the one you expect. Click <strong>Cancel</strong> on the Mac that asked and <strong>Decline</strong> on the other.</p>
 <ol>
-  <li>On either Mac, click <strong>Pair…</strong> in the other Mac’s panel. Compare the code with the other Mac’s screen, then click <strong>Pair</strong>.</li>
-  <li>The other Mac shows the request with the same code, in its window or, if RotorFS isn’t open there, as a notification.</li>
-  <li>On the other Mac, compare the code and click <strong>Pair</strong>.</li>
+  <li>On either Mac, click <strong>Pair…</strong> in the other Mac’s panel. Check that the code matches the other Mac’s screen, then click <strong>Pair</strong>.</li>
+  <li>The other Mac shows the request with the same code: in its window, or as a notification if RotorFS isn’t open there.</li>
+  <li>On the other Mac, check the code and click <strong>Pair</strong>.</li>
 </ol>
-<p>The person at the other Mac can also click <strong>Later</strong>, which keeps the request waiting in that Mac’s panel and in its menu bar, or <strong>Decline</strong>, which refuses it. A request expires after five minutes; click <strong>Try Again</strong> to ask again.</p>
-<p>Once the two Macs are paired, the cable between them turns solid, and the other Mac’s panel is outlined for a few seconds and lists the folders that Mac shares. When two or more can be opened and none is open yet, <strong>Connect All</strong> opens them all.</p>
+<p>On the other Mac, <strong>Later</strong> keeps the request waiting in that Mac’s panel and its menu bar, and <strong>Decline</strong> refuses it. A request expires after five minutes. To ask again, click <strong>Try Again</strong>.</p>
+<p>Once the Macs are paired, the cable between them turns solid. The other Mac’s panel is outlined for a few seconds and lists the folders it shares. When it lists two or more and none is open yet, <strong>Connect All</strong> opens them all.</p>
 <h3 id="unpair">Unpair a Mac</h3>
-<p>Open the Mac in the Macs view, click <strong>Details…</strong> in its panel, then <strong>Unpair…</strong>, and confirm. The connections between the two Macs end, and both Macs forget their saved connections to each other’s folders. No folder or file is deleted. If the other Mac is offline, RotorFS tells it later. To use that Mac’s folders again, pair the two Macs over the cable.</p>
+<p>Open the Mac in the Macs view, click <strong>Details…</strong> in its panel, click <strong>Unpair…</strong>, and confirm.</p>
+<p>The two Macs disconnect and forget their saved connections to each other’s folders. No folder or file is deleted. If the other Mac is offline, RotorFS tells it later. To use that Mac’s folders again, pair the two Macs over the cable.</p>
 
 <h2 id="open">Open a folder from another Mac</h2>
-<p>Click <strong>Connect</strong> next to a folder in the sharing Mac’s panel. RotorFS mounts it, opens it in Finder and saves the connection, so the folder stays in the panel for next time.</p>
-<p>RotorFS first tries RDMA over each Thunderbolt cable. If none answers, it uses TCP, preferring the cable, then wired Ethernet, then Wi-Fi. If a faster route becomes available while a folder is open, for example because you plugged the cable back in or connected Ethernet while the folder uses Wi-Fi, RotorFS upgrades the folder’s connection to the fastest route that works now a few seconds later, without an eject. The folder’s row says <strong>Upgrading the connection…</strong> from the moment the new link comes up, and apps using the folder wait a few seconds meanwhile rather than getting an error. If RotorFS doesn’t upgrade the connection, or you turned off <strong>Upgrade connections automatically</strong> in <strong>Settings → Connections</strong>, the row says the faster link is available: click <strong>Use Faster Link</strong> to upgrade the connection right away. RotorFS doesn’t upgrade a folder’s connection while an app has a file open in the folder that was deleted, or that the other Mac moved or replaced, after the app opened it, or while an app has a file open that couldn’t be opened the same way again, because the other Mac changed the file or a folder it’s in; once the app closes the file, click <strong>Use Faster Link</strong>.</p>
-<p>With two to four cables on standalone ports and <strong>Use multiple Thunderbolt links</strong> on, RotorFS uses every cable whose RDMA route answers. Cables you plug in after a folder opened join it the same way, if the switch was on when the folder opened and still is. If the folder opened with it off and it’s on now, eject the folder in Finder and click <strong>Connect</strong> to use them. If one of the cables loses its link, RotorFS downgrades the folder’s connection to the cables still up at once, even with <strong>Reconnect folders automatically</strong> off, and apps wait a few seconds rather than getting an error; a file an app has open after it was deleted, or after the other Mac moved or replaced it, doesn’t carry over to the downgraded connection.</p>
+<p>Click <strong>Connect</strong> next to a folder in the sharing Mac’s panel. RotorFS mounts the folder, opens it in Finder and saves the connection, so the folder stays in the panel for next time.</p>
+<h3 id="route">Which route a folder takes</h3>
+<p>RotorFS tries RDMA over each Thunderbolt cable first. If none answers, it uses TCP, and prefers the cable, then wired Ethernet, then Wi-Fi. A folder has one connection at a time: RDMA over one or more cables, or TCP over one network. The next section explains how RotorFS uses several cables.</p>
+<p>When a faster route comes up while a folder is open, RotorFS upgrades the folder’s connection to it a few seconds later, without an eject. For example, you plug the cable back in, or connect Ethernet while the folder uses Wi-Fi.</p>
+<p>The folder’s row says <strong>Upgrading the connection…</strong> from the moment the new link comes up. Apps using the folder wait a few seconds instead of getting an error.</p>
+<p>If RotorFS doesn’t upgrade the connection, the row says a faster link is available. Click <strong>Use Faster Link</strong> to upgrade right away. To upgrade only when you choose, turn off <strong>Upgrade connections automatically</strong> in <strong>Settings → Connections</strong>.</p>
+<p>RotorFS doesn’t upgrade a folder’s connection while an app has one of these files open:</p>
+<ul>
+  <li>A file that was deleted, or that the other Mac moved or replaced, after the app opened it.</li>
+  <li>A file that couldn’t be opened the same way again, because the other Mac changed the file or a folder it’s in.</li>
+</ul>
+<p>Once the app closes the file, click <strong>Use Faster Link</strong>.</p>
+<h3 id="cables">Two or more cables</h3>
+<p>With two to four cables on standalone ports, and <strong>Use multiple Thunderbolt links</strong> on, RotorFS reads and writes over every cable that answers over RDMA. Standalone ports are outside Thunderbolt Bridge, and <a href="https://github.com/dev7a/rdmalink">RDMALink</a> sets them up.</p>
+<p>A cable you plug in after the folder opened joins it the same way, as long as the switch was on when the folder opened and still is. If the folder opened with the switch off, eject the folder in Finder and click <strong>Connect</strong> to use the extra cables.</p>
+<p>If one cable loses its link, RotorFS at once downgrades the folder’s connection to the cables still up, even with <strong>Reconnect folders automatically</strong> off. Apps wait a few seconds instead of getting an error. A read in progress runs again, but a write in progress fails.</p>
+<p>A file an app has open after it was deleted, or after the other Mac moved or replaced it, doesn’t carry over to the downgraded connection. The app’s next use of that file fails.</p>
+<h3 id="limits">What works differently from a local disk</h3>
+<p>Apps use the folder as they would a local disk, with a few exceptions:</p>
+<ul>
+  <li>Two Macs that change the same file aren’t kept in step. Their writes can overwrite each other, and one Mac can keep showing an older version. Apps have to coordinate those edits themselves.</li>
+  <li>A RotorFS volume doesn’t support hard links or changing file permissions.</li>
+  <li>It doesn’t show sockets, named pipes, device files or volumes mounted inside the shared folder. Another Mac can’t delete or replace a folder that holds one.</li>
+  <li>An existing file whose permissions let its owner write it but not read it can’t be opened for writing from another Mac.</li>
+</ul>
+<p>The README’s <a href="https://github.com/dev7a/rotorfs#limitations">Limitations</a> section has the full list.</p>
 
 <h2 id="disconnect">Disconnect and reconnect</h2>
-<p>To disconnect, eject the volume in Finder, before you unplug a cable or shut down either Mac. If Finder can’t eject it, it names the app that still has a file open. Click <strong>Connect</strong> to open the folder again later.</p>
+<p>To disconnect a folder, eject its volume in Finder. Do this before you unplug a cable or shut down either Mac. If Finder can’t eject the volume, it names the app that still has a file open. To open the folder again later, click <strong>Connect</strong>.</p>
 <h3 id="interrupted">When a connection is interrupted</h3>
-<p>If a folder loses its route, for example because the cable was unplugged, its volume stays in Finder and RotorFS says on the folder’s row what happened. For a read-and-write folder, it also warns that changes in progress might not have been saved.</p>
-<p>RotorFS can bring the same volume back over whichever route works now, such as Wi-Fi once the cable is out. The volume keeps its place in Finder, its name and its files, but a file that an app has open after it was deleted, or after the other Mac moved or replaced it, can’t come back. It can do this while the volume is still mounted, its background service is still running and the two Macs are still paired.</p>
-<p>With <strong>Reconnect folders automatically</strong> on in <strong>Settings → Connections</strong>, as it is by default, RotorFS does this by itself. It tries within seconds, then less often, up to every five minutes, for an hour, and again whenever a cable or network comes back. Meanwhile the folder’s row says <strong>Reconnecting…</strong>. To try right away, click the <strong>…</strong> button next to the folder and choose <strong>Reconnect Now</strong>. The notification waits for the first attempt, so a connection that comes back within seconds doesn’t show one; a connection that drops again within ten minutes of coming back notifies you at once. After the hour, or with the switch off, click <strong>Reconnect</strong> on the folder’s row.</p>
-<p>When RotorFS doesn’t offer <strong>Reconnect</strong>, for example because its background service restarted, eject the volume if it’s still in Finder, then click <strong>Connect</strong>. RotorFS also asks you to do this when the sharing Mac can’t give the folder back the way it was opened, for example read-only where it was read and write.</p>
+<p>If a folder loses its route, for example because the cable was unplugged, its volume stays in Finder and the folder’s row says what happened. For a read-and-write folder, the row also warns that changes in progress might not have been saved.</p>
+<p>A write in progress when the route goes away fails and can be left partly written. Reconnecting doesn’t resend it.</p>
+<p>RotorFS can bring the same volume back over any route that works now, such as Wi-Fi once the cable is out. The volume keeps its place in Finder, its name and its files. RotorFS can do this as long as:</p>
+<ul>
+  <li>The volume is still mounted.</li>
+  <li>The background service that mounted it is still running.</li>
+  <li>The two Macs are still paired.</li>
+</ul>
+<p>A file that an app has open after it was deleted, or after the other Mac moved or replaced it, can’t come back. The app’s next use of that file fails.</p>
+<p>With <strong>Reconnect folders automatically</strong> on in <strong>Settings → Connections</strong>, as it is by default, RotorFS reconnects by itself:</p>
+<ul>
+  <li>It tries within seconds, then less often, up to every five minutes, for an hour. It also tries again whenever a cable or network comes back.</li>
+  <li>Meanwhile the folder’s row says <strong>Reconnecting…</strong>. To try right away, click the <strong>…</strong> button next to the folder and choose <strong>Reconnect Now</strong>.</li>
+  <li>RotorFS waits for its first attempt before it notifies you, so a connection that comes back within seconds shows no notification. A connection that drops again within ten minutes of coming back notifies you at once.</li>
+</ul>
+<p>After the hour, or with the switch off, click <strong>Reconnect</strong> on the folder’s row.</p>
+<p>If the row doesn’t offer <strong>Reconnect</strong>, for example because the background service restarted, eject the volume if it’s still in Finder, then click <strong>Connect</strong>. RotorFS also asks you to do this when the sharing Mac can’t give the folder back the way it was opened, for example when a folder you opened read and write is now read-only.</p>
 <h3 id="forget">Forget a saved connection</h3>
-<p>Eject the folder in Finder, then click <strong>…</strong> next to it in the sharing Mac’s panel and choose <strong>Forget Connection…</strong>. Only the saved connection goes; the Macs stay paired.</p>
+<p>Eject the folder in Finder. Then click <strong>…</strong> next to it in the sharing Mac’s panel and choose <strong>Forget Connection…</strong>. Only the saved connection goes: the Macs stay paired, and the files on the sharing Mac are untouched.</p>
 
 <h2 id="settings">Settings</h2>
-<p>Open Settings with ⌘,. It has four tabs: <strong>General</strong>, <strong>Connections</strong>, <strong>Advanced</strong> and <strong>Status</strong>. Under each switch, a sentence or two says what it does. The <strong>Status</strong> tab shows the setup checklist and the build that’s running.</p>
+<p>Press ⌘, to open Settings. It has four tabs: <strong>General</strong>, <strong>Connections</strong>, <strong>Advanced</strong> and <strong>Status</strong>. Each switch has a short description under it. The <strong>Status</strong> tab shows the setup checklist and the build that’s running.</p>
 <div class="table-scroll" role="region" tabindex="0" aria-labelledby="table-general">
 <table class="data data-text">
   <caption id="table-general">General</caption>
   <thead><tr><th scope="col">Switch</th><th scope="col">Default</th><th scope="col">What it does</th></tr></thead>
   <tbody>
-    <tr><th scope="row">Open at login</th><td>Off</td><td>Opens RotorFS in the menu bar when you log in. Sharing doesn’t need it: the background service starts at login by itself.</td></tr>
-    <tr><th scope="row">Show in menu bar</th><td>On</td><td>Shows the menu bar item. With it off, RotorFS stays in the Dock.</td></tr>
-    <tr><th scope="row">Show notifications</th><td>On</td><td>Notifies you when a Mac asks to pair with this one or a connection is interrupted. macOS has to allow them too.</td></tr>
+    <tr><th scope="row">Open at login</th><td>Off</td><td>Opens RotorFS in the menu bar when you log in. Sharing doesn’t need this: the background service starts at login on its own.</td></tr>
+    <tr><th scope="row">Show in menu bar</th><td>On</td><td>Shows the menu bar item. With this off, RotorFS stays in the Dock.</td></tr>
+    <tr><th scope="row">Show notifications</th><td>On</td><td>Notifies you when a Mac asks to pair with this one or a connection is interrupted. macOS has to allow notifications too.</td></tr>
   </tbody>
 </table>
 </div>
+<p>The first three <strong>Connections</strong> switches apply on your Mac, to the folders it opens from other Macs.</p>
 <div class="table-scroll" role="region" tabindex="0" aria-labelledby="table-connections">
 <table class="data data-text">
   <caption id="table-connections">Connections</caption>
   <thead><tr><th scope="col">Switch</th><th scope="col">Default</th><th scope="col">What it does</th></tr></thead>
   <tbody>
-    <tr><th scope="row">Reconnect folders automatically</th><td>On</td><td>On your Mac: when a connection ends and its volume is still in Finder, RotorFS tries to reconnect it by itself. With it off, a folder waits for you to click <strong>Reconnect</strong>, except that when one of a folder’s several cables loses its link, RotorFS still downgrades the folder’s connection to the others. See <a href="#interrupted">When a connection is interrupted</a>.</td></tr>
-    <tr><th scope="row">Upgrade connections automatically</th><td>On</td><td>On your Mac: when a faster route to a folder’s Mac comes up, such as the cable while the folder uses the network, another cable, or Ethernet while it uses Wi-Fi, RotorFS upgrades the folder’s connection to it without ejecting the folder. Apps using the folder wait a few seconds while RotorFS upgrades its connection. With it off, click <strong>Use Faster Link</strong> on the folder’s row. See <a href="#open">Open a folder from another Mac</a>.</td></tr>
-    <tr><th scope="row">Use multiple Thunderbolt links</th><td>On</td><td>On your Mac: reads and writes over two to four cables on standalone ports at once. Applies after you eject the folder in Finder and connect again: a folder that RotorFS reconnects, or whose connection RotorFS upgrades to a faster link, keeps the setting it opened with, except that while this switch is off, cables you plug in don’t join a folder that’s open.</td></tr>
-    <tr><th scope="row">Thunderbolt ports RotorFS can use</th><td>All on</td><td>On your Mac: one switch for each Thunderbolt port, named by where the port is, such as <strong>Back, far left</strong>. Turn a port off to leave its cable to another app that uses RDMA. A cable carries folders only if both Macs have its port on, and a port that is off still finds other Macs and pairs with them. A folder of your Mac that was using the port keeps running: RotorFS downgrades its connection to the cables that are left, or to the network.</td></tr>
+    <tr><th scope="row">Reconnect folders automatically</th><td>On</td><td>When a connection ends and its volume is still in Finder, RotorFS tries to reconnect it. With this off, click <strong>Reconnect</strong> yourself. One exception: if one of a folder’s cables loses its link, RotorFS still downgrades the folder’s connection to the other cables. See <a href="#interrupted">When a connection is interrupted</a>.</td></tr>
+    <tr><th scope="row">Upgrade connections automatically</th><td>On</td><td>When a faster route to a folder’s Mac comes up, RotorFS upgrades the folder’s connection to it without an eject. Apps using the folder wait a few seconds meanwhile. With this off, click <strong>Use Faster Link</strong> on the folder’s row. See <a href="#route">Which route a folder takes</a>.</td></tr>
+    <tr><th scope="row">Use multiple Thunderbolt links</th><td>On</td><td>Reads and writes over two to four cables on standalone ports at once. A change applies the next time you open the folder: eject it in Finder and click <strong>Connect</strong>. Until then, a folder keeps the setting it opened with, even when RotorFS reconnects it or upgrades its connection. One exception: while this switch is off, a cable you plug in doesn’t join an open folder.</td></tr>
+    <tr><th scope="row">Thunderbolt ports RotorFS can use</th><td>All on</td><td>One switch for each Thunderbolt port, named by where it is, such as <strong>Back, far left</strong>. Turn a port off to leave its cable to another app that uses RDMA. A cable carries folders only if the ports at both ends are on. A port that’s off still finds other Macs and pairs with them. A folder you have open over that port keeps running: RotorFS downgrades its connection to the remaining cables, or to the network.</td></tr>
   </tbody>
 </table>
 </div>
@@ -106,27 +179,28 @@
   <caption id="table-advanced">Advanced</caption>
   <thead><tr><th scope="col">Switch</th><th scope="col">Default</th><th scope="col">What it does</th></tr></thead>
   <tbody>
-    <tr><th scope="row">Use extra processor cores for shared folders</th><td>On</td><td>On the sharing Mac: uses up to two more cores per Thunderbolt link to speed up other Macs’ reads, only while they read.</td></tr>
-    <tr><th scope="row">Use an extra processor core for small reads</th><td>On</td><td>On your Mac: speeds up apps that read many small pieces of a file, by about 10%, with one more core while those reads come in.</td></tr>
-    <tr><th scope="row">Recheck missing items from other Macs</th><td>On from macOS 27.2</td><td>On your Mac: lets an app find a file or folder within seconds when another Mac created it after the app first looked for it, except at the top level of the shared folder. See <a href="../troubleshooting/#file-not-found">Troubleshooting</a>.</td></tr>
-    <tr><th scope="row">Look for paired Macs on the network</th><td>On</td><td>On your Mac: shows a paired Mac that is on Ethernet or Wi-Fi as online in the Macs view before any of its folders is open. RotorFS checks once a minute for each paired Mac that is not online, which may wake a Mac that is asleep. With it off, such a Mac is online while one of its folders is open, and you can still connect its folders from its panel.</td></tr>
-    <tr><th scope="row">Watch for items other Macs remove</th><td>On</td><td>On your Mac: when another Mac deletes, moves or replaces a file or folder, macOS on your Mac forgets the old one within about 5 seconds, so you can make a new one with that name. It checks every 5 seconds while a folder from another Mac is connected. See <a href="../troubleshooting/#name-taken">Troubleshooting</a>.</td></tr>
+    <tr><th scope="row">Use extra processor cores for shared folders</th><td>On</td><td>On the sharing Mac: uses up to two more processor cores per Thunderbolt link to speed up other Macs’ reads, and only while they read.</td></tr>
+    <tr><th scope="row">Use an extra processor core for small reads</th><td>On</td><td>On your Mac: speeds up apps that read many small pieces of a file by about 10%. It uses one more core while those reads come in.</td></tr>
+    <tr><th scope="row">Recheck missing items from other Macs</th><td>On from macOS 27.2</td><td>On your Mac: if an app looked for a file or folder before another Mac created it, the app can find it within seconds. This doesn’t work at the top level of the shared folder. See <a href="../troubleshooting/#file-not-found">Troubleshooting</a>.</td></tr>
+    <tr><th scope="row">Look for paired Macs on the network</th><td>On</td><td>On your Mac: shows a paired Mac on Ethernet or Wi-Fi as online in the Macs view, even before you open any of its folders. RotorFS checks once a minute for each paired Mac that isn’t online, which may wake a Mac that’s asleep. With this off, such a Mac shows as online only while one of its folders is open, and you can still connect its folders from its panel.</td></tr>
+    <tr><th scope="row">Watch for items other Macs remove</th><td>On</td><td>On your Mac: when another Mac deletes, moves or replaces a file or folder, your Mac forgets the old one within about 5 seconds, so you can make a new one with that name. It checks every 5 seconds while a folder from another Mac is connected. See <a href="../troubleshooting/#name-taken">Troubleshooting</a>.</td></tr>
   </tbody>
 </table>
 </div>
 
 <h2 id="update">Update RotorFS</h2>
-<p>Keep every Mac on the same release. Your shares, saved connections and paired Macs carry over.</p>
+<p>Keep every Mac on the same release. Your shares, saved connections and paired Macs carry over, and RotorFS updates them for you if a new release stores them differently.</p>
 <ol>
-  <li>Eject this Mac’s RotorFS volumes in Finder and quit RotorFS. Replacing the app while a volume is mounted ejects it, which can lose changes not yet sent to the other Mac.</li>
+  <li>Eject this Mac’s RotorFS volumes in Finder and quit RotorFS. Replacing the app ejects any volume that’s still mounted, and changes not yet sent to the other Mac can be lost.</li>
   <li>Drag the new <strong>RotorFS</strong> onto <strong>Applications</strong>, choose <strong>Replace</strong> and eject the disk image.</li>
-  <li>Open RotorFS. macOS turns Finder integration off whenever the app is replaced, so <strong>This Mac</strong> in the window’s sidebar shows the setup checklist in place of your shared folders. Click <strong>Open System Settings…</strong> next to <strong>Finder integration</strong> and turn RotorFS on again. Until you do, your folders stay shared, but <strong>Connect</strong> and <strong>Share Folder…</strong> are dimmed and the sidebar doesn’t list your shares.</li>
+  <li>Open RotorFS, click <strong>Open System Settings…</strong> next to <strong>Finder integration</strong>, and turn RotorFS on again. macOS turns Finder integration off whenever the app is replaced, so <strong>This Mac</strong> in the sidebar shows the setup checklist in place of your shared folders until you do. Your folders stay shared meanwhile, but <strong>Connect</strong> and <strong>Share Folder…</strong> are dimmed.</li>
 </ol>
-<p>Other Macs can keep using this Mac’s folders while you update it. RotorFS finishes the update once they eject them; until then it says what it’s waiting for, and you can’t open folders, change shares or pair.</p>
+<p>Other Macs can keep using this Mac’s folders while you update it. RotorFS finishes the update once they eject them. Until then, it says what it’s waiting for, and you can’t open folders, change shares or pair.</p>
 
 <h2 id="reset">Reset RotorFS</h2>
-<p>RotorFS offers <strong>Reset RotorFS…</strong> only when it can’t read its saved configuration, because the file is damaged or a newer release saved it. If a newer release saved it, install that release instead to keep your configuration.</p>
-<p>A reset forgets the folders this Mac shares, its saved connections and the Macs it is paired with. It keeps your folders and files, your RotorFS identity and your preferences. Eject every RotorFS volume first. Afterwards, each Mac that was paired with this one has to click <strong>Unpair…</strong> for it before the two can pair again.</p>
+<p>RotorFS offers <strong>Reset RotorFS…</strong> only when it can’t read its saved configuration: the file is damaged, or a newer release saved it. If a newer release saved it, install that release instead, and you keep your configuration.</p>
+<p>Before you reset, eject every RotorFS volume. A reset forgets the folders this Mac shares, its saved connections and the Macs it’s paired with. It keeps your folders and files, your RotorFS identity and your preferences.</p>
+<p>Afterwards, on each Mac that was paired with this one, click <strong>Unpair…</strong> for this Mac before the two pair again.</p>
 
 <h2 id="uninstall">Uninstall RotorFS</h2>
 <ol>
@@ -134,16 +208,17 @@
   <li>Quit RotorFS.</li>
   <li>Drag RotorFS from <strong>Applications</strong> to the Trash.</li>
 </ol>
-<p>About ten seconds later, RotorFS stops sharing this Mac’s folders, whether or not you empty the Trash. To undo, choose <strong>Put Back</strong> in the Trash or install RotorFS again. RotorFS can stay listed under <strong>Login Items &amp; Extensions</strong>; the entry does nothing without the app.</p>
-<p>Removing the app keeps RotorFS’s configuration. To remove that too, delete these folders:</p>
+<p>About ten seconds later, RotorFS stops sharing this Mac’s folders, even if you don’t empty the Trash. To undo, choose <strong>Put Back</strong> in the Trash or install RotorFS again.</p>
+<p>RotorFS can stay listed under <strong>Login Items &amp; Extensions</strong> in System Settings. The entry does nothing without the app.</p>
+<p>Removing the app keeps RotorFS’s configuration: your shares, saved connections and paired Macs. To remove that too, delete these folders:</p>
 <ul>
   <li><code>~/Library/Containers/com.dev7a.RotorFS</code>, and the other folders in <code>~/Library/Containers</code> whose names start with <code>com.dev7a.RotorFS</code></li>
   <li><code>~/Library/Group Containers/BV5XC39R5P.com.dev7a.RotorFS.ipc</code></li>
   <li><code>~/Library/Group Containers/BV5XC39R5P.rotorfs</code></li>
 </ul>
-<p>On each Mac that was paired with this one, you can then click <strong>Unpair…</strong> for it.</p>
+<p>Then, on each Mac that was paired with this one, you can click <strong>Unpair…</strong> for this Mac.</p>
 
-<p class="more">The <a href="https://github.com/dev7a/rotorfs/blob/main/docs/USER_GUIDE.md">user guide on GitHub</a> covers each of these in more detail, and the <a href="https://github.com/dev7a/rotorfs/blob/main/docs/SECURITY.md">security model</a> explains pairing and identities.</p>
+<p class="more">For more detail, see the <a href="https://github.com/dev7a/rotorfs/blob/main/docs/USER_GUIDE.md">user guide on GitHub</a>. The <a href="https://github.com/dev7a/rotorfs/blob/main/docs/SECURITY.md">security model</a> explains pairing and identities.</p>
 
   </article>
 </main>
