@@ -3,10 +3,11 @@
 Fast shared folders between Macs, over Thunderbolt 5.
 
 RotorFS opens a folder from another Mac in Finder, like a local disk, and
-moves the data over Thunderbolt 5. If the other Mac has a large file in
-memory, an app reading it from start to end gets about 9 GB/s over one
-cable. That's five times as fast as macOS file sharing on the same cable.
-Two cables set up as separate links reach about 17.5 GB/s.
+moves the data over Thunderbolt 5. It uses Apple's FSKit, so its file system
+runs outside the kernel, with no kernel extension to install. Reads reach
+about 9 GB/s over one cable, up to five times as fast as macOS file sharing,
+and about 17.5 GB/s over two. The [performance section](#performance) shows
+how they were measured.
 
 Install RotorFS on every Mac you use with it. Each one needs Thunderbolt 5
 and macOS 27.
@@ -23,16 +24,16 @@ and macOS 27.
 ## Why RotorFS
 
 AI models and datasets run to tens or hundreds of gigabytes. Copying them to
-every Mac in a lab takes time and disk space on each one. Network file
-sharing avoids the copies, but a single reader gets a fraction of the speed,
-as [Performance](#performance) shows. With RotorFS, you keep large files on
-one Mac and use them in place from the others.
+every Mac in a lab takes time and disk space on each one. Network file sharing
+avoids the copies, but a single reader gets a fraction of the speed, as the
+[performance section](#performance) below shows. With RotorFS, you keep large
+files on one Mac and use them in place from the others.
 
 - **Fast.** RDMA moves file data straight between the two Macs' memory.
   Extra cables add speed, most of all to reads.
 - **Works with any app.** The folder shows up in Finder like a disk, so apps
-  use it with no plug-in or SDK. [Limitations](#limitations) lists the
-  exceptions.
+  use it with no plug-in or SDK. The [limitations section](#limitations) below
+  lists the exceptions.
 - **Simple pairing.** You pair two Macs once, over a Thunderbolt cable, by
   checking that both screens show the same code. There are no accounts,
   passwords or server to set up.
@@ -108,8 +109,8 @@ Studio while it writes another file into the same folder:
 
 On each Mac, RotorFS has three parts: the app; a background service that
 shares folders, finds other Macs, handles pairing and keeps connections
-open; and a file system extension that macOS runs for each folder you open
-from another Mac.
+open; and a file system extension, built on Apple's FSKit, that macOS runs for
+each folder you open from another Mac.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/macs-dark.png">
@@ -121,9 +122,8 @@ through the background service. The service moves the data over RDMA on the
 Thunderbolt cable, or on up to four cables at once, and skips the TCP/IP
 network stack that macOS file sharing goes through. If no RDMA link answers,
 RotorFS uses TCP, on the cable or over Ethernet or Wi-Fi. It picks the route
-when you connect, trying the cable first;
-[Which route a folder takes](docs/USER_GUIDE.md#which-route-a-folder-takes)
-has the details.
+when you connect, trying the cable first; the user guide explains
+[which route a folder takes](docs/USER_GUIDE.md#which-route-a-folder-takes).
 
 The name stands for RDMA Over Thunderbolt Or Roam.
 
@@ -155,8 +155,9 @@ You also need:
   between the same two Macs need standalone ports, because parallel cables on
   a bridge form a network loop. RotorFS doesn't change network settings
   itself: set up each Mac with [RDMALink](https://github.com/dev7a/rdmalink),
-  a separate app. [Thunderbolt connections with IPv6](docs/THUNDERBOLT_IPV6.md)
-  explains the setup and how to check it.
+  a separate app. The guide to
+  [Thunderbolt connections with IPv6](docs/THUNDERBOLT_IPV6.md) explains the
+  setup and how to check it.
 
 ## Install
 
@@ -164,7 +165,7 @@ Install the same release on every Mac.
 
 1. **Turn on RDMA over Thunderbolt.** On each Mac, open **System Settings →
    Privacy & Security → Developer Tools**, turn on **RDMA over Thunderbolt**,
-   and restart. Apple's
+   and restart. Apple's technote
    [TN3205: Low-latency communication with RDMA over Thunderbolt](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt)
    explains the feature, including how to turn it on from macOS Recovery with
    `rdma_ctl enable`.
@@ -208,9 +209,9 @@ spctl --assess --type open --context context:primary-signature -vv <disk image>
 The first command checks the disk image against its published checksum. The
 second asks Gatekeeper to assess its signature and notarization. Each release
 also carries a receipt, `release.json`, that names the commit and tag it was
-built from, as
-[Verifying a release](script/release/README.md#verifying-a-release)
-describes. Betas are listed as pre-releases, and their disk images are named
+built from, as the
+[release guide](script/release/README.md#verifying-a-release) describes. Betas
+are listed as pre-releases, and their disk images are named
 `RotorFS-X.Y.Z-beta.N-<build>.dmg`.
 
 </details>
@@ -239,7 +240,8 @@ From now on, either Mac can open any folder the other shares, including
 folders it shares later, over the cable, Ethernet or Wi-Fi. If the sharing
 Mac declines, or nobody answers within five minutes, click **Try Again** on
 your Mac.
-[Pair two Macs](docs/USER_GUIDE.md#pair-two-macs) explains the other
+The user guide's section on
+[pairing two Macs](docs/USER_GUIDE.md#pair-two-macs) explains the other
 answers, such as **Later**.
 
 ## Everyday use
@@ -258,8 +260,8 @@ back in, RotorFS upgrades the connection to it a few seconds later, without
 an eject. If you turned off **Reconnect folders automatically** or **Upgrade
 connections automatically** in **Settings → Connections**, click
 **Reconnect** or **Use Faster Link** on the folder's row instead.
-[When a connection is interrupted](docs/USER_GUIDE.md#when-a-connection-is-interrupted)
-has the details.
+The user guide has more on
+[what happens when a connection is interrupted](docs/USER_GUIDE.md#when-a-connection-is-interrupted).
 
 ### Share from Finder
 
@@ -277,7 +279,8 @@ in the sidebar. To remove the share, click the **…** button next to the
 folder, choose **Remove Share…** and confirm; the folder and its files stay
 where they are. Either way, Macs that have the folder open are disconnected,
 and RotorFS asks first while another Mac is using it.
-[Share folders](docs/USER_GUIDE.md#share-folders) explains access, which is
+The user guide's section on
+[sharing folders](docs/USER_GUIDE.md#share-folders) explains access, which is
 set per share and applies to every paired Mac.
 
 ### Unpair a Mac
@@ -285,7 +288,8 @@ set per share and applies to every paired Mac.
 Open the Mac in the Macs view, click **Details…** in its panel, then click
 **Unpair…** and confirm. No folder or file is deleted. To use that Mac's
 folders again, pair the two Macs over the cable.
-[Unpair a Mac](docs/USER_GUIDE.md#unpair-a-mac) explains what else unpairing does.
+The user guide explains
+[what else unpairing does](docs/USER_GUIDE.md#unpair-a-mac).
 
 ### Window, menu bar and Settings
 
@@ -326,7 +330,8 @@ and **Status**. The user guide describes
   replaced it, works only on the connection it was opened on. RotorFS
   doesn't upgrade the connection while such a file is open, and after a
   reconnect or downgrade, the app's next use of the file fails.
-  [Which route a folder takes](docs/USER_GUIDE.md#which-route-a-folder-takes)
+  The user guide's section on
+  [which route a folder takes](docs/USER_GUIDE.md#which-route-a-folder-takes)
   has the details.
 - **After you log in.** Saved connections don't open at login or after a restart; click
   **Connect** to open them. Folders you were sharing are shared again as soon
@@ -358,9 +363,9 @@ and **Status**. The user guide describes
   direct cable between your Macs, so anyone who can tap the cable can read
   that traffic.
 - **Sandboxed.** The app, the background service and the file system
-  extension run in the App Sandbox, and RotorFS installs no privileged helper
-  or root daemon. A connected Mac reaches only what's inside the shared
-  folder; the sharing Mac doesn't follow symbolic links out of it.
+  extension run in the App Sandbox, and RotorFS installs no kernel extension,
+  privileged helper or root daemon. A connected Mac reaches only what's inside
+  the shared folder; the sharing Mac doesn't follow symbolic links out of it.
 - **What other devices can see.** Before pairing, a Mac on the Thunderbolt
   cable can see this Mac's name, model, Thunderbolt port addresses and
   identity fingerprint, and the names and access of its shared folders, but
@@ -385,11 +390,12 @@ The [security model](docs/SECURITY.md) describes all of this in full.
   Login Items. It starts when you log in, keeps running while the screen is
   locked and stops when you log out, so nothing is shared before login. It
   listens on TCP port `19819`, shares each folder on the next free TCP port
-  from `19820` to `19999`, and advertises `_rotorfs._tcp` over Bonjour, as
-  [Security](#security) describes.
+  from `19820` to `19999`, and advertises `_rotorfs._tcp` over Bonjour, as the
+  [security section](#security) above describes.
 - The file system extension, which System Settings lists as RotorFS under
   **File System Extensions**, provides each mounted volume to Finder and every
-  other app, in a separate process that macOS manages.
+  other app. It's an FSKit extension, so it runs outside the kernel, in a
+  separate process that macOS manages.
 
 ## Update
 
@@ -414,10 +420,10 @@ To update a Mac:
    again.
 
 Other Macs can keep using this Mac's folders while you update it. RotorFS
-finishes the update once they eject the folders;
-[Finishing an update](docs/USER_GUIDE.md#finishing-an-update) explains the
+finishes the update once they eject the folders; the user guide's section on
+[finishing an update](docs/USER_GUIDE.md#finishing-an-update) explains the
 wait. To remove RotorFS from a Mac, see
-[Uninstall](docs/USER_GUIDE.md#uninstall).
+[Uninstall](docs/USER_GUIDE.md#uninstall) in the user guide.
 
 ## Troubleshooting
 
@@ -449,8 +455,8 @@ lists them again once you finish the item the checklist shows:
 - **Background sharing** shows another message: click **Try Again**, or do
   what the message says.
 
-[When the checklist comes back](docs/USER_GUIDE.md#when-the-checklist-comes-back)
-lists what waits until setup is done.
+The user guide lists
+[what you can't do until setup is done](docs/USER_GUIDE.md#when-the-checklist-comes-back).
 
 ### Finder integration says macOS registered a different copy
 
@@ -464,16 +470,16 @@ needs approval, turn it back on as in step 3 of [Update](#update).
 ### RotorFS says it's finishing an update
 
 Eject this Mac's RotorFS volumes, and on the other Macs eject this Mac's
-folders. The update then finishes on its own;
-[Finishing an update](docs/USER_GUIDE.md#finishing-an-update) explains what
-to do if it doesn't.
+folders. The update then finishes on its own. If it doesn't, the user guide's
+section on [finishing an update](docs/USER_GUIDE.md#finishing-an-update)
+explains what to do.
 
 ### RotorFS offers to reset itself
 
 RotorFS can't read its saved configuration on this Mac, either because the
 file is damaged or because a newer release saved it. If a newer release
 saved it, install that release to keep your configuration. Otherwise, check
-what a reset forgets in [Reset RotorFS](docs/USER_GUIDE.md#reset-rotorfs),
+[what a reset forgets](docs/USER_GUIDE.md#reset-rotorfs) in the user guide,
 then click **Reset RotorFS…** under **This Mac** in the sidebar.
 
 ### More in the user guide
@@ -503,15 +509,16 @@ then click **Reset RotorFS…** under **This Mac** in the sidebar.
 ## Build from source
 
 To build, test, sign or change RotorFS, start with the
-[development guide](docs/DEVELOPMENT.md). The [app design](docs/DESIGN.md)
-specifies the app's windows, wording and states.
+[development guide](docs/DEVELOPMENT.md). The
+[app design document](docs/DESIGN.md) specifies the app's windows, wording and
+states.
 
 ## License and acknowledgments
 
 RotorFS is released under the MIT License, Copyright (c) 2026 Alessandro
-Bologna / Dev7A; [LICENSE](LICENSE) has the full text. Its FSKit layer
+Bologna / Dev7A; the full text is in [LICENSE](LICENSE). Its FSKit layer
 follows the design of [SSHMount](https://github.com/timongentzsch/SSHmount)
 but contains no SSHMount code. SSHMount's MIT notice, and the notices for the
 Rust crates and standard library in RotorFS's core, are in `ThirdParty/` and
-in the app and extension bundles;
-[Third-party sources and licenses](docs/PROVENANCE.md) lists them.
+in the app and extension bundles; they're listed in
+[Third-party sources and licenses](docs/PROVENANCE.md).

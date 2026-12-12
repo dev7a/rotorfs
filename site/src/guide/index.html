@@ -11,7 +11,7 @@
 <main id="main" class="wrap doc">
   <header class="doc-head">
     <h1>Using RotorFS</h1>
-    <p>How to use RotorFS day to day, once it’s installed. As in <a href="../get-started/">Get started</a>, the <strong>sharing Mac</strong> has the folder and <strong>your Mac</strong> opens it. Any Mac can be either, depending on the folder.</p>
+    <p>How to use RotorFS day to day, once it’s installed. As on the <a href="../get-started/">Get started</a> page, the <strong>sharing Mac</strong> has the folder and <strong>your Mac</strong> opens it. Any Mac can be either, depending on the folder.</p>
   </header>
   <nav class="toc" aria-label="On this page">
     <p class="toc-title">On this page</p>
@@ -22,7 +22,7 @@
 <h2 id="window">The window and the menu bar</h2>
 <p>The window has two views, <strong>Macs</strong> and <strong>Monitoring</strong>. To switch, click the control in the middle of the toolbar, or choose <strong>View → Macs</strong> (⌘1) or <strong>View → Monitoring</strong> (⌘2). <strong>Share Folder…</strong> is at the end of the toolbar in both views.</p>
 <h3 id="macs-view">The Macs view</h3>
-<p>The Macs view draws this Mac and every Mac RotorFS knows on a 3D stage, each as its own model. Every Thunderbolt cable runs between the two ports it’s plugged into. The sidebar on the right holds this Mac’s work:</p>
+<p>The Macs view draws this Mac and every Mac RotorFS knows on a 3D stage, each as its own model. Every Thunderbolt cable runs between the two ports it’s plugged into. The sidebar on the right has three parts:</p>
 <ul>
   <li><strong>This Mac</strong> lists the folders this Mac shares, under <strong>Shared from this Mac</strong>. Until setup is done, it shows the setup checklist instead.</li>
   <li><strong>Ports</strong> lists this Mac’s Thunderbolt ports. Each has a <strong>Use for RotorFS</strong> switch, the same one Settings has.</li>
@@ -111,7 +111,7 @@
 </ul>
 <p>Once the app closes the file, click <strong>Use Faster Link</strong>.</p>
 <h3 id="cables">Two or more cables</h3>
-<p>With two to four cables on standalone ports, and <strong>Use multiple Thunderbolt links</strong> on, RotorFS reads and writes over every cable that answers over RDMA. Standalone ports are outside Thunderbolt Bridge, and <a href="https://github.com/dev7a/rdmalink">RDMALink</a> sets them up.</p>
+<p>With two to four cables on standalone ports, and <strong>Use multiple Thunderbolt links</strong> on, RotorFS reads and writes over every cable that answers over RDMA. Standalone ports are outside Thunderbolt Bridge, and <a href="https://github.com/dev7a/rdmalink">RDMALink</a>, a separate app, sets them up.</p>
 <p>A cable you plug in after the folder opened joins it the same way, as long as the switch was on when the folder opened and still is. If the folder opened with the switch off, eject the folder in Finder and click <strong>Connect</strong> to use the extra cables.</p>
 <p>If one cable loses its link, RotorFS at once downgrades the folder’s connection to the cables still up, even with <strong>Reconnect folders automatically</strong> off. Apps wait a few seconds instead of getting an error. A read in progress runs again, but a write in progress fails.</p>
 <p>A file an app has open after it was deleted, or after the other Mac moved or replaced it, doesn’t carry over to the downgraded connection. The app’s next use of that file fails.</p>
@@ -141,7 +141,7 @@
 <ul>
   <li>It tries within seconds, then less often, up to every five minutes, for an hour. It also tries again whenever a cable or network comes back.</li>
   <li>Meanwhile the folder’s row says <strong>Reconnecting…</strong>. To try right away, click the <strong>…</strong> button next to the folder and choose <strong>Reconnect Now</strong>.</li>
-  <li>RotorFS waits for its first attempt before it notifies you, so a connection that comes back within seconds shows no notification. A connection that drops again within ten minutes of coming back notifies you at once.</li>
+  <li>RotorFS waits up to a minute for its first attempt before it notifies you, so a connection that comes back within seconds shows no notification. A connection that drops again within ten minutes of coming back notifies you at once.</li>
 </ul>
 <p>After the hour, or with the switch off, click <strong>Reconnect</strong> on the folder’s row.</p>
 <p>If the row doesn’t offer <strong>Reconnect</strong>, for example because the background service restarted, eject the volume if it’s still in Finder, then click <strong>Connect</strong>. RotorFS also asks you to do this when the sharing Mac can’t give the folder back the way it was opened, for example when a folder you opened read and write is now read-only.</p>
@@ -218,7 +218,7 @@
 </ul>
 <p>Then, on each Mac that was paired with this one, you can click <strong>Unpair…</strong> for this Mac.</p>
 
-<p class="more">For more detail, see the <a href="https://github.com/dev7a/rotorfs/blob/main/docs/USER_GUIDE.md">user guide on GitHub</a>. The <a href="https://github.com/dev7a/rotorfs/blob/main/docs/SECURITY.md">security model</a> explains pairing and identities.</p>
+<p class="more">For more detail, see the <a href="https://github.com/dev7a/rotorfs/blob/main/docs/USER_GUIDE.md">user guide on GitHub</a>. The <a href="https://github.com/dev7a/rotorfs/blob/main/docs/SECURITY.md">security model</a>, also on GitHub, explains pairing and identities.</p>
 
   </article>
 </main>

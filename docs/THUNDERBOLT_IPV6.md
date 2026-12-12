@@ -11,11 +11,11 @@ File data that moves over RDMA on the Thunderbolt cable is not encrypted. TLS
 1.3 protects peer control, session setup and file data over TCP. The
 [security model](SECURITY.md) describes both in full.
 
-When two or more standalone ports join the same two Macs, a folder reads and
-writes over every Thunderbolt link that proves its RDMA route, up to four. One
-proved link is enough to open the folder. This multi-link mode is on by
-default. To turn it off, switch off **Use multiple Thunderbolt links** in
-**Settings → Connections**. A change applies after you eject the folder in
+When two or more standalone ports join the same two Macs, RotorFS reads and
+writes a folder over every Thunderbolt link whose RDMA route it has proved, up
+to four. One such link is enough to open the folder. This multi-link mode is
+on by default. To turn it off, switch off **Use multiple Thunderbolt links**
+in **Settings → Connections**. A change applies after you eject the folder in
 Finder and connect again. Set up every port you will use on both Macs before
 you add a second cable.
 
@@ -31,9 +31,8 @@ One cable works over the bridge. Two or more cables between the same two Macs
 need standalone ports, because parallel cables between bridges can create an
 Ethernet forwarding loop. This risk comes from the network topology, not from
 RotorFS. IPv6, stopping RotorFS or selecting one data path does not stop the
-bridge from forwarding frames. Apple's [TN3205: Low-latency communication with
-RDMA over
-Thunderbolt](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt)
+bridge from forwarding frames. Apple's technote
+[TN3205: Low-latency communication with RDMA over Thunderbolt](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt)
 explains how IP networking, RDMA and bridge loops relate.
 
 A standalone port must be absent from every bridge on **both Macs**, including
@@ -66,10 +65,10 @@ need to be paired first.
    plugged in. Do not assume that the port numbers match between the Macs.
 3. Wait for macOS to publish the IPv6 link-local address of the port with the
    cable.
-4. Pair over this one cable, as [Verify and pair](#verify-and-pair) describes.
-   Then connect each additional cable, only between ports you set up in step 2
-   on both Macs. Those ports are out of every bridge, so the cables cannot form
-   a loop.
+4. Pair over this one cable, as described in
+   [Verify and pair](#verify-and-pair) below. Then connect each additional
+   cable, only between ports you set up in step 2 on both Macs. Those ports
+   are out of every bridge, so the cables cannot form a loop.
 
 To configure a port by hand instead, open System Settings → Network → Action
 menu → Manage Virtual Interfaces. Edit Thunderbolt Bridge and remove the port
@@ -81,19 +80,19 @@ Then add a network service for the port with IPv4 off and IPv6 set to
 ## Verify and pair
 
 Open RotorFS on both Macs. Each Mac appears in the other's window before any
-folder is mounted. Select **Pair…** on the Mac's card to open the pairing
-sheet. Compare its pairing code with the other Mac, and select **Pair** on
-both Macs. RotorFS verifies the TLS identity and completes its one-time RDMA
-proof before the two Macs are paired. Open a shared folder and confirm that
-the app reports Thunderbolt. Use the volume in Finder or any other app. The
-share's Read Only or Read & Write setting still applies.
+folder is mounted. Select **Pair…** in the other Mac's panel to open the
+pairing sheet. Compare its pairing code with the one on the other Mac, and
+select **Pair** on both Macs. RotorFS verifies the TLS identity and completes
+its one-time RDMA proof before the two Macs are paired. Open a shared folder
+and confirm that the app reports Thunderbolt. Use the volume in Finder or any
+other app. The share's Read Only or Read & Write setting still applies.
 
-Each standalone port announces RotorFS on that port alone. A Mac with two
-standalone ports therefore publishes one record per cable.
+On each standalone port, RotorFS announces the Mac on that port alone, so a
+Mac with two standalone ports publishes one Bonjour record per cable.
 
 You can leave both cables attached while you pair. Two cables between the same
-two Macs are two links to one Mac, so each Mac shows one card for the other.
-The card uses the link on this Mac's first port by interface name, such as
+two Macs are two links to one Mac, so each Mac shows the other only once and
+pairs over the link on its port that comes first by interface name, such as
 `en5` before `en7`. With more than one link, the pairing sheet names that
 port, for example `Pairing over Thunderbolt 4.` The name is macOS's name for
 the port's network interface, as the Thunderbolt Bridge member list in Manage
@@ -105,53 +104,56 @@ names. If that port's cable is removed, or a second cable appears while the
 sheet is open, the request is refused. Select **Try Again**, and the sheet
 names the port the next attempt runs over. Pairing over one port does not
 limit the others: once the Macs are paired, a folder can use every link, as
-the multi-link mode above describes.
+described for multi-link mode at the top of this page.
 
-If you move a cable to another port that is set up on both Macs, Connect uses
-the port the cable is in now. Nothing needs restarting. Give discovery a moment
-to find the new port first. Connect does not try a saved route on a port that
-is no longer up, so it does not wait on the port the cable left. If the port
-now holds a cable to another paired Mac, Connect does not try the first Mac's
-saved route there either, once this Mac has paired with that other Mac, or
-connected one of its folders, over the port.
+If you move a cable to another port that is set up on both Macs and click
+**Connect**, RotorFS uses the port the cable is in now. Nothing needs
+restarting. Give RotorFS a moment to find the new port first. When you
+connect, it does not try a saved route on a port that is down, so it does not
+wait on the port the cable left. If the port now holds a cable to another
+paired Mac, it does not try the first Mac's saved route there either, once
+this Mac has paired with that other Mac, or connected one of its folders, over
+the port.
 
-Macs that are already paired do not need to pair again. Connect and
-Reconnect look for fresh standalone routes even when an Ethernet route still
-answers. RotorFS saves a new standalone route only after it proves the RDMA
-route. A discovery failure on one port does not discard the routes found on
-the other ports. Canceling, or a denied Local Network permission, ends the
-attempt. [Trusted route selection](SECURITY.md#trusted-route-selection) in the
-security model gives the full route rules.
+Macs that are already paired do not need to pair again. When RotorFS connects
+or reconnects a folder, it looks for fresh standalone routes, even when the
+other Mac still answers over Ethernet. It saves a new standalone route only
+after it proves the RDMA route. If discovery fails on one port, RotorFS keeps
+the routes it found on the other ports. Canceling, or a denied Local Network
+permission, ends the attempt. The full route rules are in the security model,
+under [Trusted route selection](SECURITY.md#trusted-route-selection).
 
 ## Troubleshooting
 
 - **No IPv6 address:** check that the port's service is enabled, IPv6 is
   Link-local only, and the cable is active. An address that macOS marks
   tentative, duplicated or detached is not ready.
-- **Mac is missing or Pair… is unavailable:** check both Macs' port
-  membership, RDMA availability and Local Network permission. RotorFS pairs
-  only over a port it can prove is standalone, or over the Thunderbolt Bridge.
-  An arbitrary Ethernet interface cannot be used for the first pairing.
+- **Mac is missing or Pair… is unavailable:** on both Macs, check which
+  bridge, if any, the port is in, whether RDMA over Thunderbolt is available,
+  and whether RotorFS has Local Network permission. RotorFS pairs only over a
+  port it can prove is standalone, or over the Thunderbolt Bridge. An
+  arbitrary Ethernet interface cannot be used for the first pairing.
 - **Ethernet is selected:** IP reachability alone does not prove RDMA. Check
   the port in RDMALink on both Macs, and confirm that both Macs run the same
-  build. If both ports are set up and Connect still selects Ethernet, open an
-  [issue on GitHub](https://github.com/dev7a/rotorfs/issues) with the build
-  identifier from **Settings → Status**. The app has no log control; the
+  build. If both ports are set up and RotorFS still connects over Ethernet,
+  open an [issue on GitHub](https://github.com/dev7a/rotorfs/issues) with the
+  build identifier from **Settings → Status**. The app has no log control; the
   background service's logs are for developers, as described below.
-- **Port changed:** let discovery refresh before you try again. A stored
-  `%en6` scope cannot be applied to another local port or copied from the
-  other Mac.
+- **Port changed:** give RotorFS a moment to find the new port before you try
+  again. A stored `%en6` scope cannot be applied to another local port or
+  copied from the other Mac.
 
-For developer diagnostics, the Agent logs `direct_discovery_failed` in the
-`com.dev7a.RotorFS` subsystem's `connection` category when a port's browse
-fails. The log shows the local interface name and the DNS-SD error code, and
-keeps the free-form error detail private. An empty browse that succeeds is
-not a failed browse, and it does not prove that a physical link is absent.
+For developer diagnostics, the background service, `RotorFSAgent`, logs
+`direct_discovery_failed` in the `com.dev7a.RotorFS` subsystem's `connection`
+category when a port's browse fails. The log shows the local interface name
+and the DNS-SD error code, and keeps the free-form error detail private. An
+empty browse that succeeds is not a failed browse, and it does not prove that
+a physical link is absent.
 
 ## Restore the original setup
 
-Keep only one Thunderbolt cable attached. On each Mac, put the port back in
-RDMALink. It restores the port the way it found it, from the undo note it
+Keep only one Thunderbolt cable attached. On each Mac, use RDMALink to put the
+port back. It restores the port the way it found it, from the undo note it
 kept. If you configured a port by hand, restore it by hand: remove its network
 service, then add the port back to Thunderbolt Bridge in Manage Virtual
 Interfaces.
@@ -183,5 +185,5 @@ reads and writes.
 10. Check that a Mac with no volume mounted stays visible while the direct
     link is up.
 11. Put both Macs back in their IPv4 Thunderbolt Bridge configuration, as
-    [Restore the original setup](#restore-the-original-setup) describes, and
-    repeat pairing and mounting over it.
+    described in [Restore the original setup](#restore-the-original-setup)
+    above, and repeat pairing and mounting over it.

@@ -11,8 +11,8 @@
   protection Keychain. Only the Agent, RotorFS's per-user background service,
   uses it. The app never holds key material.
 - **What authenticates a Mac.** Its public key, pinned by its SHA-256 SPKI
-  fingerprint and checked with mutual TLS 1.3. First trust adds a proof over
-  RDMA that the Mac at the other end of the cable holds the certificate it
+  fingerprint and checked with mutual TLS 1.3. Pairing adds a proof over RDMA
+  that the Mac at the other end of the cable holds the certificate it
   presented over TLS. A name, an address, a network interface or the
   six-character pairing code never grants access.
 - **What TLS protects.** TLS 1.3 protects peer control, session setup,
@@ -20,8 +20,8 @@
 - **What is not encrypted.** File data that moves over RDMA on the Thunderbolt
   cable is not encrypted. Neither are the read and write control frames that
   travel with it. RotorFS relies on the direct cable between the two Macs to
-  protect that traffic. [Data protection limits](#data-protection-limits) has
-  the details.
+  protect that traffic. The [data protection limits](#data-protection-limits)
+  section below has the details.
 - **Local network exposure.** Each Mac announces itself with DNS-SD on its
   Thunderbolt Bridge and its verified standalone Thunderbolt ports, and each
   announcement stays on its own link. For pairing, it carries the Mac's
@@ -72,13 +72,12 @@ lowercase SHA-256 fingerprint of the public key (its SPKI) names the identity.
 
 The per-user RotorFSAgent reads the Keychain identity and the schema-7
 configuration. It hosts the share servers and connection sessions that
-authenticate with that identity, and it performs the app's verbs. Only the
+authenticate with that identity, and it handles the app's requests. Only the
 Agent holds the identity access group; the app and the extension have no
-Keychain access group. The Agent is the only holder of the FSKit mount
-capability, and its hosted sessions are the only mount initiators. The
-Agent's XPC listener admits only the app.
-RotorFS.app uses XPC contracts that carry no secrets, and it never receives
-private key material.
+Keychain access group. Of RotorFS's processes, only the Agent may mount FSKit
+volumes, and only the sessions it hosts start a mount. The Agent's XPC
+listener admits only the app. RotorFS.app uses XPC contracts that carry no
+secrets, and it never receives private key material.
 
 The Agent creates the identity when the app first runs and none exists. Its
 self-signed certificate is valid for 10 years. The shipped app has no command
@@ -88,9 +87,9 @@ have to pair again.
 
 ## First trust
 
-The app calls first trust pairing. A person pairs two Macs once, and each Mac
-stores the result as a trust record for the other. This document says pair
-for what a person does and sees in the app, and trust for that record and
+In the app, first trust is called pairing. A person pairs two Macs once, and
+each Mac stores the result as a trust record for the other. This document says
+pair for what a person does and sees in the app, and trust for that record and
 what it authorizes.
 
 A new peer can be discovered, and its bounded share catalog read, only
@@ -598,11 +597,11 @@ of those windows. Attempts are bounded in time: a ladder of waits from 2
 seconds to 5 minutes for an hour, then only on an interface change. Between
 Macs a person paired, that is a trade the switch lets them make.
 **Upgrade connections automatically** arms the broker without a press too,
-whatever **Reconnect folders automatically** says, as
-[Upgrading a connection](#upgrading-a-connection) describes. So does the
-first resume after one of a multi-link session's Thunderbolt links goes down
-while another stays up, whatever either switch says. With both switches off,
-that resume is the only one that gets a credential without a press.
+whatever **Reconnect folders automatically** says, as the section below on
+[upgrading a connection](#upgrading-a-connection) describes. So does the first
+resume after one of a multi-link session's Thunderbolt links goes down while
+another stays up, whatever either switch says. With both switches off, that
+resume is the only one that gets a credential without a press.
 
 ### Upgrading a connection
 
@@ -653,13 +652,13 @@ folder's connection on its own at most once for each interface change.
 
 Multi-link mode (**Use multiple Thunderbolt links** in **Settings →
 Connections**, on by default) applies only to trusts that are already active.
-It adds no way to establish trust: [First trust](#first-trust) governs
-enrollment, through the Thunderbolt Bridge or a verified standalone
-Thunderbolt port. A mount takes the share's grant on one lane, on several, or
-on the ordinary route a connection takes when no lane proves. It writes across
-lanes only where that grant allows writing. Every lane must match the primary
-session's access flags, and auxiliary writes also need a writable primary
-handle.
+It adds no way to establish trust: Macs pair only through the Thunderbolt
+Bridge or a verified standalone Thunderbolt port, as the section on
+[first trust](#first-trust) describes. A mount takes the share's grant on one
+lane, on several, or on the ordinary route a connection takes when no lane
+proves. It writes across lanes only where that grant allows writing. Every
+lane must match the primary session's access flags, and auxiliary writes also
+need a writable primary handle.
 
 Each lane repeats pinned TLS to the same trust and share, and runs on a link
 of its own route, with distinct local devices and both GIDs. A nonce-bound
@@ -674,15 +673,15 @@ generation can retire. A writable session's write lanes are held to the
 same checks, with one difference: a write lane runs on the link of one of
 the session's read lanes, and the server admits it only with that lane's
 two GIDs and link ID, so it adds no route and no endpoint proof of its own.
-A write lane accepts writes only. When a link goes down while another of
-the session's links stays up, the folder then resumes on the links still
-up, as [Automatic reconnect](#automatic-reconnect) describes.
+A write lane accepts writes only. When a link goes down while another of the
+session's links stays up, the folder then resumes on the links still up, as
+the section on [automatic reconnect](#automatic-reconnect) describes.
 
 These checks contain file sessions. They do not prevent an Ethernet loop in
-the macOS network stack. The guide
-[Thunderbolt connections with IPv6](THUNDERBOLT_IPV6.md) takes each port out
-of every bridge on both Macs before a parallel cable is added, and keeps one
-cable attached while a bridge is restored.
+the macOS network stack. The guide to
+[Thunderbolt connections with IPv6](THUNDERBOLT_IPV6.md) explains how to take
+each port out of every bridge on both Macs before adding a parallel cable, and
+how to keep one cable attached while restoring a bridge.
 
 ### No fallback authority
 
@@ -711,10 +710,11 @@ connections.
 
 After a transport loss, a session that ended, or an Agent restart, RotorFS
 attempts no cleanup of its own. It reads the mount table and reports where the
-volume stands. Those paths report Needs attention and never claim that the
-folder was unmounted. RotorFS then watches for the person's eject and settles
-the connection once the exact mount is proved absent. An inspection it could
-not perform never counts as an absence, so the reconnect fence fails closed.
+volume stands. In each of those cases it reports Needs attention and never
+claims that the folder was unmounted. RotorFS then watches for the person's
+eject and settles the connection once the exact mount is proved absent. An
+inspection it could not perform never counts as an absence, so the reconnect
+fence fails closed.
 
 Revoking a trust epoch ends every session with that peer. The session severs its credential relay
 explicitly before it reports the stop. That is what contains the peer. The
@@ -828,8 +828,9 @@ lane and no other: it cannot make the peer retire the link, and it cannot
 make the Agent retire it.
 
 Since the listener admits only the app, the Agent takes each admitted client's
-poll as the app's. That answer decides only whether the app is running to
-announce an arriving pairing request itself, never what a client may do.
+poll as the app's. The Agent uses such a poll only to decide whether the app
+is running to announce an arriving pairing request itself, never to decide
+what a client may do.
 
 The Agent owns process lifecycle. It performs every one of the app's
 configuration, identity, discovery, trust and revocation operations itself,
@@ -890,9 +891,9 @@ object, so that a name an Agent left behind can be unlinked. Beyond that:
   watcher too, which takes an IOKit notification for the RDMA peer
   interfaces that end and reads their properties from the I/O Registry. It
   opens no user client and registers no queue pair: it only notes which
-  device lost its peer, and when. The extension also writes its own log
-  lines to the unified log, the watcher's among them, under the rules of
-  [Logs](#logs).
+  device lost its peer, and when. The extension also writes its own log lines
+  to the unified log, the watcher's among them, under the rules in the
+  [logs](#logs) section below.
 
 ### Updates
 
@@ -1060,30 +1061,30 @@ Everything else is private: file and folder names, paths and mount points,
 share names, Mac and peer names, addresses, identity fingerprints, trust and
 notification identifiers, code-signing team identifiers, and the text of
 errors. macOS shows a private value as `<private>` unless a configuration
-profile installed on that Mac enables private data. The test suite keeps a
-backstop over the Swift log lines that goes by name alone: it refuses a line
-that makes public a value whose name marks it as a path, a mount point, a
-name, a host, a URL or endpoint, an address, a fingerprint, a trust or team
-identifier, a secret, a message, or an error, its description or its user
-info. The share server's, the link watcher's, the links' and the Agent's
-relay's lines come from the Rust core and carry only fixed stages and words,
-errnos, counters, and RDMA device names and numbers; review checks them, and
-the core's own tests check that a relay's line names one rule and nothing of
-the hello. A link writes its counts at info under the category `link`, at most
-once a second while it is busy: `link_profile`, with the name of its RDMA
-device, the counts and times of its turns, naps, sleeps and wakes, and the
-counts of what held it polling, and `link_client_profile`, with how long
-the requests of the folders this Mac mounts waited for the Agent and for
+profile installed on that Mac enables private data. As a backstop, the test
+suite checks the Swift log lines by the names of their values alone: it
+refuses a line that makes public a value whose name marks it as a path, a
+mount point, a name, a host, a URL or endpoint, an address, a fingerprint, a
+trust or team identifier, a secret, a message, or an error, its description or
+its user info. The log lines of the share server, the link watcher, the links
+and the Agent's relay come from the Rust core and carry only fixed stages and
+words, errnos, counters, and RDMA device names and numbers; code review checks
+them, and the core's own tests check that a relay's line names one rule and
+nothing of the hello. A link writes its counts at info under the category
+`link`, at most once a second while it is busy: `link_profile`, with the name
+of its RDMA device, the counts and times of its turns, naps, sleeps and wakes,
+and the counts of what held it polling, and `link_client_profile`, with how
+long the requests of the folders this Mac mounts waited for the Agent and for
 the serving Mac, in counts and nanoseconds.
 
 ## Privacy
 
 RotorFS sends nothing to its developer or to any server. It connects only to
-other Macs. It announces itself on the local network, as
-[Discovery on the local network](#discovery-on-the-local-network) describes,
-and it sends file data, file attributes and the size and free space of a
-shared folder's volume only to a Mac this Mac is paired with. It has no
-analytics, no crash reporting and no tracking.
+other Macs. It announces itself on the local network, as the section on
+[discovery](#discovery-on-the-local-network) describes, and it sends file
+data, file attributes and the size and free space of a shared folder's volume
+only to a Mac this Mac is paired with. It has no analytics, no crash reporting
+and no tracking.
 
 The app, the Agent and the FSKit extension each carry a privacy manifest,
 `Contents/Resources/PrivacyInfo.xcprivacy`. Each one declares no tracking and

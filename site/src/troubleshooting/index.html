@@ -23,7 +23,7 @@
 <p>On both Macs, check that:</p>
 <ul>
   <li><strong>This Mac</strong>, at the top of the sidebar, says <strong>Ready</strong>.</li>
-  <li>RDMA over Thunderbolt is on, as in <a href="../get-started/#turn-on-rdma">Get started</a>.</li>
+  <li>RDMA over Thunderbolt is on. The <a href="../get-started/#turn-on-rdma">Get started</a> page shows how to turn it on.</li>
   <li><strong>RotorFSAgent</strong> is on under <strong>System Settings → Privacy &amp; Security → Local Network</strong>. That’s the name RotorFS has in that list.</li>
   <li>Both Macs run the same release of RotorFS.</li>
   <li>Both Macs have Thunderbolt 5. A Mac with Thunderbolt 4 can’t pair.</li>
@@ -49,7 +49,7 @@
   <li>Move every other copy of RotorFS to the Trash, such as one in Downloads or one built from the source.</li>
   <li>If the message stays, eject the RotorFS disk image if it’s still mounted.</li>
 </ul>
-<p>While RotorFS is open, it checks again every two seconds, and the message clears once macOS stops using the other copy. If Finder integration then needs approval, turn it back on as in <a href="#finder-integration">Finder integration is off after an update</a>.</p>
+<p>While RotorFS is open, it checks again every two seconds, and the message clears once macOS stops using the other copy. If Finder integration then needs approval, turn it back on as you would <a href="#finder-integration">after an update</a>.</p>
 
 <h2 id="finishing-update">RotorFS says it’s finishing an update</h2>
 <p>Eject this Mac’s RotorFS volumes, and on your other Macs eject this Mac’s folders. The update then finishes by itself. Until then, the previous version keeps serving the folders that are still open.</p>
@@ -70,7 +70,7 @@
 
 <h2 id="volume-vanished">Folders lost their connection when a cable was pulled</h2>
 <p>If a Thunderbolt link goes down just as a transfer starts on it, a macOS bug can stop RotorFS’s background service on either Mac. The bug is reported to Apple. macOS restarts the service, and the connections it held end.</p>
-<p>If it was the service on your Mac, the folder’s row says that RotorFS restarted: eject the volume if it’s still in Finder, then click <strong>Connect</strong>. If it was the service on the sharing Mac, the folder’s connection was interrupted, and RotorFS can reconnect it, as in <a href="#interrupted">A folder says its connection was interrupted</a>.</p>
+<p>If it was the service on your Mac, the folder’s row says that RotorFS restarted: eject the volume if it’s still in Finder, then click <strong>Connect</strong>. If it was the service on the sharing Mac, the folder’s connection was interrupted, and RotorFS can reconnect it, as the section on <a href="#interrupted">interrupted connections</a> above explains.</p>
 
 <h2 id="file-not-found">A file created on another Mac can’t be found</h2>
 <p>With <strong>Recheck missing items from other Macs</strong> on in <strong>Settings → Advanced</strong>, as it is by default from macOS 27.2, the file turns up within seconds. On an earlier macOS, with the switch off, or at the top level of the shared folder, eject the volume and click <strong>Connect</strong>. <strong>Reconnect</strong> doesn’t help, because it resumes the same volume.</p>
