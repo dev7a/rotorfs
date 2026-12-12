@@ -2,10 +2,10 @@
 
 This guide is for people who build, test, sign, package or install RotorFS
 from source. To install and use a release, start with the
-[README](../README.md). The [app design](DESIGN.md) specifies the app's
-windows, words and states, the [security model](SECURITY.md) its identities,
-trust and protocols, and [Releasing RotorFS](../script/release/README.md) how
-a release is cut.
+[README](../README.md). The [app design document](DESIGN.md) specifies the
+app's windows, wording and states, the [security model](SECURITY.md) describes
+its identities, trust and protocols, and the
+[release guide](../script/release/README.md) explains how a release is cut.
 
 ## Requirements
 
@@ -26,11 +26,12 @@ a release is cut.
   crates that a macOS build compiles. Cargo checks each one against the
   SHA-256 that the lockfile records.
 
-The Agent and the FSKit extension link the Rust core. The core
-links the `libc`, `rustix` and `errno` crates, and the `bitflags` crate that
-`rustix` uses. Its tests also use `proptest` and the crates it pulls in, which
-never ship. `CoreRust/Cargo.lock` pins them with their checksums, and
-[provenance](PROVENANCE.md) lists them.
+The Agent (`RotorFSAgent`, RotorFS's background service) and the FSKit
+extension link the Rust core. The core links the `libc`, `rustix` and `errno`
+crates, and the `bitflags` crate that `rustix` uses. Its tests also use
+`proptest` and the crates it pulls in, which never ship. `CoreRust/Cargo.lock`
+pins them with their checksums, and they are listed in
+[Third-party sources and licenses](PROVENANCE.md).
 
 ## Signing and identifiers
 
@@ -47,13 +48,13 @@ The Agent and the FSKit extension hold a second team-prefixed App Group,
 in the App Sandbox such a name is a group's identifier, a slash and the
 object's own name, in at most 31 bytes, and the first group's identifier
 alone has 32. With a 10-character team prefix the second has 18, which leaves
-a name 12. The app holds the first group only. The order is fixed, because
-the scripts that name the Agent's Mach service and find the group container
-read the first group from the signed Agent. Each bundle's Info.plist names
-its groups for the code, as `RotorFSIPCApplicationGroup` and
-`RotorFSSharedMemoryGroup`. The release's provisioning profiles list no App
-Group: the team prefix makes a group the team's own, and the signature
-carries it.
+12 bytes for the object's own name. The app holds the first group only. The
+order is fixed, because the scripts that name the Agent's Mach service and
+find the group container read the first group from the signed Agent. Each
+bundle's Info.plist names its groups for the code, as
+`RotorFSIPCApplicationGroup` and `RotorFSSharedMemoryGroup`. The release's
+provisioning profiles list no App Group: the team prefix makes a group the
+team's own, and the signature carries it.
 
 A Developer ID release carries provisioning profiles for the Agent
 (`com.dev7a.RotorFS.agent`) and the FSKit extension
@@ -128,8 +129,8 @@ version is tagged `vX.Y.Z-beta.N`; its disk image carries the `-beta.N`
 label, and the app inside keeps the plain `X.Y.Z`. See
 [Cutting a beta](../script/release/README.md#cutting-a-beta). Set
 `CURRENT_PROJECT_VERSION` to a new, increasing integer before distributing a
-new build, including a rebuild of the same commit. Both Macs installing the
-same artifact retain the same version and build number.
+new build, including a rebuild of the same commit. Macs that install the same
+artifact have the same version and build number.
 
 **RotorFS → About RotorFS** shows the release version and numeric build, plus
 the selectable source build identifier (commit, source-state hash and build
@@ -187,7 +188,7 @@ Published releases are built by `.github/workflows/release.yml` from a signed
 publishes it as a pre-release. They sign as `script/package_dmg.sh` does, with
 the profiles from a secret of the repository's `release` environment, and
 notarize with that team API key.
-[Releasing RotorFS](../script/release/README.md) describes the repository
+The [release guide](../script/release/README.md) describes the repository
 setup a release needs, how a release or a beta is cut and runs, and how to
 verify and install one.
 
@@ -196,17 +197,19 @@ verify and install one.
 Open the disk image, drag `RotorFS.app` onto its `Applications` link, eject
 the disk image, and open `/Applications/RotorFS.app`. An update installs the
 same way, after this Mac's RotorFS volumes are ejected and the app is quit.
-[Update](../README.md#update) in the README gives users the steps, and the
-[user guide](USER_GUIDE.md#finishing-an-update) explains the wait.
+The README's [Update](../README.md#update) section gives users the steps, and
+the [user guide](USER_GUIDE.md#finishing-an-update) explains what happens
+while an update finishes.
 
 The Agent from the old copy notices that its app was replaced. It keeps going
 until nothing is using it, and then exits, and launchd starts the new Agent.
 A RotorFS volume on this Mac, or another Mac's session on a folder this Mac
-shares, holds it for as long as it lasts. Other work in flight, such as a
-pairing or an access change, holds it for six minutes at most. A
-share that only listens does not hold it. Until it exits, the app says RotorFS
-is finishing an update, and what it is waiting for. An Agent with no team
-identifier, from an ad hoc signed or unsigned build, never retires this way.
+shares, keeps the old Agent running for as long as the volume or session
+lasts. Other work in flight, such as a pairing or an access change, keeps it
+running for six minutes at most. A share that no other Mac is using does not
+keep it running. Until it exits, the app says RotorFS is finishing an update,
+and what it is waiting for. An Agent with no team identifier, from an ad hoc
+signed or unsigned build, never retires this way.
 
 Moving the app to the Trash, or deleting it, stops its Agent. Once the app it
 started from has not been the one at `/Applications/RotorFS.app` for ten
@@ -216,16 +219,17 @@ the same way. Putting the app back, or installing it again, starts the Agent
 again. RotorFS can stay listed under Login Items & Extensions until it is
 removed there. An Agent with no team identifier does not stop this way
 either.
-[Removing the app](SECURITY.md#removing-the-app) in the security model has
-the details.
+For the details, see [Removing the app](SECURITY.md#removing-the-app) in the
+security model.
 
 Replacing the bundle has two effects of its own. macOS stops the file system
 extension inside the old copy, and the volumes still mounted from it are
 ejected without being asked, so a RotorFS volume on this Mac is gone within
 seconds. And FSKit turns RotorFS off under File System Extensions, since for a
-moment no registration carries the module's identifier; the app then shows
-its Finder integration approval step. The script below keeps the image's copy
-registered across its swap, so it leaves that switch as it was.
+moment no registration carries the module's identifier; the app then asks for
+**Finder integration** again in its setup checklist. The script below keeps
+the image's copy registered across its swap, so it leaves that switch as it
+was.
 
 ## Install a disk image with the script
 
@@ -252,8 +256,8 @@ ROTORFS_DISTRIBUTION_TEAM=<Team ID> ./script/install_release.sh "dist/RotorFS-<v
 ```
 
 `<Team ID>` is the team of the Developer ID identity that packaged the image.
-[Installing a release](../script/release/README.md#installing-a-release)
-names the team that signs published releases.
+The release guide names the team that signs published releases, under
+[Installing a release](../script/release/README.md#installing-a-release).
 
 ### What the script checks
 
@@ -315,8 +319,9 @@ Shares, saved connections, trust records and their transactions persist in
 the App Group container across the replacement, and a build that moves the
 configuration schema forward migrates them; see
 [Configuration format changes](#configuration-format-changes). A configuration
-RotorFS cannot read is left untouched. This Mac's card, the menu bar and
-**Settings → Status** then offer **Reset RotorFS…** to start over on that Mac.
+RotorFS cannot read is left untouched. **This Mac** in the window's sidebar,
+the menu bar and **Settings → Status** then offer **Reset RotorFS…** to start
+over on that Mac.
 
 To install on a second Mac, copy the disk image, `script/install_release.sh`
 and `script/install_hygiene.sh` there, keeping the scripts under a `script`

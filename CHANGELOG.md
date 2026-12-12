@@ -8,11 +8,11 @@ section. See [script/release/README.md](script/release/README.md).
 ## Unreleased
 
 The first public version of RotorFS. RotorFS is a Mac app that opens a folder
-from another Mac as a native FSKit volume and moves its data over RDMA on
-Thunderbolt 5. When a large file is already in the sharing Mac's memory, an
-app reading it from start to end gets about 9 GB/s over one cable and about
-17.5 GB/s over two. Over Ethernet, Wi-Fi, or a cable without an RDMA route,
-RotorFS uses TCP with TLS 1.3. Every Mac needs macOS 27 and Thunderbolt 5.
+from another Mac as a native FSKit volume, with no kernel extension to
+install, and moves its data over RDMA on Thunderbolt 5. Reads reach about
+9 GB/s over one cable and about 17.5 GB/s over two. Over Ethernet, Wi-Fi, or
+a cable without an RDMA route, RotorFS uses TCP with TLS 1.3. Every Mac needs
+macOS 27 and Thunderbolt 5.
 
 - Share a folder with **Share Folder…** (⌘N), in the window's toolbar, the
   File menu or the menu bar, by dragging it from Finder onto the RotorFS

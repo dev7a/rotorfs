@@ -745,7 +745,8 @@ require_absent_entitlement "$MAIN_ENTITLEMENTS_PLIST" \
   fail "the packaged App cannot receive Finder-selected folders"
 for sandboxed_entry in \
   "$MAIN_ENTITLEMENTS_PLIST:main app" \
-  "$AGENT_ENTITLEMENTS_PLIST:Agent"; do
+  "$AGENT_ENTITLEMENTS_PLIST:Agent" \
+  "$EXTENSION_ENTITLEMENTS_PLIST:FSKit extension"; do
   sandboxed_plist="${sandboxed_entry%%:*}"
   sandboxed_label="${sandboxed_entry#*:}"
   [[ "$(/usr/libexec/PlistBuddy -c \

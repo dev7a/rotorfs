@@ -20,7 +20,7 @@
   <article class="doc-body">
 
 <h2 id="summary">In short</h2>
-<p>RotorFS doesn’t collect personal data, and it has no account. It sends nothing to the developer or to any other company: no analytics, no crash reports, no usage data and no update checks. Everything RotorFS sends goes to your own Macs, apart from what your Mac <a href="#announce">announces and asks on the local network</a> so that your Macs can find each other, and what a Mac on a Thunderbolt cable can see before you pair it, as <a href="#between-macs">What travels between your Macs</a> describes. Everything it stores stays on your Macs.</p>
+<p>RotorFS doesn’t collect personal data, and it has no account. It sends nothing to the developer or to any other company: no analytics, no crash reports, no usage data and no update checks. Everything RotorFS sends goes to your own Macs, apart from what your Mac <a href="#announce">announces and asks on the local network</a> so that your Macs can find each other, and what a Mac on a Thunderbolt cable can see before you pair it, as the section on <a href="#between-macs">what travels between your Macs</a> describes. Everything it stores stays on your Macs.</p>
 <p>RotorFS is developed by Alessandro Bologna (dev7a). For questions about this policy, see <a href="#contact">Contact</a>.</p>
 
 <h2 id="connections">Who RotorFS connects to</h2>
@@ -46,13 +46,13 @@
 
 <h2 id="stored">What stays on each Mac</h2>
 <ul>
-  <li><strong>Configuration:</strong> the folders this Mac shares and where they are on disk, the Macs it is paired with, and its saved connections to other Macs’ folders. For each paired Mac, it holds that Mac’s name, fingerprint, model and network addresses, the hardware address of the Thunderbolt port the pairing used, and the last list of folders that Mac shares, with the details listed under <a href="#between-macs">What travels between your Macs</a> and when the list was read. For each saved connection, it holds the names of the Mac and the folder. It also keeps when each pairing started and ended, and, until you unpair, a record of how the pairing went, with the other Mac’s name, its network address on the cable and the hardware address of its Thunderbolt port. A request to pair that is never approved is kept for about 5 minutes, with the other Mac’s name, fingerprint and addresses. When you unpair a Mac, RotorFS keeps a record that you did, with that Mac’s name, fingerprint, model and network addresses. The configuration is stored in RotorFS’s app containers, which only your macOS user can read.</li>
+  <li><strong>Configuration:</strong> the folders this Mac shares and where they are on disk, the Macs it is paired with, and its saved connections to other Macs’ folders. For each paired Mac, it holds that Mac’s name, fingerprint, model and network addresses, the hardware address of the Thunderbolt port the pairing used, and the last list of folders that Mac shares, along with the time it was read. For each folder, the list has the details given in the section on <a href="#between-macs">what travels between your Macs</a>. For each saved connection, it holds the names of the Mac and the folder. It also keeps when each pairing started and ended, and, until you unpair, a record of how the pairing went, with the other Mac’s name, its network address on the cable and the hardware address of its Thunderbolt port. A request to pair that is never approved is kept for about 5 minutes, with the other Mac’s name, fingerprint and addresses. When you unpair a Mac, RotorFS keeps a record that you did, with that Mac’s name, fingerprint, model and network addresses. The configuration is stored in RotorFS’s app containers, which only your macOS user can read.</li>
   <li><strong>Identity:</strong> a private key and a certificate in your Keychain that identify this Mac to your other Macs. Neither is synced to iCloud Keychain. The private key never leaves this Mac: backups and migrations don’t move it. The certificate names no person or Mac.</li>
-  <li><strong>Preferences:</strong> your settings, and the location of the folder you last chose to share. Which Thunderbolt ports you turned off for RotorFS is a setting your paired Macs also learn, as <a href="#between-macs">What travels between your Macs</a> describes.</li>
+  <li><strong>Preferences:</strong> your settings, and the location of the folder you last chose to share. Which Thunderbolt ports you turned off for RotorFS is a setting your paired Macs also learn, as the section on <a href="#between-macs">what travels between your Macs</a> describes.</li>
   <li><strong>Logs:</strong> RotorFS writes diagnostic entries to the macOS log, which keeps them until macOS removes old entries. The entries show events, random identifiers, times, sizes and counts, error codes, process and user ID numbers, file numbers, and the names of network interfaces and RDMA devices. Names of Macs, folders and files, paths, network addresses and identity fingerprints appear only as <code>&lt;private&gt;</code>, unless a configuration profile on that Mac, such as one an organization installs, tells macOS to record private data.</li>
   <li><strong>Activity:</strong> the background service keeps the transfer rates shown in Monitoring in memory for up to an hour. It forgets them when it stops at logout.</li>
 </ul>
-<p>None of this leaves your Mac, except what this policy lists under <a href="#announce">What your Mac announces</a> and <a href="#between-macs">What travels between your Macs</a>.</p>
+<p>None of this leaves your Mac, except what this policy lists in the sections on <a href="#announce">what your Mac announces</a> and <a href="#between-macs">what travels between your Macs</a>.</p>
 
 <h2 id="permissions">Permissions RotorFS asks for</h2>
 <ul>
@@ -65,7 +65,7 @@
 <h2 id="delete">Deleting your data</h2>
 <ul>
   <li>In the app, <strong>Remove Share…</strong> stops sharing a folder, <strong>Forget Connection…</strong> removes a saved connection, and <strong>Unpair…</strong> unpairs a Mac and forgets the saved connections to its folders.</li>
-  <li>To remove RotorFS and its configuration, uninstall it and delete its configuration folders, as <a href="../guide/#uninstall">Uninstall RotorFS</a> describes.</li>
+  <li>To remove RotorFS and its configuration, uninstall it and delete its configuration folders, as the guide’s section on <a href="../guide/#uninstall">uninstalling RotorFS</a> describes.</li>
   <li>Your RotorFS identity stays in the Keychain even then. RotorFS has no command that removes it, and Keychain Access doesn’t list it. It contains no personal information, but if you install RotorFS again, the Mac keeps the same fingerprint.</li>
   <li>On each of your other Macs, <strong>Unpair…</strong> for this Mac ends the pairing. That Mac still keeps a record that it unpaired this one, with this Mac’s name, fingerprint, model and network addresses. The record goes away only when you delete RotorFS’s configuration folders on that Mac, which also removes everything else RotorFS saved there.</li>
   <li>RotorFS’s entries in the macOS log stay until macOS removes old entries.</li>
@@ -84,7 +84,7 @@
 <p>If a release changes what RotorFS stores or sends, this page is updated before that release, with a new effective date. Earlier versions are in the project’s <a href="https://github.com/dev7a/rotorfs/commits/main/site/src/privacy/index.html">history on GitHub</a>.</p>
 
 <h2 id="contact">Contact</h2>
-<p>Ask questions about this policy on <a href="https://github.com/dev7a/rotorfs/issues">GitHub Issues</a>, as <a href="../support/">Support</a> describes.</p>
+<p>Ask questions about this policy on <a href="https://github.com/dev7a/rotorfs/issues">GitHub Issues</a>, as the <a href="../support/">support page</a> describes.</p>
 
   </article>
 </main>

@@ -28,7 +28,7 @@ copying them.
 | --- | --- |
 | Crate | [`libc`](https://crates.io/crates/libc) 0.2.190, published 2026-10-02, pinned exactly in `CoreRust/Cargo.toml` with `default-features = false` |
 | Source | [rust-lang/libc](https://github.com/rust-lang/libc), from crates.io; `CoreRust/Cargo.lock` records its SHA-256, `ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78` |
-| Fetched | Cargo downloads the crate's archive from crates.io and checks it against the SHA-256 that `Cargo.lock` records before it unpacks it. It keeps the archive and its files in its own cache (`~/.cargo/registry`), and later builds use that copy. Every build, test and lint passes `--locked`, so cargo uses the version the lockfile names and fails rather than change the lockfile. `script/test.sh` fails unless `Cargo.lock` is, byte for byte, the lockfile it holds, which names the core and the crates this record lists, from crates.io with these checksums, and nothing else. It also fails if the tree holds a cargo configuration, which could replace crates.io with another source. |
+| Fetched | Cargo downloads the crate's archive from crates.io and checks it against the SHA-256 that `Cargo.lock` records before it unpacks it. It keeps the archive and its files in its own cache (`~/.cargo/registry`), and later builds use that copy. Every build, test and lint passes `--locked`, so cargo uses the version the lockfile names and fails rather than change the lockfile. `script/test.sh` fails unless `Cargo.lock` is, byte for byte, the lockfile it holds, which names the core and the crates this document lists, from crates.io with these checksums, and nothing else. It also fails if the tree holds a cargo configuration, which could replace crates.io with another source. |
 | License | MIT OR Apache-2.0; RotorFS uses it under MIT. The text is in `ThirdParty/libc-LICENSE.txt` and in the app and extension bundles. |
 | Build script | Reviewed statically. On macOS, `build.rs` runs only `$RUSTC --version` (through `RUSTC_WRAPPER` when one is set) and prints `cargo:` configuration lines. It compiles no C, reads no network and writes no files. |
 
@@ -119,15 +119,15 @@ models of their rules. proptest is a dev-dependency: cargo builds it, and
 the crates it pulls in, for the core's tests and for the read benchmark
 example, which links none of them, and never for the static library. Nothing
 of it ships, so its licenses need no file in `ThirdParty/` or in the bundles,
-and as a test-only crate it meets points 2 and 4 of
-[Adding a crate](#adding-a-crate).
+and as a test-only crate it meets points 2 and 4 of the policy in
+[Adding a crate](#adding-a-crate) below.
 
 | | |
 | --- | --- |
 | Crate | [`proptest`](https://crates.io/crates/proptest) 1.11.0, pinned exactly under `[dev-dependencies]` in `CoreRust/Cargo.toml` with `default-features = false` and only `std`, so it neither forks a process nor times out a case, and pulls in no `rusty-fork`, `tempfile`, `wait-timeout` or `bit-set` |
 | Source | [proptest-rs/proptest](https://github.com/proptest-rs/proptest), from crates.io; `CoreRust/Cargo.lock` records its SHA-256, `4b45fcc2344c680f5025fe57779faef368840d0bd1f42f216291f0dc4ace4744` |
 | Established | On crates.io since 2017 and maintained in the proptest-rs organization, with a release every few months and more than 200 million downloads |
-| Age | proptest is pinned at 1.11.0, and every crate it pulls in at the version the table below lists. Every pin meets point 4 of [Adding a crate](#adding-a-crate): each release had been published for at least seven days when it was pinned |
+| Age | proptest is pinned at 1.11.0, and every crate it pulls in at the version the table below lists. Every pin meets point 4 of the policy in [Adding a crate](#adding-a-crate) below: each release had been published for at least seven days when it was pinned |
 | Fetched | As for `libc`: from crates.io, checked against the SHA-256 that `Cargo.lock` records, with `--locked` |
 | Determinism | Every property runs through `CoreRust/src/property.rs`, which drives proptest's runner itself, with a fixed case count, seed, random number generator and limits and no failure persistence. The `proptest!` macro would lay any `PROPTEST_*` variables over that configuration, so no test uses it. A run draws the same cases whatever those variables say and writes no `proptest-regressions` files |
 | Build scripts | Reviewed statically. `getrandom` reads `CARGO_CFG_SANITIZE` and runs `rustc -vV` only for a Windows target; `num-traits` has `autocfg` compile one probe expression with `$RUSTC` into its `OUT_DIR`; `zerocopy` runs `$RUSTC --version`, reads its own `Cargo.toml` and prints `cargo:` configuration lines. None downloads, compiles C or writes outside its `OUT_DIR`. `proc-macro2`, `quote` and `wit-bindgen` also have build scripts, and none of them runs for macOS: the first two belong to `zerocopy-derive`, which no macOS build compiles, and `wit-bindgen`'s acts only for a wasm target |
@@ -197,7 +197,7 @@ nothing of it ships.
 
 Adding or moving a crate is a reviewed pull request of its own. It updates
 `Cargo.toml`, `Cargo.lock`, the lockfile check in `script/test.sh` and this
-record, with a section like the one for `libc` above.
+document, with a section like the one for `libc` above.
 
 ## The Rust standard library
 

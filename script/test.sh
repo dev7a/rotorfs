@@ -751,6 +751,14 @@ if [[ "$(/usr/libexec/PlistBuddy -c \
   echo "RotorFS.app must be sandboxed with the RotorFS IPC App Group alone, user-selected folder access, and no identity or mount capability" >&2
   exit 1
 fi
+# The extension's entitlements file names no sandbox key: Xcode signs the
+# sandbox in from ENABLE_APP_SANDBOX, which the extension's Debug and Release
+# configurations set and no other configuration does.
+if [[ "$(/usr/bin/grep -F -c 'ENABLE_APP_SANDBOX = YES;' \
+      "$ROOT_DIR/RotorFS.xcodeproj/project.pbxproj")" != 2 ]]; then
+  echo "RotorFSFileSystem must be sandboxed in both of its configurations" >&2
+  exit 1
+fi
 PACKAGE_SCRIPT="$ROOT_DIR/script/package_dmg.sh"
 # A release, packaged or built locally, takes its settings from the project
 # alone: an xcconfig file in the environment overrides every target's.

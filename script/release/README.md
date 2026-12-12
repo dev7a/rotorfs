@@ -12,9 +12,8 @@ staples when it has notary credentials: a notarytool keychain profile that
 `ROTORFS_NOTARY_PROFILE` names, stored once with
 `xcrun notarytool store-credentials <name>`, or the API key a release uses.
 Without them, the image is signed but not notarized, and the script says so
-at the end.
-[Package a Developer ID disk image](../../docs/DEVELOPMENT.md#package-a-developer-id-disk-image)
-has the details.
+at the end. The development guide has the details, under
+[Package a Developer ID disk image](../../docs/DEVELOPMENT.md#package-a-developer-id-disk-image).
 
 ## What is here
 
@@ -166,8 +165,8 @@ each with only the permissions it needs. Only `publish` holds a writable token
 edit the tag's release:
 
 1. **preflight**, on Ubuntu, checks the tag before anything is built:
-   - the repository is one a tag may publish in, as
-     [Where a tag publishes](#where-a-tag-publishes) describes; this comes
+   - the repository is one a tag may publish in, as the section on
+     [where a tag publishes](#where-a-tag-publishes) describes; this comes
      first, before the checkout;
    - the tag is `vX.Y.Z` or `vX.Y.Z-beta.N`, annotated and signed by a key in
      `trusted-signers.asc` as it is on `main`;
@@ -232,16 +231,16 @@ carries the notarization results of the app and of the image.
 On each Mac, open the disk image, drag RotorFS onto Applications, open
 RotorFS, and turn Finder integration on from its setup checklist. An update
 installs the same way, after this Mac's RotorFS volumes are ejected in Finder
-and RotorFS is quit. [Install](../../README.md#install) and
-[Update](../../README.md#update) in the README have the steps.
+and RotorFS is quit. The README has the steps, under
+[Install](../../README.md#install) and [Update](../../README.md#update).
 
 From a checkout of this repository, `script/install_release.sh` installs a
 release over a running copy without waiting for the old background service
-to retire;
-[Install a disk image with the script](../../docs/DEVELOPMENT.md#install-a-disk-image-with-the-script)
-describes it. Run it on each Mac, with every RotorFS volume ejected in Finder
-on that Mac and on any Mac using a folder it shares. A beta installs the same
-way, with its `vX.Y.Z-beta.N` tag:
+to retire; the development guide describes it, under
+[Install a disk image with the script](../../docs/DEVELOPMENT.md#install-a-disk-image-with-the-script).
+Run it on each Mac, with every RotorFS volume ejected in Finder on that Mac
+and on any Mac using a folder it shares. A beta installs the same way, with
+its `vX.Y.Z-beta.N` tag:
 
 ```sh
 gh release download vX.Y.Z --repo dev7a/rotorfs --pattern 'RotorFS-*.dmg' --pattern SHA256SUMS

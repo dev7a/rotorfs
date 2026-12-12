@@ -17,7 +17,7 @@
       <h1 id="hero-title">Keep it on one Mac. Use it from all of them.</h1>
     </div>
     <div class="hero-intro">
-      <p class="lede">RotorFS opens a folder from another Mac in Finder, like a local disk, and moves its data with RDMA over Thunderbolt 5. Files the sharing Mac has in memory read at about 9 GB/s over one cable and 17.5 GB/s over two. Keep AI models, datasets and other large files in one place, and open them from any app on any of your Macs without copying them first.</p>
+      <p class="lede">RotorFS opens a folder from another Mac in Finder, like a local disk, and moves its data with RDMA over Thunderbolt 5. It uses Apple’s FSKit, so its file system runs outside the kernel, with no kernel extension to install. Reads reach about 9 GB/s over one cable and 17.5 GB/s over two. Keep AI models, datasets and other large files in one place, and open them from any app on any of your Macs without copying them first.</p>
       <div class="actions">
         <a class="button" href="https://github.com/dev7a/rotorfs/releases">Download RotorFS</a>
         <a class="button button-quiet" href="get-started/">Get started</a>
@@ -116,7 +116,7 @@
           <li><h3>Pair</h3><div class="see-step-text"><p>Plug in a Thunderbolt cable, check that both Macs show the same code, and click <strong>Pair</strong> on each. You do this once for each pair of Macs.</p></div></li>
           <li><h3>Open</h3><div class="see-step-text"><p>Click another Mac, then <strong>Connect</strong> next to a folder it shares. The folder opens in Finder, and every app can use it.</p></div></li>
           <li><h3>Watch</h3><div class="see-step-text"><p>Cables light up while they carry reads and writes, and the rates show under the other Mac’s name. Here, that’s about 9 GB/s each way at once, over two cables.</p></div></li>
-          <li><h3>Measure</h3><div class="see-step-text"><p>Monitoring shows the current rates, the totals over a minute to an hour, what each Mac read and wrote, and which Macs are using this Mac’s folders.</p></div></li>
+          <li><h3>Measure</h3><div class="see-step-text"><p>The Monitoring view shows the current rates, the totals over a minute to an hour, what each Mac read and wrote, and which Macs are using this Mac’s folders.</p></div></li>
         </ol>
       </div>
       <div class="see-frame">
@@ -354,7 +354,7 @@
       </div>
     </div>
     <ol class="roam-steps">
-      <li class="is-active"><h3>Two cables</h3><p>RotorFS reads and writes over both cables. A file the other Mac has in memory reads at about 17.5 GB/s.</p></li>
+      <li class="is-active"><h3>Two cables</h3><p>RotorFS reads and writes over both cables. Reads reach about 17.5 GB/s.</p></li>
       <li><h3>One comes out</h3><p>RotorFS downgrades the connection to the other cable at once. The folder’s row says <strong>Reconnecting…</strong>, and apps wait a few seconds instead of getting an error. A read in progress runs again, but a write in progress fails.</p></li>
       <li><h3>Both come out</h3><p>The volume stays in Finder, and within seconds RotorFS reconnects it over Ethernet or Wi-Fi, encrypted with TLS 1.3. A write in progress when the last cable came out fails.</p></li>
       <li><h3>Plugged back in</h3><p>A few seconds after the link comes back, RotorFS upgrades the connection to RDMA again, with no eject. The row says <strong>Upgrading the connection…</strong>, and apps wait a few seconds.</p></li>
@@ -421,7 +421,7 @@
       </div>
       <div>
         <h3>Sandboxed</h3>
-        <p>Every part of RotorFS runs in the App Sandbox, and it installs no privileged helper. Another Mac reaches only what’s inside the folders you share.</p>
+        <p>RotorFS installs no kernel extension, privileged helper or root daemon, and every part of it runs in the App Sandbox, including the FSKit extension that provides its volumes. Another Mac reaches only what’s inside the folders you share.</p>
       </div>
       <div>
         <h3>Encrypted on the network</h3>
@@ -429,10 +429,10 @@
       </div>
       <div>
         <h3>Direct on the cable</h3>
-        <p>Over RDMA on the Thunderbolt cable, file data, the read and write requests that travel with it and the file details a finished write returns aren’t encrypted. RotorFS relies on the direct cable between your Macs: anyone who can tap that cable can read that traffic.</p>
+        <p>Over RDMA on the Thunderbolt cable, RotorFS doesn’t encrypt file data, the read and write requests that travel with it, or the file details returned when a write finishes. RotorFS relies on the direct cable between your Macs: anyone who can tap that cable can read that traffic.</p>
       </div>
     </div>
-    <p class="fine" style="margin-top: 32px">The <a href="https://github.com/dev7a/rotorfs/blob/main/docs/SECURITY.md">security model</a> describes pairing, identities and encryption in full.</p>
+    <p class="fine" style="margin-top: 32px">The <a href="https://github.com/dev7a/rotorfs/blob/main/docs/SECURITY.md">security model</a> on GitHub describes pairing, identities and encryption in full.</p>
   </div>
 </section>
 
@@ -475,7 +475,7 @@ export HF_HUB_OFFLINE=1</code></pre>
     <div class="prose">
       <h2 id="requirements">Requirements</h2>
       <p>Every Mac you use with RotorFS needs macOS 27 and Thunderbolt 5, which RDMA over Thunderbolt requires. A Mac with Thunderbolt 4 can’t pair, so it can’t connect over Ethernet or Wi-Fi either.</p>
-      <p>RotorFS shares folders only while the person who shared them is logged in on the sharing Mac. Pairing needs a Thunderbolt cable between the two Macs. Two to four cables between the same two Macs need standalone ports outside Thunderbolt Bridge. <a href="https://github.com/dev7a/rdmalink">RDMALink</a> sets them up.</p>
+      <p>RotorFS shares folders only while the person who shared them is logged in on the sharing Mac. Pairing needs a Thunderbolt cable between the two Macs. Two to four cables between the same two Macs need standalone ports outside Thunderbolt Bridge. <a href="https://github.com/dev7a/rdmalink">RDMALink</a>, a separate app, sets them up.</p>
     </div>
     <div class="table-scroll" role="region" tabindex="0" aria-labelledby="table-macs-with-thunderbolt-5">
       <table class="data data-text">
