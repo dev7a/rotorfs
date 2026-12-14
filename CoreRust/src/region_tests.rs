@@ -268,9 +268,20 @@ fn the_layout_and_the_values_are_the_literals() {
     assert_eq!(offset_of!(TLRegionHead, ring), 128);
     assert_eq!(offset_of!(TLRegionHead, seats), 1152);
     assert_eq!(offset_of!(TLRegionHead, cells), 7296);
-    assert_eq!(offset_of!(TLRegionHead, reserved), 12232);
+    assert_eq!(offset_of!(TLRegionHead, reservedCells), 12232);
+    assert_eq!(offset_of!(TLRegionHead, adviceEnable), 12288);
+    assert_eq!(offset_of!(TLRegionHead, reservedAdviceEnable), 12292);
+    assert_eq!(offset_of!(TLRegionHead, adviceSequence), 12416);
+    assert_eq!(offset_of!(TLRegionHead, reservedAdviceSequence), 12420);
+    assert_eq!(offset_of!(TLRegionHead, adviceFile), 12424);
+    assert_eq!(offset_of!(TLRegionHead, adviceSize), 12432);
+    assert_eq!(offset_of!(TLRegionHead, adviceOffset), 12440);
+    assert_eq!(offset_of!(TLRegionHead, adviceIssuedNS), 12448);
+    assert_eq!(offset_of!(TLRegionHead, advicePathLength), 12456);
+    assert_eq!(offset_of!(TLRegionHead, advicePath), 12464);
+    assert_eq!(offset_of!(TLRegionHead, reserved), 13488);
     // The seats end where the table of cells starts, and the table, an
-    // entry for each slot, where the reserved words start.
+    // entry for each slot, ends where the padding ahead of adviceEnable starts.
     assert_eq!(SEATS_AT + SEATS * SEAT, 7296);
     assert_eq!(7296 + 2 * region::TLRegionSlots as usize, 12232);
 }
@@ -1692,4 +1703,43 @@ fn landing_checks_duplicates_up_to_max_region_slots() {
             Some(libc::EPROTO)
         );
     }
+}
+
+#[test]
+fn kernel_advice_is_optional_bounded_and_superseded() {
+    let Pair { agent, extension } = pair();
+    let mut h = region::Advice {
+        file: 7,
+        size: 1 << 30,
+        offset: 64 << 20,
+        issued_ns: 5,
+        path: "parent/résumé".into(),
+    };
+    assert!(!extension.advice_enabled());
+    agent.advice_enable(true);
+    let before = agent.advice_sequence();
+    extension.publish_advice(Some(&h));
+    let seen = agent.wait_advice(before, LONG).unwrap();
+    assert_eq!(agent.advice_snapshot(seen), Some(h.clone()));
+    assert!(agent.advice_snapshot(before).is_none());
+    extension.publish_advice(None);
+    assert!(agent.advice_snapshot(seen).is_none());
+    assert!(agent.advice_snapshot(agent.advice_sequence()).is_none());
+    for name in [
+        "",
+        "../escape",
+        "/root",
+        "a/b/..",
+        "a\0b",
+        &"x".repeat(1024),
+    ] {
+        h.path = name.into();
+        extension.publish_advice(Some(&h));
+        assert!(agent.advice_snapshot(agent.advice_sequence()).is_none());
+    }
+    h.path = "item".into();
+    extension.publish_advice(Some(&h));
+    agent.advice_enable(false);
+    assert!(!extension.advice_enabled());
+    assert!(agent.advice_snapshot(agent.advice_sequence()).is_none());
 }

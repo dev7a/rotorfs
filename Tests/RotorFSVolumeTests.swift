@@ -3428,7 +3428,57 @@ private func cacheGrantTests() {
             check(granted.value == expected, "cache negotiation preserves requested read and write caching")
         }
     }
+    // A read-only open requesting `.readWriteWithCache` must open the server
+    // file read-only (`O_RDONLY`), never failing with EACCES on a 0444 file on
+    // a writable volume or with EROFS on a read-only volume.
+    reader.hostFile("readonly", "payload")
+    check(
+        fchmodat(reader.rootFD, "readonly", 0o444, 0) == 0,
+        "host readonly file is mode 0444")
+    defer { _ = fchmodat(reader.rootFD, "readonly", 0o600, 0) }
+    let roPerm = lookup(v, root(v), "readonly")!
+    let roPermGranted = Box<FSVolume.KernelCacheCoherencyType?>(nil)
+    let roPermDone = DispatchSemaphore(value: 0)
+    handler(v).open(
+        roPerm, modes: .read, cacheMode: .readWriteWithCache, context: testContext()
+    ) { result, error in
+        check(
+            result != nil && error == nil,
+            "read open with readWriteWithCache succeeds on a 0444 file, not \(code(error))")
+        roPermGranted.value = result?.grantedCoherency
+        roPermDone.signal()
+    }
+    awaitSignal(roPermDone)
+    check(
+        roPermGranted.value == .writeBack && !roPerm.file.writableHandle,
+        "read open with readWriteWithCache on a 0444 file keeps a read-only server handle")
+    check(
+        open(v, roPerm, write: true)?.code == Int(EACCES),
+        "explicit write open of the 0444 file still fails with EACCES")
+    close(v, roPerm)
     stop(v)
+
+    let roReader = LocalReader()
+    roReader.hostFile("cache")
+    let roVolume = roReader.volume(name: "read-only-cache", readOnly: true)
+    let roFile = lookup(roVolume, root(roVolume), "cache")!
+    let roGranted = Box<FSVolume.KernelCacheCoherencyType?>(nil)
+    let roDone = DispatchSemaphore(value: 0)
+    handler(roVolume).open(
+        roFile, modes: .read, cacheMode: .readWriteWithCache, context: testContext()
+    ) { result, error in
+        check(
+            result != nil && error == nil,
+            "read open with readWriteWithCache succeeds on a read-only volume, not \(code(error))")
+        roGranted.value = result?.grantedCoherency
+        roDone.signal()
+    }
+    awaitSignal(roDone)
+    check(
+        roGranted.value == .readCache && !roFile.file.writableHandle,
+        "read open with readWriteWithCache on a read-only volume grants readCache")
+    close(roVolume, roFile)
+    stop(roVolume)
 }
 
 // The production reader straight on the Rust share server, as the extension

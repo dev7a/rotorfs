@@ -242,6 +242,42 @@ enum RotorFSSmallReadsPreference {
     }
 }
 
+/// "Read ahead in large files": on a folder connected over Thunderbolt RDMA
+/// (Read Only, or Read & Write for files this Mac doesn't have open for
+/// writing), the extension detects sequential mapped or buffered scans and
+/// the Agent asks macOS to read upcoming blocks ahead in parallel
+/// (`F_RDADVISE`), on unless the user turned it off. The App writes it from
+/// Settings through the App Group suite; the Agent reads it when a folder
+/// connects or resumes (so turning it off skips both the worker and macOS's
+/// Network Volumes prompt for new connections) and polls it through
+/// `isEnabled(inApplicationGroup:)` about once a second while a worker runs.
+/// Turning it off pauses read-ahead hints on connected folders within about a
+/// second; turning it back on resumes within about a second on folders with a
+/// running worker, and applies on connect or resume for folders connected
+/// while it was off.
+enum RotorFSReadAheadPreference {
+    static let key = "readAhead"
+    static func isEnabled(in defaults: UserDefaults? = RotorFSNotificationPreference.sharedDefaults()) -> Bool {
+        defaults?.object(forKey: key) as? Bool ?? true
+    }
+    static func setEnabled(_ enabled: Bool, in defaults: UserDefaults? = RotorFSNotificationPreference.sharedDefaults()) {
+        defaults?.set(enabled, forKey: key)
+    }
+
+    /// The switch in the suite of App Group `group`, as a running read-ahead
+    /// worker reads it: on unless the suite holds false. A bundle that names
+    /// no App Group passes nil, which reads on. It synchronizes the suite
+    /// first, so it sees the App's latest write.
+    static func isEnabled(inApplicationGroup group: String?) -> Bool {
+        guard let group, !group.isEmpty else { return true }
+        let suite = group as CFString
+        CFPreferencesAppSynchronize(suite)
+        guard let value = CFPreferencesCopyAppValue(key as CFString, suite),
+              CFGetTypeID(value) == CFBooleanGetTypeID() else { return true }
+        return CFBooleanGetValue(unsafeBitCast(value, to: CFBoolean.self))
+    }
+}
+
 /// "Recheck missing items from other Macs": after a lookup in a folder
 /// from another Mac misses, this Mac checks that Mac's change journal and
 /// clears the miss from the kernel's name cache once a name may have

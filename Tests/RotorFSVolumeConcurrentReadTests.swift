@@ -1649,6 +1649,815 @@ private func denseRun(secondFile: Bool, split: Bool) -> ConcurrentFixture {
     return f
 }
 
+/// Observe the primary's hint as the Agent would, with the shared
+/// memory mapped before the relay unlinks it. Read these words only
+/// between settled callbacks, with no publisher active.
+private func kernelScanHint(readOnly: Bool) {
+    let source = oracleSource().copy()
+    source.grow(to: 256 * payloadBytes)
+    let secondSource = oracleSource(second: true).copy()
+    secondSource.grow(to: 256 * payloadBytes)
+    let enableOffset = MemoryLayout<TLRegionHead>.offset(of: \.adviceEnable)!
+    let fileOffset = MemoryLayout<TLRegionHead>.offset(of: \.adviceFile)!
+    let sizeOffset = MemoryLayout<TLRegionHead>.offset(of: \.adviceSize)!
+    let offsetOffset = MemoryLayout<TLRegionHead>.offset(of: \.adviceOffset)!
+    let pathLenOffset = MemoryLayout<TLRegionHead>.offset(of: \.advicePathLength)!
+    let pathOffset = MemoryLayout<TLRegionHead>.offset(of: \.advicePath)!
+
+    let mappedRegions = Box<[UnsafeMutableRawPointer]>([])
+    defer {
+        for ptr in mappedRegions.value {
+            munmap(ptr, Int(TLRegionHeadBytes))
+        }
+    }
+    @Sendable func mapRegion(_ region: RotorFSReaderRegion) -> UnsafeMutableRawPointer {
+        let fd = withUnsafeBytes(of: region.name) { bytes in
+            RotorFSSharedMemoryOpen(bytes.baseAddress!.assumingMemoryBound(to: CChar.self), O_RDWR, 0)
+        }
+        check(fd >= 0, "the primary region can be opened")
+        let mapped = mmap(nil, Int(TLRegionHeadBytes), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)!
+        close(fd)
+        check(mapped != MAP_FAILED, "the primary region can be mapped")
+        mapped.storeBytes(of: UInt32(1), toByteOffset: enableOffset, as: UInt32.self)
+        mappedRegions.value.append(mapped)
+        return mapped
+    }
+    func adviceFile(_ regionHead: UnsafeMutableRawPointer) -> UInt64 {
+        regionHead.load(fromByteOffset: fileOffset, as: UInt64.self)
+    }
+    func adviceSize(_ regionHead: UnsafeMutableRawPointer) -> UInt64 {
+        regionHead.load(fromByteOffset: sizeOffset, as: UInt64.self)
+    }
+    func adviceOffset(_ regionHead: UnsafeMutableRawPointer) -> UInt64 {
+        regionHead.load(fromByteOffset: offsetOffset, as: UInt64.self)
+    }
+    func pathLen(_ regionHead: UnsafeMutableRawPointer) -> UInt64 {
+        regionHead.load(fromByteOffset: pathLenOffset, as: UInt64.self)
+    }
+    func hintName(_ regionHead: UnsafeMutableRawPointer) -> String {
+        let len = Int(pathLen(regionHead))
+        let bytes = UnsafeRawBufferPointer(start: regionHead.advanced(by: pathOffset), count: len)
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    let maxScanAttempts = 5
+
+    /// Runs a 64 MiB sequential scan with bounded retries from `startMiB` so
+    /// an occasional >30 ms CI scheduling stall cannot flake a positive check.
+    func publishScan(
+        _ fixture: ConcurrentFixture, _ item: FSItem, _ itemSource: Source,
+        _ regionHead: UnsafeMutableRawPointer,
+        startMiB: Int = 0, expectedLen: UInt64, expectedName: String,
+        message: String, file: StaticString = #fileID, line: UInt = #line
+    ) {
+        let expectedOffset = UInt64((startMiB + 64) * payloadBytes)
+        let resetMiB = startMiB == 0 ? 192 : 0
+        for attempt in 0..<maxScanAttempts {
+            if attempt > 0 {
+                settledRead(fixture, item, itemSource, resetMiB * payloadBytes, payloadBytes)
+            }
+            for mib in startMiB..<(startMiB + 64) {
+                settledRead(fixture, item, itemSource, mib * payloadBytes, payloadBytes)
+            }
+            if pathLen(regionHead) == expectedLen && hintName(regionHead) == expectedName
+                && adviceOffset(regionHead) == expectedOffset
+            {
+                return
+            }
+        }
+        check(
+            pathLen(regionHead) == expectedLen && hintName(regionHead) == expectedName
+                && adviceOffset(regionHead) == expectedOffset,
+            "\(message) (pathLen=\(pathLen(regionHead)), hintName=\(hintName(regionHead)), offset=\(adviceOffset(regionHead)))",
+            file: file, line: line)
+    }
+
+    /// Runs a 64 MiB sequential scan that must NOT engage tracking or publish
+    /// a hint. Because `advise_scan` unconditionally resets `scan_engaged` on
+    /// any disqualified 1 MiB read regardless of wall-clock gaps (whereas an
+    /// eligible 1 MiB read engages tracking immediately), asserting
+    /// `!RotorFSVolumeScanEngaged` after every read is timing-free.
+    func assertNoScanHint(
+        _ fixture: ConcurrentFixture, _ item: FSItem, _ itemSource: Source,
+        _ regionHead: UnsafeMutableRawPointer, startMiB: Int = 64,
+        message: String, file: StaticString = #fileID, line: UInt = #line
+    ) {
+        let core = volumeCore(fixture.volume)
+        for mib in startMiB..<(startMiB + 64) {
+            settledRead(fixture, item, itemSource, mib * payloadBytes, payloadBytes)
+            check(
+                !RotorFSVolumeScanEngaged(core) && pathLen(regionHead) == 0,
+                message, file: file, line: line)
+        }
+    }
+
+    var head: UnsafeMutableRawPointer!
+    let f = ConcurrentFixture(
+        secondFile: true, source: source, secondSource: secondSource,
+        writeLanes: !readOnly, readOnly: readOnly
+    ) { region in
+        head = mapRegion(region)
+    }
+    f.gate.releaseLane(0)
+    f.gate.releaseLane(1)
+
+    var initialPublished = false
+    let fCore = volumeCore(f.volume)
+    for _ in 0..<maxScanAttempts {
+        for mib in 0..<64 {
+            check(pathLen(head) == 0, "no kernel hint before the full scan")
+            settledRead(f, f.file, source, mib * payloadBytes, payloadBytes)
+            if mib == 0 {
+                check(
+                    RotorFSVolumeScanEngaged(fCore),
+                    "first eligible 1 MiB read engages scan tracking")
+            }
+        }
+        if pathLen(head) == 7 {
+            initialPublished = true
+            break
+        }
+        // Reset any partial streak before retrying from offset 0.
+        settledRead(f, f.file, source, 192 * payloadBytes, payloadBytes)
+    }
+    check(initialPublished, "initial 64 MiB scan publishes a kernel hint")
+    check(adviceFile(head) == f.file.file.identifier, "hint names the mounted inode")
+    check(adviceSize(head) == UInt64(256 * payloadBytes), "hint carries the file size")
+    check(adviceOffset(head) == UInt64(64 * payloadBytes), "hint follows demand")
+    check(pathLen(head) == 7 && hintName(head) == "fixture", "relative name")
+    // Out-of-order clusters inside the active forward window keep the hint
+    // live without withdrawing or re-issuing. Retry from a fresh scan if a
+    // scheduling stall exceeds `ACTIVE_IDLE` (150 ms).
+    var activeWindowLive = false
+    for attempt in 0..<maxScanAttempts {
+        if attempt > 0 {
+            settledRead(f, f.file, source, 192 * payloadBytes, payloadBytes)
+            publishScan(
+                f, f.file, source, head, startMiB: 0, expectedLen: 7, expectedName: "fixture",
+                message: "re-establish hint before active-window retry")
+        }
+        var kept = true
+        for mib in [65, 64, 67, 66] {
+            settledRead(f, f.file, source, mib * payloadBytes, payloadBytes)
+            if adviceOffset(head) != UInt64(64 * payloadBytes) || pathLen(head) != 7 {
+                kept = false
+                break
+            }
+        }
+        if kept {
+            activeWindowLive = true
+            break
+        }
+    }
+    check(activeWindowLive, "active window stays live")
+    // Jumping far ahead (as to a second extent) withdraws immediately and
+    // starts tracking the new run, re-issuing after 64 consecutive clusters.
+    var jumpPublished = false
+    for _ in 0..<maxScanAttempts {
+        settledRead(f, f.file, source, 160 * payloadBytes, payloadBytes)
+        check(pathLen(head) == 0, "a far jump withdraws the prior scan")
+        for mib in 161..<224 {
+            settledRead(f, f.file, source, mib * payloadBytes, payloadBytes)
+        }
+        if adviceOffset(head) == UInt64(224 * payloadBytes) && pathLen(head) == 7 {
+            jumpPublished = true
+            break
+        }
+        publishScan(
+            f, f.file, source, head, startMiB: 0, expectedLen: 7, expectedName: "fixture",
+            message: "re-establish hint before far jump retry")
+    }
+    check(jumpPublished, "new extent re-triggers after 64 MiB")
+    // A competing read on another file withdraws immediately.
+    settledRead(f, f.secondFile, f.secondSource!, 0, 16 * 1024)
+    check(pathLen(head) == 0, "a competing file withdraws advice")
+
+    if readOnly {
+        // Closing the scanned file withdraws immediately.
+        publishScan(
+            f, f.file, source, head, expectedLen: 7, expectedName: "fixture",
+            message: "re-trigger before close")
+        close(f.volume, f.file)
+        check(pathLen(head) == 0, "close withdraws advice")
+        check(open(f.volume, f.file, write: false) == nil, "reopen after close")
+
+        // On a Read Only volume, `.read` + `.readWriteWithCache` grants
+        // `.readCache` without opening a writable server handle or setting
+        // `write_open` (`!core.read_only` guard), so scans still publish.
+        let roWriteCache = DispatchSemaphore(value: 0)
+        handler(f.volume).open(
+            f.file, modes: .read, cacheMode: .readWriteWithCache, context: testContext()
+        ) { result, error in
+            check(
+                error == nil && result?.grantedCoherency == .readCache,
+                "read-only volume grants .readCache for .read + .readWriteWithCache")
+            roWriteCache.signal()
+        }
+        awaitSignal(roWriteCache)
+        check(
+            f.volumeCondition.withLock { !f.file.file.writableHandle },
+            "read-only .read + .readWriteWithCache keeps a read-only server handle")
+        publishScan(
+            f, f.file, source, head, expectedLen: 7, expectedName: "fixture",
+            message: "read-only .read + .readWriteWithCache still publishes scan hints")
+
+        // A handover notice withdraws immediately.
+        if let notice = takeHandoverNotice() {
+            let reply = handOver(notice)
+            check(reply == UInt32(TLConnectionBrokerHandoverDrained), "handover drained")
+            check(pathLen(head) == 0, "handover withdraws advice")
+        } else {
+            fail("the volume registered a handover notice")
+        }
+        f.retire()
+
+        // Stopping a volume withdraws an active scan hint, and lane loss holds
+        // and withdraws immediately.
+        for stopCase in [true, false] {
+            var h2: UnsafeMutableRawPointer!
+            let f2 = ConcurrentFixture(secondFile: false, source: source, readOnly: true) {
+                region in
+                h2 = mapRegion(region)
+            }
+            f2.gate.releaseLane(0)
+            f2.gate.releaseLane(1)
+            publishScan(
+                f2, f2.file, source, h2, expectedLen: 7, expectedName: "fixture",
+                message: "hint active before stop or lane loss")
+            if stopCase {
+                stop(f2.volume)
+                check(pathLen(h2) == 0, "stop withdraws active advice")
+                f2.volume = nil
+            } else {
+                // Read past the cached scan + read-ahead window on lane 1 so the
+                // request hits the failing transport and triggers hold_for_lane_loss.
+                f2.lanes[1].failCompletion = true
+                let failed = DispatchSemaphore(value: 0)
+                let buf = output(4096)
+                let missOnLaneOne = 180 * payloadBytes  // 45 * 4 MiB -> lane 1
+                concurrentRead(f2, missOnLaneOne, buf) { _, error in
+                    check(error != nil, "lane-loss read fails once settle expires")
+                    failed.signal()
+                }
+                check(
+                    eventually { pathLen(h2) == 0 },
+                    "lane loss withdraws active advice")
+                awaitSignal(failed)
+            }
+            f2.retire()
+        }
+    } else {
+        let size = UInt64(source.count)
+        let gate = f.gate
+        for writer in f.writers {
+            writer.endWrite = { write in
+                let itemID = gate.itemID(forHandle: write.handle) ?? (write.handle == 124 ? 3 : 2)
+                let committedSize =
+                    itemID == 2 ? gate.locked { gate.firstSize ?? size } : size
+                var end = WriteEnd.committed(write, size: committedSize, generation: 2)
+                end.response.itemID = wire64(itemID)
+                end.response.parentID = wire64(itemID == 5 ? 4 : 1)
+                end.response.mode = wire32(0o600)
+                end.response.linkCount = wire32(1)
+                return end
+            }
+        }
+
+        // 0. Read-only open and read-cache upgrade on an actively scanned file
+        // keep the live hint intact without churning the server handle.
+        publishScan(
+            f, f.file, source, head, expectedLen: 7, expectedName: "fixture",
+            message: "fresh scan on writable mount")
+        let initialHandle = f.volumeCondition.withLock { f.file.file.handle }
+        check(open(f.volume, f.file, write: false) == nil, "live-hint read-only open succeeds")
+        check(
+            pathLen(head) == 7 && hintName(head) == "fixture",
+            "live-hint read-only open preserves active hint")
+        let upgradedRead = DispatchSemaphore(value: 0)
+        handler(f.volume).upgrade(f.file, cacheMode: .readWithCache, context: testContext()) {
+            result, error in
+            check(result != nil && error == nil, "live-hint read-cache upgrade succeeds")
+            upgradedRead.signal()
+        }
+        awaitSignal(upgradedRead)
+        check(
+            pathLen(head) == 7 && hintName(head) == "fixture"
+                && f.volumeCondition.withLock { f.file.file.handle } == initialHandle,
+            "live-hint read-cache upgrade preserves active hint and existing handle")
+
+        // 1. Writing another file over duplex write lanes preserves an active
+        // scan on a read-only file.
+        check(
+            write(f.volume, f.secondFile, 0, Data(repeating: 0x5a, count: payloadBytes)) == nil,
+            "write to another file succeeds")
+        check(synchronize(f.volume) == nil, "flush other file")
+        check(
+            pathLen(head) == 7 && hintName(head) == "fixture",
+            "writing another file preserves scan hint")
+
+        // 2. A rejected write-open withdraws any live hint on attempt without
+        // poisoning `write_open`; successful write-open and upgrade to
+        // `.readWriteWithCache` adopt fresh writable handles, while
+        // `open(..., modes: .read, cacheMode: .readWriteWithCache)` keeps a
+        // read-only server handle while setting `write_open`; all three
+        // withdraw immediately and suppress hints until closed and reopened
+        // read-only.
+        f.gate.failNextWriteOpen.store(true, ordering: .sequentiallyConsistent)
+        check(
+            open(f.volume, f.file, write: true)?.code == Int(EACCES),
+            "rejected write-open reports EACCES")
+        check(pathLen(head) == 0, "write-open attempt withdraws active hint")
+        publishScan(
+            f, f.file, source, head, expectedLen: 7, expectedName: "fixture",
+            message: "failed write-open does not poison write_open")
+
+        let beforeWriteHandle = f.volumeCondition.withLock { f.file.file.handle }
+        let closesBeforeWriteOpen = f.gate.closes.count
+        check(open(f.volume, f.file, write: true) == nil, "open scanned file for write")
+        let writeHandle = f.volumeCondition.withLock { f.file.file.handle }
+        check(
+            writeHandle != beforeWriteHandle && f.gate.closes.count == closesBeforeWriteOpen + 1,
+            "write-open adopts a fresh handle and closes the replaced one")
+        check(pathLen(head) == 0, "write-open withdraws active hint")
+        assertNoScanHint(
+            f, f.file, source, head, message: "writable handle never publishes a hint")
+        close(f.volume, f.file)
+        check(open(f.volume, f.file, write: false) == nil, "reopen read-only after close")
+        check(
+            f.volumeCondition.withLock { f.file.file.handle } != writeHandle,
+            "reopen after close allocates a fresh handle")
+        publishScan(
+            f, f.file, source, head, expectedLen: 7, expectedName: "fixture",
+            message: "reopening read-only restores scan hints")
+
+        let beforeUpgradeHandle = f.volumeCondition.withLock { f.file.file.handle }
+        let upgraded = DispatchSemaphore(value: 0)
+        handler(f.volume).upgrade(f.file, cacheMode: .readWriteWithCache, context: testContext()) {
+            result, error in
+            check(result != nil && error == nil, "upgrade to read-write succeeds")
+            upgraded.signal()
+        }
+        awaitSignal(upgraded)
+        check(
+            f.volumeCondition.withLock { f.file.file.handle } != beforeUpgradeHandle,
+            "upgrade to read-write adopts a fresh handle")
+        check(pathLen(head) == 0, "upgrade to read-write withdraws active hint")
+        assertNoScanHint(
+            f, f.file, source, head, message: "upgraded writable handle never publishes a hint")
+        close(f.volume, f.file)
+        check(open(f.volume, f.file, write: false) == nil, "reopen read-only after upgrade close")
+        publishScan(
+            f, f.file, source, head, expectedLen: 7, expectedName: "fixture",
+            message: "reopening read-only after upgrade restores scan hints")
+
+        let openedWriteCache = DispatchSemaphore(value: 0)
+        handler(f.volume).open(
+            f.file, modes: .read, cacheMode: .readWriteWithCache, context: testContext()
+        ) { result, error in
+            check(
+                error == nil && result?.grantedCoherency == .writeBack,
+                "open with readWriteWithCache grants writeBack coherency")
+            openedWriteCache.signal()
+        }
+        awaitSignal(openedWriteCache)
+        check(
+            f.volumeCondition.withLock { !f.file.file.writableHandle },
+            "open with .read + .readWriteWithCache keeps a read-only server handle")
+        check(pathLen(head) == 0, "open with readWriteWithCache withdraws active hint")
+        assertNoScanHint(
+            f, f.file, source, head,
+            message: "open with readWriteWithCache never publishes a hint")
+        close(f.volume, f.file)
+        check(
+            open(f.volume, f.file, write: false) == nil,
+            "reopen read-only after readWriteWithCache close")
+        publishScan(
+            f, f.file, source, head, expectedLen: 7, expectedName: "fixture",
+            message: "reopening read-only after readWriteWithCache restores scan hints")
+
+        // 3. A buffered write on the scanned file withdraws immediately and
+        // suppresses hints BEFORE flush (`writes.has_file` alone while
+        // `record.writable == false`, `write_open == false`, and
+        // `unsynchronized == false`) as well as AFTER flush until close.
+        let hold = holdFinal(f)
+        check(
+            write(f.volume, f.secondFile, 0, Data(repeating: 0x5a, count: payloadBytes)) == nil,
+            "in-flight write on second file holds duplex write lane")
+        awaitSignal(hold.due, "second file's write batch is in flight")
+        check(
+            pathLen(head) == 7 && hintName(head) == "fixture",
+            "in-flight write on another file preserves active hint")
+        check(
+            write(f.volume, f.file, 0, Data(repeating: 0x5a, count: 4096)) == nil,
+            "buffered write on scanned file")
+        check(pathLen(head) == 0, "buffered write withdraws active hint")
+        check(
+            f.volumeCondition.withLock { !f.file.file.writableHandle },
+            "buffered write has not opened scanned file writable yet")
+        assertNoScanHint(
+            f, f.file, source, head, startMiB: 64,
+            message: "pre-flush buffered write suppresses hints via writes.has_file")
+        check(
+            f.volumeCondition.withLock { !f.file.file.writableHandle },
+            "non-overlapping scan did not flush or open scanned file writable")
+        hold.released.signal()
+        check(synchronize(f.volume) == nil, "flush scanned file write")
+        assertNoScanHint(
+            f, f.file, source, head, startMiB: 64,
+            message: "written file stays ineligible after flush until closed")
+        close(f.volume, f.file)
+        check(open(f.volume, f.file, write: false) == nil, "reopen read-only after write close")
+        publishScan(
+            f, f.file, source, head, expectedLen: 7, expectedName: "fixture",
+            message: "closing synchronized write restores scan hints")
+
+        // 4. Real size-changing truncation (`setAttributes` shrinking the file)
+        // opens the file writable (`open_file(true)` withdraws immediately),
+        // records the new size, and suppresses hints until closed.
+        let truncatedSize = size - UInt64(4 * payloadBytes)
+        let truncated = DispatchSemaphore(value: 0)
+        let setSize = FSItem.SetAttributesRequest()
+        setSize.size = truncatedSize
+        handler(f.volume).setAttributes(setSize, on: f.file, context: testContext()) {
+            attrs, error in
+            check(attrs != nil && error == nil, "real size-changing truncate succeeds")
+            truncated.signal()
+        }
+        awaitSignal(truncated)
+        check(
+            f.volumeCondition.withLock { f.file.file.facts.size } == truncatedSize,
+            "truncation changed the recorded file size")
+        check(pathLen(head) == 0, "real truncation withdraws active hint")
+        assertNoScanHint(
+            f, f.file, source, head, startMiB: 64,
+            message: "truncated file stays ineligible until closed")
+        close(f.volume, f.file)
+        check(open(f.volume, f.file, write: false) == nil, "reopen read-only after truncate close")
+        publishScan(
+            f, f.file, source, head, expectedLen: 7, expectedName: "fixture",
+            message: "closing after real truncate restores scan hints")
+        check(
+            adviceSize(head) == truncatedSize,
+            "restored hint carries the truncated file size")
+
+        // 4b. A remote size change on another Mac discovered during metadata
+        // refresh (`retire_changed_content`) withdraws a live read-only hint
+        // without opening the file for writing.
+        let remoteSize = truncatedSize - UInt64(payloadBytes)
+        f.gate.locked { f.gate.firstSize = remoteSize }
+        f.expire(f.file)
+        let refreshed = DispatchSemaphore(value: 0)
+        requestAttributes(f.volume, f.file, refreshed)
+        awaitSignal(refreshed)
+        check(
+            f.volumeCondition.withLock { f.file.file.facts.size } == remoteSize,
+            "metadata refresh records remote size change")
+        check(
+            pathLen(head) == 0,
+            "remote size change withdraws active hint via retire_changed_content")
+        publishScan(
+            f, f.file, source, head, expectedLen: 7, expectedName: "fixture",
+            message: "fresh scan after remote size change publishes updated size")
+        check(
+            adviceSize(head) == remoteSize,
+            "re-triggered hint carries refreshed remote size")
+        f.gate.locked { f.gate.firstSize = truncatedSize }
+        f.expire(f.file)
+        let restoredSize = DispatchSemaphore(value: 0)
+        requestAttributes(f.volume, f.file, restoredSize)
+        awaitSignal(restoredSize)
+        check(pathLen(head) == 0, "restoring size withdraws active hint")
+        publishScan(
+            f, f.file, source, head, expectedLen: 7, expectedName: "fixture",
+            message: "re-establish hint at truncatedSize before step 5")
+
+        // 5. Renaming a directory withdraws an active hint on a nested file
+        // inside it; a fresh scan publishes the updated relative path.
+        guard let subDir = lookup(f.volume, root(f.volume), "sub"),
+            let nested = lookup(f.volume, subDir, "nested")
+        else {
+            fail("fixture looks up sub/nested")
+        }
+        check(open(f.volume, nested, write: false) == nil, "open sub/nested read-only")
+        publishScan(
+            f, nested, source, head, expectedLen: 10, expectedName: "sub/nested",
+            message: "nested file scan publishes sub/nested")
+        let renamedDir = DispatchSemaphore(value: 0)
+        handler(f.volume).renameItem(
+            subDir, inDirectory: root(f.volume), named: FSFileName(string: "sub"),
+            to: FSFileName(string: "sub2"), inDirectory: root(f.volume), overItem: nil,
+            context: testContext()
+        ) { name, error in
+            check(name != nil && error == nil, "directory rename succeeds")
+            renamedDir.signal()
+        }
+        awaitSignal(renamedDir)
+        check(pathLen(head) == 0, "directory rename withdraws active hint on nested file")
+        publishScan(
+            f, nested, source, head, expectedLen: 11, expectedName: "sub2/nested",
+            message: "nested file scan after directory rename publishes sub2/nested")
+        close(f.volume, nested)
+        check(pathLen(head) == 0, "closing nested file withdraws active hint")
+
+        // 6. Renaming the scanned file withdraws the stale path; renaming over
+        // an existing scanned target (`overItem`) withdraws the replaced
+        // target's hint; removing the scanned file withdraws immediately.
+        publishScan(
+            f, f.file, source, head, expectedLen: 7, expectedName: "fixture",
+            message: "re-trigger scan before file rename")
+        let renamed = DispatchSemaphore(value: 0)
+        handler(f.volume).renameItem(
+            f.file, inDirectory: root(f.volume), named: FSFileName(string: "fixture"),
+            to: FSFileName(string: "renamed"), inDirectory: root(f.volume), overItem: nil,
+            context: testContext()
+        ) { name, error in
+            check(name != nil && error == nil, "rename succeeds")
+            renamed.signal()
+        }
+        awaitSignal(renamed)
+        check(pathLen(head) == 0, "rename withdraws hint with old path")
+        publishScan(
+            f, f.file, source, head, expectedLen: 7, expectedName: "renamed",
+            message: "scan after rename publishes new name")
+
+        close(f.volume, f.secondFile)
+        check(
+            open(f.volume, f.secondFile, write: false) == nil,
+            "reopen second file read-only after earlier writes")
+        publishScan(
+            f, f.secondFile, secondSource, head, expectedLen: 6, expectedName: "second",
+            message: "scan target file before rename-over")
+        check(
+            adviceFile(head) == f.secondFile.file.identifier,
+            "active hint belongs to the target file to be replaced")
+        let renamedOver = DispatchSemaphore(value: 0)
+        handler(f.volume).renameItem(
+            f.file, inDirectory: root(f.volume), named: FSFileName(string: "renamed"),
+            to: FSFileName(string: "second"), inDirectory: root(f.volume), overItem: f.secondFile,
+            context: testContext()
+        ) { name, error in
+            check(name != nil && error == nil, "rename-over succeeds")
+            renamedOver.signal()
+        }
+        awaitSignal(renamedOver)
+        check(pathLen(head) == 0, "rename-over withdraws active hint on replaced target")
+        publishScan(
+            f, f.file, source, head, expectedLen: 6, expectedName: "second",
+            message: "scan after rename-over publishes surviving file's new name")
+
+        let removed = DispatchSemaphore(value: 0)
+        handler(f.volume).removeItem(
+            f.file, named: FSFileName(string: "second"), from: root(f.volume),
+            context: testContext()
+        ) { result, error in
+            check(result != nil && error == nil, "remove succeeds")
+            removed.signal()
+        }
+        awaitSignal(removed)
+        check(pathLen(head) == 0, "remove withdraws active hint")
+        f.retire()
+
+        // 7. Resume / handover persistence & withdrawal tests on a writable mount:
+        //    - Handover with an active hint withdraws immediately.
+        //    - Local `write_open` survives `reset_file` across handover/resume
+        //      and suppresses hints even after `prepare_read` reopens a
+        //      read-only server handle; closing and reopening read-only
+        //      restores hints.
+        //    - Closing a resumed `write_open` file before any read hits the
+        //      `handle == 0 && !unsynchronized` early return and still clears
+        //      `write_open`.
+        //    - `unsynchronized` (from truncation without `write_open`) survives
+        //      handover/resume and suppresses hints until close.
+        //    - Unsolicited link loss followed by `Kind::Resume` with a live
+        //      scan withdraws the hint on the pre-drop region and resets scan
+        //      state cleanly.
+        var rHead: UnsafeMutableRawPointer!
+        let fResume = ConcurrentFixture(secondFile: false, source: source, readOnly: false) {
+            region in
+            rHead = mapRegion(region)
+        }
+        fResume.gate.releaseLane(0)
+        fResume.gate.releaseLane(1)
+
+        func resumeAndMap() -> UnsafeMutableRawPointer {
+            let nextHead = Box<UnsafeMutableRawPointer?>(nil)
+            fResume.resumePrimaryThroughBroker { region in
+                nextHead.value = mapRegion(region)
+            }
+            guard let mapped = nextHead.value else {
+                fail("resume mapped the new primary region")
+            }
+            return mapped
+        }
+
+        func handoverAndResume() -> UnsafeMutableRawPointer {
+            guard let notice = takeHandoverNotice() else {
+                fail("writable volume registered a handover notice")
+            }
+            let reply = handOver(notice)
+            check(reply == UInt32(TLConnectionBrokerHandoverDrained), "handover drained")
+            return resumeAndMap()
+        }
+
+        // 7a. Handover with active hint withdraws immediately.
+        publishScan(
+            fResume, fResume.file, source, rHead, expectedLen: 7, expectedName: "fixture",
+            message: "active hint before writable handover")
+        guard let initialNotice = takeHandoverNotice() else {
+            fail("writable volume registered initial handover notice")
+        }
+        check(
+            handOver(initialNotice) == UInt32(TLConnectionBrokerHandoverDrained),
+            "initial writable handover drained")
+        check(pathLen(rHead) == 0, "handover withdraws active hint on writable mount")
+        rHead = resumeAndMap()
+        check(pathLen(rHead) == 0, "fresh region after resume starts with no hint")
+        publishScan(
+            fResume, fResume.file, source, rHead, expectedLen: 7, expectedName: "fixture",
+            message: "resumed writable volume publishes scan hint")
+
+        // 7b. Write-open survives handover/resume after `reset_file` wipes
+        // `record.handle` and `record.writable`.
+        check(open(fResume.volume, fResume.file, write: true) == nil, "open write before resume")
+        check(pathLen(rHead) == 0, "write-open withdraws hint before resume")
+        rHead = handoverAndResume()
+        check(
+            fResume.volumeCondition.withLock {
+                fResume.file.file.handle == 0 && !fResume.file.file.writableHandle
+            },
+            "resume reset_file wiped handle and record.writable")
+        assertNoScanHint(
+            fResume, fResume.file, source, rHead, startMiB: 64,
+            message: "write_open survives resume and suppresses hints after read-only reopen")
+        check(
+            fResume.volumeCondition.withLock {
+                fResume.file.file.handle != 0 && !fResume.file.file.writableHandle
+            },
+            "reads after resume reopened a non-writable server handle while write_open stayed set")
+        close(fResume.volume, fResume.file)
+        check(open(fResume.volume, fResume.file, write: false) == nil, "reopen RO after resume")
+        publishScan(
+            fResume, fResume.file, source, rHead, expectedLen: 7, expectedName: "fixture",
+            message: "closing write-open file after resume restores hints")
+
+        // 7c. Closing a resumed write-open file BEFORE any read (`handle == 0
+        // && !unsynchronized`) still clears `write_open` before early return.
+        check(
+            open(fResume.volume, fResume.file, write: true) == nil,
+            "open write before early-return close test")
+        rHead = handoverAndResume()
+        check(
+            fResume.volumeCondition.withLock {
+                fResume.file.file.handle == 0 && !fResume.file.file.writableHandle
+            },
+            "resume left handle == 0 before close")
+        close(fResume.volume, fResume.file)
+        check(
+            open(fResume.volume, fResume.file, write: false) == nil,
+            "reopen RO after handle-0 close")
+        publishScan(
+            fResume, fResume.file, source, rHead, expectedLen: 7, expectedName: "fixture",
+            message: "handle-0 close cleared write_open so RO scan hints are restored")
+
+        // 7d. `unsynchronized` alone (truncation without `write_open`) survives
+        // handover/resume after `reset_file` clears `record.writable`.
+        let resumeTruncated = DispatchSemaphore(value: 0)
+        let resumeSetSize = FSItem.SetAttributesRequest()
+        resumeSetSize.size = truncatedSize
+        handler(fResume.volume).setAttributes(
+            resumeSetSize, on: fResume.file, context: testContext()
+        ) { attrs, error in
+            check(attrs != nil && error == nil, "truncate before resume succeeds")
+            resumeTruncated.signal()
+        }
+        awaitSignal(resumeTruncated)
+        rHead = handoverAndResume()
+        check(
+            fResume.volumeCondition.withLock {
+                fResume.file.file.handle == 0 && !fResume.file.file.writableHandle
+            },
+            "resume wiped handle and writable after truncation")
+        assertNoScanHint(
+            fResume, fResume.file, source, rHead, startMiB: 64,
+            message: "unsynchronized alone suppresses hints across resume")
+        check(
+            fResume.volumeCondition.withLock {
+                fResume.file.file.handle != 0 && !fResume.file.file.writableHandle
+            },
+            "reads after truncation resume used non-writable handle while unsynchronized blocked")
+        close(fResume.volume, fResume.file)
+        check(
+            open(fResume.volume, fResume.file, write: false) == nil,
+            "reopen RO after synchronized truncation close")
+        publishScan(
+            fResume, fResume.file, source, rHead, expectedLen: 7, expectedName: "fixture",
+            message: "closing unsynchronized file restores hints")
+        check(adviceSize(rHead) == truncatedSize, "hint reflects truncated size after resume")
+
+        // 7e. Unsolicited link drop with an active scan live withdraws the
+        // hint on the pre-drop region at port teardown (`Reader::end_port`),
+        // and the subsequent `Kind::Resume` resets volume scan state
+        // (`core.cancel_advice(None)`) so the resumed region requires a full
+        // fresh 64 MiB run before publishing. (`dropped` is already tracked in
+        // `mappedRegions` and unmapped by `defer`.)
+        let rCore = volumeCore(fResume.volume)
+        let dropped = rHead!
+        check(
+            pathLen(dropped) == 7 && RotorFSVolumeScanEngaged(rCore),
+            "hint is live and scan tracker is engaged on pre-drop region before disconnect")
+        fResume.disconnectCurrentPrimary()
+        check(
+            eventually(10) { fResume.lanes[0].sessionFailed },
+            "unsolicited primary disconnect fails session without handover")
+        check(
+            eventually(10) { pathLen(dropped) == 0 },
+            "unsolicited disconnect withdraws active hint on pre-drop region")
+        check(
+            RotorFSVolumeScanEngaged(rCore),
+            "volume scan tracker stays engaged across unsolicited disconnect until Kind::Resume")
+        rHead = resumeAndMap()
+        check(
+            pathLen(dropped) == 0,
+            "pre-drop region remains withdrawn after Kind::Resume")
+        check(
+            !RotorFSVolumeScanEngaged(rCore),
+            "Kind::Resume disengages scan tracker via core.cancel_advice(None)")
+        check(pathLen(rHead) == 0, "Kind::Resume clears scan state before binding new region")
+        var postResumePublished = false
+        for _ in 0..<maxScanAttempts {
+            for mib in 0..<64 {
+                check(pathLen(rHead) == 0, "no stale scan hint before fresh 64 MiB run")
+                settledRead(fResume, fResume.file, source, mib * payloadBytes, payloadBytes)
+            }
+            if pathLen(rHead) == 7 {
+                postResumePublished = true
+                break
+            }
+            settledRead(fResume, fResume.file, source, 192 * payloadBytes, payloadBytes)
+        }
+        check(postResumePublished, "fresh 64 MiB run after Kind::Resume publishes hint")
+        fResume.retire()
+    }
+}
+
+/// Scan through EOF, then use the other file to evict the data while
+/// retaining the first file's demand history. One page per MiB should
+/// eventually hit on both lanes, even across stripe boundaries.
+private func revisitingClusterHeads() {
+    let f = denseRun(secondFile: true, split: false)
+    let page = 16 * 1024
+    for mib in 72..<128 {
+        settledRead(f, f.file, f.source, mib * payloadBytes, payloadBytes)
+    }
+    for slot in 0..<48 {
+        for lane in 0..<2 {
+            settledRead(f, f.secondFile, f.secondSource!, lane * stripeBytes + slot * page, page)
+        }
+    }
+    let before = RotorFSReadProfileReadSnapshot()
+    let first = f.gate.locked { f.gate.readRequests.map { $0.count } }
+    for mib in 8..<128 {
+        settledRead(f, f.file, f.source, mib * payloadBytes, page)
+    }
+    let after = RotorFSReadProfileReadSnapshot()
+    // The first 32 pages establish the stride. The next page on each
+    // lane starts prediction, leaving 86 of the 120 pages to hit.
+    check(after.cacheHits - before.cacheHits == 86, "each predicted page hit")
+    check(after.prefetchBytes - before.prefetchBytes == UInt64(86 * page), "only useful pages")
+    for lane in 0..<2 {
+        let reads = f.gate.locked { f.gate.readRequests[lane].dropFirst(first[lane]) }
+        check(reads.count == 60, "one transfer per requested page")
+        for (i, read) in reads.enumerated() {
+            check(
+                !read.batch && host64(read.request.length) == UInt64(page)
+                    && host64(read.request.offset) == UInt64((4 + i) * payloadBytes),
+                "the exact page in lane order")
+        }
+    }
+    // Random (non-strided) aligned 16 KiB reads inside the scanned extent must
+    // not predict or add any prefetch bytes.
+    for slot in 0..<48 {
+        for lane in 0..<2 {
+            settledRead(
+                f, f.secondFile, f.secondSource!, lane * stripeBytes + (48 + slot) * page, page)
+        }
+    }
+    let beforeRandom = RotorFSReadProfileReadSnapshot()
+    let randomMiB = [
+        41, 13, 97, 22, 118, 63, 9, 84, 52, 105, 19, 77, 31, 111, 15, 92,
+        44, 68, 25, 121, 11, 79, 36, 103, 58, 17, 95, 29, 114, 49, 71, 21,
+        88, 12, 66, 39, 109, 27, 82, 55,
+    ]
+    for mib in randomMiB {
+        settledRead(f, f.file, f.source, mib * payloadBytes, page)
+    }
+    let afterRandom = RotorFSReadProfileReadSnapshot()
+    check(
+        afterRandom.prefetchBytes == beforeRandom.prefetchBytes,
+        "random aligned 16 KiB pages after a scan trigger zero prefetch bytes")
+    f.retire()
+}
+
 /// Whether a direct batch or metadata owns lane zero now.
 private let laneOwned = Atomic<Bool>(false)
 
@@ -2130,6 +2939,9 @@ func concurrentReadCases() -> [(String, () -> Void)] {
             "verifiedStraddle",
             { for scenario in 0..<4 { autoreleasepool { verifiedStraddle(scenario) } } }
         ),
+        ("kernelScanHint", { kernelScanHint(readOnly: true) }),
+        ("writableKernelScan", { kernelScanHint(readOnly: false) }),
+        ("revisitingClusterHeads", revisitingClusterHeads),
         ("batchExcludesSpeculation", batchExcludesSpeculation),
         ("metadataExcludesSpeculation", metadataExcludesSpeculation),
         ("cachedCohortRefetchesRecycledEntry", cachedCohortRefetchesRecycledEntry),

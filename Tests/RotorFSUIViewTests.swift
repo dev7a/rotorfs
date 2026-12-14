@@ -10250,10 +10250,10 @@ private enum RotorFSUIViewTests {
                 RotorFSAppSettingsView.notificationSettingsURL?
                     .absoluteString ==
                 "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
-            "the denied footer says where the switch is overruled, and its button opens the Notifications pane")
+            "the denied detail says where the switch is overruled, and its button opens the Notifications pane")
         // A switch that is already on is turned on by nobody, so on a
         // fresh install the switch alone would never reach macOS. The
-        // unasked footer is the surface that does, and it says Turn On…
+        // unasked detail is the surface that does, and it says Turn On…
         // in the words This Mac's own offer uses.
         check(
             RotorFSAppSettingsView.notificationsUnaskedFooter ==
@@ -10262,7 +10262,7 @@ private enum RotorFSUIViewTests {
                 RotorFSThisMacCard.notificationsOfferButton &&
                 RotorFSAppSettingsView.notificationsUnaskedButton ==
                 "Turn On…",
-            "the unasked footer says macOS has not been asked, and offers the card's own Turn On…")
+            "the unasked detail says macOS has not been asked, and offers the card's own Turn On…")
         // Every switch that costs something says what it does, what it
         // costs or what turning it off leaves, in a line or two: the
         // sentence is short enough to read under a switch, and still
@@ -10283,6 +10283,9 @@ private enum RotorFSUIViewTests {
              ["two more processor cores"]),
             (RotorFSAppSettingsView.smallReadsFooter,
              ["10%", "one more processor core"]),
+            (RotorFSAppSettingsView.readAheadFooter,
+             ["memory-mapped", "Thunderbolt RDMA", "processor time",
+              "Network Volumes", "Starts on connect"]),
             (RotorFSAppSettingsView.folderUpdatesFooter,
              ["except at the top level", "both Macs"]),
             (RotorFSAppSettingsView.removalsFooter,
@@ -10291,13 +10294,13 @@ private enum RotorFSUIViewTests {
         check(footers.allSatisfy { footer, facts in
             footer.count <= 200 && footer.hasSuffix(".") &&
                 facts.allSatisfy(footer.contains)
-        }, "every Settings footer is a line or two and still says what the switch does and what it costs")
-        // The faster-link footer says upgrade, as the button's result and
+        }, "every Settings detail is a few short sentences and still says what the switch does and what it costs")
+        // The faster-link detail says upgrade, as the button's result and
         // the setting do, and never that a folder moves or switches.
         check(!RotorFSAppSettingsView.autoFasterLinkFooter.contains("switch") &&
                 !RotorFSAppSettingsView.autoFasterLinkFooter.contains("move"),
-              "the faster-link footer upgrades a connection and moves nothing")
-        // The answer is what swaps the footer and puts each button there,
+              "the faster-link detail upgrades a connection and moves nothing")
+        // The answer is what swaps the detail and puts each button there,
         // which a capture of any one state cannot tell apart: captured at
         // one size, the three answers draw three different panes.
         guard sessionHasGraphicAccess else { return }
@@ -10365,11 +10368,24 @@ private enum RotorFSUIViewTests {
                 captureForReview(
                     RotorFSAppSettingsView(
                         pane: pane, readThunderboltPorts: { [] }), width: 480,
-                    height: 520, appearance: appearance,
+                    height: pane == .advanced ? 560 : 520,
+                    appearance: appearance,
                     as: "settings-\(pane.rawValue)-\(name)",
                     "the \(name) \(pane.rawValue) pane of Settings captures for review")
             }
         }
+        captureForReview(
+            RotorFSAppSettingsView(notificationAuthorization: .denied),
+            width: 480, height: 380, appearance: appearances[0].0,
+            as: "settings-general-denied-light",
+            "the denied notifications state in General captures for review")
+        let deniedDark = capture(
+            RotorFSAppSettingsView(notificationAuthorization: .denied),
+            width: 480, height: 380, appearance: .darkAqua)
+        try checkVisibleReport(
+            deniedDark, code: "RFS-140",
+            sentence: RotorFSAppSettingsView.notificationsDeniedFooter,
+            appearance: .darkAqua)
         let panes: [Data?] = [
             RotorFSNotificationAuthorization.authorized, .notDetermined,
             .denied,
@@ -10380,7 +10396,7 @@ private enum RotorFSUIViewTests {
         }
         check(panes.allSatisfy { $0 != nil } &&
                 Set(panes.compactMap { $0 }).count == panes.count,
-              "the authorized, unasked and denied systems each draw their own Notifications footer")
+              "the authorized, unasked and denied systems each draw their own Notifications detail")
     }
 
     /// A cable is drawn over the floor between its two plugs. Two Macs
@@ -12394,6 +12410,12 @@ private enum RotorFSUIViewTests {
                 appPurpose?.contains("peer control") == false &&
                 appPurpose?.contains("trusted Macs can find") == false,
               "the App and the Agent explain the local network the same way, without internal terms")
+        let appVolumesPurpose = appInfo["NSNetworkVolumesUsageDescription"] as? String
+        let agentVolumesPurpose = agentInfo["NSNetworkVolumesUsageDescription"] as? String
+        check(appVolumesPurpose != nil && appVolumesPurpose == agentVolumesPurpose &&
+                appVolumesPurpose?.contains("F_RDADVISE") == false &&
+                appVolumesPurpose?.contains("kernel_advice") == false,
+              "the App and the Agent explain network volume read-ahead access the same way, without internal terms")
         // An app that names an accent of its own gets it under Multicolor
         // while Finder's folders stay the system blue, so RotorFS names
         // none and ships no AccentColor asset.

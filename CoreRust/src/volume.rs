@@ -402,6 +402,10 @@ pub struct Core {
     /// executor skip locking `monitor` when no write flight or crossed entry
     /// exists.
     flight_or_crossed: AtomicBool,
+    /// True while `State::reads.scan` tracks or actively advises a file.
+    /// Updated under `monitor` so non-1 MiB read completions skip taking the
+    /// port mutex and volume condition when no scan is engaged.
+    scan_engaged: AtomicBool,
     namespace: UnsafeCell<crate::namespace::Namespace>,
     state: UnsafeCell<State>,
     /// The user's folder-updates switch, as followChanges answered it last:
@@ -828,6 +832,7 @@ impl Core {
                 s.holding = true;
                 s.hold_generation += 1;
             });
+            self.cancel_advice(None);
             self.schedule(Kind::Handover { answer, deadline }, 0);
         }
         drop(held);
@@ -936,6 +941,7 @@ impl Core {
                 s.hold_generation += 1;
                 s.hold_generation
             });
+            self.cancel_advice(None);
             let settled = at + (crate::session::LANE_LOSS_SETTLE_SECONDS * 1e9) as u64;
             self.schedule(
                 Kind::LaneLoss(generation),
@@ -1263,6 +1269,7 @@ unsafe fn execute(core: &Core, kind: Kind) {
                 // SAFETY: visits records/write owners under the same condition;
                 // no core state borrow survives the callbacks.
                 unsafe {
+                    core.cancel_advice(None);
                     crate::namespace::files(
                         core.ns(),
                         ptr::from_ref(core).cast_mut().cast(),
@@ -1458,7 +1465,8 @@ unsafe extern "C" fn reset_file(context: *mut c_void, file: *mut c_void) {
     // A file whose dropped handle wrote since its last Synchronize stays
     // unsynchronized: its next close synchronizes that data through a new
     // handle, which it opens when the file has none, and keeps a failure it
-    // meets.
+    // meets. A file FSKit opened for writing also keeps its local `write_open`
+    // mark until `close_file`, so read-ahead stays suppressed after resume.
     // SAFETY: caller holds condition, record borrowed through synchronous visitor.
     unsafe {
         core.set_handle(file, 0, false);
@@ -1530,6 +1538,7 @@ pub unsafe extern "C" fn RotorFSVolumeCreate(
         arrival_gap: AtomicU64::new(u64::MAX),
         small_reads: UnsafeCell::new(crate::setting::Setting::new(io.small_reads, native)),
         flight_or_crossed: AtomicBool::new(false),
+        scan_engaged: AtomicBool::new(false),
         namespace: UnsafeCell::new(namespace),
         state: UnsafeCell::default(),
         follow_changes: UnsafeCell::new(crate::setting::Setting::new(io.follow_changes, native)),
@@ -1787,12 +1796,18 @@ pub unsafe extern "C" fn RotorFSVolumeWrite(
             // failure follows: the returned Rc leaves the condition only
             // inside the PendingWrite, whose copier drops it under it.
             write = Some(unsafe {
-                let file = core.keep(file.object);
-                core.state(|s| {
+                let file_lease = core.keep(file.object);
+                let pending = core.state(|s| {
                     s.replying += 1;
-                    s.writes
-                        .append(file, storage.into_boxed_slice(), offset as u64, length)
-                })
+                    s.writes.append(
+                        file_lease,
+                        storage.into_boxed_slice(),
+                        offset as u64,
+                        length,
+                    )
+                });
+                core.cancel_advice(Some(file.identifier));
+                pending
             });
             crate::write_profile::record_write(length as u64);
             // SAFETY: locked state transition: one delayed flush armed at a
@@ -1907,6 +1922,7 @@ pub unsafe extern "C" fn RotorFSVolumeStop(core: *const Core, reply: *mut c_void
     // SAFETY: admission closure and job submission under same condition.
     unsafe {
         core.state(|s| s.stopping = true);
+        core.cancel_advice(None);
         core.schedule(Kind::Stop(reply), 0);
     }
     core.notify();
@@ -1949,6 +1965,8 @@ impl Core {
         let held = self.lock();
         // SAFETY: the record's identity, under the condition.
         let reference = unsafe { self.file_reference(file) };
+        // SAFETY: condition held; withdraw any active read-ahead hint for the revoked file.
+        unsafe { self.cancel_advice(Some(reference.identifier)) };
         let key = (reference.identifier, file as usize);
         // SAFETY: condition protects waiter membership, no callback inside
         // this borrow.

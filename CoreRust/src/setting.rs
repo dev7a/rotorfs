@@ -1,16 +1,18 @@
 //! A switch the user flips in the App's Settings, as the core sees it: a
 //! server lane's (RotorFSFastReadsPreference in
 //! Service/RotorFSServiceProtocol.swift, which the host's fastReads callback
-//! reads), read as an idle lane takes a read; or a volume's: its small-reads
-//! switch (RotorFSSmallReadsPreference, which the extension's smallReads
-//! reads), read as a read drain starts, and its folder-updates switch
-//! (RotorFSFolderUpdatesPreference, which the extension's followChanges
-//! reads), read at a miss and at each folder-change tick, and its removals
-//! switch (RotorFSRemovalsPreference, which the extension's followRemovals
-//! reads), read at each folder-change tick and as an operation ends while no
-//! tick is due. Each is read through native at most once a second, so a change
-//! applies from the next such read after that second without a preference
-//! read for each.
+//! reads), read as an idle lane takes a read; a read-ahead worker's
+//! (RotorFSReadAheadPreference, which `kernel_advice`'s `read_ahead`
+//! callback reads), read on each wait wakeup and during active scans; or a
+//! volume's: its small-reads switch (RotorFSSmallReadsPreference, which the
+//! extension's smallReads reads), read as a read drain starts, and its
+//! folder-updates switch (RotorFSFolderUpdatesPreference, which the
+//! extension's followChanges reads), read at a miss and at each folder-change
+//! tick, and its removals switch (RotorFSRemovalsPreference, which the
+//! extension's followRemovals reads), read at each folder-change tick and as
+//! an operation ends while no tick is due. Each is read through native at
+//! most once a second, so a change applies from the next such read after that
+//! second without a preference read for each.
 
 use std::ffi::c_void;
 

@@ -4,13 +4,71 @@ const ENTRIES: usize = 64;
 /// Concurrent sequential readers (asynchronous I/O, several threads) deliver
 /// adjacent requests slightly out of order. Only a larger jump starts a run.
 const REORDER: u64 = 16 * MIB;
-/// A run speculates only after this span with at least 15/16 of it actually
-/// requested: strided or sparse forward reads never qualify.
+/// A contiguous window needs at least this span and 15/16 density.
 const THRESHOLD: u64 = 64 * MIB;
+/// A broken stride can waste a page on each lane. Wait for a sustained
+/// pattern before predicting, including after each interruption.
+const REVISIT_STEPS: u8 = 32;
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Policy {
     pub(crate) run: u64,
     pub(crate) ahead: u64,
+    /// Physical stride and exclusive end of a remembered scan extent.
+    revisit: Option<(u64, u64)>,
+}
+impl Policy {
+    /// A stride dividing the stripe repeats unchanged in lane coordinates,
+    /// including when the next stripe of this lane skips other lanes' bytes.
+    pub(crate) fn next_page(
+        self,
+        offset: u64,
+        length: usize,
+        lanes: u32,
+        lane: u32,
+    ) -> Option<u64> {
+        let (stride, end) = self.revisit?;
+        let next = offset.checked_add(stride)?;
+        (next.checked_add(length as u64)? <= crate::lanes::lane_size(end, lanes, lane))
+            .then_some(next)
+    }
+}
+
+/// After a large sequential scan the VM can revisit one page per cluster.
+/// Remember only the extents, never the payload. A first sparse pass, or
+/// random faults inside the extent, must not start a contiguous stream.
+#[derive(Clone, Copy, Default)]
+struct Scan {
+    handle: u64,
+    start: u64,
+    end: u64,
+    last: u64,
+    stride: u64,
+    page: usize,
+    steps: u8,
+}
+impl Scan {
+    fn revisit(&mut self, offset: u64, length: usize) -> Option<(u64, u64)> {
+        let step = offset.saturating_sub(self.last);
+        self.last = offset;
+        if self.page != length {
+            self.page = length;
+            self.steps = 0;
+            self.stride = 0;
+            return None;
+        }
+        if step != self.stride {
+            self.steps = 0;
+            self.stride = step;
+        }
+        if step <= length as u64
+            || !(crate::protocol::TLShareReadStripeBytes as u64).is_multiple_of(step)
+        {
+            return None;
+        }
+        self.steps = self.steps.saturating_add(1);
+        (self.steps >= REVISIT_STEPS).then_some((step, self.end))
+    }
 }
 #[derive(Clone, Copy, Default)]
 struct Entry {
@@ -23,14 +81,24 @@ struct Entry {
     used: u64,
     run: u64,
 }
+impl Entry {
+    fn dense(&self) -> bool {
+        let span = self.end - self.start;
+        span >= THRESHOLD && self.bytes >= span - span / 16
+    }
+}
 pub(crate) struct History {
     entries: [Entry; ENTRIES],
+    // A scan can skip a large hole before coming back to its first extent.
+    // Share the slots across handles to stay within the 4 KiB history.
+    scans: [Scan; 8],
     clock: u64,
 }
 impl Default for History {
     fn default() -> Self {
         Self {
             entries: [Entry::default(); ENTRIES],
+            scans: [Scan::default(); 8],
             clock: 0,
         }
     }
@@ -53,6 +121,10 @@ impl History {
                     .unwrap()
                     .0
             });
+        let previous = self.entries[index];
+        if previous.used != 0 && previous.handle != handle {
+            self.forget(previous.handle);
+        }
         let e = &mut self.entries[index];
         let end = offset.saturating_add(length as u64);
         if e.used == 0
@@ -60,6 +132,31 @@ impl History {
             || offset < e.end.saturating_sub(REORDER)
             || offset > e.end.saturating_add(REORDER)
         {
+            // Retain a dense extent only if its owner used read-ahead.
+            if e.dense() && e.consumed >= MIB {
+                let (slot, start, end) = if let Some(slot) = self
+                    .scans
+                    .iter()
+                    .position(|s| s.handle == handle && s.start < e.end && e.start < s.end)
+                {
+                    let existing = self.scans[slot];
+                    (slot, e.start.min(existing.start), e.end.max(existing.end))
+                } else {
+                    let slot = self
+                        .scans
+                        .iter()
+                        .position(|s| s.handle == 0)
+                        .unwrap_or(self.scans.len() - 1);
+                    (slot, e.start, e.end)
+                };
+                self.scans[..=slot].rotate_right(1);
+                self.scans[0] = Scan {
+                    handle,
+                    start,
+                    end,
+                    ..Scan::default()
+                };
+            }
             *e = Entry {
                 handle,
                 start: offset,
@@ -72,8 +169,7 @@ impl History {
         e.end = e.end.max(end);
         e.bytes = e.bytes.saturating_add(length as u64);
         e.used = self.clock;
-        let span = e.end - e.start;
-        let ahead = if span < THRESHOLD || e.bytes < span - span / 16 {
+        let ahead = if !e.dense() {
             0
         } else if e.consumed < MIB {
             MIB
@@ -90,7 +186,25 @@ impl History {
         } else {
             72 * MIB
         };
-        Policy { run: e.run, ahead }
+        let page =
+            ahead == 0 && matches!(length, 4096 | 16384) && offset.is_multiple_of(length as u64);
+        let mut revisit = None;
+        // Reset on every interruption, even for older, overlapping extents.
+        // Prefer the most recent matching scan.
+        let mut matched = false;
+        for scan in self.scans.iter_mut().filter(|s| s.handle == handle) {
+            if page && !matched && offset >= scan.start && end <= scan.end {
+                matched = true;
+                revisit = scan.revisit(offset, length);
+            } else {
+                scan.page = 0;
+            }
+        }
+        Policy {
+            run: e.run,
+            ahead,
+            revisit,
+        }
     }
     pub(crate) fn consumed(&mut self, handle: u64, run: u64, bytes: u64) {
         if let Some(e) = self
@@ -102,6 +216,11 @@ impl History {
         }
     }
     pub(crate) fn forget(&mut self, handle: u64) {
+        for scan in &mut self.scans {
+            if scan.handle == handle {
+                *scan = Scan::default();
+            }
+        }
         for e in &mut self.entries {
             if e.handle == handle {
                 *e = Entry::default();
@@ -110,11 +229,195 @@ impl History {
     }
     pub(crate) fn reset(&mut self) {
         self.entries.fill(Entry::default());
+        self.scans.fill(Scan::default());
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PAGE: usize = 16 * 1024;
+
+    fn scan(h: &mut History, start: u64, consumed: u64) {
+        for i in 0..128 {
+            let p = h.observe(7, start + i * MIB, MIB as usize);
+            if i == 127 {
+                h.consumed(7, p.run, consumed);
+            }
+        }
+    }
+
+    #[test]
+    fn only_sustained_revisits_of_consumed_extents_predict_one_page_per_lane() {
+        for lanes in [1, 2, 4] {
+            let mut h = History::default();
+            scan(&mut h, 0, MIB);
+            scan(&mut h, 256 * MIB, MIB);
+            // Rewind through two dense runs separated by a gap. A lane's
+            // last page never predicts into the gap or beyond the scan.
+            for i in 0..384 {
+                let offset = i * MIB;
+                let p = h.observe(7, offset, PAGE);
+                assert_eq!(p.ahead, 0);
+                let (lane, local, _) = crate::lanes::read_part(offset, PAGE, lanes);
+                let next = (i / 4 + u64::from(lanes)) * 4;
+                let expected = if (32..128).contains(&i) || (288..384).contains(&i) {
+                    let physical = if i % 4 == 3 { next } else { i + 1 };
+                    (physical < if i < 128 { 128 } else { 384 }).then_some(local + MIB)
+                } else {
+                    None
+                };
+                assert_eq!(
+                    p.next_page(local, PAGE, lanes, lane as u32),
+                    expected,
+                    "{lanes} lanes, {i} MiB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn four_kib_pages_at_64_kib_stride_and_four_mib_stride_across_lanes() {
+        const STRIPE: u64 = crate::protocol::TLShareReadStripeBytes as u64;
+        for lanes in [1, 2, 4] {
+            let mut h = History::default();
+            scan(&mut h, 0, MIB);
+            // 4 KiB pages at a 64 KiB stride (divides 4 MiB stripe).
+            // 320 steps = 20 MiB, crossing all 4 stripes/lanes and wrapping back to lane 0.
+            let step = 64 * 1024;
+            for i in 0..320u64 {
+                let offset = i * step;
+                let p = h.observe(7, offset, 4096);
+                let (lane, local, _) = crate::lanes::read_part(offset, 4096, lanes);
+                let expected = (i >= 32).then_some(local + step);
+                assert_eq!(
+                    p.next_page(local, 4096, lanes, lane as u32),
+                    expected,
+                    "4 KiB @ 64 KiB stride, {lanes} lanes, step {i}"
+                );
+            }
+        }
+        // 16 KiB pages at a 4 MiB stride (= STRIPE) on 2 and 4 lanes.
+        for lanes in [2, 4] {
+            let mut h = History::default();
+            // 256 MiB dense scan so 4 MiB stride has 64 steps (>= REVISIT_STEPS).
+            for i in 0..256u64 {
+                let p = h.observe(7, i * MIB, MIB as usize);
+                if i == 255 {
+                    h.consumed(7, p.run, MIB);
+                }
+            }
+            for i in 0..64u64 {
+                let offset = i * STRIPE;
+                let p = h.observe(7, offset, PAGE);
+                let (lane, local, _) = crate::lanes::read_part(offset, PAGE, lanes);
+                let next_phys = (i + u64::from(lanes)) * STRIPE;
+                let expected = if i >= 32 && next_phys + PAGE as u64 <= 256 * MIB {
+                    Some(local + STRIPE)
+                } else {
+                    None
+                };
+                assert_eq!(
+                    p.next_page(local, PAGE, lanes, lane as u32),
+                    expected,
+                    "16 KiB @ 4 MiB stride, {lanes} lanes, step {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn remembered_scans_reuse_empty_and_overlapping_slots_before_evicting() {
+        let mut h = History::default();
+        // Fill 4 extents for handle 7, then 4 extents for handle 8.
+        for extent in 0..4u64 {
+            scan(&mut h, extent * 256 * MIB, MIB);
+        }
+        for extent in 0..4u64 {
+            for i in 0..128u64 {
+                let p = h.observe(8, (extent * 256 + i) * MIB, MIB as usize);
+                if i == 127 {
+                    h.consumed(8, p.run, MIB);
+                }
+            }
+        }
+        // Force handle 8's 4th extent to be retained too.
+        h.observe(8, 2000 * MIB, PAGE);
+        // Close handle 8, leaving empty slots ahead of handle 7's extents.
+        h.forget(8);
+        // Add a 5th extent for handle 7: empty slots must be reused so extent 0 survives.
+        scan(&mut h, 4 * 256 * MIB, MIB);
+        h.observe(7, 3000 * MIB, PAGE);
+        assert!(
+            h.scans
+                .iter()
+                .any(|s| s.handle == 7 && s.start == 0 && s.end == 128 * MIB),
+            "oldest extent of handle 7 was evicted despite empty slots"
+        );
+        // Repeated passes over the same two extents do not create duplicate slots.
+        let mut h2 = History::default();
+        for _ in 0..4 {
+            scan(&mut h2, 0, MIB);
+            scan(&mut h2, 256 * MIB, MIB);
+        }
+        h2.observe(7, 1024 * MIB, PAGE);
+        let live = h2.scans.iter().filter(|s| s.handle == 7).count();
+        assert_eq!(live, 2, "overlapping extents must reuse their slot");
+    }
+
+    #[test]
+    fn sparse_first_pass_unconsumed_scans_and_interrupted_strides_do_not_predict() {
+        let mut h = History::default();
+        scan(&mut h, 0, 0);
+        for i in 0..128 {
+            assert!(h.observe(7, i * MIB, PAGE).revisit.is_none());
+        }
+        scan(&mut h, 0, MIB);
+        for i in 0..64 {
+            assert!(h.observe(8, i * MIB, PAGE).revisit.is_none());
+        }
+        for (step, length, base) in [(MIB, PAGE, 1), (3 * MIB, PAGE, 0), (4096, 4096, 0)] {
+            for i in 0..40 {
+                assert!(h.observe(7, base + i * step, length).revisit.is_none());
+            }
+        }
+        for i in 0..100 {
+            // Six adjacent cluster heads, then a jump, repeatedly.
+            let at = ((i / 6 * 17 + i % 6) % 120) * MIB;
+            assert!(h.observe(7, at, PAGE).revisit.is_none());
+        }
+        for i in 0..40 {
+            h.observe(7, i * MIB, PAGE);
+        }
+        assert!(h.observe(7, 40 * MIB, PAGE).revisit.is_some());
+        assert!(h.observe(7, 41 * MIB, 4096).revisit.is_none());
+        assert!(h.observe(7, 42 * MIB, PAGE).revisit.is_none());
+    }
+
+    #[test]
+    fn close_invalidation_and_eviction_forget_scan_and_stride_together() {
+        for reset in 0..3 {
+            let mut h = History::default();
+            scan(&mut h, 0, MIB);
+            for i in 0..40 {
+                h.observe(7, i * MIB, PAGE);
+            }
+            assert!(h.observe(7, 40 * MIB, PAGE).revisit.is_some());
+            match reset {
+                0 => h.forget(7),
+                1 => h.reset(),
+                _ => {
+                    for handle in 10..10 + ENTRIES as u64 {
+                        h.observe(handle, 0, PAGE);
+                    }
+                }
+            }
+            for i in 41..100 {
+                assert!(h.observe(7, i * MIB, PAGE).revisit.is_none());
+            }
+        }
+    }
+
     #[test]
     fn scattered_one_mib_callbacks_and_interleaved_files_do_not_speculate() {
         let mut h = History::default();

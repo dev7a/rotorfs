@@ -825,7 +825,12 @@ typedef struct __attribute__((packed)) {
  * read-only, and the entry is that slot's number plus one, or 0 for a slot
  * the Agent handed no cell for. The extension reads the entry of a slot only
  * for a cell that the seat's ready counts, and until it lists the slot for
- * another cell. */
+ * another cell.
+ *
+ * The kernel read-ahead advice block starts on its own cache line behind
+ * cells: adviceEnable is Agent-owned on one 128-byte line, and adviceSequence
+ * through advicePath start on the next line and are written by the extension
+ * under the volume condition. */
 typedef struct __attribute__((packed)) {
     uint32_t magic;
     uint32_t version;
@@ -844,7 +849,18 @@ typedef struct __attribute__((packed)) {
     TLRegionDescriptor ring[TLRegionRingDescriptors];
     TLRegionSeat seats[TLRegionSeats];
     uint16_t cells[TLRegionSlots];
-    uint64_t reserved[519];
+    uint8_t reservedCells[56];
+    uint32_t adviceEnable;
+    uint8_t reservedAdviceEnable[124];
+    uint32_t adviceSequence;
+    uint32_t reservedAdviceSequence;
+    uint64_t adviceFile;
+    uint64_t adviceSize;
+    uint64_t adviceOffset;
+    uint64_t adviceIssuedNS;
+    uint64_t advicePathLength;
+    uint8_t advicePath[1024];
+    uint64_t reserved[362];
 } TLRegionHead;
 
 /* shm_open(2) with its mode as an argument like any other: the descriptor, or
@@ -1680,8 +1696,13 @@ void RotorFSVolumeReadAsync(RotorFSVolumeCore *, void *item, int64_t offset, siz
 /* true: the adapter must start/join a cache revoke (RotorFSVolumeRevoke)
  * before replying; false: immediate completion with the owned file and the
  * failure, after this operation's fences retire. */
-bool RotorFSVolumePrepare(RotorFSVolumeCore *, void *item, bool write, void **file, RotorFSVolumeFailure *error);
+bool RotorFSVolumePrepare(RotorFSVolumeCore *, void *item, bool write, bool writeCache, void **file,
+    RotorFSVolumeFailure *error);
 uint32_t RotorFSVolumeCoherency(RotorFSVolumeCore *, void *file, uint32_t requested);
+/* Thread-safe: whether the kernel read-ahead scan tracker is currently
+ * tracking a candidate or holding an active hint. Only the volume concurrency
+ * suite reads it. */
+bool RotorFSVolumeScanEngaged(const RotorFSVolumeCore *);
 /* Thread-safe: the projection FSKit would be handed for file under parent, or
  * under its namespace parent for NULL. Only the volume suites read it. */
 RotorFSVolumeAttributes RotorFSVolumeAttributesForFile(RotorFSVolumeCore *, void *file, void *parent);
@@ -2103,6 +2124,15 @@ int RotorFSLinkBind(RotorFSLinkFolder *, const uint8_t *config, size_t length);
  * keep-warm time. Any thread may call this; it never waits. A NULL
  * attachment is ignored. */
 void RotorFSLinkWake(const RotorFSLinkFolder *);
+
+/* Starts at most one optional worker on the RDMA mount's primary
+ * attachment. Both strings come from the verified system mount record
+ * and are copied during this call. readAhead, when non-NULL, answers the
+ * "Read ahead in large files" setting from the worker thread at most once
+ * a second (on when NULL). Returns true when a worker was started, false
+ * when refused. Detach cancels the worker. */
+bool RotorFSLinkStartAdvice(RotorFSLinkFolder *, const char *mountPath, const char *source,
+    bool (*readAhead)(void));
 
 /* Lets a folder's attachment go, and takes back the reference
  * RotorFSLinkAttach handed out: the caller uses the pointer no more. A bound

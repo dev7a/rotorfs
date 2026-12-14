@@ -724,8 +724,17 @@ if [[ "$(/usr/libexec/PlistBuddy -c \
       "$AGENT_ENTITLEMENTS" 2>/dev/null || true)" != IORDMAFamilyUC ]] ||
    /usr/libexec/PlistBuddy -c \
       'Print :com.apple.security.temporary-exception.iokit-user-client-class:1' \
+      "$AGENT_ENTITLEMENTS" >/dev/null 2>&1 ||
+   [[ "$(/usr/libexec/PlistBuddy -c \
+      'Print :com.apple.security.temporary-exception.files.absolute-path.read-only:0' \
+      "$AGENT_ENTITLEMENTS" 2>/dev/null || true)" != /Volumes/ ]] ||
+   /usr/libexec/PlistBuddy -c \
+      'Print :com.apple.security.temporary-exception.files.absolute-path.read-only:1' \
+      "$AGENT_ENTITLEMENTS" >/dev/null 2>&1 ||
+   /usr/libexec/PlistBuddy -c \
+      'Print :com.apple.security.temporary-exception.files.absolute-path.read-write' \
       "$AGENT_ENTITLEMENTS" >/dev/null 2>&1; then
-  echo "RotorFSAgent must be sandboxed with exactly the RotorFS IPC App Group and then the shared-memory App Group, the identity Keychain group, and the FSKit mount, network, user-selected folder, and RDMA device entitlements" >&2
+  echo "RotorFSAgent must be sandboxed with exactly the RotorFS IPC App Group and then the shared-memory App Group, the identity Keychain group, and the FSKit mount, network, user-selected folder, RDMA device, and read-only /Volumes/ entitlements" >&2
   exit 1
 fi
 # The App reaches the Agent through its group and accepts Finder-selected
@@ -747,6 +756,12 @@ if [[ "$(/usr/libexec/PlistBuddy -c \
    /usr/libexec/PlistBuddy -c 'Print :keychain-access-groups' \
       "$APP_ENTITLEMENTS" >/dev/null 2>&1 ||
    /usr/libexec/PlistBuddy -c 'Print :com.apple.developer.fskit.mount' \
+      "$APP_ENTITLEMENTS" >/dev/null 2>&1 ||
+   /usr/libexec/PlistBuddy -c \
+      'Print :com.apple.security.temporary-exception.files.absolute-path.read-only' \
+      "$APP_ENTITLEMENTS" >/dev/null 2>&1 ||
+   /usr/libexec/PlistBuddy -c \
+      'Print :com.apple.security.temporary-exception.files.absolute-path.read-write' \
       "$APP_ENTITLEMENTS" >/dev/null 2>&1; then
   echo "RotorFS.app must be sandboxed with the RotorFS IPC App Group alone, user-selected folder access, and no identity or mount capability" >&2
   exit 1
@@ -1368,8 +1383,14 @@ fi
 # IOKit user-client exception at all.
 if /usr/libexec/PlistBuddy -c \
     'Print :com.apple.security.temporary-exception.iokit-user-client-class' \
+    "$EXTENSION_ENTITLEMENTS" >/dev/null 2>&1 ||
+   /usr/libexec/PlistBuddy -c \
+    'Print :com.apple.security.temporary-exception.files.absolute-path.read-only' \
+    "$EXTENSION_ENTITLEMENTS" >/dev/null 2>&1 ||
+   /usr/libexec/PlistBuddy -c \
+    'Print :com.apple.security.temporary-exception.files.absolute-path.read-write' \
     "$EXTENSION_ENTITLEMENTS" >/dev/null 2>&1; then
-  echo "The FSKit extension must carry no IOKit user-client exception: it opens no RDMA device" >&2
+  echo "The FSKit extension must carry no IOKit user-client or absolute-path exception" >&2
   exit 1
 fi
 

@@ -620,19 +620,21 @@ impl Reader {
             .replace(Arc::new(port));
         drop(old);
     }
-    /// Lets the lane's port go, once the worker joined: the cache drops the
-    /// pool over the port's slab with every bank's table, and the region is
-    /// unmapped when the last operation that began on the port has let go
-    /// of it. A loss the Agent wrote in the region is kept in the lane's
-    /// fence first.
+    /// Lets the lane's port go, once the worker joined: retires and latches
+    /// closed any active kernel read-ahead hint on the port's region first
+    /// (`Region::retire_advice`), then drops the pool over the port's slab
+    /// with every bank's table; the region is unmapped when the last
+    /// operation that began on the port has let go of it. A loss the Agent
+    /// wrote in the region is kept in the lane's fence first.
     ///
     /// # Safety
     /// The caller holds the reader's monitor or owns the reader, the worker
     /// joined, and no copy reads a bank.
     pub(crate) unsafe fn end_port(&self) {
-        if self.port().is_none() {
+        let Some(port) = self.port() else {
             return;
-        }
+        };
+        port.region().retire_advice();
         self.transport_lost();
         // SAFETY: the caller's exclusion; the condition serializes the cache.
         unsafe {

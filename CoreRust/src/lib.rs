@@ -31,6 +31,7 @@ mod handshake;
 mod helper;
 pub mod ibv;
 mod inventory;
+mod kernel_advice;
 mod lanes;
 mod link_client;
 mod link_watch;

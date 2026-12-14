@@ -2270,6 +2270,33 @@ enum TLMountInspection: Equatable, Sendable {
     case unavailable(String)
 }
 
+/// Decides whether a connected or resumed session should ask the Agent's
+/// primary RDMA attachment to start its optional kernel read-ahead worker,
+/// or returns the fixed diagnostic reason why it skipped.
+enum RotorFSReadAheadStartGate {
+    enum Decision: Equatable, Sendable {
+        case start(TLMountRecord)
+        case skip(reason: String)
+    }
+
+    static func decision(
+        standingMount: TLMountInspection,
+        transport: TLConnectionTransportSelection.Kind,
+        preferenceEnabled: Bool
+    ) -> Decision {
+        guard case .present(let record) = standingMount else {
+            return .skip(reason: "no_standing_mount")
+        }
+        guard transport == .rdma else {
+            return .skip(reason: "not_rdma")
+        }
+        guard preferenceEnabled else {
+            return .skip(reason: "disabled_in_settings")
+        }
+        return .start(record)
+    }
+}
+
 enum TLConnectionMountMonitoringDecision: Equatable, Sendable {
     case exactMountPresent
     case mountDisappeared
@@ -3264,6 +3291,23 @@ final class TLBrokerLinkFolder: @unchecked Sendable {
     deinit { detach() }
 }
 
+/// The App Group whose suite holds the user's read-ahead setting, read once
+/// from the hosting bundle's Info.plist so the detached kernel read-ahead
+/// worker can poll `RotorFSReadAheadPreference` without capturing any
+/// per-session pointer whose lifetime could end before the worker exits.
+private let rotorFSReadAheadApplicationGroup: String? = Bundle.main.object(
+    forInfoDictionaryKey: RotorFSNotificationPreference.applicationGroupInfoDictionaryKey
+) as? String
+
+/// Contextless C callback for `RotorFSLinkStartAdvice`: reads the user's
+/// "Read ahead in large files" switch from the App Group suite via
+/// `CFPreferencesAppSynchronize` so turning it off pauses hints on running
+/// workers within a second and turning it back on resumes them.
+private func rotorFSReadAheadSettingEnabled() -> Bool {
+    RotorFSReadAheadPreference.isEnabled(
+        inApplicationGroup: rotorFSReadAheadApplicationGroup)
+}
+
 // Both Dispatch pump closures retain this handle until their Rust calls return.
 final class TLBrokerRelayJob: @unchecked Sendable {
     let core: OpaquePointer
@@ -3298,6 +3342,19 @@ final class TLBrokerRelayJob: @unchecked Sendable {
     }
     func cancel() { RotorFSRelayCancel(core) }
     func pump(upload: Bool) { RotorFSRelayPump(core, upload) }
+    @discardableResult
+    func startKernelAdvice(on mount: TLMountRecord) -> Bool {
+        mount.mountPoint.withCString { path in
+            mount.source.withCString { source in
+                folder?.withAttachment { attachment in
+                    guard let attachment else { return false }
+                    return RotorFSLinkStartAdvice(
+                        attachment, path, source,
+                        rotorFSReadAheadSettingEnabled)
+                } ?? false
+            }
+        }
+    }
     /// Lets the lane's place on the link go once a pump has returned: the
     /// relay has ended. Idempotent, and nothing for a relay bound to none.
     func detachLink() { folder?.detach() }
@@ -3467,6 +3524,13 @@ final class TLCredentialBroker: @unchecked Sendable {
     /// Whether the module ever asked this broker for its lane.
     private var relayWasAsked: Bool {
         relayStateLock.withLock { relayState.asked }
+    }
+
+    // Only the primary relay can receive a scan hint for this volume.
+    @discardableResult
+    func startKernelAdvice(on mount: TLMountRecord) -> Bool {
+        let primary = relayStateLock.withLock { relayState.current }
+        return primary?.startKernelAdvice(on: mount) ?? false
     }
 
     private var currentRuntimeAccess: TLShareAccess?

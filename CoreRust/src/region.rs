@@ -9,7 +9,7 @@
 //! length, each a cell as a slab holds it. The extension keeps its pool
 //! over the slab's slots. A slot names one cell of the folder's cache, and
 //! holds the cell itself only for a write: a read's cell is in the link's
-//! slab ("Handing a cell over"). The head is four things:
+//! slab ("Handing a cell over"). The head contains:
 //!
 //! - The table of the cells the Agent handed over (`TLRegionHead::cells`).
 //! - The geometry and the Agent's words about the region as a whole
@@ -20,6 +20,8 @@
 //!   open at most: two reads and one write. In a seat the extension writes
 //!   the request record and the slots it names; the Agent writes how far the
 //!   request has come.
+//! - A single optional kernel read hint block (`adviceEnable` on its own
+//!   cache line, followed by `adviceSequence` through `advicePath`).
 //!
 //! Every integer is in native byte order. Each word has one writer, and both
 //! processes load and store it atomically, so neither sees a torn word. The
@@ -59,10 +61,13 @@
 //!   is `EPROTO`, and the Agent detaches that folder alone.
 //! - It takes a slot's address only from an index one of those checks
 //!   returned (`Slot`, `slot`).
-//! - It never loads a word it stores (`set`, `begin`, `finish`,
+//! - A link transaction never loads a word it stores (`set`, `begin`, `finish`,
 //!   `set_state`), so the transaction it runs keeps its own counts. `signal` adds to `event` in
 //!   place; a changed `event` can only wake or fail to wake the extension
 //!   that changed it.
+//! - The optional advice worker also checks the shared enable word. It
+//!   validates the hint against the mounted file and keeps its stop flag
+//!   private. Changing the word cannot override detach or grant access.
 //!
 //! The extension trusts the Agent, which is the same product at the same
 //! version. It still checks the head before it uses the region (`open`).
@@ -362,7 +367,18 @@ pub(crate) struct TLRegionHead {
     pub(crate) ring: [TLRegionDescriptor; RING],
     pub(crate) seats: [TLRegionSeat; SEATS],
     pub(crate) cells: [u16; TLRegionSlots as usize],
-    pub(crate) reserved: [u64; 519],
+    pub(crate) reservedCells: [u8; 56],
+    pub(crate) adviceEnable: u32,
+    pub(crate) reservedAdviceEnable: [u8; 124],
+    pub(crate) adviceSequence: u32,
+    pub(crate) reservedAdviceSequence: u32,
+    pub(crate) adviceFile: u64,
+    pub(crate) adviceSize: u64,
+    pub(crate) adviceOffset: u64,
+    pub(crate) adviceIssuedNS: u64,
+    pub(crate) advicePathLength: u64,
+    pub(crate) advicePath: [u8; 1024],
+    pub(crate) reserved: [u64; 362],
 }
 
 core_layout! {
@@ -410,7 +426,18 @@ core_layout! {
         ring: 128,
         seats: 1152,
         cells: 7296,
-        reserved: 12232,
+        reservedCells: 12232,
+        adviceEnable: 12288,
+        reservedAdviceEnable: 12292,
+        adviceSequence: 12416,
+        reservedAdviceSequence: 12420,
+        adviceFile: 12424,
+        adviceSize: 12432,
+        adviceOffset: 12440,
+        adviceIssuedNS: 12448,
+        advicePathLength: 12456,
+        advicePath: 12464,
+        reserved: 13488,
     }
 }
 
@@ -460,6 +487,8 @@ const _: () = {
             offset_of!(TLRegionHead, tail),
             offset_of!(TLRegionHead, head),
             offset_of!(TLRegionHead, rung),
+            offset_of!(TLRegionHead, adviceEnable),
+            offset_of!(TLRegionHead, adviceSequence),
             RING_AT + offset_of!(TLRegionDescriptor, operation),
             RING_AT + offset_of!(TLRegionDescriptor, seat),
             SEATS_AT + offset_of!(TLRegionSeat, sleeping),
@@ -477,6 +506,12 @@ const _: () = {
     aligned(
         &[
             offset_of!(TLRegionHead, regionBytes),
+            offset_of!(TLRegionHead, adviceFile),
+            offset_of!(TLRegionHead, adviceSize),
+            offset_of!(TLRegionHead, adviceOffset),
+            offset_of!(TLRegionHead, adviceIssuedNS),
+            offset_of!(TLRegionHead, advicePathLength),
+            offset_of!(TLRegionHead, advicePath),
             RING_AT + offset_of!(TLRegionDescriptor, id),
             RING_AT + offset_of!(TLRegionDescriptor, a),
             RING_AT + offset_of!(TLRegionDescriptor, b),
@@ -504,6 +539,10 @@ const _: () = assert!(
         && offset_of!(TLRegionSeat, event).is_multiple_of(LINE)
         && offset_of!(TLRegionSeat, sleeping) + size_of::<u32>() <= offset_of!(TLRegionSeat, event)
         && offset_of!(TLRegionSeat, response) + RESPONSE <= offset_of!(TLRegionSeat, reserved)
+        && offset_of!(TLRegionHead, adviceEnable).is_multiple_of(LINE)
+        && offset_of!(TLRegionHead, adviceSequence).is_multiple_of(LINE)
+        && offset_of!(TLRegionHead, adviceEnable) + size_of::<u32>()
+            <= offset_of!(TLRegionHead, adviceSequence)
 );
 
 /// One entry of the ring, in host order. Its fields are whatever the
@@ -697,6 +736,137 @@ pub(crate) fn wake(word: &AtomicU32) {
     };
 }
 
+/// The primary's latest kernel read hint, kept in the head: it takes no seat or
+/// slab space. The Agent owns `adviceEnable` on its own 128-byte cache line;
+/// the extension writes `adviceSequence` through `advicePath` on the following
+/// line. `Region::advice_closed` (an innermost leaf mutex: its holder takes no
+/// other lock and wakes waiters only after dropping it) serializes
+/// `publish_advice` (under the volume condition) against `retire_advice` (from
+/// `Reader::end_port` under the reader/session monitor). Odd sequence means
+/// being written. All loads and stores use SeqCst so a concurrent replacement
+/// always invalidates the snapshot. Every field still needs validation.
+const ADVICE_ENABLE: usize = offset_of!(TLRegionHead, adviceEnable);
+const SEQUENCE: usize = offset_of!(TLRegionHead, adviceSequence);
+const ADVICE_FILE: usize = offset_of!(TLRegionHead, adviceFile);
+const ADVICE_SIZE: usize = offset_of!(TLRegionHead, adviceSize);
+const ADVICE_OFFSET: usize = offset_of!(TLRegionHead, adviceOffset);
+const ADVICE_ISSUED_NS: usize = offset_of!(TLRegionHead, adviceIssuedNS);
+const ADVICE_PATH_LEN: usize = offset_of!(TLRegionHead, advicePathLength);
+const PATH: usize = offset_of!(TLRegionHead, advicePath);
+const PATH_LIMIT: usize = 1024;
+const _: () = assert!(PATH + PATH_LIMIT <= HEAD);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Advice {
+    pub(crate) file: u64,
+    pub(crate) size: u64,
+    pub(crate) offset: u64,
+    pub(crate) issued_ns: u64,
+    pub(crate) path: String,
+}
+
+impl Region {
+    pub(crate) fn advice_enable(&self, enable: bool) {
+        self.word(ADVICE_ENABLE)
+            .store(enable as u32, Ordering::SeqCst);
+        if !enable {
+            wake(self.word(SEQUENCE));
+        }
+    }
+    pub(crate) fn advice_enabled(&self) -> bool {
+        self.word(ADVICE_ENABLE).load(Ordering::SeqCst) == 1
+    }
+    pub(crate) fn advice_sequence(&self) -> u32 {
+        self.word(SEQUENCE).load(Ordering::SeqCst)
+    }
+    pub(crate) fn wait_advice(&self, seen: u32, timeout: Duration) -> Result<u32, c_int> {
+        wait(self.word(SEQUENCE), seen, timeout)
+    }
+    fn write_advice_locked(&self, hint: Option<&Advice>) {
+        let sequence = self.word(SEQUENCE);
+        let before = self.advice_sequence();
+        sequence.store(before.wrapping_add(1), Ordering::SeqCst);
+        let length = if let Some(h) = hint.filter(|h| h.path.len() < PATH_LIMIT) {
+            for (offset, value) in [
+                (ADVICE_FILE, h.file),
+                (ADVICE_SIZE, h.size),
+                (ADVICE_OFFSET, h.offset),
+                (ADVICE_ISSUED_NS, h.issued_ns),
+            ] {
+                self.long(offset).store(value, Ordering::SeqCst);
+            }
+            for (i, chunk) in h.path.as_bytes().chunks(8).enumerate() {
+                let mut word = [0; 8];
+                word[..chunk.len()].copy_from_slice(chunk);
+                self.long(PATH + i * 8)
+                    .store(u64::from_ne_bytes(word), Ordering::SeqCst);
+            }
+            h.path.len()
+        } else {
+            0
+        };
+        self.long(ADVICE_PATH_LEN)
+            .store(length as u64, Ordering::SeqCst);
+        sequence.store(before.wrapping_add(2), Ordering::SeqCst);
+    }
+
+    pub(crate) fn publish_advice(&self, hint: Option<&Advice>) {
+        let closed = self
+            .advice_closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *closed {
+            return;
+        }
+        self.write_advice_locked(hint);
+        drop(closed);
+        wake(self.word(SEQUENCE));
+    }
+
+    /// Latches advice publication closed on this region and withdraws any
+    /// active hint so no late read completion can re-publish onto a retiring
+    /// port.
+    pub(crate) fn retire_advice(&self) {
+        let mut closed = self
+            .advice_closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *closed {
+            return;
+        }
+        *closed = true;
+        self.write_advice_locked(None);
+        drop(closed);
+        wake(self.word(SEQUENCE));
+    }
+
+    pub(crate) fn advice_snapshot(&self, seen: u32) -> Option<Advice> {
+        if seen & 1 != 0 || self.advice_sequence() != seen || !self.advice_enabled() {
+            return None;
+        }
+        let load = |offset| self.long(offset).load(Ordering::SeqCst);
+        let len = usize::try_from(load(ADVICE_PATH_LEN))
+            .ok()
+            .filter(|n| (1..PATH_LIMIT).contains(n))?;
+        let mut path = Vec::with_capacity(len.next_multiple_of(8));
+        for i in 0..len.div_ceil(8) {
+            path.extend_from_slice(&self.long(PATH + 8 * i).load(Ordering::SeqCst).to_ne_bytes());
+        }
+        path.truncate(len);
+        if !crate::protocol::relative_path(&path, false) {
+            return None;
+        }
+        let hint = Advice {
+            file: load(ADVICE_FILE),
+            size: load(ADVICE_SIZE),
+            offset: load(ADVICE_OFFSET),
+            issued_ns: load(ADVICE_ISSUED_NS),
+            path: String::from_utf8(path).ok()?,
+        };
+        (self.advice_sequence() == seen && self.advice_enabled()).then_some(hint)
+    }
+}
+
 /// One process's mapping of a region. Dropping it unmaps the region and
 /// leaves the object and its name.
 #[derive(Debug)]
@@ -712,6 +882,10 @@ pub(crate) struct Region {
     tail: Mutex<u32>,
     /// The Agent's count of the descriptors it took.
     head: AtomicU32,
+    /// Serializes extension advice writes (`publish_advice` / `retire_advice`)
+    /// and latches `true` once the port retires. An innermost leaf lock: its
+    /// holder touches header atomics alone and never calls out.
+    advice_closed: Mutex<bool>,
 }
 // SAFETY: the mapping is the region's until it drops, and every access to it
 // is an atomic's or a raw copy.
@@ -864,6 +1038,7 @@ impl Region {
             slot_bytes,
             tail: Mutex::new(0),
             head: AtomicU32::new(0),
+            advice_closed: Mutex::new(false),
         })
     }
 
@@ -1468,4 +1643,44 @@ pub unsafe extern "C" fn RotorFSSharedMemoryOpen(
     // SAFETY: the caller's terminated name; shm_open reads a mode only when
     // the flags ask it to create.
     unsafe { libc::shm_open(name, flags, mode) }
+}
+
+#[cfg(test)]
+mod advice_retire_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn retire_advice_withdraws_and_latches_closed() {
+        let name = CString::new(format!("/rfs-retire-{}", std::process::id())).unwrap();
+        let _ = unlink(&name);
+        let agent = Region::create(&name, 4, 4096).expect("create region");
+        let extension = Region::open(&name, agent.bytes()).expect("open region");
+        let _ = unlink(&name);
+
+        agent.advice_enable(true);
+        let hint = Advice {
+            file: 42,
+            size: 256 * 1024 * 1024,
+            offset: 64 * 1024 * 1024,
+            issued_ns: 123,
+            path: "fixture".into(),
+        };
+        extension.publish_advice(Some(&hint));
+        let published = agent.advice_sequence();
+        assert_eq!(published & 1, 0);
+        assert_eq!(agent.advice_snapshot(published), Some(hint.clone()));
+
+        extension.retire_advice();
+        let retired = agent.advice_sequence();
+        assert_eq!(retired & 1, 0);
+        assert_ne!(retired, published);
+        assert_eq!(agent.advice_snapshot(retired), None);
+
+        // Late publishes and repeated retires after retirement are ignored.
+        extension.publish_advice(Some(&hint));
+        extension.retire_advice();
+        assert_eq!(agent.advice_sequence(), retired);
+        assert_eq!(agent.advice_snapshot(retired), None);
+    }
 }

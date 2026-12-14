@@ -21,7 +21,10 @@ use crate::{
     endpoint,
     fence::Fence,
     ibv::fake::{self, Device, Wire},
-    link_client::{RotorFSLinkBind, RotorFSLinkDetach, RotorFSLinkWake},
+    link_client::{
+        AdviceStarterGuard, RotorFSLinkBind, RotorFSLinkDetach, RotorFSLinkStartAdvice,
+        RotorFSLinkWake,
+    },
     links::{self, Handle, Key, Registry, Timing},
     region::{self, Region},
 };
@@ -1084,5 +1087,205 @@ fn a_bound_folders_bell_ends_each_sleep_of_its_link_and_is_read() {
     }
     assert_eq!(bound.finish(), [0; 0]);
     folder.detach();
+    linked.ended(libc::ENOTCONN);
+}
+
+/// RotorFSLinkStartAdvice refuses null/empty arguments, unbound attachments,
+/// write lanes, spawn failures and detached attachments; detaching a bound
+/// read attachment marks the worker stopped, clears advice_enable, and lets a
+/// blocked worker holding Weak<Region> release the detached region immediately.
+#[test]
+fn kernel_advice_start_refuses_unbound_writer_and_detached_and_detach_clears_enable() {
+    use std::cell::{Cell, RefCell};
+    use std::sync::Weak;
+
+    thread_local! {
+        static STARTS: Cell<usize> = const { Cell::new(0) };
+        static ALLOW_START: Cell<bool> = const { Cell::new(true) };
+        static CAPTURED_REGION: RefCell<Option<Weak<Region>>> = const { RefCell::new(None) };
+    }
+
+    fn fake_starter(
+        region: Weak<Region>,
+        _path: &std::ffi::CStr,
+        _source: &std::ffi::CStr,
+        _stopped: Arc<std::sync::atomic::AtomicBool>,
+        _read_ahead: Option<crate::kernel_advice::AdviceEnabled>,
+    ) -> bool {
+        STARTS.with(|n| n.set(n.get() + 1));
+        if !ALLOW_START.with(Cell::get) {
+            return false;
+        }
+        CAPTURED_REGION.with(|slot| *slot.borrow_mut() = Some(region));
+        true
+    }
+
+    STARTS.with(|n| n.set(0));
+    ALLOW_START.with(|a| a.set(true));
+    CAPTURED_REGION.with(|slot| *slot.borrow_mut() = None);
+    let _guard = AdviceStarterGuard::install(fake_starter);
+
+    let path = CString::new("/Volumes/nonexistent-rotorfs-test").unwrap();
+    let source = CString::new("rotorfs://test-session").unwrap();
+    let empty = CString::new("").unwrap();
+
+    // SAFETY: null pointers are ignored.
+    unsafe {
+        assert!(!RotorFSLinkStartAdvice(
+            ptr::null(),
+            path.as_ptr(),
+            source.as_ptr(),
+            None
+        ));
+    }
+    assert_eq!(STARTS.with(Cell::get), 0);
+
+    // A write-lane attachment refuses start even once bound through its relay.
+    {
+        let linked = Linked::new(QUICK);
+        let writer = Folder::writer(&linked.link);
+        let mut writer_bound = Bound::new(&writer);
+        let writer_config = config(&LINK, CHANNEL, 0);
+        let writer_stream = stream(&writer_config);
+        writer_bound.tls.give(&writer_stream);
+        let (bytes, passed) = writer_bound.receive(writer_stream.len());
+        assert!(bytes == writer_stream && passed.len() == 1);
+        // SAFETY: live bound write-lane attachment and NUL-terminated C strings.
+        unsafe {
+            assert!(!RotorFSLinkStartAdvice(
+                writer.pointer,
+                path.as_ptr(),
+                source.as_ptr(),
+                None
+            ));
+        }
+        assert!(writer.attachment.advice_stop().is_none());
+        assert_eq!(STARTS.with(Cell::get), 0);
+        assert_eq!(writer_bound.finish(), [0; 0]);
+        writer.detach();
+        linked.ended(libc::ENOTCONN);
+    }
+
+    // Unbound read attachment refuses; spawn failure rolls back state.advice;
+    // bound read attachment starts once; detach marks stop, clears enable,
+    // releases the region mapping despite a retained Weak<Region>, and refuses
+    // subsequent starts.
+    let linked = Linked::new(QUICK);
+    let folder = Folder::new(&linked.link);
+    // SAFETY: live attachment and NUL-terminated C strings.
+    unsafe {
+        assert!(!RotorFSLinkStartAdvice(
+            folder.pointer,
+            ptr::null(),
+            source.as_ptr(),
+            None
+        ));
+        assert!(!RotorFSLinkStartAdvice(
+            folder.pointer,
+            path.as_ptr(),
+            ptr::null(),
+            None
+        ));
+        assert!(!RotorFSLinkStartAdvice(
+            folder.pointer,
+            empty.as_ptr(),
+            source.as_ptr(),
+            None
+        ));
+        assert!(!RotorFSLinkStartAdvice(
+            folder.pointer,
+            path.as_ptr(),
+            empty.as_ptr(),
+            None
+        ));
+        assert!(!RotorFSLinkStartAdvice(
+            folder.pointer,
+            path.as_ptr(),
+            source.as_ptr(),
+            None
+        ));
+    }
+    assert!(folder.attachment.advice_stop().is_none());
+    assert_eq!(STARTS.with(Cell::get), 0);
+
+    assert_eq!(folder.bind(&config(&LINK, CHANNEL, 0)), 0);
+
+    // If spawning the worker fails, RotorFSLinkStartAdvice returns false and
+    // clears state.advice so a subsequent attempt can still succeed.
+    ALLOW_START.with(|a| a.set(false));
+    // SAFETY: live bound read attachment and NUL-terminated C strings.
+    unsafe {
+        assert!(!RotorFSLinkStartAdvice(
+            folder.pointer,
+            path.as_ptr(),
+            source.as_ptr(),
+            None
+        ));
+    }
+    assert_eq!(STARTS.with(Cell::get), 1);
+    assert!(folder.attachment.advice_stop().is_none());
+
+    ALLOW_START.with(|a| a.set(true));
+    // SAFETY: live bound read attachment and NUL-terminated C strings.
+    unsafe {
+        assert!(RotorFSLinkStartAdvice(
+            folder.pointer,
+            path.as_ptr(),
+            source.as_ptr(),
+            None
+        ));
+    }
+    assert_eq!(STARTS.with(Cell::get), 2);
+    let stop = folder
+        .attachment
+        .advice_stop()
+        .expect("bound read attachment starts advice worker");
+    let weak_region = CAPTURED_REGION
+        .with(|slot| slot.borrow_mut().take())
+        .expect("starter captured Weak<Region>");
+    assert!(weak_region.upgrade().is_some());
+
+    // A second start on the same attachment is refused without invoking starter.
+    // SAFETY: live bound read attachment and NUL-terminated C strings.
+    unsafe {
+        assert!(!RotorFSLinkStartAdvice(
+            folder.pointer,
+            path.as_ptr(),
+            source.as_ptr(),
+            None
+        ));
+    }
+    assert_eq!(STARTS.with(Cell::get), 2);
+    assert!(Arc::ptr_eq(
+        &stop,
+        &folder.attachment.advice_stop().unwrap()
+    ));
+
+    // Deterministic check: no real background worker races on advice_enable.
+    folder.extension.advice_enable(true);
+    assert!(folder.extension.advice_enabled());
+    folder.detach();
+    assert!(stop.load(Ordering::Acquire));
+    assert!(folder.attachment.advice_stop().is_none());
+    assert!(!folder.extension.advice_enabled());
+
+    // After detach, start is refused and leaves advice disabled.
+    // SAFETY: Arc retains the attachment even after host detach.
+    unsafe {
+        assert!(!RotorFSLinkStartAdvice(
+            Arc::as_ptr(&folder.attachment),
+            path.as_ptr(),
+            source.as_ptr(),
+            None
+        ));
+    }
+    assert_eq!(STARTS.with(Cell::get), 2);
+    assert!(folder.attachment.advice_stop().is_none());
+    assert!(!folder.extension.advice_enabled());
+
+    // Dropping the detached folder releases the Agent's Region mapping even
+    // while a simulated blocked worker still holds its Weak<Region>.
+    drop(folder);
+    assert!(weak_region.upgrade().is_none());
     linked.ended(libc::ENOTCONN);
 }

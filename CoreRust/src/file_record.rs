@@ -34,6 +34,11 @@ pub struct Record {
     /// handles, and no Synchronize of the file has succeeded since. Until
     /// one does, that data may not be on the server's disk.
     pub(crate) unsynchronized: bool,
+    /// FSKit opened or upgraded this item for writing and has not closed it
+    /// yet. Kept across session reset (`reset_file`) on resume, handover, or
+    /// faster-link upgrade so read-ahead hints stay suppressed while a local
+    /// process still holds a writable descriptor or write-back cache coherency.
+    pub(crate) write_open: bool,
 }
 impl Record {
     pub(crate) fn failure(&self) -> Option<Arc<Failure>> {
