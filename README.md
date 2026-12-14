@@ -6,8 +6,9 @@ RotorFS opens a folder from another Mac in Finder, like a local disk, and
 moves the data over Thunderbolt 5. It uses Apple's FSKit, so its file system
 runs outside the kernel, with no kernel extension to install. Reads reach
 about 9 GB/s over one cable, up to five times as fast as macOS file sharing,
-and about 17.5 GB/s over two. The [performance section](#performance) shows
-how they were measured.
+and about 17.5 GB/s over two. Loading 305.6 GB of a 508.4 GB memory-mapped AI
+model from another Mac takes about 20 seconds over two cables. The
+[performance section](#performance) shows how these figures were measured.
 
 Install RotorFS on every Mac you use with it. Each one needs Thunderbolt 5
 and macOS 27.
@@ -45,7 +46,7 @@ files on one Mac and use them in place from the others.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/performance-dark.svg">
-  <img src="docs/images/performance-light.svg" width="820" alt="Bar chart of sequential read speed from another Mac, in GB/s, for a file in the sharing Mac's memory. 1 stream: RotorFS 17.6 over two cables and 9.3 over one, SMB 1.7, NFS 0.8. 4 streams: RotorFS 16.3 over two cables and 9.3 over one, SMB 6.0, NFS 2.6.">
+  <img src="docs/images/performance-light.svg" width="820" alt="Chart of read performance from another Mac over Thunderbolt 5 for files in the sharing Mac's memory. Sequential fio (GB/s), 1 stream: RotorFS 17.6 over two cables and 9.3 over one, SMB 1.7, NFS 0.8; 4 streams: RotorFS 16.3 over two cables and 9.3 over one, SMB 6.0, NFS 2.6. Memory-mapped load of a 508.4 GB GGUF model in unchanged llama-server (305.6 GB loaded, two cables, cold client, seconds to first text): RotorFS with kernel read-ahead 19.8 s (18.5 GB/s whole-scan average, 2.2 s Metal residency, 15.9 GB/s to ready), RotorFS v0.1.0-beta.7 97.2 s.">
 </picture>
 
 Sequential reads of about 43 GB from a file in the sharing Mac's memory, in
@@ -64,6 +65,24 @@ closes part of the gap.
 The file was already in the sharing Mac's memory, as a file is when
 something read it recently. A file the sharing Mac has to read from its disk
 comes no faster than that disk.
+
+Memory-mapped model loading (305.6 GB loaded of a 508.4 GB GGUF model in
+unchanged `llama-server`, Read Only, cold client cache, two cables):
+
+| | To ready | To first text | Bulk scan | Metal residency |
+|---|---:|---:|---:|---:|
+| **RotorFS, kernel read-ahead** | **19.3 s** (15.9 GB/s) | **19.8 s** | **18.5 GB/s** (avg) | **2.2 s** |
+| RotorFS, v0.1.0-beta.7 | 96.8 s (3.2 GB/s) | 97.2 s | 5.9 GB/s (median) | 42.9 s |
+
+On a folder connected over Thunderbolt RDMA (**Read Only**, or
+**Read & Write** for files your Mac doesn't have open for writing), RotorFS
+notices sequential memory-mapped (and cached sequential) scans automatically
+and reads ahead of the app in parallel, avoiding macOS's
+one-megabyte-at-a-time page-in limit. The 19.8 s load (measured on a folder
+shared Read Only) is 4.9× faster than v0.1.0-beta.7 with less than 0.1% extra
+traffic and identical output. Reading a cold 16 GiB mapped range straight from
+the sharing Mac's M5 Ultra SSD sustained 14.1 GB/s. You can turn this off in
+**Settings → Advanced → Read ahead in large files**.
 
 Sequential writes to another Mac, 40 GiB in total, in GB/s:
 
@@ -93,6 +112,18 @@ with M5 Ultra, RotorFS wrote about 9.2 GB/s with 1 stream and 10.3 GB/s with
 - SMB ran on one cable with multichannel off, since parallel cables on the
   default Thunderbolt Bridge would form a network loop. NFS used 1 MiB reads
   and writes; Finder's default of 32 KiB was slower still.
+- Memory-mapped model loading used a Mac Studio (M5 Ultra, 512 GiB) serving a
+  508.4 GB GGUF on a folder shared Read Only to a Mac Studio (M3 Ultra,
+  512 GiB) over two Thunderbolt 5 cables on macOS 27.2, with unchanged
+  `llama-server` (`--load-mode mmap --lazy-mode on -ngl all`, loading
+  305.6 GB). Each trial started from a freshly mounted volume with zero client
+  pages resident and the model warm in the sharing Mac's memory (both the
+  read-ahead run and the v0.1.0-beta.7 baseline). Bulk scan is the whole-scan
+  average across the mapped weight extents for kernel read-ahead (18.8 GB/s
+  median across 1 MiB intervals) and the 1 MiB-interval median for
+  v0.1.0-beta.7. An uncached 16 GiB mapped scan from the sharing Mac's
+  internal SSD sustained 14.1 GB/s. Loading from a Read & Write folder took
+  the same time as from a Read Only folder.
 
 </details>
 
@@ -234,7 +265,15 @@ and **your Mac** opens it.
    it, then click **Pair**.
 5. On your Mac, click **Connect** next to one of the sharing Mac's folders.
    RotorFS opens it in Finder. When that Mac shares several folders,
-   **Connect All** opens them all.
+   **Connect All** opens them all. The first time a folder uses Thunderbolt
+   RDMA (on connect, reconnect or an upgrade to RDMA; never over TCP), macOS
+   asks once whether RotorFS may access files on a network volume: click
+   **Allow** to speed up large memory-mapped reads such as AI models. If you
+   decline, folders still open and read normally; you can turn it on later
+   under **System Settings → Privacy & Security → Files & Folders → RotorFS →
+   Network Volumes**, then eject the folder and connect it again. To skip
+   read-ahead and the prompt, turn off **Read ahead in large files** in
+   **Settings → Advanced** before you connect.
 
 From now on, either Mac can open any folder the other shares, including
 folders it shares later, over the cable, Ethernet or Wi-Fi. If the sharing

@@ -875,6 +875,24 @@ struct RotorFSConnectionSession {
                 try serveResumedCredentialRequest(
                     connection: connection, broker: broker)
             }
+            let isResume = resumingSessionDirectory != nil
+            switch RotorFSReadAheadStartGate.decision(
+                standingMount: standingMount,
+                transport: selected.selection.kind,
+                preferenceEnabled: RotorFSReadAheadPreference.isEnabled()) {
+            case .start(let record):
+                if broker.startKernelAdvice(on: record) {
+                    let access = record.readOnly ? "ro" : "rw"
+                    connectionHealthLog.info(
+                        "kernel_advice_start connection=\(connection.id.uuidString, privacy: .public) lanes=\(broker.readLaneCount) access=\(access, privacy: .public) resumed=\(isResume)")
+                } else {
+                    connectionHealthLog.info(
+                        "kernel_advice_skip connection=\(connection.id.uuidString, privacy: .public) reason=rejected resumed=\(isResume)")
+                }
+            case .skip(let reason):
+                connectionHealthLog.info(
+                    "kernel_advice_skip connection=\(connection.id.uuidString, privacy: .public) reason=\(reason, privacy: .public) resumed=\(isResume)")
+            }
 
             /// Ends a session that was told to stop, wherever the stop is
             /// noticed.

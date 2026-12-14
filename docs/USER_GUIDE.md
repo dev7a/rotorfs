@@ -347,6 +347,19 @@ file information and free space, create, delete, truncate and atomically
 rename files, and use symbolic links. The README lists the exceptions under
 [Limitations](../README.md#limitations).
 
+The first time a folder uses Thunderbolt RDMA (on connect, reconnect or an
+upgrade to RDMA; never over TCP) while **Read ahead in large files** is on,
+macOS asks once whether RotorFS may access files on a network volume. Click
+**Allow** so RotorFS can read large memory-mapped files ahead in parallel (on
+Read Only folders, and on Read & Write folders for files your Mac doesn't have
+open for writing; after your Mac writes a file, read-ahead resumes for it once
+macOS closes its cached handle, or after you eject and connect the folder
+again). If you decline, folders still mount and read normally; you can allow
+it later under **System Settings → Privacy & Security → Files & Folders →
+RotorFS → Network Volumes**, then eject the folder and connect it again. To
+skip both read-ahead and the prompt, turn off **Read ahead in large files** in
+**Settings → Advanced** before you connect.
+
 **Connect**, **Connect All** and **Reconnect** need Finder integration. While
 it isn't on, they're dimmed. To turn Finder integration back on, see
 [When the checklist comes back](#when-the-checklist-comes-back).
@@ -545,9 +558,10 @@ seeing other Macs and their changes sooner.
 |---|---|---|---|---|
 | **Use extra processor cores for shared folders** | On | On the sharing Mac: uses up to two more processor cores per Thunderbolt link to speed up other Macs' reads. | More processor time on the sharing Mac, only while another Mac reads | Right away; a read already in progress finishes with the old setting |
 | **Use an extra processor core for small reads** | On | On your Mac: speeds up apps that read many small pieces of a file, by about 10%. | One more core on your Mac for each folder an app reads this way, while those reads are coming in | Right away |
+| **Read ahead in large files** | On | On your Mac: speeds up large memory-mapped (and cached sequential) reads, such as loading AI models over Thunderbolt RDMA from a Read Only folder, or from a Read & Write folder for files your Mac doesn't have open for writing. | Extra processor time while scanning, and macOS asks once for Network Volumes access the first time a folder uses Thunderbolt RDMA (on connect, reconnect or a faster-link upgrade; never over TCP) | Turning off pauses read-ahead on connected folders within about a second; turning back on resumes within about a second on folders where read-ahead was already running, and takes effect on connect or resume for folders connected while it was off |
 | **Recheck missing items from other Macs** | On from macOS 27.2; off and unavailable before it | On your Mac: lets an app find a file or folder within seconds when another Mac created it after the app first looked for it, except at the top level of a shared folder. See [Troubleshooting](#a-file-created-on-another-mac-cant-be-found). | A little extra work on both Macs, and the first look into a folder after a recheck takes a little longer | Right away |
-| **Look for paired Macs on the network** | On | On your Mac: shows a paired Mac that is on Ethernet or Wi-Fi as online in the Macs view before any of its folders is open. With it off, such a Mac is online while one of its folders is open, and you can still connect its folders from its panel. | RotorFS checks once a minute for each paired Mac that is not online, which may wake a Mac that is asleep | From the next check |
 | **Watch for items other Macs remove** | On | On your Mac: when another Mac deletes, moves or replaces a file or folder, macOS on your Mac forgets the old one within about 5 seconds, so you can make a new one with that name. See [Troubleshooting](#a-name-another-mac-deleted-is-still-taken). | A check every 5 seconds while a folder from another Mac is connected, a little work on both Macs | Right away |
+| **Look for paired Macs on the network** | On | On your Mac: shows a paired Mac that is on Ethernet or Wi-Fi as online in the Macs view before any of its folders is open. With it off, such a Mac is online while one of its folders is open, and you can still connect its folders from its panel. | RotorFS checks once a minute for each paired Mac that is not online, which may wake a Mac that is asleep | From the next check |
 
 ### Status
 

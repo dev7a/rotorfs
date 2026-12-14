@@ -314,6 +314,73 @@ fn prefetch_stops_at_the_selected_ahead_budget() {
     });
 }
 #[test]
+fn a_page_waits_for_both_demand_and_producer_and_never_chains() {
+    for producer_first in [true, false] {
+        let f = Fixture::new();
+        let worker = Arc::as_ptr(&f.worker);
+        // SAFETY: retained worker, sole foreground owner and balanced demand.
+        unsafe {
+            select(worker, 7, RANGE * 10, 0, 0);
+            demand_admit(worker, 7, false);
+            assert!(f.begin(0, 16384, RotorFSCacheDemand as u32));
+            f.worker.plan_page(BANK, 16384);
+            if producer_first {
+                f.arrive(0, true);
+                assert_eq!(f.pending(), 0);
+                demand_finished(worker, 7, false, true);
+            } else {
+                demand_finished(worker, 7, false, true);
+                assert_eq!(f.submitted(), 1);
+                f.arrive(0, true);
+            }
+            assert_eq!(f.arrive(0, true), 16384);
+            assert_eq!(f.pending(), 0);
+            assert!((*f.worker.state.get()).cache.contains(BANK));
+        }
+    }
+}
+
+#[test]
+fn failed_retirement_cancels_the_page_before_the_producer_finishes() {
+    let f = Fixture::new();
+    let worker = Arc::as_ptr(&f.worker);
+    // SAFETY: the fixture holds the executor while a sibling fails.
+    unsafe {
+        select(worker, 7, RANGE * 10, 0, 0);
+        demand_admit(worker, 7, false);
+        assert!(f.begin(0, 16384, RotorFSCacheDemand as u32));
+        f.worker.plan_page(BANK, 16384);
+        demand_finished(worker, 7, false, false);
+    }
+    f.arrive(0, true);
+    assert_eq!(f.pending(), 0);
+}
+
+#[test]
+fn a_prediction_yields_to_other_demand_and_dies_on_reselection_retirement_or_stop() {
+    for action in 0..3 {
+        let f = Fixture::new();
+        let worker = Arc::as_ptr(&f.worker);
+        // SAFETY: the held executor and retained worker serialize the fixture.
+        unsafe {
+            select(worker, 7, RANGE * 10, 0, 0);
+            demand_admit(worker, 7, false);
+            demand_admit(worker, 9, true);
+            f.worker.plan_page(BANK, 16384);
+            demand_finished(worker, 7, false, true);
+            assert_eq!(f.pending(), 0, "queued streaming demand wins");
+            match action {
+                0 => select(worker, 9, RANGE * 10, 0, 0),
+                1 => assert_eq!(retire_handle(worker, 7), 0),
+                _ => stop(worker.cast_mut()),
+            }
+            demand_finished(worker, 9, true, true);
+            assert_eq!(f.pending(), 0);
+        }
+    }
+}
+
+#[test]
 fn random_demand_for_another_file_or_a_seek_wins_over_fresh_speculation() {
     // Queued random demand for another file, then a seek within the
     // streaming file itself: demand without a window either way.

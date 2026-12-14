@@ -739,6 +739,10 @@ require_exact_single_entitlement_value "$MAIN_ENTITLEMENTS_PLIST" \
   "$TEAM_ID.com.dev7a.RotorFS.ipc" 'main app'
 require_absent_entitlement "$MAIN_ENTITLEMENTS_PLIST" \
   'keychain-access-groups' 'main app'
+require_absent_entitlement "$MAIN_ENTITLEMENTS_PLIST" \
+  'com.apple.security.temporary-exception.files.absolute-path.read-only' 'main app'
+require_absent_entitlement "$MAIN_ENTITLEMENTS_PLIST" \
+  'com.apple.security.temporary-exception.files.absolute-path.read-write' 'main app'
 [[ "$(/usr/libexec/PlistBuddy -c \
     'Print :com.apple.security.files.user-selected.read-write' \
     "$MAIN_ENTITLEMENTS_PLIST" 2>/dev/null || true)" == true ]] ||
@@ -773,6 +777,11 @@ if /usr/libexec/PlistBuddy -c \
     "$AGENT_ENTITLEMENTS_PLIST" >/dev/null 2>&1; then
   fail "the packaged Agent carries more than the one permitted device class"
 fi
+require_exact_single_entitlement_value "$AGENT_ENTITLEMENTS_PLIST" \
+  'com.apple.security.temporary-exception.files.absolute-path.read-only' \
+  '/Volumes/' 'Agent'
+require_absent_entitlement "$AGENT_ENTITLEMENTS_PLIST" \
+  'com.apple.security.temporary-exception.files.absolute-path.read-write' 'Agent'
 require_agent_application_groups "$AGENT_ENTITLEMENTS_PLIST" 'Agent'
 require_exact_single_entitlement_value "$AGENT_ENTITLEMENTS_PLIST" \
   'keychain-access-groups' \
@@ -786,6 +795,12 @@ require_absent_entitlement "$EXTENSION_ENTITLEMENTS_PLIST" \
 # no IOKit user-client exception at all.
 require_absent_entitlement "$EXTENSION_ENTITLEMENTS_PLIST" \
   'com.apple.security.temporary-exception.iokit-user-client-class' \
+  'FSKit extension'
+require_absent_entitlement "$EXTENSION_ENTITLEMENTS_PLIST" \
+  'com.apple.security.temporary-exception.files.absolute-path.read-only' \
+  'FSKit extension'
+require_absent_entitlement "$EXTENSION_ENTITLEMENTS_PLIST" \
+  'com.apple.security.temporary-exception.files.absolute-path.read-write' \
   'FSKit extension'
 if [[ "$(/usr/libexec/PlistBuddy \
       -c 'Print :com.apple.developer.fskit.fsmodule' \

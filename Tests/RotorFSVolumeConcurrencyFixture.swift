@@ -450,10 +450,12 @@ func eventually(_ seconds: Double = 5, _ condition: () -> Bool) -> Bool {
 @discardableResult
 func serveRDMAHandshake(
     _ descriptor: Int32, trust: UUID, share: UUID, name: Data, count: UInt32, index: UInt32,
-    client: Data, server: Data, readWrite: Bool, writeLane: Bool = false
+    client: Data, server: Data, readWrite: Bool, writeLane: Bool = false,
+    afterHello: (@Sendable () -> Void)? = nil
 ) -> LaneVerbs {
     var hello = TLShareHelloWire()
     check(receiveRecord(descriptor, &hello), "the lane's hello")
+    afterHello?()
     let link = bytes(of: hello.linkID)
     var expected = TLShareHelloWire()
     expected.magic = wire32(TLShareHelloMagic)
@@ -1187,6 +1189,19 @@ final class Gate: @unchecked Sendable {
     var permits = [0, 0]
     var readRequests: [[ReadRecord]] = [[], []]
     var handles = Set<UInt64>()
+    /// Maps every handle issued by `serveLaneControl` to its fixture item ID
+    /// (2 = first file, 3 = second file, 5 = nested file under the subdirectory).
+    var handleItems: [UInt64: UInt64] = [:]
+    private var nextHandle: UInt64 = 125
+    private var firstOpenedOnce = false
+    private var secondOpenedOnce = false
+    /// Namespace state shared across lane-zero control peers (including resumptions).
+    var firstName = "fixture"
+    var secondName: String? = "second"
+    var subName = "sub"
+    var firstSize: UInt64?
+    /// Fails the next writable Open on lane zero's control with `EACCES`.
+    let failNextWriteOpen = Atomic<Bool>(false)
     let reads = [Counter(), Counter()]
     let metadata = Counter()
     /// The StatFS requests the server took, on lane zero's control or on
@@ -1251,6 +1266,32 @@ final class Gate: @unchecked Sendable {
 
     func firstRecord(_ lane: Int) -> ReadRecord { locked { readRequests[lane].first! } }
     func lastRecord(_ lane: Int) -> ReadRecord { locked { readRequests[lane].last! } }
+
+    /// Allocates a fresh handle for `itemID`, preserving `123`/`124` for the
+    /// initial opens of the first and second fixture files while incrementing
+    /// subsequent opens so `adopt` handle replacement is exercised.
+    func allocateHandle(forItem itemID: UInt64) -> UInt64 {
+        locked {
+            let handle: UInt64
+            if itemID == 2 && !firstOpenedOnce {
+                firstOpenedOnce = true
+                handle = 123
+            } else if itemID == 3 && !secondOpenedOnce {
+                secondOpenedOnce = true
+                handle = 124
+            } else {
+                handle = nextHandle
+                nextHandle += 1
+            }
+            handles.insert(handle)
+            handleItems[handle] = itemID
+            return handle
+        }
+    }
+
+    func itemID(forHandle handle: UInt64) -> UInt64? {
+        locked { handleItems[handle] }
+    }
 }
 
 /// The lanes of the two-lane volume most cases run over: each group of
@@ -1292,6 +1333,12 @@ final class ConcurrentReader: StripeReader, @unchecked Sendable {
     }
 
     override func source(for handle: UInt64) -> Source? {
+        if let itemID = gate?.itemID(forHandle: handle) {
+            check(
+                itemID == 2 || itemID == 5 || (itemID == 3 && secondSource != nil),
+                "a read names a fixture file")
+            return itemID == 3 ? secondSource : firstSource
+        }
         check(
             handle == 123 || (handle == 124 && secondSource != nil), "a read names a fixture file")
         return handle == 123 ? firstSource : secondSource
@@ -1383,16 +1430,22 @@ final class ConcurrentReader: StripeReader, @unchecked Sendable {
         let lane = stripeIndex
         let second = secondSource != nil
         func named(_ handle: UInt64) -> Bool {
-            (handle == 123 || (second && handle == 124))
-                && gate.locked { gate.handles.contains(handle) }
+            gate.locked {
+                guard gate.handles.contains(handle) else { return false }
+                if let itemID = gate.handleItems[handle] {
+                    return itemID == 2 || itemID == 5 || (second && itemID == 3)
+                }
+                return handle == 123 || (second && handle == 124)
+            }
         }
         if record.batch {
+            let laneLimit = source.count / max(stripeCount, 1)
             for entry in record.entries {
                 let offset = Int(host64(entry.offset))
                 let length = Int(host32(entry.length))
                 check(named(host64(entry.handle)), "a batch entry names an open fixture file")
                 check(
-                    offset <= source.count / 2 && length <= source.count / 2 - offset,
+                    offset <= laneLimit && length <= laneLimit - offset,
                     "a batch entry within its lane")
             }
             gate.batches[lane].add()
@@ -1666,6 +1719,7 @@ final class ConcurrentFixture: @unchecked Sendable {
     private(set) var volumeCondition: VolumeCondition!
     let trust = UUID()
     let share = UUID()
+    let connection = UUID()
     /// The peer the fixture's links go to, which is no other fixture's.
     let peer = AgentPeer()
     /// The folder of lane zero, as the Agent's part holds it.
@@ -1675,14 +1729,19 @@ final class ConcurrentFixture: @unchecked Sendable {
     let telemetryPath = "/private/tmp/rotorfs-concurrent-page-\(UUID().uuidString)"
     private var peers: [Int32] = []
     private var peerDone: [DispatchSemaphore] = []
+    private var currentPrimaryPeerIndex = 0
     /// The session's write lanes, lane zero's first, when the fixture has
     /// them: each one's transfers on its read lane's link.
     private(set) var writers: [LaneVerbs] = []
 
-    init(secondFile second: Bool = false, source: Source = oracleSource(), writeLanes: Bool = false)
-    {
+    init(
+        secondFile second: Bool = false, source: Source = oracleSource(),
+        secondSource explicitSecondSource: Source? = nil,
+        writeLanes: Bool = false, readOnly: Bool = false,
+        observePrimary: ((RotorFSReaderRegion) -> Void)? = nil
+    ) {
         self.source = source
-        secondSource = second ? oracleSource(second: true) : nil
+        secondSource = second ? (explicitSecondSource ?? oracleSource(second: true)) : nil
         removeAtExit(telemetryPath)
         let gate = self.gate
         // A lane's DMA is the link's: a control may retire while the link
@@ -1690,6 +1749,7 @@ final class ConcurrentFixture: @unchecked Sendable {
         controlRetirement.install { _ in gate.controlRetirements.add() }
         let lane = agentLane(to: peer, trust: trust, share: share)
         folder = lane.folder
+        observePrimary?(lane.folder.region)
         let readerEnd = lane.readerEnd
         let peer = lane.peer
         peers.append(peer)
@@ -1703,7 +1763,7 @@ final class ConcurrentFixture: @unchecked Sendable {
             primary = try ConcurrentReader(
                 shareControlDescriptor: readerEnd,
                 setup: rdmaSetup(
-                    trust: trust, share: share, connection: UUID(), telemetryPath: telemetryPath,
+                    trust: trust, share: share, connection: connection, telemetryPath: telemetryPath,
                     lanes: 2, region: lane.folder.region))
         } catch {
             fail("lane zero connects: \(error)")
@@ -1733,7 +1793,7 @@ final class ConcurrentFixture: @unchecked Sendable {
             reader.stripeIndex = index
             reader.gate = gate
         }
-        volume = makeVolume(lanes[0], root: directoryFacts(), name: "concurrent-test")
+        volume = makeVolume(lanes[0], root: directoryFacts(), name: "concurrent-test", readOnly: readOnly)
         file = openNamed("fixture")
         if second { secondFile = openNamed("second") }
         volumeCondition = VolumeCondition.of(volume)
@@ -1807,6 +1867,100 @@ final class ConcurrentFixture: @unchecked Sendable {
         check(shutdown(peers[lane], SHUT_RDWR) == 0, "lane \(lane)'s server ends its channel")
     }
 
+    func disconnectCurrentPrimary() {
+        disconnectLane(currentPrimaryPeerIndex)
+    }
+
+    /// Resumes the failed primary lane through the volume's broker poll (which
+    /// runs `Kind::Resume(Some(grant))` on the serial executor) onto a fresh
+    /// single-lane RDMA attachment (with its required metadata sibling) backed
+    /// by `serveLaneControl`.
+    func resumePrimaryThroughBroker(
+        observe: (@Sendable (RotorFSReaderRegion) -> Void)? = nil
+    ) {
+        let primary = lanes[0]
+        check(primary.sessionFailed, "a broker resume needs a failed primary session")
+        folder.detach()
+        let (laneEnd, resumedPeer) = socketPair()
+        let (metaEnd, metaPeer) = socketPair()
+        let metadataSocket = brokerSocket(named: "METRES")
+        let credential = makeCredential(
+            trust: trust, share: share, name: "Test", descriptor: laneEnd, initialTCP: false)
+        credential.peer = peer
+        credential.metadataSocket = metadataSocket
+        let sibling = makeCredential(
+            trust: trust, share: share, name: "Test", descriptor: metaEnd, initialTCP: false)
+        sibling.dataLane = false
+        let gate = self.gate
+        let source = self.source
+        let trust = self.trust
+        let share = self.share
+        let served = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let lane = serveRDMAHandshake(
+                resumedPeer, trust: trust, share: share, name: Data("Test".utf8), count: 1,
+                index: 0, client: clientGID, server: serverGID, readWrite: true,
+                afterHello: {
+                    if let observe, let attached = credential.folder {
+                        observe(attached.region)
+                    }
+                })
+            serveLaneControl(resumedPeer, gate: gate, source: source)
+            lane.close()
+            served.signal()
+        }
+        let metaServed = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            serveMetadataHandshake(
+                metaPeer, trust: trust, share: share,
+                parentID: [UInt8](repeating: 0x41, count: Int(TLShareSessionIDBytes)),
+                parentSecret: [UInt8](repeating: 0x42, count: Int(TLShareSessionSecretBytes)),
+                writable: true, fault: 0, reached: nil, release: nil)
+            serveLaneControl(metaPeer, gate: gate, source: source)
+            metaServed.signal()
+        }
+        currentPrimaryPeerIndex = peers.count
+        peers.append(resumedPeer)
+        peerDone.append(served)
+        peers.append(metaPeer)
+        peerDone.append(metaServed)
+        let pendingPrimary = Mutex<BrokerCredential?>(credential)
+        let pendingSibling = Mutex<BrokerCredential?>(sibling)
+        let connection = self.connection
+        let outer = swapBrokerSpy(
+            BrokerSpy { path, _, requested, readerDescriptor in
+                guard requested == connection else { return nil }
+                if path == brokerSocketPath() {
+                    return pendingPrimary.withLock {
+                        guard let next = $0 else { return nil }
+                        $0 = nil
+                        borrowedControls[0].arm(readerDescriptor)
+                        return next
+                    }
+                }
+                if path == metadataSocket {
+                    return pendingSibling.withLock {
+                        let next = $0
+                        $0 = nil
+                        return next
+                    }
+                }
+                return nil
+            })
+        check(
+            eventually(10) { !primary.sessionFailed },
+            "the volume's broker resume rebinds the primary session")
+        swapBrokerSpy(outer)
+        if let attached = credential.folder {
+            folder = attached
+        }
+        primary.bindLane(takeServedLane(resumedPeer))
+        expectedControlRetirements += 1
+        primary.stripeCount = 1
+        primary.stripeIndex = 0
+        awaitPreparation()
+    }
+
     /// Sets a file's observation time to zero, as a stale observation is.
     func expire(_ item: RotorFSFileItem) {
         volumeCondition.withLock { item.file.observedAt = 0 }
@@ -1840,17 +1994,60 @@ private func serveLaneControl(_ peer: Int32, gate: Gate, source: Source) {
                 fail("the request's path")
             }
             let path = String(decoding: pathBytes, as: UTF8.self)
-            discardBytes(peer, Int(host32(request.secondPathLength)))
-            let other = host64(request.handle) == 124 || path.hasSuffix("second")
+            guard let secondBytes = receiveBytes(peer, Int(host32(request.secondPathLength)))
+            else {
+                fail("the request's second path")
+            }
+            let secondPath = String(decoding: secondBytes, as: UTF8.self)
+            let reqHandle = host64(request.handle)
             let operation = host32(request.operation)
+            let (firstName, secondName, subName, currentFirstSize, handleItem) = gate.locked {
+                (
+                    gate.firstName, gate.secondName, gate.subName,
+                    gate.firstSize ?? UInt64(source.count),
+                    reqHandle != 0 ? gate.handleItems[reqHandle] : nil
+                )
+            }
+            let nestedPath = "\(subName)/nested"
+            let isRoot =
+                (operation == TLShareOperationLookup.rawValue
+                    || operation == TLShareOperationStat.rawValue)
+                && reqHandle == 0 && path.isEmpty
+            let itemID: UInt64
+            if isRoot {
+                itemID = 1
+            } else if let handleItem {
+                itemID = handleItem
+            } else if path == subName {
+                itemID = 4
+            } else if path == nestedPath {
+                itemID = 5
+            } else if let secondName, path == secondName {
+                itemID = 3
+            } else if path == firstName {
+                itemID = 2
+            } else if reqHandle == 124 || path.hasSuffix("second") {
+                itemID = 3
+            } else {
+                itemID = 2
+            }
             var answer = response(for: request)
-            answer.itemType = wire32(TLShareItemTypeFile)
-            answer.itemID = wire64(other ? 3 : 2)
-            answer.parentID = wire64(1)
-            answer.size = wire64(source.count)
-            answer.allocatedSize = wire64(source.count)
-            answer.mode = wire32(0o600)
-            answer.linkCount = wire32(1)
+            if itemID == 1 || itemID == 4 {
+                answer.itemType = wire32(TLShareItemTypeDirectory)
+                answer.itemID = wire64(itemID)
+                answer.parentID = wire64(1)
+                answer.mode = wire32(0o755)
+                answer.linkCount = wire32(itemID == 4 ? 2 : 1)
+            } else {
+                let fileSize = itemID == 2 ? currentFirstSize : UInt64(source.count)
+                answer.itemType = wire32(TLShareItemTypeFile)
+                answer.itemID = wire64(itemID)
+                answer.parentID = wire64(itemID == 5 ? 4 : 1)
+                answer.size = wire64(fileSize)
+                answer.allocatedSize = wire64(fileSize)
+                answer.mode = wire32(0o600)
+                answer.linkCount = wire32(1)
+            }
             // A reply samples the share's space once the last sample is a
             // second old, so a StatFS may come at any time. So may a poll of
             // the change journal: the removals switch, on for an executable
@@ -1861,6 +2058,7 @@ private func serveLaneControl(_ peer: Int32, gate: Gate, source: Source) {
             {
                 gate.metadata.add()
             }
+            var replyName: String?
             switch operation {
             case TLShareOperationChanges.rawValue:
                 // This share keeps no journal.
@@ -1872,28 +2070,66 @@ private func serveLaneControl(_ peer: Int32, gate: Gate, source: Source) {
                 answer.totalBytes = wire64(UInt64(1) << 40)
                 answer.freeBytes = wire64(UInt64(1) << 39)
             case TLShareOperationLookup.rawValue:
-                answer.payloadLength = wire32(other ? 6 : 7)
+                if !isRoot {
+                    let name: String =
+                        switch itemID {
+                        case 4: subName
+                        case 5: "nested"
+                        case 3: secondName ?? "second"
+                        default: firstName
+                        }
+                    answer.payloadLength = wire32(name.utf8.count)
+                    replyName = name
+                }
                 if gate.holdLookup.exchange(false, ordering: .sequentiallyConsistent) {
                     gate.lookupArrived.signal()
                     awaitSignal(gate.lookupReleased, "the case releases the lookup's answer")
                 }
             case TLShareOperationOpen.rawValue:
-                answer.handle = wire64(other ? 124 : 123)
-                gate.locked { _ = gate.handles.insert(other ? 124 : 123) }
-            case TLShareOperationStat.rawValue, TLShareOperationSynchronize.rawValue:
+                let wantsWrite =
+                    (host32(request.flags) & UInt32(TLShareRequestFlagOpenWrite)) != 0
+                if wantsWrite
+                    && gate.failNextWriteOpen.exchange(false, ordering: .sequentiallyConsistent)
+                {
+                    answer.status = wire32(EACCES)
+                } else {
+                    let handle = gate.allocateHandle(forItem: itemID)
+                    answer.handle = wire64(handle)
+                }
+            case TLShareOperationStat.rawValue, TLShareOperationSynchronize.rawValue,
+                TLShareOperationRemove.rawValue:
                 break
+            case TLShareOperationRename.rawValue:
+                if !secondPath.isEmpty {
+                    gate.locked {
+                        if itemID == 4 {
+                            gate.subName = secondPath
+                        } else if itemID == 2 {
+                            if gate.secondName == secondPath { gate.secondName = nil }
+                            gate.firstName = secondPath
+                        } else if itemID == 3 {
+                            gate.secondName = secondPath
+                        }
+                    }
+                    let base = secondPath.split(separator: "/").last.map(String.init) ?? secondPath
+                    answer.payloadLength = wire32(base.utf8.count)
+                    replyName = base
+                }
             case TLShareOperationTruncate.rawValue:
+                let newSize = host64(request.length)
+                if itemID == 2 {
+                    gate.locked { gate.firstSize = newSize }
+                }
                 answer.size = request.length
+                answer.allocatedSize = request.length
             case TLShareOperationClose.rawValue:
-                gate.locked { _ = gate.handles.remove(host64(request.handle)) }
+                gate.locked { _ = gate.handles.remove(reqHandle) }
                 gate.closes.add()
             default:
                 fail("unexpected fixture metadata operation \(operation)")
             }
             if !sendRecord(peer, answer) { break }
-            if operation == TLShareOperationLookup.rawValue
-                && !sendBytes(peer, Array((other ? "second" : "fixture").utf8))
-            {
+            if let replyName, !replyName.isEmpty, !sendBytes(peer, Array(replyName.utf8)) {
                 break
             }
         }

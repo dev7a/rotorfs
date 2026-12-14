@@ -106,6 +106,9 @@ pub struct Cache {
     staged_end: u64,
     handle: u64,
     ahead: u64,
+    /// One exact page, consumed by admission. It never advances high_water
+    /// or opens a contiguous window.
+    pub(crate) next_page: Option<(u64, usize)>,
     high_water: u64,
     ready: u32,
     current: u32,
@@ -164,6 +167,7 @@ impl Default for Cache {
             staged_end: 0,
             handle: 0,
             ahead: 0,
+            next_page: None,
             high_water: 0,
             ready: 0,
             current: 0,
@@ -321,6 +325,7 @@ impl Cache {
         }
         self.high_water = offset;
         self.ahead = ahead.min(3 * RANGE_BYTES);
+        self.next_page = None;
     }
     /// Advances or resets the sequential frontier for the already-selected
     /// file without changing its handle or read-ahead window.
@@ -363,7 +368,7 @@ impl Cache {
             && end <= self.staged_end
     }
     pub(crate) fn speculates(&self) -> bool {
-        self.ahead != 0
+        self.ahead != 0 || self.next_page.is_some()
     }
     /// Read-ahead its stream has not read through yet.
     /// Files other than `selected` that hold unread read-ahead here.
@@ -480,6 +485,7 @@ impl Cache {
     pub(crate) fn retire_handle(&mut self, handle: u64) -> bool {
         if self.handle == handle {
             self.ahead = 0;
+            self.next_page = None;
         }
         for bank in 0..BANKS {
             if self.handles[bank] != handle || self.owned[bank] {
@@ -509,10 +515,19 @@ impl Cache {
         if self.in_flight || self.discard {
             return Range::default();
         }
+        let page = mode as u64 == RotorFSCachePrefetch && self.next_page.is_some();
         let prefetch = match mode as u64 {
             RotorFSCacheExplicitDemand => false,
             RotorFSCacheExplicitPrefetch => true,
             RotorFSCacheDemand => false,
+            RotorFSCachePrefetch if let Some((next, bytes)) = self.next_page.take() => {
+                if self.contains(next) {
+                    return Range::default();
+                }
+                offset = next;
+                desired = bytes as u64;
+                true
+            }
             RotorFSCachePrefetch => {
                 if self.ahead == 0 {
                     return Range::default();
@@ -554,7 +569,8 @@ impl Cache {
                 length = length.min(self.offsets[bank] - offset);
             }
         }
-        if length == 0 {
+        // Skip a page that crosses EOF or overlaps an existing bank.
+        if length == 0 || (page && length != desired) {
             return Range::default();
         }
         let needed = length.div_ceil(BANK_BYTES) as usize;
@@ -601,7 +617,7 @@ impl Cache {
                 } else {
                     !self.unread(bank)
                 };
-                if prefetch && !reusable {
+                if prefetch && (!reusable || (page && self.unread(bank))) {
                     continue;
                 }
                 if oldest.is_none_or(|prior| rank(bank) < rank(prior)) {
@@ -642,7 +658,9 @@ impl Cache {
         self.stream_handle = self.handle;
         self.stream_offset = offset;
         self.stream_end = offset + length;
-        self.stream_speculative = prefetch;
+        // Count the transfer as prefetch. A lone page is evictable like
+        // demand data and earns no credit toward a dense stream's window.
+        self.stream_speculative = prefetch && !page;
         crate::read_profile::record_range(prefetch, length);
         Range {
             handle: self.handle,
@@ -782,7 +800,7 @@ impl Cache {
         if !self.producing()
             || self.staged_count == 0
             || self.discard
-            || !self.speculates()
+            || self.ahead == 0
             || self.handle != self.staged_handle
             || self.staged_end > file_size
         {

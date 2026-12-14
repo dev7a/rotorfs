@@ -1050,6 +1050,7 @@ pub(crate) unsafe fn demand_lane(
     buffer: *mut u8,
     parts: &[(u64, usize, usize)],
     ahead: u64,
+    next_page: Option<u64>,
 ) -> (Outcome, u64) {
     // SAFETY: retained lane; no other lane monitor is held by this caller.
     let owner = unsafe { &*reader };
@@ -1095,6 +1096,9 @@ pub(crate) unsafe fn demand_lane(
         ) {
             return (outcome(false, error), r.prefetched_read.get());
         }
+    }
+    if let Some(offset) = next_page {
+        r.worker().plan_page(offset, parts[0].2);
     }
     (outcome(true, None), r.prefetched_read.get())
 }

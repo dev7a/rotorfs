@@ -559,9 +559,7 @@ impl Port {
         let idle = self.book().idle();
         idle && queue::monotonic() - f64::from_bits(self.active.load(Relaxed)) > DOORBELL
     }
-    /// The port's mapping of the region, for a test that pushes what the
-    /// port does not.
-    #[cfg(test)]
+    /// The primary volume also publishes kernel read hints here.
     pub(crate) fn region(&self) -> &Region {
         &self.region
     }

@@ -203,6 +203,71 @@ fn file_switch_keeps_banks_and_late_publication_uses_the_admitted_handle() {
 }
 
 #[test]
+fn predicted_page_is_exact_evictable_and_never_opens_a_window() {
+    let c = &mut pooled();
+    let page = 16384;
+    let next = 1 << 20;
+    let mode = RotorFSCachePrefetch as u32;
+    c.select(7, 0, 0);
+    c.next_page = Some((next, page));
+    assert_eq!(c.begin(next + page as u64 - 1, 0, 0, mode).length, 0);
+    assert!(!c.speculates());
+    c.next_page = Some((next, page));
+    let r = c.begin(next + page as u64, 0, 0, mode);
+    assert_eq!((r.handle, r.offset, r.length), (7, next, page as u64));
+    assert!(c.begin_staged(RANGE_BYTES).is_none());
+    let bank = reserve(c, 1)[0] as usize;
+    assert!(publish(c, bank, next, page as u32, false));
+    c.complete();
+    assert!(!c.speculates());
+    assert_eq!(c.high_water, 0);
+    let mut owners = HandleSet::default();
+    c.window_owners(9, &mut owners);
+    assert_eq!(owners.len(), 0);
+    assert!(c.covers(next, page));
+    for offset in [next, next - 4096] {
+        c.next_page = Some((offset, page));
+        assert_eq!(c.begin(RANGE_BYTES, 0, 0, mode).length, 0);
+    }
+    assert!(!c.retire_handle(7));
+    assert!(!c.contains(next));
+    invariant(c);
+}
+
+#[test]
+fn predicted_page_never_evicts_same_handle_unread_speculative_banks() {
+    let c = &mut pooled();
+    let page = 16384;
+    let mode = RotorFSCachePrefetch as u32;
+    let file_size = 1 << 30;
+    // Fill every bank in the pool with unread speculative banks of handle 7,
+    // all placed past the future guard so `reusable` would be true for an
+    // ordinary prefetch, leaving zero free or already-read banks.
+    c.select(7, 0, 0);
+    let base = 256 * BANK_BYTES;
+    for i in 0..BANKS {
+        let off = base + i as u64 * BANK_BYTES;
+        let r = c.begin(
+            file_size,
+            off,
+            BANK_BYTES,
+            RotorFSCacheExplicitPrefetch as u32,
+        );
+        assert_eq!(r.length, BANK_BYTES);
+        let bank = reserve(c, 1)[0] as usize;
+        assert!(publish(c, bank, off, BANK_BYTES as u32, false));
+        c.complete();
+    }
+    assert_eq!(c.ready, BANKS as u32);
+    // Every bank is unread (`self.unread(bank) == true`); a predicted page
+    // must decline rather than evicting any of them.
+    c.next_page = Some((1 << 20, page));
+    assert_eq!(c.begin(file_size, 0, 0, mode).length, 0);
+    assert!(!c.speculates());
+    invariant(c);
+}
+
+#[test]
 fn handle_retirement_preserves_another_files_pin_and_waits_for_matching_dma() {
     let c = &mut pooled();
     c.select(10, 0, RANGE_BYTES);

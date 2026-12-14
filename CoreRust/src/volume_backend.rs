@@ -210,13 +210,21 @@ impl Core {
         // SAFETY: condition held, live record.
         unsafe { (*(self.io.record)(file)).set_failure(failure) };
     }
-    unsafe fn unsynchronized(&self, file: *mut c_void) -> bool {
+    pub(super) unsafe fn unsynchronized(&self, file: *mut c_void) -> bool {
         // SAFETY: live record, condition held.
         unsafe { (*(self.io.record)(file)).unsynchronized }
     }
     unsafe fn set_unsynchronized(&self, file: *mut c_void, unsynchronized: bool) {
         // SAFETY: live record, condition held.
         unsafe { (*(self.io.record)(file)).unsynchronized = unsynchronized };
+    }
+    pub(super) unsafe fn write_open(&self, file: *mut c_void) -> bool {
+        // SAFETY: live record, condition held.
+        unsafe { (*(self.io.record)(file)).write_open }
+    }
+    unsafe fn set_write_open(&self, file: *mut c_void, write_open: bool) {
+        // SAFETY: live record, condition held.
+        unsafe { (*(self.io.record)(file)).write_open = write_open };
     }
     unsafe fn record(&self, file: *mut c_void) -> Record {
         let held = self.lock();
@@ -361,6 +369,10 @@ impl Core {
             drop(held);
             // SAFETY: serial executor admits no new target read while waiting.
             unsafe { self.wait_file_read(key) };
+            let held = self.lock();
+            // SAFETY: the condition protects the scan across aliases.
+            unsafe { self.cancel_advice(Some(key)) };
+            drop(held);
             // SAFETY: affected reads retired; helper owns metadata lifecycle
             // guard and snapshots membership without the primary data monitor.
             unsafe { reader::read_operations::retire_handle(self.reader, old.handle) }
@@ -513,6 +525,7 @@ impl Core {
             if revoke {
                 self.set_revocation(file, crate::volume::RotorFSFileRevocationPending as u64);
                 crate::namespace::retire(self.ns(), reference);
+                self.cancel_advice(Some(reference.identifier));
             }
             revoke
         };
@@ -557,6 +570,12 @@ impl Core {
             let record = self.record(file);
             if record.facts.kind as u64 != protocol::TLShareItemTypeFile as u64 {
                 return Err(self.error(libc::EISDIR as u64));
+            }
+            if write {
+                let held = self.lock();
+                let key = self.file_reference(file).identifier;
+                self.cancel_advice(Some(key));
+                drop(held);
             }
             if record.handle != 0 && (!write || record.writable) {
                 return Ok(());
@@ -686,7 +705,11 @@ impl Core {
         unsafe {
             let held = self.lock();
             let previous = self.record_locked(file).handle;
+            let key = self.file_reference(file).identifier;
             self.set_handle(file, handle, writable);
+            if writable || previous != handle {
+                self.cancel_advice(Some(key));
+            }
             drop(held);
             if previous == 0 || previous == handle {
                 Ok(())
@@ -1088,6 +1111,8 @@ impl Core {
             // or after a resume. A read-only volume never writes, so it skips
             // Synchronize.
             let held = self.lock();
+            self.cancel_advice(Some(key));
+            self.set_write_open(file, false);
             let handle = self.record_locked(file).handle;
             let unsynchronized = self.unsynchronized(file);
             drop(held);
@@ -1439,6 +1464,7 @@ pub unsafe extern "C" fn RotorFSVolumePrepare(
     core: *const Core,
     item: *mut c_void,
     write: bool,
+    write_cache: bool,
     output: *mut *mut c_void,
     error: *mut NativeFailure,
 ) -> bool {
@@ -1474,6 +1500,13 @@ pub unsafe extern "C" fn RotorFSVolumePrepare(
         if failure.as_ref().is_some_and(|f| core.lost(file.object, f)) {
             return true;
         }
+        if failure.is_none() && (write || (write_cache && !core.read_only)) {
+            let held = core.lock();
+            let key = core.file_reference(file.object).identifier;
+            core.set_write_open(file.object, true);
+            core.cancel_advice(Some(key));
+            drop(held);
+        }
         *error = native_failure(failure);
         false
     }
@@ -1484,15 +1517,20 @@ pub unsafe extern "C" fn RotorFSVolumeCoherency(
     file: *mut c_void,
     requested: u32,
 ) -> u32 {
-    // SAFETY: caller lends live record/core; snapshot takes the condition.
-    let record = unsafe { (&*core).record(file) };
+    // SAFETY: caller lends live core and record; snapshot takes the condition.
+    let (read_only, record) = unsafe {
+        let core = &*core;
+        (core.read_only, core.record(file))
+    };
     if record.facts.kind as u64 != protocol::TLShareItemTypeFile as u64 {
         return crate::volume::RotorFSVolumeCacheNone as u32;
     }
     const READ: u64 = crate::volume::RotorFSVolumeCacheRead as u64;
     const WRITE: u64 = crate::volume::RotorFSVolumeCacheWrite as u64;
     match requested as u64 {
-        READ | WRITE => requested,
+        READ => READ as u32,
+        WRITE if read_only => READ as u32,
+        WRITE => WRITE as u32,
         _ => crate::volume::RotorFSVolumeCacheNone as u32,
     }
 }

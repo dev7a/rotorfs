@@ -882,8 +882,40 @@ object, so that a name an Agent left behind can be unlinked. Beyond that:
 - The app may read and write a folder the person chooses.
 - The Agent may make and accept network connections, read and write a folder
   the person chooses, keep app-scoped bookmarks, use the RotorFS identity
-  Keychain group, mount FSKit volumes, and open the RDMA device's user client,
-  `IORDMAFamilyUC`.
+  Keychain group, mount FSKit volumes, open the RDMA device's user client,
+  `IORDMAFamilyUC`, and read any path under `/Volumes/` through a read-only
+  temporary sandbox exception
+  (`com.apple.security.temporary-exception.files.absolute-path.read-only` for
+  `"/Volumes/"`). At the sandbox layer that exception covers every volume under
+  `/Volumes/`, not only RotorFS mounts: secondary internal volumes are not
+  TCC-gated, and once the person allows macOS's Network Volumes prompt
+  (`NSNetworkVolumesUsageDescription`), the TCC grant is recorded under
+  `RotorFS` (`com.dev7a.RotorFS`, covering the app and its embedded
+  `RotorFSAgent`) and covers all network volumes. Only the Agent's own checks
+  in `CoreRust/src/kernel_advice.rs` confine its strictly read-only opens to
+  its own `rotorfs` mounts (Read Only or Read & Write): before opening any
+  path, the worker checks `statfs`, opens the mount root strictly read-only,
+  verifies via `fstatfs` that the descriptor is a `rotorfs` mount matching its
+  own broker source and mount point, and opens child files strictly with
+  `O_RDONLY | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH`, re-verified by `fstatfs`,
+  device, inode and length. The read-ahead worker holds no open descriptor
+  while idle and never writes under `/Volumes/`. Separately, the FSKit
+  extension (`CoreRust/src/volume_reads.rs`) publishes read-ahead hints only
+  for files that this Mac does not have open for writing (tracked across
+  reconnects and handovers via a persistent per-file `write_open` flag,
+  including a `.readWriteWithCache` write-cache grant on a writable mount
+  without opening a writable server handle) and that have no buffered or
+  unsynchronized writes; `CoreRust/src/volume_backend.rs`,
+  `CoreRust/src/volume.rs`, `CoreRust/src/volume_names.rs`,
+  `CoreRust/src/reader.rs`, and `CoreRust/src/region.rs` withdraw any active
+  hint immediately on a local write-open, write, truncation, rename, removal,
+  revocation, unsolicited disconnect, or resume. macOS asks once for Network
+  Volumes access the first time a folder uses Thunderbolt RDMA (on connect,
+  reconnect or a faster-link upgrade; never over TCP) while **Read ahead in
+  large files** is on in **Settings → Advanced**; turning that switch off
+  pauses read-ahead on connected folders within about a second and skips the
+  worker and prompt on new RDMA sessions, and declining the prompt falls back
+  cleanly to ordinary reads.
 - The extension is the FSKit module. It may make network connections. It
   holds no IOKit user-client exception and opens no RDMA device: the Agent
   owns the queue pair of every RDMA lane, and the extension reaches it only
@@ -960,9 +992,11 @@ filesystem operations. It validates names and request sizes before it touches
 the file system. Server-issued handles keep open-unlink lifetime without
 accepting client paths outside the share root.
 
-The Agent holds the access grant for every share. A sandboxed process can read
-only what it was granted itself, so the Agent mints its own app-scoped
-bookmark for each shared folder. The folder comes from one of two places:
+The Agent holds the access grant for every share. Except for the Agent's
+read-only `/Volumes/` exception above (used only to issue kernel read-ahead on
+its own mounts), a sandboxed process can read only what it was granted itself,
+so the Agent mints its own app-scoped bookmark for each shared folder. The
+folder comes from one of two places:
 
 - The person chooses it in the Agent's own open panel.
 - The person selects it in Finder and chooses the **Share with RotorFS…**
@@ -1066,16 +1100,22 @@ suite checks the Swift log lines by the names of their values alone: it
 refuses a line that makes public a value whose name marks it as a path, a
 mount point, a name, a host, a URL or endpoint, an address, a fingerprint, a
 trust or team identifier, a secret, a message, or an error, its description or
-its user info. The log lines of the share server, the link watcher, the links
-and the Agent's relay come from the Rust core and carry only fixed stages and
-words, errnos, counters, and RDMA device names and numbers; code review checks
-them, and the core's own tests check that a relay's line names one rule and
-nothing of the hello. A link writes its counts at info under the category
-`link`, at most once a second while it is busy: `link_profile`, with the name
-of its RDMA device, the counts and times of its turns, naps, sleeps and wakes,
-and the counts of what held it polling, and `link_client_profile`, with how
-long the requests of the folders this Mac mounts waited for the Agent and for
-the serving Mac, in counts and nanoseconds.
+its user info. The log lines of the share server, the link watcher, the links, the Agent's
+relay and the kernel read-ahead worker come from the Rust core and carry only
+fixed stages and words, errnos, counters, and RDMA device names and numbers;
+code review checks them, and the core's own tests check that a relay's line
+names one rule and nothing of the hello. A link writes its counts at info under
+the category `link`, at most once a second while it is busy: `link_profile`,
+with the name of its RDMA device, the counts and times of its turns, naps,
+sleeps and wakes, and the counts of what held it polling, and
+`link_client_profile`, with how long the requests of the folders this Mac
+mounts waited for the Agent and for the serving Mac, in counts and nanoseconds.
+The kernel read-ahead worker logs lifecycle and counter lines under the same
+`link` category (`kernel_advice ready`, `kernel_advice scans=... calls=...
+last_calls=...`, and `kernel_advice disabled errno=...`), and the Agent logs
+`kernel_advice_start` and `kernel_advice_skip` with fixed access and reason
+words under `connection-health`, all with no file names, paths or mount
+points.
 
 ## Privacy
 
@@ -1111,14 +1151,17 @@ Mac reports.
 | Extension | User defaults | `1C8F.1` | **Use an extra processor core for small reads**, **Recheck missing items from other Macs** and **Watch for items other Macs remove**, from the RotorFS App Group. |
 | Extension | File timestamps | `C617.1` | The broker's socket and its folders in the RotorFS App Group container. |
 
-Three reads fall outside these reasons, and none of the values leaves the Mac.
+Four reads fall outside these reasons, and none of the values leaves the Mac.
 The app reads the system's folder color, `AppleIconAppearanceTintColor`, so
 that its folder tiles match Finder's folders. The Agent compares the device
 and inode of the installed `RotorFS.app`, of its own executable and of its own
-`Info.plist` with those it started from, to notice a replacement. And when the
+`Info.plist` with those it started from, to notice a replacement. When the
 Agent opens a session on a shared folder, it reads the type of the folder's
 volume with `fstatfs`, the call that also reports disk space, to check which
-file system it serves.
+file system it serves. And when the Agent drives kernel read-ahead on its own
+mounted volume under `/Volumes/`, it calls `statfs`, `fstatfs` and `fstat` to
+verify the mount type, source, mount point, device, inode and file length
+before advising.
 
 ## Configuration and reset
 

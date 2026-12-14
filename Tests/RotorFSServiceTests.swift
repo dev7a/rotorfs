@@ -5978,6 +5978,89 @@ private enum RotorFSServiceTests {
                         read == enabled,
                       "the extension's volumes see the small-reads switch the App wrote, apart from extra cores")
         }
+        // The App writes the read-ahead switch through UserDefaults; the Agent
+        // reads it from the same suite when a folder connects or resumes, and
+        // running workers poll it through CFPreferences so turning it off stops
+        // hints on connected folders right away.
+        let readAheadSuite = "com.dev7a.RotorFS.tests.read-ahead." + UUID().uuidString
+        let readAheadDefaults = UserDefaults(suiteName: readAheadSuite)!
+        defer { readAheadDefaults.removePersistentDomain(forName: readAheadSuite) }
+        try check(RotorFSReadAheadPreference.key != RotorFSSmallReadsPreference.key &&
+                    RotorFSReadAheadPreference.key != RotorFSFastReadsPreference.key &&
+                    RotorFSReadAheadPreference.isEnabled(in: readAheadDefaults) &&
+                    RotorFSReadAheadPreference.isEnabled(in: nil) &&
+                    RotorFSReadAheadPreference.isEnabled(inApplicationGroup: readAheadSuite) &&
+                    RotorFSReadAheadPreference.isEnabled(inApplicationGroup: nil) &&
+                    RotorFSReadAheadPreference.isEnabled(inApplicationGroup: ""),
+                  "read-ahead in large files is on unless the user turned it off")
+        for enabled in [false, true] {
+            RotorFSReadAheadPreference.setEnabled(enabled, in: readAheadDefaults)
+            try check(RotorFSReadAheadPreference.isEnabled(in: readAheadDefaults) == enabled &&
+                        RotorFSReadAheadPreference.isEnabled(inApplicationGroup: readAheadSuite)
+                            == enabled &&
+                        RotorFSSmallReadsPreference.isEnabled(in: readAheadDefaults),
+                      "the read-ahead switch round-trips through UserDefaults and CFPreferences apart from small reads")
+        }
+        // Truth table for the connection session's kernel read-ahead gate:
+        // a present Read Only or Read & Write mount over RDMA with the Settings
+        // switch on may start the worker; every other case returns a fixed skip
+        // reason word.
+        let readOnlyMount = TLMountRecord(
+            source: "rotorfs://\(UUID().uuidString.lowercased())",
+            fileSystemType: "rotorfs",
+            mountPoint: "/Volumes/Models",
+            readOnly: true)
+        let readWriteMount = TLMountRecord(
+            source: readOnlyMount.source,
+            fileSystemType: "rotorfs",
+            mountPoint: "/Volumes/Models",
+            readOnly: false)
+        try check(
+            RotorFSReadAheadStartGate.decision(
+                standingMount: .present(readOnlyMount),
+                transport: .rdma,
+                preferenceEnabled: true) == .start(readOnlyMount) &&
+            RotorFSReadAheadStartGate.decision(
+                standingMount: .present(readWriteMount),
+                transport: .rdma,
+                preferenceEnabled: true) == .start(readWriteMount) &&
+            RotorFSReadAheadStartGate.decision(
+                standingMount: .present(readOnlyMount),
+                transport: .rdma,
+                preferenceEnabled: false) == .skip(reason: "disabled_in_settings") &&
+            RotorFSReadAheadStartGate.decision(
+                standingMount: .present(readWriteMount),
+                transport: .rdma,
+                preferenceEnabled: false) == .skip(reason: "disabled_in_settings") &&
+            RotorFSReadAheadStartGate.decision(
+                standingMount: .present(readOnlyMount),
+                transport: .authenticatedTCP,
+                preferenceEnabled: true) == .skip(reason: "not_rdma") &&
+            RotorFSReadAheadStartGate.decision(
+                standingMount: .present(readWriteMount),
+                transport: .authenticatedTCP,
+                preferenceEnabled: true) == .skip(reason: "not_rdma") &&
+            RotorFSReadAheadStartGate.decision(
+                standingMount: .absent,
+                transport: .rdma,
+                preferenceEnabled: true) == .skip(reason: "no_standing_mount") &&
+            RotorFSReadAheadStartGate.decision(
+                standingMount: .unavailable("mount table busy"),
+                transport: .rdma,
+                preferenceEnabled: true) == .skip(reason: "no_standing_mount"),
+            "the kernel read-ahead start gate accepts Read Only and Read & Write RDMA mounts and enforces transport, mount, and Settings preference with fixed skip reasons")
+        let sessionSource = try flattenedSource("Agent/RotorFSConnectionSession.swift")
+        let adviceGateSlice = sourceSlice(
+            sessionSource,
+            from: "RotorFSReadAheadStartGate.decision(",
+            through: "func reportAdministrativeStop()")
+        try check(
+            adviceGateSlice.contains("preferenceEnabled: RotorFSReadAheadPreference.isEnabled()") &&
+            adviceGateSlice.contains("if broker.startKernelAdvice(on: record)") &&
+            adviceGateSlice.contains("kernel_advice_start") &&
+            adviceGateSlice.contains("access=\\(access, privacy: .public)") &&
+            adviceGateSlice.contains("kernel_advice_skip"),
+            "the connection session consults RotorFSReadAheadPreference through the start gate and logs start with access only when accepted")
         // The App writes the folder-updates switch through UserDefaults; the
         // extension's volumes read it through CFPreferences, from the same
         // suite, under the key Core/RotorFSCore.h names.

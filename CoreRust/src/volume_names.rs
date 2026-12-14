@@ -634,6 +634,11 @@ pub unsafe extern "C" fn RotorFSVolumeSetAttributes(
                     // The truncation goes through the handle, so the file may
                     // change on the server whatever the request's outcome.
                     core.set_unsynchronized(file.pointer(), true);
+                    // Defensive: `open_file(true)` above already withdrew any
+                    // active hint behind `RotorFSVolumeReadBarrierAll`, and
+                    // `unsynchronized` keeps hints suppressed across resume
+                    // until close.
+                    core.cancel_advice(Some(file.reference.identifier));
                     drop(held);
                     let mut input = Input::new(
                         Request {
@@ -875,6 +880,9 @@ pub unsafe extern "C" fn RotorFSVolumeRemoveItem(
                 let path = core.child_path(&parent, name)?;
                 core.flush_before(file.pointer())?;
                 let (_, canonical) = core.named_authority(&file, &parent, name)?;
+                let held = core.lock();
+                core.cancel_advice(Some(file.reference.identifier));
+                drop(held);
                 let flags = if core.record(file.pointer()).facts.kind as u64
                     == protocol::TLShareItemTypeDirectory as u64
                 {
@@ -902,6 +910,7 @@ pub unsafe extern "C" fn RotorFSVolumeRemoveItem(
                     parent.reference,
                 );
                 core.unlink_facts(&file);
+                core.cancel_advice(Some(file.reference.identifier));
                 core.set_observed(parent.pointer(), 0);
                 drop(held);
                 core.invalidate_views();
@@ -966,6 +975,18 @@ pub unsafe extern "C" fn RotorFSVolumeRenameItem(
                         Err(error) => return Err(error),
                     }
                 }
+                let directory = core.record(file.pointer()).facts.kind as u64
+                    == protocol::TLShareItemTypeDirectory as u64;
+                let held = core.lock();
+                if directory {
+                    core.cancel_advice(None);
+                } else {
+                    core.cancel_advice(Some(file.reference.identifier));
+                }
+                if let Some(old) = &replaced {
+                    core.cancel_advice(Some(old.reference.identifier));
+                }
+                drop(held);
                 let attributes = core.attribute_request(Input::new(
                     Request {
                         operation: protocol::TLShareOperationRename,
@@ -999,6 +1020,14 @@ pub unsafe extern "C" fn RotorFSVolumeRenameItem(
                     && old.pointer() != file.pointer()
                 {
                     core.unlink_facts(old);
+                }
+                if directory {
+                    core.cancel_advice(None);
+                } else {
+                    core.cancel_advice(Some(file.reference.identifier));
+                }
+                if let Some(old) = &replaced {
+                    core.cancel_advice(Some(old.reference.identifier));
                 }
                 core.set_observed(from.pointer(), 0);
                 core.set_observed(to.pointer(), 0);

@@ -32,6 +32,8 @@
 	<string>Copyright © 2026 Alessandro Bologna / Dev7A</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>RotorFS uses your local network, including Thunderbolt cables between your Macs, to find your other Macs, pair with them, and share folders between them.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>RotorFS reads ahead in large files on the folders it opens over Thunderbolt, so apps can load them faster. Folders still work if you don’t allow this.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>CFBundleDocumentTypes</key>

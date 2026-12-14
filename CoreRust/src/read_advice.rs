@@ -330,7 +330,7 @@ impl Advice {
 /// Asks the kernel to start reading `bytes` at `offset` of `descriptor`. It
 /// returns once the reads are queued, false if the kernel refused; a refusal
 /// only loses the head start.
-fn advise(descriptor: c_int, offset: u64, bytes: u64) -> bool {
+pub(crate) fn advise(descriptor: c_int, offset: u64, bytes: u64) -> bool {
     let advice = libc::radvisory {
         ra_offset: offset as libc::off_t,
         ra_count: bytes as c_int,

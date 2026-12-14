@@ -554,7 +554,8 @@ final class RotorFSRemoteVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteH
             items: [item], readBarrier: UInt32(RotorFSVolumeReadBarrierFiles),
             rejected: { reply(nil, $0.error) }
         ) { [self] in
-            prepare(item, write: modes.contains(.write)) { file, failure in
+            prepare(item, write: modes.contains(.write), writeCache: mode == .readWriteWithCache) {
+                file, failure in
                 reply(
                     failure.code != 0
                         ? nil : FSOpenItemResult(grantedCoherency: self.coherency(file, mode)),
@@ -571,7 +572,9 @@ final class RotorFSRemoteVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteH
             items: [item], readBarrier: UInt32(RotorFSVolumeReadBarrierFiles),
             rejected: { reply(nil, $0.error) }
         ) { [self] in
-            prepare(item, write: mode == .readWriteWithCache) { file, failure in
+            prepare(
+                item, write: mode == .readWriteWithCache, writeCache: mode == .readWriteWithCache
+            ) { file, failure in
                 reply(
                     failure.code != 0
                         ? nil : FSUpgradeItemResult(grantedCoherency: self.coherency(file, mode)),
@@ -600,12 +603,12 @@ final class RotorFSRemoteVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteH
     /// revocation's failure; otherwise it runs once the operation's fences
     /// retired, with the file (when there is one) and the open's failure.
     private func prepare(
-        _ item: FSItem, write: Bool,
+        _ item: FSItem, write: Bool, writeCache: Bool,
         _ completion: @escaping (UnsafeMutableRawPointer?, RotorFSVolumeFailure) -> Void
     ) -> (() -> Void)? {
         var file: UnsafeMutableRawPointer?
         var failure = RotorFSVolumeFailure()
-        if RotorFSVolumePrepare(core, Self.pointer(item), write, &file, &failure) {
+        if RotorFSVolumePrepare(core, Self.pointer(item), write, writeCache, &file, &failure) {
             revoke(item, file!) { completion(file, $0) }
             return nil
         }

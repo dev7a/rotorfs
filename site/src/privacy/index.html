@@ -11,7 +11,7 @@
 <main id="main" class="wrap doc">
   <header class="doc-head">
     <h1>Privacy policy</h1>
-    <p>Effective December 12, 2026. This policy covers the RotorFS app and this website.</p>
+    <p>Effective December 14, 2026. This policy covers the RotorFS app and this website.</p>
   </header>
   <nav class="toc" aria-label="On this page">
     <p class="toc-title">On this page</p>
@@ -59,7 +59,8 @@
   <li><strong>Local network</strong>, to find and connect to your other Macs.</li>
   <li><strong>Notifications</strong>, optional, to tell you when a Mac asks to pair with this one or a connection is interrupted. They come from your Mac, not from a server, and show the names of the Macs and folders involved. Depending on your notification settings, macOS keeps them in Notification Center and shows them on the lock screen. RotorFS removes a pairing request’s notification once the request ends.</li>
   <li><strong>Login Items and File System Extensions</strong>, to share folders in the background and show other Macs’ folders in Finder.</li>
-  <li><strong>Folders you choose</strong>: RotorFS can reach only the folders you share, and a paired Mac can reach only what is inside them.</li>
+  <li><strong>Network Volumes</strong>, optional, asked once the first time a folder uses Thunderbolt RDMA (on connect, reconnect or a faster-link upgrade; never over TCP). RotorFS uses it only to read ahead in large files on its own mounted volumes so apps can load them faster. Read-ahead only reads from those volumes. You can turn read-ahead and this prompt off in <strong>Settings → Advanced</strong>, and folders keep working normally if you decline.</li>
+  <li><strong>Folders you choose</strong>: to share files with another Mac, RotorFS uses only the folders you share, and a paired Mac can reach only what is inside them. Beyond those folders, RotorFS’s background service holds a read-only sandbox exception for <code>/Volumes/</code> solely to read ahead on its own mounted volumes as described above, and checks each mount’s identity before opening any file there.</li>
 </ul>
 
 <h2 id="delete">Deleting your data</h2>

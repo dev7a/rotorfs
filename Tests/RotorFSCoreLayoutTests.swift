@@ -868,6 +868,17 @@ func coreLayoutFailures() -> Int {
     check("TLRegionHead.ring", MemoryLayout<TLRegionHead>.offset(of: \.ring), 128)
     check("TLRegionHead.seats", MemoryLayout<TLRegionHead>.offset(of: \.seats), 1152)
     check("TLRegionHead.cells", MemoryLayout<TLRegionHead>.offset(of: \.cells), 7296)
-    check("TLRegionHead.reserved", MemoryLayout<TLRegionHead>.offset(of: \.reserved), 12232)
+    check("TLRegionHead.reservedCells", MemoryLayout<TLRegionHead>.offset(of: \.reservedCells), 12232)
+    check("TLRegionHead.adviceEnable", MemoryLayout<TLRegionHead>.offset(of: \.adviceEnable), 12288)
+    check("TLRegionHead.reservedAdviceEnable", MemoryLayout<TLRegionHead>.offset(of: \.reservedAdviceEnable), 12292)
+    check("TLRegionHead.adviceSequence", MemoryLayout<TLRegionHead>.offset(of: \.adviceSequence), 12416)
+    check("TLRegionHead.reservedAdviceSequence", MemoryLayout<TLRegionHead>.offset(of: \.reservedAdviceSequence), 12420)
+    check("TLRegionHead.adviceFile", MemoryLayout<TLRegionHead>.offset(of: \.adviceFile), 12424)
+    check("TLRegionHead.adviceSize", MemoryLayout<TLRegionHead>.offset(of: \.adviceSize), 12432)
+    check("TLRegionHead.adviceOffset", MemoryLayout<TLRegionHead>.offset(of: \.adviceOffset), 12440)
+    check("TLRegionHead.adviceIssuedNS", MemoryLayout<TLRegionHead>.offset(of: \.adviceIssuedNS), 12448)
+    check("TLRegionHead.advicePathLength", MemoryLayout<TLRegionHead>.offset(of: \.advicePathLength), 12456)
+    check("TLRegionHead.advicePath", MemoryLayout<TLRegionHead>.offset(of: \.advicePath), 12464)
+    check("TLRegionHead.reserved", MemoryLayout<TLRegionHead>.offset(of: \.reserved), 13488)
     return failures
 }

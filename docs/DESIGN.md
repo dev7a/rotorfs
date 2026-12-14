@@ -66,10 +66,14 @@ invitation under `Other Macs`.
    also its context menu.
 4. **Controls express state where a control exists.** A shared folder that is
    running is an on switch, not a pill beside a button.
-5. **The app does not explain itself inline.** One footer sentence per surface,
-   and only where the behavior is not otherwise visible. Longer explanations
-   are `.help()` tooltips or are removed. The first-run welcome and the setup
-   items' purposes are the exception, and they withdraw once they are done.
+5. **The app stays brief about itself.** Outside Settings, surfaces carry at
+   most one footer sentence, and only where the behavior is not otherwise
+   visible; longer explanations are `.help()` tooltips or are removed. The
+   first-run welcome and the setup items' purposes withdraw once they are
+   done. In Settings, related switches share grouped cards, with a few short
+   description sentences inline under each switch's title; only Connections'
+   Thunderbolt ports card uses a section-wide footer, because one explanation
+   covers every port row.
 6. **Destructive and pairing-changing actions are confirmed in a system alert**
    with the standard button layout, and the window presents one flow at a time.
    The [decision sheet](#request) is the one exception, and carries its own
@@ -2865,7 +2869,7 @@ The alert is macOS's own and stands until it is answered, so the request waits
 half an hour before it gives up. Giving up is that request's own answer rather
 than a service that went away: the card's `Turn On…`, disabled while the
 request runs, is available again, so the person can ask again. The offer, the
-switch's footer and the rest of the app stay exactly as they were, so an alert
+switch's detail and the rest of the app stay exactly as they were, so an alert
 nobody answered never blacks out the service or badges the menu bar.
 
 The Agent's reply carries the answer the user gave, and only the status it
@@ -3042,36 +3046,42 @@ windows: the four panes are toolbar items, labeled and drawn with `gearshape`,
 titled after the pane in front rather than after the app. Settings reopens on
 the pane it was last left on, saved as `RotorFSSettingsPane`.
 
-Each switch is a section of its own with one or two short sentences under it as
-the section's footer: what the switch does, and what it costs or what turning
-it off leaves. The three panes of switches are one store-free view
-(`RotorFSAppSettingsView`), handed the pane it draws; General takes the one fact
-it cannot know, what macOS has answered about notifications, and the view that
-joins the panes reads that from the store's snapshot.
+All three switch panes group related switches inside `.formStyle(.grouped)`
+`Section` cards, with a few short sentences per switch rendered inline under
+its title in secondary `.subheadline` text (`switchLabel`): what the switch
+does, and what it costs or what turning it off leaves. Only Connections'
+Thunderbolt ports card uses a section-wide footer, because one explanation
+covers every port row. The three panes of switches are one store-free view
+(`RotorFSAppSettingsView`), handed the pane it draws; General takes the one
+fact it cannot know, what macOS has answered about notifications, and the view
+that joins the panes reads that from the store's snapshot.
 
 ### General
 
-- **Open at login**, footer
+One grouped card for the app's own switches; dynamic login-item and
+notification states sit inline under their switch's title.
+
+- **Open at login**, detail
   `Shared folders and connections keep running even when RotorFS isn't open.`
-  The switch's own problems take that footer's place, under the switch they
-  are about: while macOS has not approved the login item, RFS-156 and
+  The switch's own problems take that detail's place, inline under the switch
+  they are about: while macOS has not approved the login item, RFS-156 and
   `Open Login Items Settings…`; after a change that did not take,
   `RotorFS couldn’t change its login item. Try again, or allow it in Login Items Settings.`
   behind the warning glyph, with the same button. The system's own
   description of the failure is not shown: it is not written for this pane.
-- **Show in menu bar**, footer `With it off, RotorFS stays in the Dock.` The
+- **Show in menu bar**, detail `With it off, RotorFS stays in the Dock.` The
   switch is the menu bar item's `isInserted`, saved as `showsMenuBarExtra`, on
   until the user turns it off. With it off the app keeps its Dock icon whatever
   is on screen, since the Dock is then the one way back to RotorFS; the item's
   label stays alive while it is out, so the window a launch or a pairing
   request asks for still opens.
-- **Show notifications**, footer
+- **Show notifications**, detail
   `When another Mac asks to pair with this one or a connection is interrupted.`
   The switch is the preference the Agent reads, and it is on until somebody
   turns it off — so on a fresh install turning it on is not a press anyone
   makes, and a switch that only asked when it was turned on would never reach
   macOS at all.
-- While macOS has never been asked, that footer is replaced by
+- While macOS has never been asked, that detail is replaced by
   `macOS has not been asked to allow RotorFS notifications yet.` and a
   `Turn On…` button, the same store call This Mac's offer presses and the same
   word its button uses. Turning the switch on presses it too. The store holds
@@ -3079,35 +3089,39 @@ joins the panes reads that from the store's snapshot.
   answer at all until a reply carries one, so nothing in Settings asks before
   the Agent has said what macOS answered. The press also turns the switch on,
   since `Turn On…` means notifications on and the Agent reads the switch before
-  it publishes; pressed above a switch somebody had turned off, the footer
+  it publishes; pressed under a switch somebody had turned off, the button
   moves that switch, which is why Settings reads the preference back after the
   press.
-- While macOS has denied RotorFS notifications, the footer is replaced instead
-  by `Notifications are turned off for RotorFS in System Settings.` and an
-  `Open System Settings…` button that opens the Notifications pane. The
-  switch itself does not move: it is the user's own preference, and it
-  applies again the moment the denial is lifted. The Agent posts the
-  notifications, so the system authorizes its bundle and not the app's;
-  the app learns the denial from `notificationAuthorization` in the
+- While macOS has denied RotorFS notifications, the detail is replaced instead
+  by `Notifications are turned off for RotorFS in System Settings.` inside the
+  switch's label, with an `Open System Settings…` button that opens the
+  Notifications pane and the `RFS-140` report chip sitting next to that
+  button, outside the **Show notifications** switch, so VoiceOver reaches the
+  two separately. The switch itself does not move: it is the user's own
+  preference, and it applies again the moment the denial is lifted. The Agent
+  posts the notifications, so the system authorizes its bundle and not the
+  app's; the app learns the denial from `notificationAuthorization` in the
   service status and knows nothing about it until a reply carries one.
 
 ### Connections
 
-How a folder from another Mac is reached and kept, each switch on by default.
+One grouped card for how a folder from another Mac is reached and kept (each
+switch on by default), followed by the Thunderbolt ports card when ports are
+present.
 
-- **Reconnect folders automatically**, footer
+- **Reconnect folders automatically**, detail
   `When a connection ends and the folder is still in Finder, RotorFS reconnects it. With this off, folders wait for you to click Reconnect.`
   The switch is the preference the Agent reads at every attempt, described in
   [Automatic reconnect](SECURITY.md#automatic-reconnect): within seconds, then
   less often for an hour, and again whenever a cable or network comes back.
-- **Upgrade connections automatically**, footer
+- **Upgrade connections automatically**, detail
   `When a faster link to a Mac comes up, RotorFS upgrades the connection to each of its folders. Apps using a folder pause for a few seconds. With this off, click Use Faster Link on the folder.`
   The switch is the preference the Agent reads before every look and again
   before it upgrades a folder's connection. It is a switch of its own, not
   part of the reconnect one, because it has a cost of its own: apps using a
   folder wait while RotorFS upgrades its connection, which nothing has asked
   for.
-- **Use multiple Thunderbolt links**, footer
+- **Use multiple Thunderbolt links**, detail
   `Folders from a Mac on more than one Thunderbolt cable use up to four of them at once. Applies after you eject and connect again.`
   In [Multiple Thunderbolt links](#multiple-thunderbolt-links).
 - **Thunderbolt ports RotorFS can use**, a section with one switch for each
@@ -3231,27 +3245,36 @@ How a folder from another Mac is reached and kept, each switch on by default.
 
 ### Advanced
 
-What a folder costs this Mac's processor and the other Mac's, each switch on by
-default.
+Two grouped cards — **Read speed** above and **Folders and network** below —
+for what a folder costs this Mac's processor and the other Mac's, each switch
+on by default.
 
-- **Use extra processor cores for shared folders**, footer
+**Read speed**
+
+- **Use extra processor cores for shared folders**, detail
   `Other Macs read this Mac’s folders faster. Uses up to two more processor cores for each Thunderbolt link while they read.`
   In [Extra processor cores for shared folders](#extra-processor-cores-for-shared-folders).
-- **Use an extra processor core for small reads**, footer
+- **Use an extra processor core for small reads**, detail
   `About 10% faster when an app reads a folder on another Mac in many small pieces. Uses one more processor core for each such folder.`
   In [Extra processor core for small reads](#extra-processor-core-for-small-reads).
-- **Recheck missing items from other Macs**, footer
+- **Read ahead in large files**, detail
+  `Faster memory-mapped reads over Thunderbolt RDMA. Uses processor time and asks once for Network Volumes. Starts on connect.`
+  In [Read ahead in large files](#read-ahead-in-large-files).
+
+**Folders and network**
+
+- **Recheck missing items from other Macs**, detail
   `Finds an item another Mac adds after an app has looked for it, within seconds, except at the top level of a shared folder. Takes a little extra work on both Macs.`
-  Below macOS 27.2 the switch is off and disabled, and its footer begins
+  Below macOS 27.2 the switch is off and disabled, and its detail begins
   `Requires macOS 27.2 or later.` In
   [New items from other Macs](#new-items-from-other-macs).
-- **Look for paired Macs on the network**, footer
+- **Watch for items other Macs remove**, detail
+  `Forgets an item another Mac deletes, moves or replaces within about 5 seconds, so its name can be used again. Checks every 5 seconds while a folder is connected.`
+  In [Items other Macs remove](#items-other-macs-remove).
+- **Look for paired Macs on the network**, detail
   `Looks on Ethernet or Wi-Fi once a minute, which may wake a sleeping Mac.`
   The switch is the preference the app reads before each look, described
   under [A paired Mac](#a-paired-mac).
-- **Watch for items other Macs remove**, footer
-  `Forgets an item another Mac deletes, moves or replaces within about 5 seconds, so its name can be used again. Checks every 5 seconds while a folder is connected.`
-  In [Items other Macs remove](#items-other-macs-remove).
 
 ### Status
 
@@ -3323,7 +3346,7 @@ on this Mac as the serving Mac. When another Mac reads a folder this Mac
 shares, each Thunderbolt link's read lane prepares the data it sends (the file
 read, the copy into the message and its checksum) on up to two more processor
 cores beside its own thread. Off, the lane's thread prepares every message
-itself; the messages on the wire are the same either way. The footer says what
+itself; the messages on the wire are the same either way. The detail says what
 the switch costs and when: the cores, and only while another Mac reads. It is
 one switch, not a core count or a per-link setting.
 
@@ -3347,7 +3370,7 @@ read instead of ending, so the next read finds it awake and wakes nothing.
 Off, the drain ends as soon as it runs out of reads. One read alone never makes it spin; the 1 MiB callbacks
 of a large read, which arrive close together, make it spin once at the end of
 each burst. Each mounted folder has its own drain, so each folder an app
-reads this way can keep one core busy. The footer names the cost and when it
+reads this way can keep one core busy. The detail names the cost and when it
 applies: one more core for each such folder, while its small reads stream in.
 It is a separate switch from
 `Use extra processor cores for shared folders`, because the two trade-offs
@@ -3362,9 +3385,35 @@ or so later, with no eject or new Connect. The service tests check that the
 extension's read, through CFPreferences, sees what the App writes through
 UserDefaults, and the volume tests check that the volume reads it.
 
+### Read ahead in large files
+
+Advanced's third switch, `Read ahead in large files`, on by default, acts on
+this Mac as the one that connects to another Mac's **Read Only** folders, or
+**Read & Write** folders for files your Mac doesn't have open for writing,
+over Thunderbolt RDMA. When an app scans a large memory-mapped or cached file
+sequentially, the extension detects the scan (only while this Mac does not
+have the file open for writing and it has no buffered or unsynchronized
+writes) and the Agent's read-ahead worker asks macOS (`F_RDADVISE`) to bring
+upcoming blocks in parallel, avoiding macOS's serialized one-megabyte page-in
+path. The first time a folder uses Thunderbolt RDMA (on connect, reconnect or
+a faster-link upgrade; never over TCP), macOS asks once for Network Volumes
+access; declining leaves folders working normally without read-ahead, and
+turning the switch off skips both the worker and the prompt.
+
+The App writes the switch to the App Group suite under `readAhead`
+(`RotorFSReadAheadPreference` in `Service/RotorFSServiceProtocol.swift`). The
+Agent checks it through `RotorFSReadAheadStartGate` when a folder connects or
+resumes, and a running worker polls `isEnabled(inApplicationGroup:)` via
+`CFPreferencesAppSynchronize` about once a second. Turning the switch off
+therefore pauses read-ahead hints on connected folders within about a second;
+turning it back on resumes within about a second on folders whose worker is
+already running, and takes effect on connect or resume for folders connected
+while it was off. The service tests check the App Group round-trip and the
+start gate's truth table.
+
 ### New items from other Macs
 
-Advanced's third switch, `Recheck missing items from other Macs`, on by default
+Advanced's fourth switch, `Recheck missing items from other Macs`, on by default
 from macOS 27.2 (off and disabled below it, where macOS keeps the missed name
 through the clear), acts on this Mac as the one that connects to another
 Mac's folders. macOS keeps a lookup that missed and does not ask RotorFS about
@@ -3374,9 +3423,9 @@ that misses in a folder below the top level has the volume check the serving
 Mac's change journal, and clear that folder's cached names once a name may
 have appeared there. At the top level of the shared folder macOS refuses the
 clear (FB25077250), so there the remedy stays an eject and a new Connect; the
-footer says the top level is the exception.
+detail says the top level is the exception.
 
-The footer says what the switch fixes, where it cannot, and that it costs a
+The detail says what the switch fixes, where it cannot, and that it costs a
 little extra work on both Macs. The work is this Mac's checks for ten minutes
 after a lookup that missed; the serving Mac's watch of the shared folder, which
 runs until ten minutes after the last check from any Mac, so turning the switch
@@ -3401,7 +3450,7 @@ the extension's own reader.
 
 ### Items other Macs remove
 
-Advanced's fourth switch, `Watch for items other Macs remove`, on by default,
+Advanced's fifth switch, `Watch for items other Macs remove`, on by default,
 acts on this Mac as the one that connects to another Mac's folders. macOS
 also keeps the item it found at a name, and asks RotorFS nothing about that
 name before it makes a folder or a symbolic link there, so once the serving
@@ -3414,7 +3463,7 @@ every 5 seconds for as long as it is connected, and has macOS forget each
 item it holds where the journal says one went away, once the serving Mac
 confirms it is gone and unless an app here still has it open.
 
-The footer says what the switch fixes and what it costs: a check every 5
+The detail says what the switch fixes and what it costs: a check every 5
 seconds while a folder from another Mac is connected. The serving Mac watches
 the shared folder for as long as a Mac checks, which is a little work on both
 Macs. It is a separate switch
@@ -3744,11 +3793,12 @@ Every user-facing sentence cited above, quoted from the source.
 | | `Use multiple Thunderbolt links` (on by default) / `Folders from a Mac on more than one Thunderbolt cable use up to four of them at once. Applies after you eject and connect again.` |  |
 | | section `Thunderbolt ports RotorFS can use`, one switch a port named by its place, such as `Back, far left`, or `Port 3` (each on by default), `Cable connected` beside a port that has one / `A cable carries folders only if both Macs have its port on. With a port off, RotorFS leaves its cable to other apps, and still finds and pairs with Macs on it.` |  |
 | Folder row, every cable to its Mac on a port that is off | `The cable is on a Thunderbolt port that is off for RotorFS in Settings.`, or, where each such port is the other Mac's, `The cable is on a Thunderbolt port that is off for RotorFS on the other Mac.` |  |
-| Advanced | `Use extra processor cores for shared folders` (on by default) / `Other Macs read this Mac’s folders faster. Uses up to two more processor cores for each Thunderbolt link while they read.` |  |
+| Advanced | section `Read speed`: `Use extra processor cores for shared folders` (on by default) / `Other Macs read this Mac’s folders faster. Uses up to two more processor cores for each Thunderbolt link while they read.` |  |
 | | `Use an extra processor core for small reads` (on by default) / `About 10% faster when an app reads a folder on another Mac in many small pieces. Uses one more processor core for each such folder.` |  |
-| | `Recheck missing items from other Macs` (on by default) / `Finds an item another Mac adds after an app has looked for it, within seconds, except at the top level of a shared folder. Takes a little extra work on both Macs.`; below macOS 27.2 off and disabled, the footer starting `Requires macOS 27.2 or later.` |  |
-| | `Look for paired Macs on the network` (on by default) / `Looks on Ethernet or Wi-Fi once a minute, which may wake a sleeping Mac.` |  |
+| | `Read ahead in large files` (on by default) / `Faster memory-mapped reads over Thunderbolt RDMA. Uses processor time and asks once for Network Volumes. Starts on connect.` |  |
+| | section `Folders and network`: `Recheck missing items from other Macs` (on by default) / `Finds an item another Mac adds after an app has looked for it, within seconds, except at the top level of a shared folder. Takes a little extra work on both Macs.`; below macOS 27.2 off and disabled, the detail starting `Requires macOS 27.2 or later.` |  |
 | | `Watch for items other Macs remove` (on by default) / `Forgets an item another Mac deletes, moves or replaces within about 5 seconds, so its name can be used again. Checks every 5 seconds while a folder is connected.` |  |
+| | `Look for paired Macs on the network` (on by default) / `Looks on Ethernet or Wi-Fi once a minute, which may wake a sleeping Mac.` |  |
 | Connect, links disagree about the folder or access | `The Thunderbolt links could not connect to the same folder with the same access.` / `Check the Thunderbolt links, or turn off “Use multiple Thunderbolt links” in Settings → Connections, then connect again.` | RFS-215 |
 | Reconnect, links inconsistent | the Connect sentence / `Check the Thunderbolt links. To change the multi-link setting, eject the folder in Finder, change “Use multiple Thunderbolt links” in Settings → Connections, then connect again.` | RFS-215 |
 | Reconnect, original mount policy unavailable | `The mounted folder's original multi-link settings are unavailable. Eject it in Finder, then Connect again.` | RFS-138 |
@@ -4204,7 +4254,7 @@ own: VoiceOver reads its four cells, Folder, Mac, Access and Link.
 | `App/UI/RotorFSMenuBarView.swift` | the menu bar extra, the menu bar item's glyph and its badge, the pairing request line, the height measurement, the action rows and footer buttons that light under the pointer, and the headers and placeholders |
 | `App/UI/RotorFSPerformanceView.swift` | the display state's dot and name, the Monitoring state line (`linkTitle(named:)`), the history geometry the Monitoring chart plots from, the link's colors (`RotorFSLinkColors`) and the environment value that hands them out, and the sparkline |
 | `Shared/RotorFSPerformanceModel.swift` | the shared performance reducer and app-side presentation model, and the three-significant-digit number format (`threeDigits`); the Agent owns sampling, per-Mac attribution and retained history, while the app polls its projections |
-| `App/UI/RotorFSAppSettingsView.swift` | Settings' General, Connections and Advanced panes, store-free, their footers, and the menu bar's Settings item |
+| `App/UI/RotorFSAppSettingsView.swift` | Settings' General, Connections and Advanced panes, store-free, their switch details and Thunderbolt ports footer, and the menu bar's Settings item |
 | `App/UI/RotorFSPortsView.swift` | the Macs view (`RotorFSPortsView`): its reading of the store — every Mac it lists with its cables, its line and its rates, this Mac's ports and switches, setup and an unavailable service — the open Mac's panel and the selection it sets, the refresh indicator, the stage value the View menu reads, and the sidebar (`RotorFSPortsSidebar`) with This Mac's card, `Ports` and `Other Macs` |
 | `App/Ports/PortsTopology.swift` | what the stage draws, from the registry's ports, the switches, the scan's links and what the Macs view says of each Mac (`PortsMacState`, the line under its name) |
 | `App/Ports/PortsPageView.swift`, `PortsStageView.swift`, `PortsStageModel.swift` | the page of the Macs view — the stage under the floating sidebar, the port and `Other Macs` rows — the stage's pointer and keys, its labels, the docked panels (`PortsPanel`, `PortsPortPanel`) and the port words (`PortsCopy`), the legend and the two buttons, and the description and the open Mac or port they all read |
@@ -4298,7 +4348,7 @@ Service layer and does four things:
    one cable and with two, the decision sheet's refusal, Share a Folder's failure,
    the Mac details popover with and without its line about an unused cable or
    a wired link, the menu bar extra's request row under a long name, folder
-   rows in their states, Settings' Notifications footer under each answer
+   rows in their states, Settings' Notifications detail under each answer
    macOS can give, the Status pane over failed, waiting and still-being-read
    items, and Monitoring's sessions card while its session truth is stale.
    For review, in both appearances: the panel of a Mac online and of one away

@@ -446,6 +446,8 @@ fn steps(
 
 /// Where an attachment is.
 struct State {
+    /// Cancellation belongs to the Agent, outside the shared region.
+    advice: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The attachment holds its link: it was not detached.
     held: bool,
     /// The region's name is still linked.
@@ -538,6 +540,7 @@ impl Attachment {
             name: name.to_owned(),
             writes,
             state: Mutex::new(State {
+                advice: None,
                 held: true,
                 linked: true,
                 bound: None,
@@ -553,6 +556,14 @@ impl Attachment {
     /// slab.
     pub(crate) fn writes(&self) -> bool {
         self.writes
+    }
+    #[cfg(test)]
+    pub(crate) fn advice_stop(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .advice
+            .clone()
     }
     /// The length of the region, which the extension maps it with.
     pub(crate) fn region_bytes(&self) -> usize {
@@ -731,6 +742,10 @@ impl Attachment {
     /// link's thread, as `links::Handle::detach` does.
     pub(crate) fn detach(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(stop) = state.advice.take() {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            self.region.advice_enable(false);
+        }
         let channel = state.bound.take();
         // No channel was ever made: the extension that mapped the region
         // learns here that none will be.
@@ -1087,6 +1102,100 @@ pub unsafe extern "C" fn RotorFSLinkWake(folder: *const Attachment) {
     if let Some(attachment) = unsafe { folder.as_ref() } {
         attachment.link.wake();
     }
+}
+
+#[cfg(test)]
+pub(crate) type AdviceStarter = fn(
+    std::sync::Weak<Region>,
+    &CStr,
+    &CStr,
+    Arc<std::sync::atomic::AtomicBool>,
+    Option<crate::kernel_advice::AdviceEnabled>,
+) -> bool;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ADVICE_STARTER: std::cell::Cell<Option<AdviceStarter>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct AdviceStarterGuard(Option<AdviceStarter>);
+
+#[cfg(test)]
+impl AdviceStarterGuard {
+    pub(crate) fn install(starter: AdviceStarter) -> Self {
+        let previous = TEST_ADVICE_STARTER.with(|cell| cell.replace(Some(starter)));
+        Self(previous)
+    }
+}
+
+#[cfg(test)]
+impl Drop for AdviceStarterGuard {
+    fn drop(&mut self) {
+        TEST_ADVICE_STARTER.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Starts the Agent's worker after the mount is confirmed. All filesystem
+/// calls happen on the worker thread, including checking for access.
+///
+/// # Safety
+/// The caller lends a live attachment and terminated strings for this call.
+/// `read_ahead`, when `Some`, must remain valid to call from any thread for
+/// the lifetime of the process.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn RotorFSLinkStartAdvice(
+    folder: *const Attachment,
+    path: *const c_char,
+    source: *const c_char,
+    read_ahead: Option<crate::kernel_advice::AdviceEnabled>,
+) -> bool {
+    if folder.is_null() || path.is_null() || source.is_null() {
+        return false;
+    }
+    // SAFETY: the caller's attachment and strings stay live through start.
+    let (folder, path, source) =
+        unsafe { (&*folder, CStr::from_ptr(path), CStr::from_ptr(source)) };
+    if path.to_bytes().is_empty() || source.to_bytes().is_empty() {
+        return false;
+    }
+    let mut state = folder.state.lock().unwrap_or_else(PoisonError::into_inner);
+    if folder.writes
+        || state.bound.is_none()
+        || !state.held
+        || state.failed != 0
+        || state.advice.is_some()
+    {
+        return false;
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    state.advice = Some(Arc::clone(&stop));
+    drop(state);
+    #[cfg(test)]
+    let starter = TEST_ADVICE_STARTER
+        .with(|cell| cell.get())
+        .unwrap_or(crate::kernel_advice::start);
+    #[cfg(not(test))]
+    let starter = crate::kernel_advice::start;
+    if !starter(
+        Arc::downgrade(&folder.region),
+        path,
+        source,
+        Arc::clone(&stop),
+        read_ahead,
+    ) {
+        let mut state = folder.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state
+            .advice
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &stop))
+        {
+            state.advice = None;
+        }
+        return false;
+    }
+    true
 }
 
 /// Lets a folder's attachment go (Core/RotorFSCore.h).

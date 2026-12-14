@@ -82,7 +82,8 @@ impl Worker {
     /// that file's own streaming demand, so fetching overlaps copying, and
     /// another file's streaming demand, so two to four streams keep their
     /// windows. Any demand without a window wins, including a seek within the
-    /// selected file, as does an exclusive CQ owner.
+    /// selected file, as does an exclusive CQ owner. An isolated page
+    /// yields even to queued streaming demand.
     fn demand_blocks_speculation(&self, state: &State) -> bool {
         state.exclusive != 0
             || self
@@ -90,7 +91,18 @@ impl Worker {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|&(_, count, streaming)| count > streaming)
+                .any(|&(_, count, streaming)| count > streaming || state.cache.next_page.is_some())
+    }
+    /// The sole foreground lane owner just copied a page successfully.
+    /// Its non-streaming demand still blocks the producer. Retirement, or
+    /// an overlapping fill's completion, rechecks every admission gate.
+    pub(crate) fn plan_page(&self, offset: u64, length: usize) {
+        let _condition = self.condition.lock();
+        // SAFETY: the condition serializes cache access.
+        let state = unsafe { &mut *self.state.get() };
+        debug_assert!(!state.cache.speculates());
+        state.cache.next_page = Some((offset, length));
+        self.speculating.store(true, Ordering::Relaxed);
     }
     /// Other files whose streaming demand is announced on this lane.
     fn streaming_others(&self, handle: u64) -> crate::cache::HandleSet {
@@ -542,6 +554,13 @@ pub(crate) unsafe fn demand_finished(
 ) {
     // SAFETY: retained owner; balances exactly one coordinator announcement.
     let worker = unsafe { &*worker };
+    if !success {
+        // A sibling can fail after the copy. Withdraw the prediction
+        // before removing the demand that still blocks a late completion.
+        let _condition = worker.condition.lock();
+        // SAFETY: the condition serializes cache access.
+        unsafe { (*worker.state.get()).cache.next_page = None };
+    }
     let resume = {
         let mut demands = worker.demands.lock().unwrap();
         let index = demands
