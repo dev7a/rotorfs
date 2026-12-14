@@ -120,6 +120,18 @@ macOS 27 and Thunderbolt 5.
   Mac asks the disk for the data of each read over RDMA ahead of time, for a
   folder on an APFS volume, so a fast disk or RAID has enough requests
   waiting to run at its full speed.
+- An app that reads a large file from start to end through a memory map,
+  such as `llama-server` loading an AI model, loads it faster over
+  Thunderbolt RDMA. RotorFS notices the sequential reads and asks macOS to
+  read ahead of the app in parallel. This covers every file in a Read Only
+  folder, and the files in a Read & Write folder that your Mac doesn't have
+  open for writing. The first time a folder uses Thunderbolt RDMA, macOS asks
+  once for access to Network Volumes. If you decline, folders still open and
+  read normally, without read-ahead; to allow it later, turn on **Network
+  Volumes** for RotorFS in **System Settings → Privacy & Security → Files &
+  Folders**, then eject the folder and connect it again. To skip read-ahead
+  and the prompt, turn off **Read ahead in large files** in **Settings →
+  Advanced** before you connect.
 - RotorFS has one window and a menu bar item. The window has two views,
   **Macs** and **Monitoring**, which the control in the middle of the
   toolbar switches between, as do **View → Macs** (⌘1) and **View →
@@ -197,19 +209,22 @@ macOS 27 and Thunderbolt 5.
   RotorFS tells you when another Mac asks to pair with this one or a
   connection is interrupted, and clicking a notification opens the copy of
   RotorFS in Applications.
-- **Settings** has four tabs. **General** has switches for opening at
-  login, the menu bar item and notifications. **Connections** has
-  **Reconnect folders automatically**, **Upgrade connections
-  automatically**, **Use multiple Thunderbolt links** and a switch for each
-  Thunderbolt port. **Advanced** has **Use extra processor cores for shared
-  folders**, **Use an extra processor core for small reads**, **Recheck
-  missing items from other Macs**, **Look for paired Macs on the network**
-  and **Watch for items other Macs remove**. **Recheck missing items from
-  other Macs** needs macOS 27.2 or later. With **Watch for items other Macs
-  remove**, your Mac forgets a file or folder within about 5 seconds of
-  another Mac deleting, moving or replacing it. Every switch but **Open at
-  login** is on by default. **Status** shows the setup checklist and the
-  identifier of the build that's running. The
+- **Settings** has four tabs, which group their switches in cards, with a
+  short description under each switch except the Thunderbolt port switches.
+  **General** has switches for opening at login, the menu bar item and
+  notifications. **Connections** has **Reconnect folders automatically**,
+  **Upgrade connections automatically**, **Use multiple Thunderbolt links**
+  and a switch for each Thunderbolt port. **Advanced** has **Use extra
+  processor cores for shared folders**, **Use an extra processor core for
+  small reads** and **Read ahead in large files** under **Read speed**, and
+  **Recheck missing items from other Macs**, **Watch for items other Macs
+  remove** and **Look for paired Macs on the network** under **Folders and
+  network**. **Recheck missing items from other Macs** needs macOS 27.2 or
+  later. With **Watch for items other Macs remove**, your Mac forgets a file
+  or folder within about 5 seconds of another Mac deleting, moving or
+  replacing it. Every switch but **Open at login** is on by default.
+  **Status** shows the setup checklist and the identifier of the build
+  that's running. The
   [user guide](https://github.com/dev7a/rotorfs/blob/main/docs/USER_GUIDE.md#settings)
   says what each switch does and costs.
 - Each macOS user has their own P-256 identity in the Keychain. Every
