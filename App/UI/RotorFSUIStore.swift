@@ -121,7 +121,7 @@ private struct RotorFSPhysicalPeerRetentionRecord {
             bridgeMember: peer.bridgeMember, rdmaDevice: peer.rdmaDevice,
             mappingState: .recentlyUnavailable,
             disabledReason:
-                "Plug the Macs together again to pair them.",
+                "Plug the two computers together again to pair them.",
             // The trust association is derived, not observed, so it is not
             // frozen here: `reassociatePhysicalPeers()` recomputes it for
             // the retained row from the current trust records, as it does
@@ -162,7 +162,7 @@ final class RotorFSUIStore {
     /// `windowIsModal`, so nothing else asks over it.
     private(set) var configurationReset: RotorFSConfigurationResetState?
 
-    /// Per-folder Connect state in the Macs view, keyed by row ID — the
+    /// Per-folder Connect state in the Connections view, keyed by row ID — the
     /// trust and the remote share, the one identity a folder keeps from
     /// catalog-only row to saved connection. A press marks its row pending
     /// at once; the folders connect one at a time behind `connectTurn`, and
@@ -213,14 +213,14 @@ final class RotorFSUIStore {
     /// shows it until the extension is allowed.
     private(set) var fileSystemExtensionSettingsInstruction: String?
     private(set) var isRefreshing = false
-    /// The row or card a click chose in the Macs view: what the Folder and
+    /// The row or card a click chose in the Connections view: what the Folder and
     /// Mac menus act on. Nil until something is clicked, and again when
-    /// the thing it named leaves the Macs view.
+    /// the thing it named leaves the Connections view.
     var selection: RotorFSMapSelection?
     /// Appearance › Folder color as last read, so the folder tiles follow
     /// it (`RotorFSPalette.folderColor(named:)`). macOS posts nothing an
     /// app can observe for it, so it is read with every poll, which is
-    /// how a change reaches the Macs view within one interval.
+    /// how a change reaches the Connections view within one interval.
     private(set) var folderColorName: String? =
         RotorFSPalette.currentFolderColorName()
     private(set) var isPerformingServiceAction = false
@@ -487,7 +487,7 @@ final class RotorFSUIStore {
             guard call.register(client) else { throw CancellationError() }
             return try client.requestTrustNotificationAuthorization()
         }
-    /// The Agent's start verb for a saved connection the Macs view's Connect
+    /// The Agent's start verb for a saved connection the Connections view's Connect
     /// takes, as a property so a test can drive the whole per-row Connect
     /// without an Agent. Like the browse and the trust call it registers
     /// its client on the handle a cancellation reaches, so terminating the
@@ -556,7 +556,7 @@ final class RotorFSUIStore {
     /// often; the Agent persists what it fetched and status carries it. A
     /// minute is long enough that a folder the other Mac has just shared
     /// or stopped sharing sits wrong on the card while the user watches
-    /// it, which reads as the Macs view being broken rather than behind.
+    /// it, which reads as the Connections view being broken rather than behind.
     /// It is declared beside the snapshot because the wired sentence a row
     /// can carry is only as current as this browse makes its evidence.
     private static let catalogRefreshInterval =
@@ -583,7 +583,7 @@ final class RotorFSUIStore {
         snapshot.fileSystemExtension.allowsConnections
     }
 
-    /// The Macs view's cards, with the store's per-row Connect state.
+    /// The Connections view's cards, with the store's per-row Connect state.
     var macCards: [RotorFSMacCardPresentation] {
         snapshot.macCards(
             pending: pendingFolders, upgrading: upgradingFolders,
@@ -966,7 +966,7 @@ final class RotorFSUIStore {
         pruneObsoleteFolderErrors()
     }
 
-    /// The row a saved connection sits on in the Macs view: its trust and
+    /// The row a saved connection sits on in the Connections view: its trust and
     /// remote share.
     private static func rowID(
         of mount: RotorFSMountPresentation
@@ -996,7 +996,7 @@ final class RotorFSUIStore {
     private func pruneObsoleteFolderErrors() {
         let extensionAllowsConnections =
             snapshot.fileSystemExtension.allowsConnections
-        // One pass over the rows the Macs view shows, so the prune binds a
+        // One pass over the rows the Connections view shows, so the prune binds a
         // folder to the same mount the row does.
         let rows = snapshot.macCards().flatMap(\.folders)
         let rowsByID = Dictionary(
@@ -1465,7 +1465,7 @@ final class RotorFSUIStore {
         mountEventRefreshTask?.cancel()
     }
 
-    // MARK: - The Macs view: per-folder Connect
+    // MARK: - The Connections view: per-folder Connect
 
     /// Connect on one folder row. A saved connection is started; a
     /// catalog-only folder is connected through its Mac's trust, and the
@@ -1934,7 +1934,7 @@ final class RotorFSUIStore {
                         code: "trust_inactive",
                         step: resuming ? "connection_reconnect" : "connection",
                         message: RotorFSReportCode.rfs402.message,
-                        recovery: "Open the Mac’s details from its card to review the pairing before reconnecting.")
+                        recovery: "Open the details for that Mac from its card to review the pairing before reconnecting.")
                 }
                 // A mounted volume alone does not prove its session is ready.
                 if mount.canReveal, mount.state == .running {
@@ -2114,7 +2114,7 @@ final class RotorFSUIStore {
         await clearConnectionFailure(mount)
     }
 
-    // MARK: - The Macs view: background catalogs
+    // MARK: - The Connections view: background catalogs
 
     /// Browses the shared folders of every trusted Mac that is active and
     /// online (on the cable, or with a folder in Finder over a live route)
@@ -2324,7 +2324,7 @@ final class RotorFSUIStore {
     /// even when its lost session was the only evidence that the Mac was
     /// online, so its Mac is browsed as an online Mac is.
     ///
-    /// With **Look for paired Macs on the network** off, a Mac that is
+    /// With **Look for paired computers on the network** off, a Mac that is
     /// online only because a route to it answered a moment ago is one of
     /// these too: a browse of it would renew that answer, and the Mac
     /// would be browsed every 15 seconds for as long as it was there,
@@ -2339,7 +2339,7 @@ final class RotorFSUIStore {
             mac, countingNetworkProof: looksForNetworkMacs) || awaitingReconnect)
     }
 
-    /// **Look for paired Macs on the network**, read at each look.
+    /// **Look for paired computers on the network**, read at each look.
     private var looksForNetworkMacs: Bool {
         RotorFSNetworkPresencePreference.isEnabled(in: appGroupDefaults)
     }
@@ -2435,7 +2435,7 @@ final class RotorFSUIStore {
             pendingApproval: mac.pendingApproval)
     }
 
-    // MARK: - The Macs view: Trust sheet
+    // MARK: - The Connections view: Trust sheet
 
     /// The Trust sheet for a Mac on the link that no finished trust record
     /// claims. Both Macs know both fingerprints already, so the code is on
@@ -2731,7 +2731,7 @@ final class RotorFSUIStore {
         }
         return waiting == 1
             ? "RotorFS, \(snapshot.serviceHealth.title), 1 Mac wants to pair with this Mac"
-            : "RotorFS, \(snapshot.serviceHealth.title), \(waiting) Macs want to pair with this Mac"
+            : "RotorFS, \(snapshot.serviceHealth.title), \(waiting) computers want to pair with this Mac"
     }
 
     /// Why Trust… in the menu bar is disabled: the window is asking
@@ -3054,7 +3054,7 @@ final class RotorFSUIStore {
         presentTrustRequest()
     }
 
-    // MARK: - The Macs view: Share a Folder sheet
+    // MARK: - The Connections view: Share a Folder sheet
 
     /// Share Folder… may begin: the Agent is reachable for its folder
     /// dialog and the share, this Mac has the identity a saved share is
@@ -3188,7 +3188,7 @@ final class RotorFSUIStore {
         let message: String
         if !snapshot.serviceAvailable || !hasShareFolderIdentity {
             message = identityError?.message ??
-                "RotorFS background sharing and this Mac's identity must be ready before sharing a folder."
+                "RotorFS background sharing and the identity of this Mac must be ready before sharing a folder."
         } else if let reason = shareFolderSetupReason {
             message = reason
         } else {
@@ -3874,7 +3874,7 @@ final class RotorFSUIStore {
             staleInventoriesAfterFailedAlertAction(error)
             sheetActionError = actionError(
                 error, step: "trust_revocation",
-                recovery: "Open the Mac’s details from its card, then try unpairing again.")
+                recovery: "Open the details for that Mac from its card, then try unpairing again.")
             sheetActionError?.reportMac = mac.displayName
             sheetActionError?.reportRoute = reportRoute
             record(.failure, "Unpairing failed: \(error.localizedDescription)")
@@ -4846,7 +4846,7 @@ final class RotorFSUITurn {
 
 // MARK: - The Folder and Mac menus
 
-/// What a click in the Macs view selects: a folder this Mac shares, a
+/// What a click in the Connections view selects: a folder this Mac shares, a
 /// folder on another Mac, or a Mac.
 enum RotorFSMapSelection: Hashable, Sendable {
     case share(UUID)

@@ -228,7 +228,7 @@ struct RotorFSMenuBarView: View {
                 macSection(card, isFirst: index == 0 && requests.isEmpty)
             }
             // With no Mac at all the menu would open on this Mac's shares
-            // alone and say nothing about the other half of the Macs view,
+            // alone and say nothing about the other half of the Connections view,
             // which the window covers with its placeholder card.
             if store.macCards.isEmpty {
                 // Trust records this Mac could not read are not trusts it
@@ -337,7 +337,7 @@ struct RotorFSMenuBarView: View {
     /// found on the cable and a trust in progress are one row each — but
     /// either can still carry folder rows, since a revoked trust's saved
     /// connections attach to the card that names the same Mac, and this
-    /// menu caps and summarizes nothing the card in the Macs view shows.
+    /// menu caps and summarizes nothing the card in the Connections view shows.
     @ViewBuilder
     private func macSection(
         _ card: RotorFSMacCardPresentation, isFirst: Bool
@@ -423,7 +423,7 @@ struct RotorFSMenuBarView: View {
     /// any delta is known, so a rate of nothing is no rate: the header of
     /// an idle mounted folder reads "Thunderbolt", not "Thunderbolt ·
     /// ↓ 0 B/s · ↑ 0 B/s". Spoken, the arrows and dots are words, as the
-    /// Macs view says the rates.
+    /// Connections view says the rates.
     private func trustedMacLine(
         _ card: RotorFSMacCardPresentation, spoken: Bool = false
     ) -> String {

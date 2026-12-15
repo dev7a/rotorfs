@@ -171,7 +171,7 @@ struct RotorFSPeerCatalogService {
             return .init(
                 code: "peer_control_invalid_frame", step: step,
                 message: error.localizedDescription,
-                recovery: "Update RotorFS on both Macs and retry.")
+                recovery: "Update RotorFS on both computers and retry.")
         }
         return RotorFSCommandErrorMapping.commandError(error, step: step)
     }
@@ -186,13 +186,13 @@ struct RotorFSPeerCatalogService {
     /// Thunderbolt check's own recovery, since the cable is what a person
     /// can check.
     private static let thunderboltLinkRecovery =
-        "Try again. If it keeps failing, check the Thunderbolt cable between the two Macs."
+        "Try again. If it keeps failing, check the Thunderbolt cable between the two computers."
     /// The other Mac answered and refused the request.
     private static let peerRefusedRecovery =
-        "Open the Mac’s details from its card to review the pairing before reconnecting."
+        "Open the details for that Mac from its card to review the pairing before reconnecting."
     /// The other Mac answers another version of RotorFS.
     private static let otherVersionRecovery =
-        "Update RotorFS on both Macs and retry."
+        "Update RotorFS on both computers and retry."
     /// A peer-control exchange with the other Mac failed: the same next
     /// step the authenticated connection's failures name, since the
     /// person can only check the other Mac and try again.
@@ -201,7 +201,7 @@ struct RotorFSPeerCatalogService {
     /// The check ran and said why it failed, and its own sentence is the
     /// message; the recovery says only what the user can do about it.
     private static let proofRetryRecovery =
-        "Try again. If it keeps failing, check the Thunderbolt cable between the two Macs."
+        "Try again. If it keeps failing, check the Thunderbolt cable between the two computers."
 
     /// A trust request names the port its sheet showed, and the trust is
     /// proved over that port or not at all. The refusal is raised where the
@@ -502,7 +502,7 @@ struct RotorFSPeerUnreachable: LocalizedError, Equatable {
     }
 
     var recovery: String {
-        "Check that \(peerName) is awake and on this network, or plug the Macs together, then connect again."
+        "Check that \(peerName) is awake and on this network, or plug the two computers together, then connect again."
     }
 
     var errorDescription: String? { message }

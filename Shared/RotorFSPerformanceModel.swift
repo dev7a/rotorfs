@@ -34,8 +34,8 @@ enum RotorFSPerformanceUnits {
 
     /// The same units at three significant digits, so a rate fits one
     /// short line beside its arrow: "5.63 GB/s", "118 MB/s", "12.4 kB/s".
-    /// The menu and Monitoring's dials and By Mac rows use this; the Macs
-    /// view and the Monitoring chart keep `rate`'s two decimals.
+    /// The menu and Monitoring's dials and By Mac rows use this; the
+    /// Connections view and the Monitoring chart keep `rate`'s two decimals.
     static func compactRate(_ bytesPerSecond: Double) -> String {
         let parts = compactRateParts(bytesPerSecond)
         return "\(parts.value) \(parts.unit)"

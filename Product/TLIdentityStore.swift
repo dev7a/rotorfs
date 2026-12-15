@@ -81,7 +81,7 @@ enum TLIdentityError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notConfigured:
-            return "This Mac’s RotorFS identity isn’t set up."
+            return "The RotorFS identity of this Mac isn’t set up."
         case .invalidFingerprint:
             return "The peer fingerprint must be exactly 64 hexadecimal characters."
         case .invalidKey:

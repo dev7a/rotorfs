@@ -2236,7 +2236,7 @@ final class RotorFSPeerTrustOperationCoordinator: @unchecked Sendable {
     /// A revoked epoch's saved connections go with it. Nothing can be
     /// opened through a tombstone, so a record left behind is only a dead
     /// second row beside the live one once the two Macs trust each other
-    /// again — the duplicate the Macs view shows by attaching a revoked
+    /// again — the duplicate the Connections view shows by attaching a revoked
     /// epoch's rows to that Mac's card.
     ///
     /// `removeConnection` is already the rule: it refuses a connection
@@ -3584,7 +3584,7 @@ final class RotorFSPeerControlStoreService: @unchecked Sendable {
               request.physicalProofReceipt.peerCertificateFingerprint ==
                 transaction.localFingerprint.rawValue else {
             throw RotorFSPeerPhysicalProofError.invalidReceipt(
-                "the other Mac’s result didn’t match this pairing")
+                "the result from the other Mac didn’t match this pairing")
         }
         transaction.remotePreparationReceipt =
             request.physicalProofReceipt.receiptID

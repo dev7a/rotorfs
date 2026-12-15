@@ -3172,7 +3172,7 @@ private enum RotorFSServiceTests {
         try check(
             !unanswerable.success &&
                 unanswerable.message?.contains(
-                    "isn’t listening for other Macs") == true &&
+                    "isn’t listening for other computers") == true &&
                 !peerControlRetrySupervisor.declinePendingTrust(
                     trustID: answeredTrustID).success,
             "an Agent whose peer-control server holds no answers refuses to answer a trust request")
@@ -12307,7 +12307,7 @@ private enum RotorFSServiceTests {
     /// vanish after the user's eject with no sweep in between — the App's
     /// 5 s poll is a `reload`, and its mount observers only run while the
     /// window is open. One reload must retire the fenced item, or the
-    /// Macs view draws a failed row for a record that is gone:
+    /// Connections view draws a failed row for a record that is gone:
     /// the orphan row forgetting set out to remove.
     private static func verifyForgottenRecordRetiresTheFencedConnection(
         mockURL: URL, connection: RotorFSConnectionRecord,

@@ -76,6 +76,7 @@
 		190000000000000000000003 /* RotorFSPerformanceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 290000000000000000000004 /* RotorFSPerformanceView.swift */; };
 		10000000000000000000003D /* RotorFSWireContracts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000043 /* RotorFSWireContracts.swift */; };
 		E1000000000000000000003D /* RotorFSReportCode.swift in Sources */ = {isa = PBXBuildFile; fileRef = E10000000000000000000043 /* RotorFSReportCode.swift */; };
+		5F0000000000000000000001 /* RotorFSTrademarkNotice.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F0000000000000000000002 /* RotorFSTrademarkNotice.swift */; };
 		E2000000000000000000003D /* RotorFSReportCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000000000000000000043 /* RotorFSReportCatalog.swift */; };
 		10000000000000000000003F /* RotorFSWireContracts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000043 /* RotorFSWireContracts.swift */; };
 		E1000000000000000000003F /* RotorFSReportCode.swift in Sources */ = {isa = PBXBuildFile; fileRef = E10000000000000000000043 /* RotorFSReportCode.swift */; };
@@ -267,6 +268,7 @@
 		290000000000000000000004 /* RotorFSPerformanceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSPerformanceView.swift; sourceTree = "<group>"; };
 		200000000000000000000043 /* RotorFSWireContracts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSWireContracts.swift; sourceTree = "<group>"; };
 		E10000000000000000000043 /* RotorFSReportCode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSReportCode.swift; sourceTree = "<group>"; };
+		5F0000000000000000000002 /* RotorFSTrademarkNotice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSTrademarkNotice.swift; sourceTree = "<group>"; };
 		E20000000000000000000043 /* RotorFSReportCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSReportCatalog.swift; sourceTree = "<group>"; };
 		200000000000000000000044 /* RotorFSLaunchLifecycle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSLaunchLifecycle.swift; sourceTree = "<group>"; };
 		200000000000000000000045 /* RotorFSAppSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSAppSettingsView.swift; sourceTree = "<group>"; };
@@ -601,6 +603,7 @@
 				E20000000000000000000043 /* RotorFSReportCatalog.swift */,
 				2D0000000000000000000003 /* RotorFSLog.swift */,
 				2A0000000000000000000001 /* RotorFSPeerControlContracts.swift */,
+				5F0000000000000000000002 /* RotorFSTrademarkNotice.swift */,
 			);
 			path = Shared;
 			sourceTree = "<group>";
@@ -759,6 +762,7 @@
 				10000000000000000000003D /* RotorFSWireContracts.swift in Sources */,
 				E1000000000000000000003D /* RotorFSReportCode.swift in Sources */,
 				E2000000000000000000003D /* RotorFSReportCatalog.swift in Sources */,
+				5F0000000000000000000001 /* RotorFSTrademarkNotice.swift in Sources */,
 				1A0000000000000000000001 /* RotorFSPeerControlContracts.swift in Sources */,
 				1D0000000000000000000005 /* RotorFSLog.swift in Sources */,
 				100000000000000000000001 /* RotorFSApp.swift in Sources */,

@@ -327,7 +327,7 @@ enum RotorFSPeerTrustWorkflowPolicy {
                   receipt.peerCertificateFingerprint ==
                     transaction.peerFingerprint.rawValue else {
                 throw RotorFSPeerPhysicalProofError.invalidReceipt(
-                    "this Mac’s result didn’t match this pairing")
+                    "the result from this Mac didn’t match this pairing")
             }
             observed = receipt
         }

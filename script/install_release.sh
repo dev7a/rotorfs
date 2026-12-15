@@ -667,6 +667,6 @@ if [[ "$OPEN_AFTER_INSTALL" -eq 0 ]]; then
 elif /usr/bin/open "$INSTALLED_APP" 2>/dev/null; then
   printf 'RotorFS is open.\n'
 else
-  printf "RotorFS did not open from this session; open %s from a login session at this Mac's screen.\n" \
+  printf "RotorFS did not open from this session; open %s from a login session at the screen of this Mac.\n" \
     "$INSTALLED_APP"
 fi

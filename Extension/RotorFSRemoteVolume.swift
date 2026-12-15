@@ -878,7 +878,7 @@ final class RotorFSRemoteVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteH
         return enabled
     }
 
-    /// The user's removals switch, "Watch for items other Macs remove"
+    /// The user's removals switch, "Watch for items removed on other computers"
     /// (RotorFSRemovalsPreference in the App): on unless the suite of the App
     /// Group the bundle's Info.plist names holds false under
     /// RotorFSVolumeRemovalsKey, and on for a bundle that names none. It
@@ -907,7 +907,7 @@ final class RotorFSRemoteVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteH
     }
 
     /// The user's folder-updates switch, "Recheck missing items from other
-    /// Macs" (RotorFSFolderUpdatesPreference in the App). Off below the macOS
+    /// computers" (RotorFSFolderUpdatesPreference in the App). Off below the macOS
     /// RotorFSVolumeFolderUpdatesMinimum* names, whose invalidation keeps a
     /// missed name. Otherwise on unless the suite of the App Group the
     /// bundle's Info.plist names holds false under

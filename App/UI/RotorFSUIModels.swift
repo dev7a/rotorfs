@@ -262,7 +262,7 @@ enum RotorFSTransport: String, Equatable, Hashable, Sendable {
     case authenticatedTCP = "authenticated_tcp"
 
     /// The link a session over this transport runs on, in the words the
-    /// Macs view uses, where the session names no link of its own: anything
+    /// Connections view uses, where the session names no link of its own: anything
     /// that is not the cable is the network.
     var linkTitle: String {
         switch self {
@@ -278,7 +278,7 @@ enum RotorFSTransport: String, Equatable, Hashable, Sendable {
         }
     }
 
-    /// The route by the name the Macs view uses for it: the cable, or the
+    /// The route by the name the Connections view uses for it: the cable, or the
     /// network, with no protocol.
     var shortTitle: String {
         switch self {
@@ -293,7 +293,7 @@ enum RotorFSTransport: String, Equatable, Hashable, Sendable {
 }
 
 extension RotorFSLinkClass {
-    /// The link by the name the Macs view uses for it. An unknown link has no
+    /// The link by the name the Connections view uses for it. An unknown link has no
     /// name of its own, so the transport that reached it speaks for it —
     /// the one name every surface prints for a route nothing named, kept
     /// here rather than as a fallback beside each reader.
@@ -310,7 +310,7 @@ extension RotorFSLinkClass {
 /// The route that reaches an online trusted Mac: the link the Mac is
 /// named under, the name that link is printed by, and one entry per
 /// folder this Mac has open from it. `RotorFSUISnapshot.route(_:)` is the
-/// only writer, so the line under a Mac's name in the Macs view, the menu
+/// only writer, so the line under a Mac's name in the Connections view, the menu
 /// and the details popover are readings of one value rather than rules
 /// that could drift.
 struct RotorFSMacRoute: Equatable, Sendable {
@@ -330,7 +330,7 @@ struct RotorFSMacRoute: Equatable, Sendable {
 
     /// How many of a Mac's folders are open, and, while none is, how many
     /// are still in Finder waiting for an eject. The line under a Mac's
-    /// name in the Macs view prints it for folders waiting for an eject.
+    /// name in the Connections view prints it for folders waiting for an eject.
     static func openFoldersLine(_ count: Int, toEject: Int) -> String {
         if count == 0, toEject > 0 {
             return toEject == 1 ? "1 folder to eject" : "\(toEject) folders to eject"
@@ -663,7 +663,7 @@ enum RotorFSShareUse: Equatable, Sendable {
         case .macs(let names, _):
             return names.count == 1
                 ? "\(names[0]) is using it."
-                : "\(names.count) Macs are using it."
+                : "\(names.count) computers are using it."
         }
     }
 
@@ -677,7 +677,7 @@ enum RotorFSShareUse: Equatable, Sendable {
         case .macs(let names, let writes):
             who = names.count == 1
                 ? "\(names[0]) is using this folder and will be disconnected."
-                : "\(names.count) Macs are using this folder and will be disconnected."
+                : "\(names.count) computers are using this folder and will be disconnected."
             canWrite = writes
         case .unknown(let writes):
             who = "A Mac might be using this folder, and would be disconnected."
@@ -1176,7 +1176,7 @@ struct RotorFSActionErrorPresentation: Equatable, Sendable {
         return Self(
             code: code, step: step,
             message: "\(macDisplayName) isn’t reachable on the cable or the network.",
-            recovery: "Check that \(macDisplayName) is awake and on this network, or plug the Macs together, then connect again.",
+            recovery: "Check that \(macDisplayName) is awake and on this network, or plug the two computers together, then connect again.",
             remedy: nil)
     }
 
@@ -1486,7 +1486,7 @@ struct RotorFSTrustedMacPresentation: Identifiable, Equatable, Sendable {
     }
 }
 
-/// The Change Access alert in the Macs view: the share, the one other
+/// The Change Access alert in the Connections view: the share, the one other
 /// access it can take, and the share-wide consequence the alert states.
 struct RotorFSAccessChangeState: Equatable, Sendable {
     let share: RotorFSSharePresentation
@@ -1523,7 +1523,7 @@ struct RotorFSTrustRevocationState: Equatable, Sendable {
 
     /// What removing trust does, for the alert under the title.
     static let consequence =
-        "Every folder open between the Macs closes, and neither Mac can open the other’s folders until they are paired again."
+        "Every folder open between the two computers closes, and neither Mac can open the other’s folders until they are paired again."
 
     /// Removing trust also forgets this Mac's saved connections. Nothing
     /// can be opened through a revoked epoch, so a record kept behind
@@ -1531,7 +1531,7 @@ struct RotorFSTrustRevocationState: Equatable, Sendable {
     /// the two Macs trust each other again; the alert says so rather than
     /// letting the user discover the rows gone.
     static let forgottenConnections =
-        "RotorFS also forgets the saved connections to this Mac’s folders."
+        "RotorFS also forgets the saved connections to folders on this Mac."
 
     /// Added while a volume from this Mac is mounted. Removing trust ends
     /// the sessions; the volume stays in Finder until the user ejects it,
@@ -1625,7 +1625,7 @@ enum RotorFSDestructiveConfirmation: Identifiable, Equatable, Sendable {
         case .stopShare(_, let use):
             return use.stopMessage
         case .removeShare(let share, let use):
-            let consequence = "RotorFS will stop sharing “\(share.name)” and remove only this saved share. The folder, its files, and the pairing between the Macs remain unchanged."
+            let consequence = "RotorFS will stop sharing “\(share.name)” and remove only this saved share. The folder, its files, and the pairing between the two computers remain unchanged."
             return use == .none
                 ? consequence : "\(use.stopMessage) \(consequence)"
         case .forgetConnection(let mount):
@@ -1633,9 +1633,9 @@ enum RotorFSDestructiveConfirmation: Identifiable, Equatable, Sendable {
             // stops only by being ejected, so lead with the state of the
             // volume instead of promising a disconnect and then refusing.
             if mount.mustEjectToDisconnect {
-                return "“\(mount.shareName)” is still mounted. Eject it in Finder, then forget the connection. The pairing between the Macs and the remote files remain unchanged."
+                return "“\(mount.shareName)” is still mounted. Eject it in Finder, then forget the connection. The pairing between the two computers and the remote files remain unchanged."
             }
-            return "RotorFS will remove only this saved connection. The pairing between the Macs and the remote files remain unchanged."
+            return "RotorFS will remove only this saved connection. The pairing between the two computers and the remote files remain unchanged."
         }
     }
 }
@@ -1859,7 +1859,7 @@ struct RotorFSUISnapshot: Equatable, Sendable {
     /// Mac.
     static let analyticsNoSharesLine = "This Mac shares no folders yet."
     /// What a list of the other Macs draws once the trust records have
-    /// been read and hold none. The menu and the Macs view list the
+    /// been read and hold none. The menu and the Connections view list the
     /// same Macs, so they say it in the same words from one home, and
     /// `macsPlaceholder(empty:)` is the one rule that chooses between it
     /// and the two states that are not emptiness.
@@ -1872,13 +1872,13 @@ struct RotorFSUISnapshot: Equatable, Sendable {
     /// empty, since a Mac paired for months whose switch was turned off
     /// reads them too.
     static let macsAwaitingSetupLine =
-        "Turn on Background sharing to find other Macs."
+        "Turn on Background sharing to find other computers."
     static let sharesAwaitingSetupLine =
         "Turn on Background sharing to share folders."
     /// The line the "Shared from this Mac" list draws instead of folder
     /// rows, or nil while `shares` is the truth and the rows speak for
     /// themselves. `empty` is the surface's own words for a list confirmed
-    /// empty; the menu and the Macs view's card differ only there, and
+    /// empty; the menu and the Connections view's card differ only there, and
     /// read one rule for the two states that are not emptiness.
     ///
     /// `awaitingSetup` is the surface's line while macOS has not been
@@ -1911,10 +1911,10 @@ struct RotorFSUISnapshot: Equatable, Sendable {
     }
 
     /// The same sentence for the surfaces that draw something other than a
-    /// row in place of the missing list — the Macs view's dashed card — or
-    /// nil while the list can be believed. Without it the Macs view would
+    /// row in place of the missing list — the Connections view's dashed card — or
+    /// nil while the list can be believed. Without it the Connections view would
     /// invite the user to connect another Mac, and say RotorFS is still
-    /// looking, over the very snapshot whose menu reads "Other Macs
+    /// looking, over the very snapshot whose menu reads "Other computers
     /// unavailable."
     ///
     /// Background sharing that macOS has not been told to allow is not an
@@ -1997,7 +1997,7 @@ extension RotorFSUISnapshot {
     }
 }
 
-// MARK: - The Macs view: one Mac, one card
+// MARK: - The Connections view: one Mac, one card
 
 /// How a Mac earned its card. A revoked trust has no card at all.
 enum RotorFSMacCardKind: Equatable, Sendable {
@@ -2706,7 +2706,7 @@ struct RotorFSMacFolderRow: Identifiable, Equatable, Sendable {
     }
 }
 
-/// One Mac's card, as the Macs view's panel and the menu draw it: a
+/// One Mac's card, as the Connections view's panel and the menu draw it: a
 /// trusted Mac with the folders it serves, a trust in progress, or a Mac
 /// discovered on the link. Pure projection of the snapshot; the store's
 /// per-row pending set and errors are passed in so the projection has no
@@ -2753,7 +2753,7 @@ struct RotorFSMacCardPresentation: Identifiable, Equatable, Sendable {
     /// non-revoked trust, a pending one included, since a trust being
     /// confirmed can already have a route. It carries the link as well as
     /// its name, and how many folders are open over which link, so the
-    /// card, the line under the Mac's name in the Macs view and the
+    /// card, the line under the Mac's name in the Connections view and the
     /// details popover all read one value.
     let route: RotorFSMacRoute?
     /// How many Thunderbolt links reach the Mac right now, as the current
@@ -3012,7 +3012,7 @@ enum RotorFSActivityTitle {
         switch named.count {
         case 0: return "RotorFS"
         case 1: return named[0].displayName
-        default: return "\(named.count) Macs"
+        default: return "\(named.count) computers"
         }
     }
 
@@ -3040,7 +3040,7 @@ struct RotorFSSharedFolderRow: Identifiable, Equatable, Sendable {
     var title: String { names.joined(separator: ", ") }
     /// The subtitle counts the Macs rather than naming them: the sessions
     /// table under the card is where they are named.
-    var subtitle: String { "Serving \(macCount) Macs" }
+    var subtitle: String { "Serving \(macCount) computers" }
     var id: String { shareIDs.map(\.uuidString).joined(separator: "|") }
 }
 
@@ -3072,7 +3072,7 @@ enum RotorFSSessionsTable: Equatable, Sendable {
     /// Session truth is current and this Mac's folders are serving
     /// nobody. It is a statement about now, not an outage, which is why
     /// it is not one of the placeholder family.
-    static let noSessionsLine = "No other Mac is using this Mac’s folders."
+    static let noSessionsLine = "No other Mac is using folders on this Mac."
 
     /// The single line drawn in place of rows, or nil while there are
     /// rows to draw. One reader, so the empty table and the three states
@@ -3236,7 +3236,7 @@ extension RotorFSUISnapshot {
     ///
     /// `countingNetworkProof` is false for the one caller that must not
     /// read the last arm: the background browse with **Look for paired
-    /// Macs on the network** off, whose own answers would otherwise keep
+    /// computers on the network** off, whose own answers would otherwise keep
     /// a Mac online, and browsed, for as long as it answered.
     func isOnline(
         _ mac: RotorFSTrustedMacPresentation, countingNetworkProof: Bool = true
@@ -3388,7 +3388,7 @@ extension RotorFSUISnapshot {
     /// folder runs over RDMA on the lanes its session reported, and the
     /// current scan finds more standalone ports to that Mac — the links a
     /// multi-link connection reads over, up to four. The bridge counts in
-    /// the line under the Mac's name in the Macs view but is never a lane,
+    /// the line under the Mac's name in the Connections view but is never a lane,
     /// so it is not counted here.
     func moreLinksAreAvailable(
         to mount: RotorFSMountPresentation,
@@ -3900,7 +3900,7 @@ extension RotorFSUISnapshot {
                     folder: share.name, mac: mac.displayName,
                     access: session.access.title,
                     // The session's own link where it names one, so a
-                    // Mac the Macs view calls Ethernet is Ethernet here too.
+                    // Mac the Connections view calls Ethernet is Ethernet here too.
                     transport: session.transport == .authenticatedTCP
                         ? session.linkClass?.routeTitle
                             ?? session.transport.linkTitle
@@ -4032,9 +4032,9 @@ enum RotorFSSetupItemKind: String, CaseIterable, Equatable, Sendable {
         case .backgroundSharing:
             return "Keeps your folders shared after this window closes."
         case .finderIntegration:
-            return "Lets folders from other Macs open in Finder."
+            return "Lets folders from other computers open in Finder."
         case .identity:
-            return "Lets other Macs recognize this one when they pair."
+            return "Lets other computers recognize this one when they pair."
         }
     }
 }
@@ -4205,7 +4205,7 @@ struct RotorFSConfigurationResetState: Equatable, Sendable {
     static let alertTitle = "Reset RotorFS on this Mac?"
     static let actionTitle = "Reset RotorFS"
     static let consequence =
-        "RotorFS will forget the folders this Mac shares, its saved connections, and the Macs it is paired with. Your folders and their files aren’t changed. Before another Mac pairs with this one again, choose Unpair… for this Mac on that Mac."
+        "RotorFS will forget the folders this Mac shares, its saved connections, and the computers it is paired with. Your folders and their files aren’t changed. Before another Mac pairs with this one again, choose Unpair… for this Mac on that Mac."
     static let newerVersionLead =
         "The configuration on this Mac was saved by a newer version of RotorFS. To keep it, install the latest version instead."
 
@@ -4591,7 +4591,7 @@ struct RotorFSPairingSheetState: Identifiable, Equatable, Sendable {
     /// tense-neutral for that reason — both sheets say it before
     /// anything is active, and either press can still refuse.
     static let consequence =
-        "Both Macs can open each other’s shared folders, now and later. Each folder keeps its own Read only or Read & write setting."
+        "Both computers can open each other’s shared folders, now and later. Each folder keeps its own Read only or Read & write setting."
 
     /// Whether the sheet says it. A failure and its recovery are what the
     /// reader has to act on, and a standing description of the trust under
@@ -4723,9 +4723,9 @@ struct RotorFSShareFolderSheetState: Identifiable, Equatable, Sendable {
     var accessFootnote: String {
         switch access {
         case .readOnly:
-            return "Paired Macs can open files in this folder but can’t change them."
+            return "Paired computers can open files in this folder but can’t change them."
         case .readWrite:
-            return "Paired Macs can change and delete files in this folder. You can switch to Read only at any time."
+            return "Paired computers can change and delete files in this folder. You can switch to Read only at any time."
         }
     }
 

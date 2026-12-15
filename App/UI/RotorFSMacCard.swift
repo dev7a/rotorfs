@@ -1,12 +1,12 @@
 import SwiftUI
 
-/// What the Macs view's panel holds for another Mac, under the Mac's
+/// What the Connections view's panel holds for another Mac, under the Mac's
 /// name and state line, which the panel draws: a trusted Mac with the
 /// folders it serves, a trust in progress, or a Mac found on the cable
 /// that this Mac does not trust yet.
 struct RotorFSMacCard: View {
     /// What the plate under a new Mac's name asks of the two people.
-    static let pairingCodeCaption = "Check that both Macs show this code."
+    static let pairingCodeCaption = "Check that both computers show this code."
 
     /// The caption over the folders this card's Mac shares.
     private var foldersCaption: String { "Folders on \(card.displayName)" }
@@ -349,7 +349,7 @@ struct RotorFSOtherMacsPlaceholder: View {
                 .accessibilityHidden(true)
             Group {
                 if awaitsSetup {
-                    Text("Other Macs")
+                    Text("Other computers")
                 } else {
                     RotorFSReportText(sentence: outage ?? "Pair another Mac")
                 }
@@ -358,8 +358,8 @@ struct RotorFSOtherMacsPlaceholder: View {
             Text(awaitsSetup
                 ? RotorFSUISnapshot.macsAwaitingSetupLine
                 : isKnownEmpty
-                ? "Join two Macs with a Thunderbolt cable and run RotorFS on both. The other Mac appears here on its own."
-                : "Paired Macs stay paired. This list returns when RotorFS can read it again.")
+                ? "Join two Mac computers with a Thunderbolt cable and run RotorFS on both. The other Mac appears here on its own."
+                : "Paired computers stay paired. This list returns when RotorFS can read it again.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

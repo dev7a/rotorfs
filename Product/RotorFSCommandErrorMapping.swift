@@ -22,13 +22,13 @@ enum RotorFSCommandErrorMapping {
             switch identity {
             case .notConfigured:
                 code = "identity_not_configured"
-                recovery = "Wait for RotorFS to set up this Mac’s identity, then try again."
+                recovery = "Wait for RotorFS to set up the identity of this Mac, then try again."
             case .missingAccessGroup:
                 code = "helper_authentication_failed"
                 recovery = "Reinstall the complete signed RotorFS app bundle."
             case .invalidFingerprint, .invalidKey, .invalidCertificate:
                 code = "identity_invalid"
-                recovery = "Stop and review this Mac's RotorFS identity before retrying."
+                recovery = "Stop and review the RotorFS identity of this Mac before retrying."
             case .securityFailure:
                 code = "identity_inaccessible"
                 recovery = "Unlock the login Keychain and retry."

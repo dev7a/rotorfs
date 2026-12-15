@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 // MARK: - Colour
 
-/// The colours the Macs view draws with, in one place.
+/// The colours the Connections view draws with, in one place.
 ///
 /// The surfaces are not here: a page is the window's own `.background`
 /// and a card the level above it, `.background.secondary`, in both
@@ -48,7 +48,7 @@ enum RotorFSPalette {
     }
 }
 
-/// Where a shared row draws: on a card in the Macs view — This Mac's in
+/// Where a shared row draws: on a card in the Connections view — This Mac's in
 /// the sidebar or another Mac's in its panel, 244 to 292 pt across — or
 /// in the menu bar extra, which is denser. Both draw their buttons at
 /// .small; only the padding differs.
@@ -236,7 +236,7 @@ struct RotorFSCardCaption: View {
 }
 
 extension AnyTransition {
-    /// How a card or a row arrives in the Macs view and leaves it: it fades,
+    /// How a card or a row arrives in the Connections view and leaves it: it fades,
     /// from very slightly small. A user who has asked for less motion
     /// gets it in place.
     static func rotorFSArrival(_ reduceMotion: Bool) -> AnyTransition {

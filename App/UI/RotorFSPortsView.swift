@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The Macs view: this Mac and every Mac it knows, in three dimensions,
+/// The Connections view: this Mac and every Mac it knows, in three dimensions,
 /// the cables between their real receptacles, and two places for the two
 /// things RotorFS does. The sidebar holds this Mac's work — its setup, the
 /// folders it shares and its ports' switches — and a short list of the
@@ -62,7 +62,7 @@ struct RotorFSPortsView: View {
             }
             .onChange(of: isSettingUp) { _, _ in rebuild() }
             .onChange(of: model.openCount) { _, _ in select(openMac: model.openMacID) }
-            .accessibilityIdentifier("macs-window")
+            .accessibilityIdentifier("connections-window")
     }
 
     private var page: some View {
@@ -80,7 +80,7 @@ struct RotorFSPortsView: View {
             setAllowed: setAllowed, focus: $sidebarFocus)
     }
 
-    /// The open Mac's panel: the card the Macs view draws for it.
+    /// The open Mac's panel: the card the Connections view draws for it.
     @ViewBuilder
     private func macPanel(_ mac: PortsStageMac) -> some View {
         if let card = store.macCards.first(where: { $0.id == mac.id }) {
@@ -137,7 +137,7 @@ struct RotorFSPortsView: View {
         .padding(.trailing, PortsStageMetrics.sidebarReserve - PortsStageMetrics.panelInset + 14)
     }
 
-    /// Every Mac the Macs view lists, with the cables to each as the scan
+    /// Every Mac the Connections view lists, with the cables to each as the scan
     /// has them and what the view says of it.
     private var peers: [PortsPeer] {
         let scanned = store.snapshot.physicalPeers.filter(\.isPresent)
@@ -203,7 +203,7 @@ struct RotorFSPortsView: View {
         card.trustID.flatMap { performance.ratesByTrust[$0] } ?? .zero
     }
 
-    /// Each Mac's rates as the Macs view writes them, for the Macs that
+    /// Each Mac's rates as the Connections view writes them, for the Macs that
     /// are moving bytes.
     private var rates: [PortsStageMac.ID: PortsRateText] {
         var texts: [PortsStageMac.ID: PortsRateText] = [:]
@@ -234,7 +234,7 @@ struct RotorFSPortsView: View {
 }
 
 extension FocusedValues {
-    /// The key window's stage, for the View menu's Fit All Macs.
+    /// The key window's stage, for the View menu's Fit All Computers.
     @Entry var portsStage: PortsStageModel?
 }
 
@@ -316,7 +316,7 @@ struct RotorFSPortsSidebar: View {
     @ViewBuilder
     private var otherMacs: some View {
         VStack(alignment: .leading, spacing: 4) {
-            RotorFSCardCaption("Other Macs")
+            RotorFSCardCaption("Other computers")
             if others.isEmpty {
                 placeholder
             } else {
@@ -364,7 +364,7 @@ struct RotorFSPortsSidebar: View {
         return .handled
     }
 
-    /// No other Mac yet, or the list cannot be read: the Macs view's own
+    /// No other Mac yet, or the list cannot be read: the Connections view's own
     /// words for both, and Looking on Thunderbolt… while it looks. The
     /// stage shows this Mac alone from its port side.
     @ViewBuilder
