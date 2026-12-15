@@ -13,12 +13,17 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parent / 'publish.sh'
 CHANGELOG_SCRIPT = Path(__file__).resolve().parent / 'changelog.py'
+# The trademark notice of the website's footer, which the notes end with.
+FOOTER_NOTICE = re.search(
+    r'<p>([^<]*are trademarks of Apple Inc\.[^<]*)</p>',
+    (SCRIPT.parents[2] / 'site/src/_partials/footer.html').read_text()).group(1)
 CHANGELOG = """# Changelog
 
 ## Unreleased
@@ -119,6 +124,8 @@ class ReleaseTests(unittest.TestCase):
                 # disk image and Applications, on Macs that can run it.
                 self.assertIn('drag RotorFS onto Applications', notes)
                 self.assertIn('Thunderbolt 5', notes)
+                # They end with the website footer's trademark notice.
+                self.assertTrue(notes.endswith(f'\n\n{FOOTER_NOTICE}\n'), notes)
                 self.assertNotIn('install_release.sh', notes)
                 self.assertNotIn('Not released yet', notes)
                 self.assertNotIn('An older note', notes)
