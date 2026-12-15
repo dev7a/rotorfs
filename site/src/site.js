@@ -3,8 +3,8 @@
 // routes diagram's first state and the pairing code. This script brings them to life:
 // - the Pause button under the drawing;
 // - the drawing and the tour (.see): with room and motion, the stage stays pinned while the page
-//   scrolls; the view dives into the MacBook Pro's screen, which becomes the screenshot of the Macs view,
-//   and then moves from stop to stop on it;
+//   scrolls; the view follows the cables onto the board of the Mac that opens the folder, which becomes
+//   the screenshot of the app's window, and then moves from stop to stop on it;
 // - the race (.race), which plays when it comes into view, from memory or from disk, and again on Replay;
 // - the routes (.roam), whose diagram shows the step in the middle of the screen;
 // - the pairing codes (.pair), which settle when they come into view, and again on Replay;
@@ -86,15 +86,16 @@
 
   // The drawing and the tour. .is-live turns on the pinned layout in styles.css, only where `room`
   // matches. .see is then as tall as the stage plus the scroll that drives it, in screen heights: DIVE
-  // for the dive, then STOP for the whole Macs view and for each of the five stops.
-  // The dive: the drawing scales about the MacBook Pro's screen and carries it to the middle of the
-  // screenshot's frame, while the screenshot, drawn onto that screen by an affine matrix, fades in and then
-  // unfolds flat into the frame as the drawing fades out. Every number comes from where the drawing and
-  // the frame are laid out (measure), read again whenever either changes size.
+  // for the dive, then STOP for the whole Connections view and for each of the five stops.
+  // The dive: the drawing scales about the place on its right board where the screenshot lands (SCREEN)
+  // and carries it to the middle of the screenshot's frame, while the screenshot, drawn onto that place by
+  // an affine matrix, fades in and then settles into the frame as the drawing fades out. Every number
+  // comes from where the drawing and the frame are laid out (measure), read again whenever either changes
+  // size.
   // The stops: each is a box in the screenshot to frame. The screenshot scales (at most 1.5 times, which
   // its resolution allows) and moves to center the box, without showing past its edges; a spotlight rings
   // the box and a label names it. CSS transitions do the moving.
-  // The screenshots are a Mac Studio's window, so "this Mac" in the labels, as in the app, is that Mac Studio.
+  // The screenshots show the window on a Mac Studio, so "this Mac" in the labels, as in the app, is that Mac Studio.
   function see() {
     var track = document.querySelector('.see');
     if (!track || !IO || !('ResizeObserver' in window)) return;
@@ -113,11 +114,11 @@
     var room = window.matchMedia('(prefers-reduced-motion: no-preference) and (min-width: 1024px) and (min-height: 600px) and (orientation: landscape)');
 
     var DIVE = 1.2, STOP = 0.6;
-    // The MacBook Pro's screen in docs/images/lab-dark.svg, as the drawing writes it: the top-left, top-right
-    // and bottom-left corners of its path, in a group lifted by LIFT. check.py holds these to the drawing.
-    var SCREEN = [[681.4, 249.9], [841.0, 342.1], [655.9, 374.7]], LIFT = -8;
-    // The same screen as a corner and the vectors along its top and left edges, in viewBox units.
-    var P0 = [SCREEN[0][0], SCREEN[0][1] + LIFT];
+    // Where the screenshot lands on the drawing's right board, in the window's shape: the top-left, top-right
+    // and bottom-left corners of DIVE_FACE in site/hero.py, in viewBox units. check.py holds these to it.
+    var SCREEN = [[836, 168.5], [1164, 168.5], [836, 391.5]];
+    // The same place as a corner and the vectors along its top and left edges.
+    var P0 = SCREEN[0];
     var EU = [SCREEN[1][0] - SCREEN[0][0], SCREEN[1][1] - SCREEN[0][1]];
     var EV = [SCREEN[2][0] - SCREEN[0][0], SCREEN[2][1] - SCREEN[0][1]];
     // The window inside each screenshot, which also holds its shadow: left, top, width, height, in the
@@ -129,7 +130,7 @@
     var STOPS = [
       { img: 0, s: 1, x: 0, y: 0, spot: [0, 0, 100, 100], chip: '', at: [0, 0] },
       frameBox(0, [1188, 144, 1545, 410], 'This Mac shares Documents and Downloads'),
-      frameBox(0, [1188, 790, 1545, 960], 'Other Macs · both paired over Thunderbolt'),
+      frameBox(0, [1188, 790, 1545, 960], 'Other computers · both paired over Thunderbolt'),
       frameBox(0, [100, 232, 506, 334], 'Folders on the other Mac Studio · Show in Finder'),
       frameBox(0, [655, 164, 990, 532], 'Thunderbolt · 2 links · about 9 GB/s each way'),
       frameBox(1, [129, 156, 1511, 674], 'Reads and writes over the last minute'),
@@ -165,7 +166,7 @@
       var c = [a[0] + u * (P0[0] + (EU[0] + EV[0]) / 2), a[1] + u * (P0[1] + (EU[1] + EV[1]) / 2)];
       geo = {
         vw: window.innerWidth, vh: vh, a: a, u: u, f: f, c: c, to: [f[0] + f[2] / 2, f[1] + f[3] / 2],
-        // Close enough that the MacBook Pro's screen is about as tall as the frame.
+        // Close enough that the place on the board is about as tall as the frame.
         z: Math.max(1.5, 0.94 * f[3] / (u * (EU[1] + EV[1]))),
       };
       lastP = -1;
@@ -184,7 +185,7 @@
       // The camera: a stage point q goes to z * q + o, which takes the screen's center c to its place on the way to `to`.
       var ox = g.c[0] + (g.to[0] - g.c[0]) * e - z * g.c[0], oy = g.c[1] + (g.to[1] - g.c[1]) * e - z * g.c[1];
       zoom.style.transform = e ? 'translate(' + (ox + (z - 1) * g.a[0]) + 'px, ' + (oy + (z - 1) * g.a[1]) + 'px) scale(' + z + ')' : '';
-      // The frame's box, drawn onto the MacBook Pro's screen through the camera, then flattened into place.
+      // The frame's box, drawn onto the board through the camera, then settled into place.
       var zu = z * g.u;
       var iso = [zu * EU[0] / f[2], zu * EU[1] / f[2], zu * EV[0] / f[3], zu * EV[1] / f[3],
         z * (g.a[0] + g.u * P0[0]) + ox - f[0], z * (g.a[1] + g.u * P0[1]) + oy - f[1]];
