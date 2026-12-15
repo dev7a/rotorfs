@@ -267,7 +267,9 @@ private enum RotorFSUIViewTests {
     ) throws {
         guard sessionHasGraphicAccess else { return }
         guard let image = bitmap?.cgImage else { fail("the coded surface must draw") }
-        guard let text = try recognizedText(image, appearance: appearance) else { return }
+        guard let text = try recognizedText(
+            image, appearance: appearance,
+            expecting: drawsCode ? [sentence, code] : [sentence]) else { return }
         if drawsCode {
             // The code is the chip under the sentence, the one thing on
             // the surface that copies the report.
@@ -286,7 +288,8 @@ private enum RotorFSUIViewTests {
     ) throws {
         guard sessionHasGraphicAccess else { return }
         guard let image = bitmap?.cgImage else { fail("the offer's surface must draw") }
-        guard let text = try recognizedText(image, appearance: nil) else { return }
+        guard let text = try recognizedText(
+            image, appearance: nil, expecting: [opening, folder]) else { return }
         check(text.contains(opening) && text.contains(folder),
               "rendered surface draws the offer naming its folder: \(text)")
         check(!text.contains("RFS-"), "rendered surface draws no report code for an offer: \(text)")
@@ -304,33 +307,59 @@ private enum RotorFSUIViewTests {
     /// capture is read on the window ground of `appearance`, the one it
     /// was taken in (nil for the session's), which is the ground the
     /// surface sits on in the App.
+    ///
+    /// The recognizer is a model this Mac compiles for its Neural Engine,
+    /// with a function for each range of line widths. The compiled model
+    /// is cached under `~/Library/Caches/` by the binary's name, for the
+    /// signing identifier that compiled it, so every run of this binary
+    /// reuses one compile. A compile can misread: one dropped every long
+    /// line of the denied Notifications capture on every run, and still
+    /// read every other surface whole. Deleting
+    /// `~/Library/Caches/RotorFSUIViewTests` makes the next run compile
+    /// the model again.
+    ///
+    /// So a reading that lacks any of `expected` is taken again with the
+    /// capture narrowed to three quarters and then three fifths of its width:
+    /// its long lines then go through the functions for narrower ones.
+    /// Words a surface does not draw are missing however it is narrowed.
+    /// The result is the first reading that holds every one of
+    /// `expected`, or the reading at full width.
     private static func recognizedText(
-        _ image: CGImage, appearance: NSAppearance.Name?
+        _ image: CGImage, appearance: NSAppearance.Name?, expecting expected: [String]
     ) throws -> String? {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = false
-        do {
-            try VNImageRequestHandler(
-                cgImage: onWindowGround(image, appearance: appearance)
-            ).perform([request])
-        } catch where runsInVirtualMachine {
-            if !textChecksSkipped {
-                textChecksSkipped = true
-                print("Visible-text checks skipped: text recognition fails on this virtual Mac (\(error))")
+        var fullWidth: String?
+        for widthScale: CGFloat in [1, 0.75, 0.6] {
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = false
+            do {
+                try VNImageRequestHandler(
+                    cgImage: onWindowGround(
+                        image, appearance: appearance, widthScale: widthScale)
+                ).perform([request])
+            } catch where runsInVirtualMachine {
+                if !textChecksSkipped {
+                    textChecksSkipped = true
+                    print("Visible-text checks skipped: text recognition fails on this virtual Mac (\(error))")
+                }
+                return nil
             }
-            return nil
+            let text = (request.results ?? [])
+                .compactMap { $0.topCandidates(1).first?.string }
+                .joined(separator: " ")
+            if expected.allSatisfy(text.contains) { return text }
+            fullWidth = fullWidth ?? text
         }
-        return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-            .joined(separator: " ")
+        return fullWidth
     }
 
     /// `image` drawn over an opaque window background, resolved in
     /// `appearance` or, for nil, in the session's, which is the one a
     /// capture window without an appearance of its own inherits. The
-    /// result keeps the capture's pixel size.
+    /// result keeps the capture's pixel height, and its width times
+    /// `widthScale`.
     private static func onWindowGround(
-        _ image: CGImage, appearance: NSAppearance.Name?
+        _ image: CGImage, appearance: NSAppearance.Name?, widthScale: CGFloat
     ) -> CGImage {
         let resolved = appearance.flatMap(NSAppearance.init(named:))
             ?? NSApplication.shared.effectiveAppearance
@@ -338,13 +367,15 @@ private enum RotorFSUIViewTests {
         resolved.performAsCurrentDrawingAppearance {
             ground = NSColor.windowBackgroundColor.cgColor
         }
-        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let width = Int((CGFloat(image.width) * widthScale).rounded())
+        let bounds = CGRect(x: 0, y: 0, width: width, height: image.height)
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(
-                data: nil, width: image.width, height: image.height,
+                data: nil, width: width, height: image.height,
                 bitsPerComponent: 8, bytesPerRow: 0, space: space,
                 bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
         else { fail("a capture can be laid on its window ground") }
+        context.interpolationQuality = .high
         context.setFillColor(ground)
         context.fill(bounds)
         context.draw(image, in: bounds)
@@ -854,7 +885,7 @@ private enum RotorFSUIViewTests {
                 "mounted at /Volumes/Renders, Thunderbolt") &&
                 !mounted.accessibilitySummary.contains("RDMA") &&
                 !renders.accessibilitySummary.contains("mounted at"),
-              "a mounted row's label speaks the volume's raw path and its route by the name the Macs view gives it, which the location line draws for the eye alone; a row with no volume speaks neither")
+              "a mounted row's label speaks the volume's raw path and its route by the name the Connections view gives it, which the location line draws for the eye alone; a row with no volume speaks neither")
     }
 
     /// The Trust sheet opens only for a selectable Mac on the link that no
@@ -1090,7 +1121,7 @@ private enum RotorFSUIViewTests {
             throw RotorFSCommandError(
                 code: "peer_unreachable", step: "peer_connect_share",
                 message: "peer-a.local isn't reachable on the cable or the network.",
-                recovery: "Check that peer-a.local is awake and on this network, or plug the Macs together, then connect again.")
+                recovery: "Check that peer-a.local is awake and on this network, or plug the two computers together, then connect again.")
         }
         card = unreachable.macCards[0]
         unreachable.connect(card.folders[1], of: card)
@@ -1103,7 +1134,7 @@ private enum RotorFSUIViewTests {
                 unreachableRow.attentionLine ==
                     "Studio Mac isn\u{2019}t reachable on the cable or the network." &&
                 unreachable.folderErrors[renders.id]?.recovery ==
-                    "Check that Studio Mac is awake and on this network, or plug the Macs together, then connect again." &&
+                    "Check that Studio Mac is awake and on this network, or plug the two computers together, then connect again." &&
                 unreachableRow.attentionRemedy == nil,
               "a Connect that reached no route reads the card's name for the Mac and offers no button")
 
@@ -2975,13 +3006,13 @@ private enum RotorFSUIViewTests {
         refused.windowVisibilityChanged(to: true)
         refusing.answer(with: RotorFSServiceReply(
             success: false,
-            message: "RotorFS’s background service isn’t listening for other Macs, so the pairing request can’t be answered here.",
+            message: "RotorFS’s background service isn’t listening for other computers, so the pairing request can’t be answered here.",
             status: requestReply.status))
         await refused.approveTrustRequest(request)
         check(refused.trustRequest == nil &&
                 refused.sheetActionError?.step == "peer_trust_request" &&
                 refused.sheetActionError?.message ==
-                    "RotorFS’s background service isn’t listening for other Macs, so the pairing request can’t be answered here." &&
+                    "RotorFS’s background service isn’t listening for other computers, so the pairing request can’t be answered here." &&
                 refused.sheetActionError?.recovery ==
                     "Resolve the service issue, then answer the request again." &&
                 refused.pendingTrustRequests.count == 1 &&
@@ -3504,7 +3535,7 @@ private enum RotorFSUIViewTests {
         refusing.approveTrustRequestCall = { try refusedMirror.approve($0) }
         refusedMirror.answer(with: RotorFSServiceReply(
             success: false,
-            message: "RotorFS’s background service isn’t listening for other Macs, so the pairing request can’t be answered here.",
+            message: "RotorFS’s background service isn’t listening for other computers, so the pairing request can’t be answered here.",
             status: pendingMirror.status))
         press(refusing)
         guard let refusedTask = refusing.pairingTask else {
@@ -3520,7 +3551,7 @@ private enum RotorFSUIViewTests {
                 refusing.trustRequest == nil,
               "a refused mirror raises no alert under the pairing sheet it was answered beneath")
         check(refusing.activity.first?.message ==
-                "Answering the pairing request failed: RotorFS’s background service isn’t listening for other Macs, so the pairing request can’t be answered here.",
+                "Answering the pairing request failed: RotorFS’s background service isn’t listening for other computers, so the pairing request can’t be answered here.",
               "and the refusal is the activity log's to carry")
         // The press answers once. The refusal leaves the request pending,
         // and every poll behind the sheet would otherwise send the same
@@ -3737,7 +3768,7 @@ private enum RotorFSUIViewTests {
                 store.pairing?.canTrust == false &&
                 store.pairing?.codeInstruction == nil &&
                 store.pairing?.codeUnavailableNotice ==
-                    "RotorFS is still creating this Mac's identity. The code appears as soon as it exists.",
+                    "RotorFS is still creating the identity of this Mac. The code appears as soon as it exists.",
               "without an identity the sheet opens, says why it has no code, and waits for it")
 
         store.applyPhysicalPeerDiscovery(
@@ -4045,7 +4076,7 @@ private enum RotorFSUIViewTests {
                 store.pairing?.phase != .peerDisappeared,
               "a discovery ID that changed identity under an open sheet fails it rather than reading as a Mac that left")
         check(store.pairing?.error?.recovery ==
-                "Click Try Again to see the new code, then compare it on both Macs.",
+                "Click Try Again to see the new code, then compare it on both computers.",
               "the refusal names the button that shows the new code")
 
         // Try Again shows the code for the Mac that is there now, which is
@@ -4419,7 +4450,7 @@ private enum RotorFSUIViewTests {
                     store.shareFolderSheet == nil &&
                     !store.isChoosingShareFolder &&
                     store.shareFolderDisabledReason ==
-                        "Share Folder needs this Mac's identity first.",
+                        "Share Folder needs the identity of this Mac first.",
                   "an identity that is \(state.rawValue) disables Share Folder with its reason and opens nothing")
         }
         store.snapshot.identity = nil
@@ -5632,7 +5663,7 @@ private enum RotorFSUIViewTests {
                     state: .stopped, processIdentifier: nil, detail: nil)]))
         store.apply(offline)
 
-        // With "Look for paired Macs on the network" off, a Mac that is
+        // With "Look for paired computers on the network" off, a Mac that is
         // not online is never asked: the look is what the switch turns off.
         let suiteName = "com.dev7a.RotorFS.tests.\(UUID().uuidString)"
         guard let suite = UserDefaults(suiteName: suiteName) else {
@@ -5790,7 +5821,7 @@ private enum RotorFSUIViewTests {
               "a Mac off the cable with nothing in Finder is not browsed again")
         // The Agent's status carries its own cached peer list, which the
         // browse did not touch; it must not take the folders it found back
-        // out of the Macs view.
+        // out of the Connections view.
         check(browsed != nil && store.snapshot.trustedMacs[0].catalog == browsed,
               "a status reply that carries no catalog leaves the browsed one alone")
     }
@@ -6568,7 +6599,7 @@ private enum RotorFSUIViewTests {
 
     /// Status carries each Mac's hardware model, its persisted catalog and
     /// its route hints; `apply()` lifts them onto the trusted-Mac row, and
-    /// the Macs view's projection lists the catalog as the card's folders.
+    /// the Connections view's projection lists the catalog as the card's folders.
     private static func testCatalogMapping() throws {
         let store = RotorFSUIStore()
         store.apply(try catalogServiceReply())
@@ -6614,7 +6645,7 @@ private enum RotorFSUIViewTests {
         // reloads its presentation, so a status reply in the seconds after
         // a browse still carries the catalog from before it. Newest wins:
         // an older catalog, or none at all, does not take the Mac's
-        // folders out of the Macs view.
+        // folders out of the Connections view.
         store.apply(current)
         check(store.snapshot.trustedMacs[0].catalog?.shares.map(\.id) ==
                 [shareID, uuid(4)] &&
@@ -7018,7 +7049,7 @@ private enum RotorFSUIViewTests {
                 retained?.mappingState == .recentlyUnavailable &&
                 retained?.isSelectable == false &&
                 retained?.disabledReason ==
-                    "Plug the Macs together again to pair them.",
+                    "Plug the two computers together again to pair them.",
               "a missing physical peer remains briefly with truthful disabled detail that names no command RotorFS lacks")
         check(retained?.linkCount == 2 && retained?.portLabel == "Thunderbolt 4",
               "the record kept for a Mac off the link lost the cables it was found on")
@@ -7028,7 +7059,7 @@ private enum RotorFSUIViewTests {
                 !retainedCards[0].isOnline && retainedCards[0].isFaded &&
                 !retainedCards[0].canTrust &&
                 retainedCards[0].trustDisabledReason?.contains(
-                    "Plug the Macs together again") == true,
+                    "Plug the two computers together again") == true,
               "the vanished peer stays a dimmed discovered card that cannot be trusted")
         check(store.pairing?.phase == .peerDisappeared,
               "the pairing sheet for the missing peer shows its disappeared notice")
@@ -7184,17 +7215,17 @@ private enum RotorFSUIViewTests {
               "anything older is the full date")
     }
 
-    /// The Macs view and its cards lay out in each of these states:
+    /// The Connections view and its cards lay out in each of these states:
     /// first run, an online trusted Mac with the link live, that Mac
     /// offline, a folder it no longer shares, the checklist on a Mac that
     /// already shares folders, a Mac found on the cable, and a trust in
     /// progress.
-    /// What the Macs view draws is compared where its captures are; the
+    /// What the Connections view draws is compared where its captures are; the
     /// folder row is then compared pixel for pixel across the one value
     /// each pair changes.
     private static func testMacsViewRenders() throws {
         guard sessionHasGraphicAccess else {
-            print("SKIP: rendering the Macs view needs a session with graphic access")
+            print("SKIP: rendering the Connections view needs a session with graphic access")
             return
         }
         let performance = RotorFSPerformanceModel()
@@ -7215,7 +7246,7 @@ private enum RotorFSUIViewTests {
               "a Mac with no share and Finder integration pending is one step from ready, and is offered notifications")
         checkMacsViewLaysOut(
             firstRun, performance: performance,
-            "the first-run Macs view lays out the checklist and the waiting card under Other Macs")
+            "the first-run Connections view lays out the checklist and the waiting card under Other Macs")
 
         let online = RotorFSUIStore()
         online.apply(try catalogServiceReply())
@@ -7229,7 +7260,7 @@ private enum RotorFSUIViewTests {
               "the catalog fixture on the cable is one online trusted Mac with a live link")
         checkMacsViewLaysOut(
             online, performance: performance,
-            "the Macs view with a trusted Mac online lays out with the live link")
+            "the Connections view with a trusted Mac online lays out with the live link")
 
         let offline = RotorFSUIStore()
         offline.apply(try catalogServiceReply(connectionIsLive: false))
@@ -7254,7 +7285,7 @@ private enum RotorFSUIViewTests {
               "a trusted Mac off the cable with nothing in Finder is away with its folders last known")
         checkMacsViewLaysOut(
             offline, performance: performance,
-            "the Macs view with the Mac offline lays out the faded card")
+            "the Connections view with the Mac offline lays out the faded card")
 
         let dropped = RotorFSUIStore()
         dropped.apply(try catalogServiceReply(
@@ -7279,7 +7310,7 @@ private enum RotorFSUIViewTests {
               "a dropped row whose volume is still in Finder offers no Connect and keeps Show in Finder")
         checkMacsViewLaysOut(
             dropped, performance: performance,
-            "the Macs view with a dropped folder lays out the attention line")
+            "the Connections view with a dropped folder lays out the attention line")
 
         // The same folder with nothing left in Finder: the row offers
         // Forget rather than Connect, which is all there is to do with a
@@ -7304,7 +7335,7 @@ private enum RotorFSUIViewTests {
             RotorFSPortsView(store: droppedIdle, performance: performance),
             width: 920, height: 420,
             as: "macs-dropped-folder-forget",
-            "the Macs view with a dropped folder renders Forget Connection… under the row's own sentence")
+            "the Connections view with a dropped folder renders Forget Connection… under the row's own sentence")
 
         let approval = RotorFSUIStore()
         approval.apply(try catalogServiceReply())
@@ -7325,12 +7356,12 @@ private enum RotorFSUIViewTests {
             RotorFSPortsView(store: approval, performance: performance),
             width: 920, height: 640,
             as: "macs-setup-with-shares",
-            "the Macs view renders the checklist on a Mac that already shares folders, beside its paired Mac")
+            "the Connections view renders the checklist on a Mac that already shares folders, beside its paired Mac")
 
         // The Agent answers and reports an inventory it could not read:
         // the service stays available, its health turns action-required,
         // the shares carried forward go stale and their actions with them.
-        // The Macs view has no notice of its own, so the This Mac card is
+        // The Connections view has no notice of its own, so the This Mac card is
         // where that text has to reach the window — the checklist's
         // Background sharing item, with the Retry the trouble implies.
         let unreadableError =
@@ -7354,7 +7385,7 @@ private enum RotorFSUIViewTests {
               "an inventory the Agent could not read reaches the window through the This Mac card, not a Ready headline over disabled actions")
         checkMacsViewLaysOut(
             unreadable, performance: performance,
-            "the Macs view lays out the service notice the This Mac card carries")
+            "the Connections view lays out the service notice the This Mac card carries")
 
         // The same trouble before any inventory ever arrived: nothing is
         // left to list, so the card is the checklist and its headline is
@@ -7374,7 +7405,7 @@ private enum RotorFSUIViewTests {
               "with no inventory ever read the same trouble is the checklist's own item, Retry and all")
         checkMacsViewLaysOut(
             unreadableFirst, performance: performance,
-            "the Macs view lays out the checklist that carries the service notice")
+            "the Connections view lays out the checklist that carries the service notice")
 
         // A folder that failed to start is the row's own trouble, not the
         // service's: the Agent answered, its inventories are current, and
@@ -7400,7 +7431,7 @@ private enum RotorFSUIViewTests {
               "a share that failed to start is the row's trouble: background sharing stays done and the list stays on screen")
         checkMacsViewLaysOut(
             failedShare, performance: performance,
-            "the Macs view lays out a failed share on its row, under a Ready headline")
+            "the Connections view lays out a failed share on its row, under a Ready headline")
 
         // A Start the Agent refused is the row's trouble too. The status
         // that came with the refusal is coherent, so the service has
@@ -7429,7 +7460,7 @@ private enum RotorFSUIViewTests {
               "a refused Start leaves background sharing done: the row carries the refusal, not the checklist")
         checkMacsViewLaysOut(
             refusedStart, performance: performance,
-            "the Macs view lays out a refused row verb under a Ready headline")
+            "the Connections view lays out a refused row verb under a Ready headline")
 
         // The same for a connection to another Mac that dropped: it is the
         // other Mac's card that says so, and this Mac's background sharing
@@ -7449,7 +7480,7 @@ private enum RotorFSUIViewTests {
               "a connection that dropped belongs to the other Mac's card, not to this Mac's setup")
         checkMacsViewLaysOut(
             droppedConnection, performance: performance,
-            "the Macs view lays out a dropped connection under a Ready This Mac card")
+            "the Connections view lays out a dropped connection under a Ready This Mac card")
 
         // The Agent stops answering after reporting an inventory it could
         // not read. A service that is gone has no current inventory
@@ -7469,8 +7500,8 @@ private enum RotorFSUIViewTests {
               "a service that stopped answering after an inventory error leaves one sentence on both surfaces")
 
         // The trust records the Mac cards come from could not be
-        // described. The menu says "Other Macs unavailable."; the dashed
-        // card in the Macs view may not go on inviting the user to connect
+        // described. The menu says "Other computers unavailable."; the dashed
+        // card in the Connections view may not go on inviting the user to connect
         // a Mac it cannot know is absent, nor claim it is still looking.
         let macsUnavailable = RotorFSUIStore()
         macsUnavailable.apply(try catalogServiceReply(
@@ -7483,10 +7514,10 @@ private enum RotorFSUIViewTests {
                 macsUnavailable.snapshot.macsOutage ==
                     macsUnavailable.snapshot.macsPlaceholder(
                         empty: "No other Mac yet."),
-              "with the trust inventory unreadable the Macs view's Other Macs has the sentence the menu draws")
+              "with the trust inventory unreadable the Connections view's Other Macs has the sentence the menu draws")
         checkMacsViewLaysOut(
             macsUnavailable, performance: performance,
-            "the Macs view lays out the outage under Other Macs in place of the invitation")
+            "the Connections view lays out the outage under Other Macs in place of the invitation")
         // The invitation itself is what a list confirmed empty draws, and
         // a cold launch has nothing to report either way.
         check(readyStore().snapshot.macsOutage == nil &&
@@ -7505,11 +7536,11 @@ private enum RotorFSUIViewTests {
                 macsAwaitSetup.snapshot.macsOutage == nil &&
                 macsAwaitSetup.snapshot.macsPlaceholder(
                     empty: "No other Mac yet.") ==
-                    "Turn on Background sharing to find other Macs.",
+                    "Turn on Background sharing to find other computers.",
               "while background sharing waits on approval Other Macs reports no outage, and the menu says the card's line")
         checkMacsViewLaysOut(
             macsAwaitSetup, performance: performance,
-            "the Macs view lays out the setup card under Other Macs in place of the outage")
+            "the Connections view lays out the setup card under Other Macs in place of the outage")
         // The card's arguments default to off, so dropping one compiles
         // and lays out: its wiring and its words are pinned as written.
         let setupCard = unspaced(try source("App/UI/RotorFSMacCard.swift"))
@@ -7519,11 +7550,11 @@ private enum RotorFSUIViewTests {
                 setupCard.contains(
                     "privatevarisKnownEmpty:Bool{outage==nil&&!awaitsSetup}") &&
                 setupCard.contains(
-                    "ifawaitsSetup{Text(\"OtherMacs\")}else{RotorFSReportText(sentence:outage??\"PairanotherMac\")}") &&
+                    "ifawaitsSetup{Text(\"Othercomputers\")}else{RotorFSReportText(sentence:outage??\"PairanotherMac\")}") &&
                 setupCard.contains(
                     "Text(awaitsSetup?RotorFSUISnapshot.macsAwaitingSetupLine:isKnownEmpty?") &&
                 setupCard.contains("ifletscanFailure,!awaitsSetup{"),
-              "while approval is owed the card is titled Other Macs, says the setup line, and draws no invitation, outage, spinner or scan warning")
+              "while approval is owed the card is titled Other computers, says the setup line, and draws no invitation, outage, spinner or scan warning")
         checkLaysOut(
             RotorFSOtherMacsPlaceholder(
                 outage: nil, isLooking: false,
@@ -7543,7 +7574,7 @@ private enum RotorFSUIViewTests {
               "a Mac on the cable that no trust claims is a discovered card with its code")
         checkMacsViewLaysOut(
             discovered, performance: performance,
-            "the Macs view with a discovered Mac lays out")
+            "the Connections view with a discovered Mac lays out")
 
         let pending = RotorFSUIStore()
         pending.apply(try serviceReply(
@@ -7554,7 +7585,7 @@ private enum RotorFSUIViewTests {
               "a trust awaiting confirmation is a pending card")
         checkMacsViewLaysOut(
             pending, performance: performance,
-            "the Macs view with a trust pending lays out")
+            "the Connections view with a trust pending lays out")
         // The same Mac found on the cable: it is online and not drawn
         // paired, and its line is its pairing words rather than "On the
         // cable, not paired", because the card is pending, not discovered.
@@ -7581,7 +7612,7 @@ private enum RotorFSUIViewTests {
               "a prepared trust on the cable is a pending card that can be resumed")
         checkMacsViewLaysOut(
             prepared, performance: performance,
-            "the Macs view with a prepared trust lays out its card with Pair…")
+            "the Connections view with a prepared trust lays out its card with Pair…")
 
         // The folder row, one value at a time.
         let revealRow = folderRow(
@@ -7848,17 +7879,17 @@ private enum RotorFSUIViewTests {
               "Remove Share… from the menu asks, naming who is using the folder")
         busy.cancelDestructiveConfirmation()
 
-        // A selection whose row has left the Macs view selects nothing.
+        // A selection whose row has left the Connections view selects nothing.
         store.selection = .share(uuid(250))
         check(store.selectedShare == nil &&
                 !store.isEnabled(.toggleSharing),
-              "a selection that names nothing in the Macs view enables nothing")
+              "a selection that names nothing in the Connections view enables nothing")
     }
 
     /// What a new user meets, in order: a welcome over a checklist whose
     /// items say what they are for, a found Mac whose one button is the
     /// card's width, and — once the two Macs are paired — a card that says
-    /// so in the Macs view and offers every folder at once.
+    /// so in the Connections view and offers every folder at once.
     private static func testFirstFiveMinutes() throws {
         // Monitoring's gauges read against the most their own direction
         // reached in the range, and say so; before the range has loaded
@@ -7884,15 +7915,15 @@ private enum RotorFSUIViewTests {
                     read: 283_580_000_000, written: 5_940_000_000) ==
                     (read: "Read 284 GB", written: "Written 5.94 GB"),
               "totals are written at three significant digits, as the rates are")
-        // A session's link is said in the Macs view's words, and the
+        // A session's link is said in the Connections view's words, and the
         // table's header says what it lists.
         check(RotorFSTransport.rdma.linkTitle == "Thunderbolt" &&
                 RotorFSTransport.authenticatedTCP.linkTitle == "Network" &&
                 RotorFSMonitoringView.sessionColumns.map(\.title) ==
                     ["Folder", "Mac", "Access", "Link"] &&
                 RotorFSMonitoringView.sessionsCaption ==
-                    "Using this Mac\u{2019}s folders now",
-              "the sessions table is headed by what it lists and names each session's link as the Macs view does")
+                    "Using folders on this Mac now",
+              "the sessions table is headed by what it lists and names each session's link as the Connections view does")
 
         // A drop on the window or the Dock icon takes a folder, and not a
         // file or a package, which Finder shows as one thing.
@@ -7995,17 +8026,18 @@ private enum RotorFSUIViewTests {
                     store: launching, performance: RotorFSPerformanceModel()),
                 width: 920, height: 640, appearance: appearance)
             if let image = launch?.cgImage,
-               let text = try recognizedText(image, appearance: appearance) {
+               let text = try recognizedText(
+                image, appearance: appearance, expecting: ["Checking"]) {
                 check(text.contains("Checking") &&
                         !text.contains("Welcome") &&
                         !text.contains("Pair another Mac") &&
                         !text.contains("Background sharing") &&
                         !text.contains("Thunderbolt"),
-                      "the \(name) Macs view before the first answer draws Checking… and neither the welcome, the checklist, Looking on Thunderbolt… nor the invitation to pair: \(text)")
+                      "the \(name) Connections view before the first answer draws Checking… and neither the welcome, the checklist, Looking on Thunderbolt… nor the invitation to pair: \(text)")
             }
             saveCapture(
                 launch, as: "macs-launch-checking-\(name)",
-                "the \(name) Macs view before the service has answered captures")
+                "the \(name) Connections view before the service has answered captures")
         }
         for (appearance, name) in appearances {
             captureForReview(
@@ -8013,13 +8045,13 @@ private enum RotorFSUIViewTests {
                     store: unset, performance: RotorFSPerformanceModel()),
                 width: 920, height: 640, appearance: appearance,
                 as: "macs-welcome-\(name)",
-                "the \(name) Macs view on a Mac being set up captures for review")
+                "the \(name) Connections view on a Mac being set up captures for review")
             captureForReview(
                 RotorFSPortsView(
                     store: offline, performance: RotorFSPerformanceModel()),
                 width: 920, height: 640, appearance: appearance,
                 as: "macs-connect-all-\(name)",
-                "the \(name) Macs view with a paired Mac and nothing open captures for review")
+                "the \(name) Connections view with a paired Mac and nothing open captures for review")
         }
     }
 
@@ -8199,7 +8231,7 @@ private enum RotorFSUIViewTests {
                     withCode?.tiffRepresentation
                         != withoutCode?.tiffRepresentation,
                   "the \(name) discovered card draws its code plate, and drops it with no code to draw")
-            // The whole Macs view in the two states a first run passes
+            // The whole Connections view in the two states a first run passes
             // through: nothing on the cable, then a Mac found on it.
             captureForReview(
                 RotorFSPortsView(
@@ -8207,14 +8239,14 @@ private enum RotorFSUIViewTests {
                     performance: RotorFSPerformanceModel()),
                 width: 920, height: 640, appearance: appearance,
                 as: "macs-first-run-\(name)",
-                "the \(name) Macs view with no Mac on the cable captures for review")
+                "the \(name) Connections view with no Mac on the cable captures for review")
             captureForReview(
                 RotorFSPortsView(
                     store: discovered,
                     performance: RotorFSPerformanceModel()),
                 width: 920, height: 640, appearance: appearance,
                 as: "macs-new-mac-\(name)",
-                "the \(name) Macs view with a Mac found on the cable captures for review")
+                "the \(name) Connections view with a Mac found on the cable captures for review")
         }
     }
 
@@ -8279,14 +8311,14 @@ private enum RotorFSUIViewTests {
               "the row of a Mac off the cable is no taller than the same row whose line is the state word alone")
     }
 
-    /// The two appearances every capture of the Macs view is taken in.
+    /// The two appearances every capture of the Connections view is taken in.
     /// Dark is the reference look and must stay as it is; light is held to
     /// the same checks.
     private static let appearances: [(NSAppearance.Name, String)] = [
         (.aqua, "light"), (.darkAqua, "dark"),
     ]
 
-    /// The Macs view in both appearances, measured rather than merely
+    /// The Connections view in both appearances, measured rather than merely
     /// rendered: it paints its own ground, which a Mac going away does not
     /// change, and each capture is the appearance it is named for.
     private static func testMacsViewSurfacesFollowTheAppearance() throws {
@@ -8338,23 +8370,23 @@ private enum RotorFSUIViewTests {
                 RotorFSPortsView(store: online, performance: performance),
                 width: 920, height: 640, appearance: appearance)
             saveCapture(onlineMacs, as: "macs-online-\(name)",
-                        "the \(name) Macs view captures with a trusted Mac online")
+                        "the \(name) Connections view captures with a trusted Mac online")
             let offlineMacs = capture(
                 RotorFSPortsView(store: offline, performance: performance),
                 width: 920, height: 640, appearance: appearance)
             saveCapture(offlineMacs, as: "macs-offline-\(name)",
-                        "the \(name) Macs view captures with the Mac away")
+                        "the \(name) Connections view captures with the Mac away")
             guard let onlineMacs, let offlineMacs else {
-                fail("the \(name) Macs view captures online and offline")
+                fail("the \(name) Connections view captures online and offline")
             }
             // The sidebar's foot, under everything it lists: the page's
             // own ground, the same with the Mac online and away.
             let ground = color(of: onlineMacs, x: 900, y: 630, width: 920)
             grounds[name] = luminance(ground)
             check(ground.alphaComponent == 1,
-                  "the \(name) Macs view paints its own ground rather than leaving the window to it")
+                  "the \(name) Connections view paints its own ground rather than leaving the window to it")
             check(color(of: offlineMacs, x: 900, y: 630, width: 920) == ground,
-                  "the \(name) Macs view keeps its ground with the Mac away")
+                  "the \(name) Connections view keeps its ground with the Mac away")
             // The panel a click on the Mac docks, on the window's ground:
             // its folders with their verbs, and Details at its foot.
             for (store, state) in [(online, "online"), (offline, "away")] {
@@ -8383,10 +8415,10 @@ private enum RotorFSUIViewTests {
         // comparison across the pair proves each capture is the appearance
         // it is named for.
         guard let darkGround = grounds["dark"], let lightGround = grounds["light"] else {
-            fail("the Macs view captures in both appearances")
+            fail("the Connections view captures in both appearances")
         }
         check(darkGround + 0.3 < lightGround,
-              "the dark Macs view is darker than the light one, so each capture took the appearance it asked for")
+              "the dark Connections view is darker than the light one, so each capture took the appearance it asked for")
     }
 
     /// The Trust sheet on the store's current pairing state, as the window
@@ -8452,7 +8484,7 @@ private enum RotorFSUIViewTests {
         twoLinks.beginPairing(with: twoLinkPeer)
         check(twoLinks.pairing?.linkLine == "Pairing over Thunderbolt 4.",
               "a Mac found on two ports did not carry the port its sheet pairs over")
-        // The same count reaches the Macs view: the card carries the links
+        // The same count reaches the Connections view: the card carries the links
         // the scan has the Mac on now, and the cable's label says how many
         // once there is more than one — in words to VoiceOver, which would
         // read the sign as "times". A label that names another transport
@@ -9098,7 +9130,9 @@ private enum RotorFSUIViewTests {
             RotorFSMenuBarView(store: finderOff, performance: idle),
             width: width, height: 520)
         if let image = finderOffMenu?.cgImage,
-           let text = try recognizedText(image, appearance: nil) {
+           let text = try recognizedText(
+            image, appearance: nil,
+            expecting: [RotorFSReportCode.rfs122.message, "Open System Settings"]) {
             check(text.contains(RotorFSReportCode.rfs122.message) &&
                     text.contains("Open System Settings"),
                   "the menu says why Connect is unavailable and offers the way to System Settings: \(text)")
@@ -9376,7 +9410,7 @@ private enum RotorFSUIViewTests {
         }
         check(away.kind == .pending && away.trustState == .prepared &&
                 unplugged.connectDisabledReason(for: away) ==
-                    "Plug the Macs together to finish pairing.",
+                    "Plug the two computers together to finish pairing.",
               "with that Mac away the row's Pair… is disabled and says why")
 
         // A revoked trust whose connection is still saved: a pending card
@@ -9490,7 +9524,7 @@ private enum RotorFSUIViewTests {
     /// one nothing reaches — and two folders this Mac shares, one of them
     /// serving two Macs at once.
     ///
-    /// The Macs view's own fixtures are built from a service reply; this
+    /// The Connections view's own fixtures are built from a service reply; this
     /// one is built on the snapshot, because four Macs over three links is
     /// four trust records, four route classes and three scan rows, and a
     /// reply carrying them would say nothing the presentation does not.
@@ -9746,7 +9780,7 @@ private enum RotorFSUIViewTests {
     /// orange, no code, no verb moved. It needs the setting on, the folder
     /// on RDMA with a lane count its session reported, and more standalone
     /// ports in the current scan than that count; the bridge is a link for
-    /// the Macs view's label but never a lane, so it does not count here.
+    /// the Connections view's label but never a lane, so it does not count here.
     private static func withReadLanes(
         _ lanes: Int?, _ reply: RotorFSServiceReply,
         multiLinkVolume: Bool
@@ -9901,7 +9935,7 @@ private enum RotorFSUIViewTests {
     }
 
     /// The window has no sidebar, so its floor is a page's own: the 920 pt
-    /// the Macs view's sidebar and stage take and 600 pt of page. The
+    /// the Connections view's sidebar and stage take and 600 pt of page. The
     /// window is on screen, as the floor is a real window's, and
     /// transparent, so nothing shows.
     private static func testWindowKeepsThePagesFloor() {
@@ -9916,7 +9950,7 @@ private enum RotorFSUIViewTests {
         }
         let controller = NSHostingController(rootView: RotorFSWindowView(
             store: readyStore(), performance: RotorFSPerformanceModel(),
-            page: .macs))
+            page: .connections))
         let window = NSWindow(contentViewController: controller)
         window.styleMask = [.titled, .resizable, .fullSizeContentView]
         window.isReleasedWhenClosed = false
@@ -9960,7 +9994,7 @@ private enum RotorFSUIViewTests {
         // break inside a name becomes a space rather than a new column or
         // row.
         check(RotorFSWindowPage.allCases.map(\.shortcut) == ["1", "2"] &&
-                RotorFSWindowPage.allCases.map(\.title) == ["Macs", "Monitoring"],
+                RotorFSWindowPage.allCases.map(\.title) == ["Connections", "Monitoring"],
               "the View menu lists the two pages with ⌘1 and ⌘2, in the switcher's order")
         check(RotorFSMonitoringView.tsvCell("Tab\there") == "Tab here" &&
                 RotorFSMonitoringView.tsvCell("Line\nbreak\r\nend") ==
@@ -9973,7 +10007,7 @@ private enum RotorFSUIViewTests {
         }
         let store = monitoringStore()
         let model = livePerformance(captureRates)
-        // The Macs view in the window draws two trusted Macs on their own
+        // The Connections view in the window draws two trusted Macs on their own
         // cables, each moving its own bytes.
         let macsStore = RotorFSUIStore()
         macsStore.apply(try twoTrustedMacsReply())
@@ -9987,7 +10021,7 @@ private enum RotorFSUIViewTests {
         let macsCards = macsStore.macCards
         guard macsCards.count == 2, let firstTrust = macsCards[0].trustID,
               let secondTrust = macsCards[1].trustID else {
-            fail("the window's Macs view fixture is two trusted cards")
+            fail("the window's Connections view fixture is two trusted cards")
         }
         let macsModel = livePerformance([
             (firstTrust, captureRates[0].read, captureRates[0].write),
@@ -9998,13 +10032,13 @@ private enum RotorFSUIViewTests {
         for (appearance, name) in appearances {
             for page in RotorFSWindowPage.allCases {
                 let shell = RotorFSWindowView(
-                    store: page == .macs ? macsStore : store,
-                    performance: page == .macs ? macsModel : model,
+                    store: page == .connections ? macsStore : store,
+                    performance: page == .connections ? macsModel : model,
                     page: page)
-                // The window over the Macs view is measured; over
+                // The window over the Connections view is measured; over
                 // Monitoring it is for review, as the page's own capture
                 // below is what is measured.
-                guard page == .macs else {
+                guard page == .connections else {
                     captureForReview(
                         shell, width: 920, height: 640,
                         appearance: appearance,
@@ -10032,7 +10066,7 @@ private enum RotorFSUIViewTests {
         check(darkWindow + 0.3 < lightWindow,
               "the dark window is darker than the light one, so each capture took the appearance it asked for")
 
-        // Monitoring alone, at the width the Macs view is measured at.
+        // Monitoring alone, at the width the Connections view is measured at.
         var grounds: [String: CGFloat] = [:]
         for (appearance, name) in appearances {
             // A model of its own: the window captured above on Monitoring
@@ -10081,14 +10115,14 @@ private enum RotorFSUIViewTests {
         ] {
             captureForReview(
                 RotorFSMonitoringView(
-                    model: model, store: sessions, title: "3 Macs"),
+                    model: model, store: sessions, title: "3 computers"),
                 width: 920, height: scrolledHeight, appearance: .darkAqua,
                 as: name, message)
         }
         let stale = capture(
             RotorFSMonitoringView(
                 model: model, store: monitoringStore(sessionsStale: true),
-                title: "3 Macs"),
+                title: "3 computers"),
             width: 920, height: scrolledHeight, appearance: .darkAqua)
         try checkVisibleReport(stale, code: "RFS-142",
             sentence: RotorFSUISnapshot.sessionsUnavailablePlaceholder,
@@ -10100,7 +10134,7 @@ private enum RotorFSUIViewTests {
     /// Why the shell, not a page, carries the window's sheets and alerts.
     /// A trust request that arrives while Monitoring is selected
     /// still reaches the store, and the window puts up its decision sheet
-    /// with that page in front. Presented by the Macs view, the sheet
+    /// with that page in front. Presented by the Connections view, the sheet
     /// would not be in the hierarchy at all, and `windowRequestedTrustIDs`
     /// — which the sheet having been on screen spends — would suppress the
     /// ask for the rest of the launch. Share a Folder reaches the same
@@ -10278,7 +10312,7 @@ private enum RotorFSUIViewTests {
             (RotorFSAppSettingsView.networkPresenceFooter,
              ["Ethernet or Wi-Fi", "once a minute", "wake"]),
             (RotorFSAppSettingsView.portsFooter,
-             ["both Macs", "other apps", "pairs"]),
+             ["both computers", "other apps", "pairs"]),
             (RotorFSAppSettingsView.fastReadsFooter,
              ["two more processor cores"]),
             (RotorFSAppSettingsView.smallReadsFooter,
@@ -10287,7 +10321,7 @@ private enum RotorFSUIViewTests {
              ["memory-mapped", "Thunderbolt RDMA", "processor time",
               "Network Volumes", "Starts on connect"]),
             (RotorFSAppSettingsView.folderUpdatesFooter,
-             ["except at the top level", "both Macs"]),
+             ["except at the top level", "both computers"]),
             (RotorFSAppSettingsView.removalsFooter,
              ["about 5 seconds", "every 5 seconds"]),
         ]
@@ -10474,7 +10508,7 @@ private enum RotorFSUIViewTests {
               "a Mac cabled as much at its front as at its back stands behind this Mac with its back turned in")
     }
 
-    /// Every Mac listed in the Macs view stands on the stage, and the line
+    /// Every Mac listed in the Connections view stands on the stage, and the line
     /// under its name says what the list says of it. One nothing reaches
     /// stands faint; one on the cable that is not paired has its cable
     /// dashed; one with a folder reconnecting has its cable dashed in
@@ -10596,7 +10630,7 @@ private enum RotorFSUIViewTests {
                     .online(open: 1, of: 0, attention: 0, hasCatalog: true, route: "Thunderbolt") &&
                 !PortsMacState.notPaired(onCable: true).isPaired &&
                 !PortsMacState.pairing("").isPaired && PortsMacState.away(lastSeen: nil).isPaired,
-            "each card in the Macs view is the stage's Mac it describes")
+            "each card in the Connections view is the stage's Mac it describes")
 
         // A Mac no cable goes to takes the widest gap the cabled ones leave,
         // and no two Macs stand in each other.
@@ -10681,7 +10715,7 @@ private enum RotorFSUIViewTests {
             "the panel is narrower in the least window's stage")
     }
 
-    /// Every Mac's line in the Macs view counts open folders, folders to
+    /// Every Mac's line in the Connections view counts open folders, folders to
     /// eject and the route that reaches it; the compact rate keeps three
     /// significant digits on both sides of a unit's edge; and the app's
     /// colours stand off the page in every appearance.
@@ -12391,7 +12425,7 @@ private enum RotorFSUIViewTests {
                   "\(path) activates without stealing the front app")
         }
         // The App is not an agent-style app: macOS activates it at launch,
-        // which is what puts the Macs view in front. The Agent stays one.
+        // which is what puts the Connections view in front. The Agent stays one.
         let appInfo = try propertyList("App/Info.plist")
         let agentInfo = try propertyList("Agent/Info.plist")
         check(appInfo["LSUIElement"] as? Bool == false &&
@@ -12402,6 +12436,18 @@ private enum RotorFSUIViewTests {
         check(appInfo["NSHumanReadableCopyright"] as? String ==
                 "Copyright © 2026 Alessandro Bologna / Dev7A",
               "About RotorFS carries the copyright line")
+        // Its credits end with the trademark notice of the website's
+        // footer, word for word.
+        let footerNotice = try source("site/src/_partials/footer.html")
+            .components(separatedBy: "<p>")
+            .first { $0.contains("are trademarks of Apple Inc.") }?
+            .components(separatedBy: "</p>")[0] ?? ""
+        let notice = unspaced(try source("Shared/RotorFSTrademarkNotice.swift"))
+        check(!footerNotice.isEmpty &&
+                notice.contains(
+                    "staticlettext=String(localized:\"\(unspaced(footerNotice))\")") &&
+                entry.contains("+\"\\n\\n\"+RotorFSTrademarkNotice.text,"),
+              "About RotorFS credits the trademark notice the website's footer carries")
         // The Agent holds the network code, so its purpose string is the
         // one macOS shows; both say the same thing in plain words.
         let appPurpose = appInfo["NSLocalNetworkUsageDescription"] as? String
@@ -12428,7 +12474,7 @@ private enum RotorFSUIViewTests {
 
         // The window's sheets and alerts are the shell's, the destructive
         // confirmation included, and no page or card carries one.
-        // Presented by the Macs view, they would exist only while it was
+        // Presented by the Connections view, they would exist only while it was
         // the page in front: a trust request arriving on Monitoring would
         // be raised into a sheet that is not in the hierarchy.
         let rows = try source("App/UI/RotorFSRows.swift")
@@ -12965,7 +13011,7 @@ private enum RotorFSUIViewTests {
     /// the captures that compare one state with another, and by one
     /// capture of each view nothing else draws; this is the cheap pass for
     /// every other state.
-    /// The Macs view lays out, and so does the panel of each Mac it lists,
+    /// The Connections view lays out, and so does the panel of each Mac it lists,
     /// as a click on that Mac docks it.
     private static func checkMacsViewLaysOut(
         _ store: RotorFSUIStore, performance: RotorFSPerformanceModel, _ message: String

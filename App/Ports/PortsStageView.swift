@@ -17,7 +17,7 @@ import SwiftUI
 
 struct PortsStageView<MacPanel: View>: View {
     let model: PortsStageModel
-    /// The Macs view's colours for the two directions.
+    /// The Connections view's colours for the two directions.
     let readColor: Color
     let writeColor: Color
     /// Turns a port of this Mac on or off for folders.
@@ -141,8 +141,8 @@ struct PortsStageView<MacPanel: View>: View {
         .onAppear(perform: startEventMonitor)
         .onDisappear(perform: stopEventMonitor)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Macs, in three dimensions")
-        .accessibilityHint("Left and Right Arrow move between Macs. Return opens one.")
+        .accessibilityLabel("Mac computers, in three dimensions")
+        .accessibilityHint("Left and Right Arrow move between computers. Return opens one.")
         .accessibilityIdentifier("ports-stage")
     }
 
@@ -443,8 +443,8 @@ struct PortsStageView<MacPanel: View>: View {
         .buttonStyle(.bordered)
         .buttonBorderShape(.circle)
         .controlSize(.small)
-        .help(model.focus == nil ? "Fit all Macs" : "Fit the open Mac")
-        .accessibilityLabel(model.focus == nil ? "Fit All Macs" : "Fit the Open Mac")
+        .help(model.focus == nil ? "Fit all computers" : "Fit the open Mac")
+        .accessibilityLabel(model.focus == nil ? "Fit All Computers" : "Fit the Open Mac")
     }
 
     private var stackToggle: some View {
@@ -454,8 +454,8 @@ struct PortsStageView<MacPanel: View>: View {
         .toggleStyle(.button)
         .buttonBorderShape(.circle)
         .controlSize(.small)
-        .help("Stack desktop Macs")
-        .accessibilityLabel("Stack Desktop Macs")
+        .help("Stack desktop computers")
+        .accessibilityLabel("Stack Desktop Computers")
     }
 }
 
@@ -468,7 +468,7 @@ enum PortsStageMetrics {
     /// The space the sidebar and its margins take from the stage's
     /// trailing edge.
     static var sidebarReserve: CGFloat { sidebarWidth + panelInset * 2 }
-    /// Where Stack Desktop Macs is kept, for the stage and the View menu.
+    /// Where Stack Desktop Computers is kept, for the stage and the View menu.
     static let stacksDesktopsKey = "RotorFSPortsStacksDesktops"
 
     /// What VoiceOver reads for a Mac's name: its name, the line under it
@@ -486,7 +486,7 @@ enum PortsStageMetrics {
         return parts.joined(separator: ", ")
     }
 
-    /// The symbol the Macs view draws the same link with.
+    /// The symbol the Connections view draws the same link with.
     static func symbolName(for network: PortsNetwork) -> String {
         switch network {
         case .ethernet: ethernetSymbolName
@@ -525,7 +525,7 @@ enum PortsStageMetrics {
     }
 }
 
-/// Each Mac's name over it, and under the name the line the Macs view
+/// Each Mac's name over it, and under the name the line the Connections view
 /// would say of it — how it is reached and what of it is open, or why
 /// nothing is — and under that its read and write rate. Each is a
 /// button that opens its Mac, and the one the arrow keys are on wears a
@@ -603,10 +603,10 @@ struct PortsStageNames: View {
                 .buttonStyle(.plain)
                 // The stage takes the keys and moves between Macs itself.
                 .focusable(false)
-                .help(mac.isThisMac ? "Show this Mac\u{2019}s ports" : "Open \(mac.name)")
+                .help(mac.isThisMac ? "Show the ports on this Mac" : "Open \(mac.name)")
                 .accessibilityLabel(PortsStageMetrics.spokenLabel(for: mac, rate: rates[mac.id]))
                 .accessibilityHint(mac.isThisMac
-                    ? "Turns the stage to this Mac\u{2019}s ports."
+                    ? "Turns the stage to the ports on this Mac."
                     : "Opens its folders.")
                 .accessibilityIdentifier("ports-mac-\(mac.id)")
                 .fixedSize()
@@ -685,7 +685,7 @@ struct PortsRateText: Equatable, Sendable {
     var write: String
 }
 
-/// A Mac's read and write rate, in the Macs view's two colours.
+/// A Mac's read and write rate, in the Connections view's two colours.
 struct PortsRateLine: View {
     let rate: PortsRateText
     let readColor: Color
@@ -911,7 +911,7 @@ private struct PortsGlass<GlassShape: Shape>: ViewModifier {
 }
 
 extension View {
-    /// Floats the view over the stage on the Macs view's glass.
+    /// Floats the view over the stage on the Connections view's glass.
     func portsGlass(in shape: some Shape) -> some View {
         modifier(PortsGlass(shape: shape))
     }

@@ -164,7 +164,7 @@ private enum RotorFSUITests {
             "transports name their protocol in full and their route in short")
 
         // The transport is the protocol; the link is what this Mac
-        // reaches the other over, and it is what the Macs view names. A
+        // reaches the other over, and it is what the Connections view names. A
         // link nothing named has no name of its own, so the transport's
         // short title is its name — one name per link, in one place,
         // rather than a fallback beside each reader.
@@ -252,7 +252,7 @@ private enum RotorFSUITests {
             accessChange.otherAccess == .readWrite &&
                 accessChange.alertTitle == "Change “Projects” to Read & write?" &&
                 accessChange.alertActionTitle == "Change to Read & Write",
-            "the Change Access alert in the Macs view offers the access the share does not have")
+            "the Change Access alert in the Connections view offers the access the share does not have")
 
         let preparedTrust = RotorFSTrustedMacPresentation(
             id: uuid(38), displayName: "MacBook",
@@ -644,7 +644,7 @@ private enum RotorFSUITests {
 
         let forgotten = RotorFSDestructiveConfirmation.forgetConnection(mount)
         check(
-            forgotten.message.contains("The pairing between the Macs") &&
+            forgotten.message.contains("The pairing between the two computers") &&
                 forgotten.message.contains("remain unchanged"),
             "Forget preserves trust")
         // Forgetting stops the connection first, so a mounted one has to be
@@ -902,7 +902,7 @@ private enum RotorFSUITests {
     /// authenticated TCP, so a Mac that is only on the network is
     /// connectable and a folder whose session ended under a volume that
     /// is still mounted is resumable. This is the whole of what the
-    /// Macs view offers for both, and the whole of what it withholds.
+    /// Connections view offers for both, and the whole of what it withholds.
     private static func testOffCableConnectAndReconnect() {
         let projects = RotorFSRemoteSharePresentation(
             id: uuid(103), name: "Projects", port: 19_821,
@@ -1087,7 +1087,7 @@ private enum RotorFSUITests {
             code: RotorFSActionErrorPresentation.peerUnreachableCode,
             step: "peer_connect_share",
             message: "Studio isn't reachable on the cable or the network.",
-            recovery: "Check that Studio is awake and on this network, or plug the Macs together, then connect again.")
+            recovery: "Check that Studio is awake and on this network, or plug the two computers together, then connect again.")
             .namingUnreachablePeer(of: "Studio")
         let rowID = RotorFSMacFolderRow.ID(
             trustID: studio.id, shareID: projects.id)
@@ -1097,7 +1097,7 @@ private enum RotorFSUITests {
             unreachable.message ==
                 "Studio isn\u{2019}t reachable on the cable or the network." &&
                 unreachable.recovery ==
-                    "Check that Studio is awake and on this network, or plug the Macs together, then connect again." &&
+                    "Check that Studio is awake and on this network, or plug the two computers together, then connect again." &&
                 unreachable.remedy == nil &&
                 unreachable.stepTitle == "Connect to the shared folder" &&
                 refusedRow.presence == .lastKnown &&
@@ -1241,7 +1241,7 @@ private enum RotorFSUITests {
     /// both its forms while the volume stands and after the eject; what it
     /// cannot prove, and a trust that is gone, keep the sentences they
     /// have without a restart. The row reads its sentence from the one
-    /// writer in `RotorFSReportCode`, and the Macs view counts these
+    /// writer in `RotorFSReportCode`, and the Connections view counts these
     /// volumes as waiting on an eject.
     private static func testRestartPresentation() {
         let fixture = routeFixture()
@@ -2358,7 +2358,7 @@ private enum RotorFSUITests {
             "a network route is named by the link it proved, the best-ranked link speaks where two disagree, and a cable the folders do not travel renames neither")
         // Ethernet reaching a Mac whose folder runs over Wi-Fi is the
         // cable's statement one rank down, and it rests on the one wired
-        // proof the Macs view receives: the newest route hint, which the
+        // proof the Connections view receives: the newest route hint, which the
         // background browse rewrites every fifteen seconds over a walk
         // that tries wired routes first. So a Mac whose last authenticated
         // contact ran over Ethernet says so; one whose last contact ran
@@ -2607,7 +2607,7 @@ private enum RotorFSUITests {
             check(classed.route(studio)?.title == title &&
                     cards[0].route?.link == link &&
                     classed.route(studio)?.folderLinks.isEmpty == true,
-                  "an inbound-only \(title) session names the route in the Macs view without counting a mounted folder")
+                  "an inbound-only \(title) session names the route in the Connections view without counting a mounted folder")
             classed.shares.append(servedShare(transport: .authenticatedTCP,
                                               linkClass: .ethernet))
             check(classed.route(studio)?.link == .ethernet,
@@ -3174,9 +3174,9 @@ private enum RotorFSUITests {
             session(uuid(42), otherFingerprint, .readWrite),
         ]))
         check(writers == .macs(["Studio", "MacBook"], canWrite: true) &&
-                writers.note == "2 Macs are using it." &&
+                writers.note == "2 computers are using it." &&
                 writers.stopMessage ==
-                    "2 Macs are using this folder and will be disconnected. Some in-progress changes might not be saved.",
+                    "2 computers are using this folder and will be disconnected. Some in-progress changes might not be saved.",
               "more Macs are counted in the order their sessions are listed, and one that can write adds what stopping may cost")
         check(RotorFSShareUse.macs(["Studio"], canWrite: true).stopMessage ==
                 "Studio is using this folder and will be disconnected. Some in-progress changes might not be saved.",
@@ -3958,7 +3958,7 @@ private enum RotorFSUITests {
         // service is available, its health is action-required, and the
         // inventories the window draws went stale with it. Background
         // sharing fails there and carries the trouble, since its item
-        // is the window's only place to say so — the Macs view draws no
+        // is the window's only place to say so — the Connections view draws no
         // notice of its own.
         let unreadableError = "RotorFS could not read the share inventory."
         var unreadable = RotorFSUISnapshot()
@@ -4079,7 +4079,7 @@ private enum RotorFSUITests {
                 "Reset RotorFS on this Mac?" &&
                 RotorFSConfigurationResetState.actionTitle == "Reset RotorFS" &&
                 reset.message ==
-                    "RotorFS will forget the folders this Mac shares, its saved connections, and the Macs it is paired with. Your folders and their files aren’t changed. Before another Mac pairs with this one again, choose Unpair… for this Mac on that Mac." &&
+                    "RotorFS will forget the folders this Mac shares, its saved connections, and the computers it is paired with. Your folders and their files aren’t changed. Before another Mac pairs with this one again, choose Unpair… for this Mac on that Mac." &&
                 reset.message.split(separator: " ").count <= 45 &&
                 newerReset.message ==
                     "The configuration on this Mac was saved by a newer version of RotorFS. To keep it, install the latest version instead. " +
@@ -4230,7 +4230,7 @@ private enum RotorFSUITests {
     }
 
     /// One rule decides what a list with no rows says of itself, so the
-    /// menu and the This Mac card in the Macs view cannot disagree about
+    /// menu and the This Mac card in the Connections view cannot disagree about
     /// an outage: only a current inventory that holds nothing is empty.
     private static func testInventoryPlaceholders() {
         let noShares = "No folders shared yet."
@@ -4254,8 +4254,8 @@ private enum RotorFSUITests {
                 snapshot.sharesPlaceholder(empty: noShares) ==
                     "Shared folders unavailable." &&
                 snapshot.macsPlaceholder(empty: noMacs) ==
-                    "Other Macs unavailable." &&
-                snapshot.macsOutage == "Other Macs unavailable.",
+                    "Other computers unavailable." &&
+                snapshot.macsOutage == "Other computers unavailable.",
             "an inventory the Agent could not describe is unavailable, never empty")
 
         // Background sharing that macOS has not been told to allow has
@@ -4268,7 +4268,7 @@ private enum RotorFSUITests {
             awaitingApproval.trustInventoryState == .unavailable &&
                 awaitingApproval.macsOutage == nil &&
                 awaitingApproval.macsPlaceholder(empty: noMacs) ==
-                    "Turn on Background sharing to find other Macs." &&
+                    "Turn on Background sharing to find other computers." &&
                 awaitingApproval.sharesPlaceholder(
                     empty: noShares,
                     awaitingSetup: RotorFSUISnapshot.sharesAwaitingSetupLine) ==
@@ -4313,7 +4313,7 @@ private enum RotorFSUITests {
                 snapshot.sharesPlaceholder(empty: noShares) ==
                     "Shared folders unavailable." &&
                 snapshot.macsPlaceholder(empty: noMacs) ==
-                    "Other Macs unavailable.",
+                    "Other computers unavailable.",
             "an inventory carried forward with nothing left in it is an outage, not an empty list")
     }
 
@@ -4504,12 +4504,12 @@ private enum RotorFSUITests {
 
         var noIdentity = RotorFSPairingSheetState(
             peer: lab, localFingerprint: nil,
-            identityNotice: "RotorFS is still creating this Mac's identity.")
+            identityNotice: "RotorFS is still creating the identity of this Mac.")
         check(
             noIdentity.code == nil && noIdentity.localFingerprint == nil &&
                 !noIdentity.canTrust && noIdentity.codeInstruction == nil &&
                 noIdentity.codeUnavailableNotice ==
-                    "RotorFS is still creating this Mac's identity.",
+                    "RotorFS is still creating the identity of this Mac.",
             "without a local identity there is no code, no Pair, no code instruction, and a notice saying why")
         let unexplained = RotorFSPairingSheetState(
             peer: lab, localFingerprint: nil)
@@ -4561,7 +4561,7 @@ private enum RotorFSUITests {
                 sheet.error == nil &&
                 RotorFSShareFolderSheetState.title == "Share a Folder" &&
                 sheet.accessFootnote ==
-                    "Paired Macs can open files in this folder but can’t change them.",
+                    "Paired computers can open files in this folder but can’t change them.",
             "the share sheet opens empty, read only, and cannot share yet")
         sheet.folder = RotorFSShareFolderSelection(
             path: "/Users/tester/notes", name: "notes", grant: Data([0x01]))
@@ -4569,7 +4569,7 @@ private enum RotorFSUITests {
         check(
             sheet.canCreate &&
                 sheet.accessFootnote ==
-                    "Paired Macs can change and delete files in this folder. You can switch to Read only at any time.",
+                    "Paired computers can change and delete files in this folder. You can switch to Read only at any time.",
             "Share needs the folder grant only; Read & write is explained, not confirmed")
         sheet.phase = .creating
         check(sheet.isCreating && sheet.canCreate, "creating keeps the folder")
@@ -4585,7 +4585,7 @@ private enum RotorFSUITests {
             "Try Again returns to editing with the folder and access kept")
     }
 
-    /// The alerts the Macs view raises: what Remove Trust promises, the
+    /// The alerts the Connections view raises: what Remove Trust promises, the
     /// sentence it adds where the Mac has a saved connection to forget,
     /// and the last one it owes while a volume from that Mac is in
     /// Finder. Each sentence is earned by the card's own counts, so a Mac
@@ -4599,13 +4599,13 @@ private enum RotorFSUITests {
                 quiet.savedConnectionCount == 0 &&
                 quiet.message == RotorFSTrustRevocationState.consequence &&
                 quiet.message ==
-                    "Every folder open between the Macs closes, and neither Mac can open the other’s folders until they are paired again.",
+                    "Every folder open between the two computers closes, and neither Mac can open the other’s folders until they are paired again.",
             "Unpair over a Mac with nothing saved states what it does and stops there")
         let saved = RotorFSTrustRevocationState(
             mac: studio, savedConnectionCount: 1)
         check(
             saved.message ==
-                "Every folder open between the Macs closes, and neither Mac can open the other’s folders until they are paired again. RotorFS also forgets the saved connections to this Mac’s folders." &&
+                "Every folder open between the two computers closes, and neither Mac can open the other’s folders until they are paired again. RotorFS also forgets the saved connections to folders on this Mac." &&
                 saved.message.hasSuffix(
                     RotorFSTrustRevocationState.forgottenConnections),
             "Unpair over a Mac with a saved connection says the connection goes with the trust")
@@ -4613,7 +4613,7 @@ private enum RotorFSUITests {
             mac: studio, mountedFolderCount: 1, savedConnectionCount: 1)
         check(
             mounted.message ==
-                "Every folder open between the Macs closes, and neither Mac can open the other’s folders until they are paired again. RotorFS also forgets the saved connections to this Mac’s folders. A folder still in Finder stays, with its saved connection, until you eject it." &&
+                "Every folder open between the two computers closes, and neither Mac can open the other’s folders until they are paired again. RotorFS also forgets the saved connections to folders on this Mac. A folder still in Finder stays, with its saved connection, until you eject it." &&
                 mounted.message.hasSuffix(
                     RotorFSTrustRevocationState.mountedConsequence),
             "Unpair over a mounted volume names the eject step RotorFS cannot take, and the record it keeps with it")
@@ -4893,7 +4893,7 @@ private enum RotorFSUITests {
     /// The route that reaches a Mac: the name the line under the Mac's
     /// name starts with, the link that name stands for, so no reader
     /// parses the name back to learn it, and the folders open over it,
-    /// which the Macs view's line counts.
+    /// which the Connections view's line counts.
     private static func testRouteValue() {
         let fixture = routeFixture()
         let projects = fixture.projects
@@ -5072,7 +5072,7 @@ private enum RotorFSUITests {
             "a revoked epoch's volume is still in Finder and is not a folder open")
     }
 
-    /// What Monitoring calls the link, from the Macs view's own cards:
+    /// What Monitoring calls the link, from the Connections view's own cards:
     /// the one trusted Mac online by name, how many where there are more.
     private static func testMonitoringNamesItsLink() {
         let fixture = routeFixture()
@@ -5120,7 +5120,7 @@ private enum RotorFSUITests {
         // while none is. A trust being confirmed and a Mac merely found on
         // the cable are not on it.
         check(
-            RotorFSActivityTitle.of(cards: snapshot.macCards()) == "2 Macs" &&
+            RotorFSActivityTitle.of(cards: snapshot.macCards()) == "2 computers" &&
                 RotorFSActivityTitle.of(cards: cards) == laptop.displayName &&
                 RotorFSActivityTitle.of(cards: []) == "RotorFS",
             "Monitoring names its link by the trusted Macs online")
@@ -5528,12 +5528,12 @@ private enum RotorFSUITests {
                     folder: "Project-Data", mac: "Studio",
                     access: "Read only", transport: "Thunderbolt"),
             ]) && serving.sessionsTable.line == nil,
-            "the table lists a session per share in share order, with the four cells a session carries and the link in the Macs view's own words")
+            "the table lists a session per share in share order, with the four cells a session carries and the link in the Connections view's own words")
         check(
             serving.sharedFolderRow?.names == ["notes"] &&
                 serving.sharedFolderRow?.title == "notes" &&
                 serving.sharedFolderRow?.macCount == 2 &&
-                serving.sharedFolderRow?.subtitle == "Serving 2 Macs" &&
+                serving.sharedFolderRow?.subtitle == "Serving 2 computers" &&
                 serving.sharedFolderRow?.shareIDs == [uuid(30)] &&
                 serving.sharedFolderRow?.id == uuid(30).uuidString,
             "a folder two Macs are reading is one row that counts the Macs")
@@ -5608,7 +5608,7 @@ private enum RotorFSUITests {
             quiet.sessionsTable == .rows([]) &&
                 quiet.sessionsTable.line ==
                     RotorFSSessionsTable.noSessionsLine &&
-                quiet.sessionsTable.line == "No other Mac is using this Mac’s folders." &&
+                quiet.sessionsTable.line == "No other Mac is using folders on this Mac." &&
                 quiet.sharedFolderRow == nil,
             "a Mac whose folders nobody is reading says so rather than showing an empty table")
 

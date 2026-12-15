@@ -600,11 +600,11 @@ elif name not in ('codesign', 'diskutil', 'lsregister', 'install_hygiene',
 
     def test_running_app_with_arguments_is_matched_and_quit(self):
         # macOS launches or restores RotorFS with trailing Cocoa/window flags
-        # (such as -NSWindow Frame ... -RotorFSWindowPage macs). APP_PROCESS
+        # (such as -NSWindow Frame ... -RotorFSWindowPage connections). APP_PROCESS
         # must match both bare and argument-bearing command lines without
         # matching another executable name that merely shares the prefix.
         for cmdline, expected_quit in (
-            ("/Applications/RotorFS.app/Contents/MacOS/RotorFS -NSWindow Frame Main -RotorFSWindowPage macs", True),
+            ("/Applications/RotorFS.app/Contents/MacOS/RotorFS -NSWindow Frame Main -RotorFSWindowPage connections", True),
             ("/Applications/RotorFS.app/Contents/MacOS/RotorFS", True),
             ("/Applications/RotorFS.app/Contents/MacOS/RotorFSExtra -flag", False),
         ):
@@ -627,7 +627,7 @@ elif name not in ('codesign', 'diskutil', 'lsregister', 'install_hygiene',
         (self.app / "fixture-build").write_text("old")
         self.calls_path.unlink(missing_ok=True)
         (self.root / "app-cmdline").write_text(
-            "/Applications/RotorFS.app/Contents/MacOS/RotorFS -RotorFSWindowPage macs"
+            "/Applications/RotorFS.app/Contents/MacOS/RotorFS -RotorFSWindowPage connections"
         )
         self.env["FIXTURE_AGENT_UID"] = "502"
         result = self.run_install()

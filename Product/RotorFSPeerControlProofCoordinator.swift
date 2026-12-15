@@ -271,7 +271,7 @@ final class RotorFSPeerProofRecordServerSession:
             guard condition.wait(until: deadline) else {
                 cancelLocked()
                 throw RotorFSPeerPhysicalProofError.helperFailure(
-                    "this Mac’s side didn’t get ready")
+                    "this Mac didn’t get ready")
             }
         }
         return readyRecord!
@@ -715,7 +715,7 @@ final class RotorFSPeerPhysicalProofServerCoordinator: @unchecked Sendable {
                   receipt.peerFingerprint == entry.transaction
                     .peerRDMACertificateFingerprint.rawValue else {
                 throw RotorFSPeerPhysicalProofError.invalidReceipt(
-                    "the other Mac’s result didn’t match this pairing")
+                    "the result from the other Mac didn’t match this pairing")
             }
         } catch let error as RotorFSPeerPhysicalProofError {
             entry.finishFailure(error)

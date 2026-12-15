@@ -9,7 +9,7 @@
 
 import Foundation
 
-/// One Mac the Macs view lists: paired or not, reachable or not.
+/// One Mac the Connections view lists: paired or not, reachable or not.
 struct PortsPeer: Equatable, Sendable {
     var id: String
     var name: String
@@ -21,13 +21,13 @@ struct PortsPeer: Equatable, Sendable {
     var network: PortsNetwork?
     /// Whether this Mac reaches it now.
     var isOnline = true
-    /// What the Macs view says of it, which the line under its name says
+    /// What the Connections view says of it, which the line under its name says
     /// too.
     var state = PortsMacState.online(
         open: 0, of: 0, attention: 0, hasCatalog: false, route: nil)
 }
 
-/// What a Mac on the stage is to this Mac, as the Macs view has it: the
+/// What a Mac on the stage is to this Mac, as the Connections view has it: the
 /// words under its name, and whether it is drawn paired.
 enum PortsMacState: Equatable, Sendable {
     /// Paired and reached now: how many of its folders are open, of how
@@ -43,8 +43,8 @@ enum PortsMacState: Equatable, Sendable {
     case away(lastSeen: Date?)
     /// On the cable, or lately on it, and not paired.
     case notPaired(onCable: Bool)
-    /// A pairing under way, or a trust record that is not whole: the Macs
-    /// view's words for it.
+    /// A pairing under way, or a trust record that is not whole: the
+    /// Connections view's words for it.
     case pairing(String)
 
     var isPaired: Bool {
@@ -54,7 +54,7 @@ enum PortsMacState: Equatable, Sendable {
         }
     }
 
-    /// What the Macs view's card for `card` says of its Mac.
+    /// What the Connections view's card for `card` says of its Mac.
     static func of(card: RotorFSMacCardPresentation) -> PortsMacState {
         switch card.kind {
         case .discovered:
@@ -75,7 +75,7 @@ enum PortsMacState: Equatable, Sendable {
         }
     }
 
-    /// A route as the Macs view names it: "Thunderbolt · 2 links" while
+    /// A route as the Connections view names it: "Thunderbolt · 2 links" while
     /// more than one cable carries, and the link's own name otherwise.
     static func routeTitle(transport: String, thunderboltLinks: Int) -> String {
         guard transport == RotorFSLinkClass.thunderbolt.routeTitle, thunderboltLinks > 1 else {

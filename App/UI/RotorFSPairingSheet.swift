@@ -214,7 +214,7 @@ struct RotorFSPairingSheet: View {
                     RotorFSFingerprintRow(
                         local, title: "This Mac",
                         accessibilityLabel:
-                            "This Mac's identity fingerprint \(local)")
+                            "This Mac identity fingerprint \(local)")
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
@@ -388,7 +388,7 @@ struct RotorFSTrustRequestSheet: View {
                 RotorFSFingerprintRow(
                     request.localFingerprint, title: "This Mac",
                     accessibilityLabel:
-                        "This Mac's identity fingerprint \(request.localFingerprint)")
+                        "This Mac identity fingerprint \(request.localFingerprint)")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(12)

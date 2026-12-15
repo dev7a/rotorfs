@@ -12,10 +12,10 @@ import SwiftUI
 /// The page promises no sum. The aggregate is the link's and the rows
 /// under "By Mac" are what each Mac owns; a folder two or more Macs have
 /// open at once belongs to no one Mac, and the current part of that
-/// remainder is the one row under "Shared by two or more Macs".
+/// remainder is the one row under "Used by two or more computers".
 struct RotorFSMonitoringView: View {
     /// What the sessions table lists, as the header over it.
-    static let sessionsCaption = "Using this Mac\u{2019}s folders now"
+    static let sessionsCaption = "Using folders on this Mac now"
     /// The columns the sessions table draws, and their ideal widths.
     /// Everything a session carries is four cells and not six: there is no
     /// start time and no per-session byte count.
@@ -138,7 +138,7 @@ struct RotorFSMonitoringView: View {
                 }
             }
             if let shared = store.snapshot.sharedFolderRow {
-                RotorFSCardCaption("Shared by two or more Macs")
+                RotorFSCardCaption("Used by two or more computers")
                 sharedRow(shared)
             }
             // Under the rows it explains, and only while there is some:
@@ -273,7 +273,7 @@ struct RotorFSMonitoringView: View {
     }
 
     /// One row per Mac the model attributes bytes to, in the order the
-    /// Macs view's Other Macs list has them. A disconnected Mac remains
+    /// Connections view's Other Macs list has them. A disconnected Mac remains
     /// while the selected range still contains its attributed history.
     private var macRows: [(card: RotorFSMacCardPresentation, trustID: UUID)] {
         store.macCards.compactMap { card in
@@ -374,7 +374,7 @@ struct RotorFSMonitoringView: View {
         .padding(.vertical, 9)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(rowLabel(
-            [row.title, "serving \(row.macCount) Macs"], rate: rate))
+            [row.title, "serving \(row.macCount) computers"], rate: rate))
         .accessibilityIdentifier("monitoring-shared-row")
     }
 

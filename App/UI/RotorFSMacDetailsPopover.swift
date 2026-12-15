@@ -137,7 +137,7 @@ struct RotorFSMacDetailsPopover: View {
                 RotorFSFingerprintRow(
                     local, title: "This Mac",
                     accessibilityLabel:
-                        "This Mac's identity fingerprint \(local)")
+                        "This Mac identity fingerprint \(local)")
                     .padding(.vertical, 8)
             }
             if let trustID = card.trustID {
@@ -156,7 +156,7 @@ struct RotorFSMacDetailsPopover: View {
     /// disabled button with no reason reads as broken.
     private var removeTrustWaitReason: String? {
         if !store.snapshot.trustInventoryState.hasCurrentTruth {
-            return "Available once RotorFS has read this Mac\u{2019}s paired Macs."
+            return "Available once RotorFS has read which computers this Mac is paired with."
         }
         if store.isPerformingServiceAction {
             return "Available once RotorFS finishes the change in progress."

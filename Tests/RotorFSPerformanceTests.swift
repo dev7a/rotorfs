@@ -1129,7 +1129,7 @@ private enum RotorFSPerformanceTests {
                 RotorFSPerformanceUnits.compactRate(5_630_000_000) == "5.63 GB/s" &&
                     RotorFSPerformanceUnits.compactRate(12_400) == "12.4 kB/s" &&
                     RotorFSPerformanceUnits.rate(5_630_000_000) == "5.63 GB/s",
-                "the menu and Monitoring's dials and rows share one compact rate of three significant digits; the Macs view and the chart keep two decimals")
+                "the menu and Monitoring's dials and rows share one compact rate of three significant digits; the Connections view and the chart keep two decimals")
             check(
                 [0, 999, 1_000, 999_999, 1_000_000, 999_999_999, 1_000_000_000].map(
                     RotorFSPerformanceUnits.rate) ==

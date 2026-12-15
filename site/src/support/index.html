@@ -21,25 +21,25 @@
 
 <h2 id="start-here">Start here</h2>
 <ul>
-  <li>The <a href="../get-started/">Get started</a> page takes you through setting up two Macs.</li>
+  <li>The <a href="../get-started/">Get started</a> page takes you through setting up two Mac computers.</li>
   <li><a href="../guide/">The guide</a> covers sharing, pairing, settings, updates and uninstalling.</li>
   <li>The <a href="../troubleshooting/">troubleshooting page</a> has fixes for the most common problems.</li>
 </ul>
 
 <h2 id="contact">Ask a question or report a problem</h2>
-<p>Open an issue on <a href="https://github.com/dev7a/rotorfs/issues">GitHub Issues</a>. You’ll need a free GitHub account. Anyone can read an issue, so leave out anything private, such as a personal name in a Mac’s name or a folder path.</p>
+<p>Open an issue on <a href="https://github.com/dev7a/rotorfs/issues">GitHub Issues</a>. You’ll need a free GitHub account. Anyone can read an issue, so leave out anything private, such as a personal name in the name of a Mac or in a folder path.</p>
 <p>Please include:</p>
 <ul>
   <li>the RotorFS build on each Mac involved, from <strong>Settings → Status</strong>;</li>
   <li>the macOS version and the model of each Mac;</li>
-  <li>how the Macs are connected: how many Thunderbolt cables, and whether they’re also on the same Ethernet or Wi-Fi network;</li>
-  <li>what you did, what you expected and what happened instead, with the exact wording of any message RotorFS showed. If the message has a small chip under it with a code that starts with <code>RFS-</code>, click the chip to copy a report, then paste it into the issue. The report includes the Mac’s name.</li>
+  <li>how the computers are connected: how many Thunderbolt cables, and whether they’re also on the same Ethernet or Wi-Fi network;</li>
+  <li>what you did, what you expected and what happened instead, with the exact wording of any message RotorFS showed. If the message has a small chip under it with a code that starts with <code>RFS-</code>, click the chip to copy a report, then paste it into the issue. The report includes the name of the Mac.</li>
 </ul>
 
 <h2 id="logs">Collect logs</h2>
 <p>If you’re asked for logs, run this in Terminal on each Mac, soon after the problem happens. It saves the last 30 minutes of RotorFS’s entries in the macOS log to a file on your desktop:</p>
 <pre><code>log show --last 30m --info --predicate 'subsystem == "com.dev7a.RotorFS"' &gt; ~/Desktop/rotorfs.log</code></pre>
-<p>macOS replaces the names of your Macs, folders and files in these entries with <code>&lt;private&gt;</code>. Still, read the file before you attach it to an issue.</p>
+<p>macOS replaces the names of your computers, folders and files in these entries with <code>&lt;private&gt;</code>. Still, read the file before you attach it to an issue.</p>
 
 <h2 id="security">Report a security problem</h2>
 <p>Please don’t report a security problem in a public issue. Use GitHub’s <a href="https://github.com/dev7a/rotorfs/security/advisories/new">private vulnerability reporting</a> instead: only you, the developer and anyone the developer invites to help fix it can see it. The <a href="https://github.com/dev7a/rotorfs/security/policy">security policy</a> says what to include.</p>

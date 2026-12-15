@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The top of the Macs view's sidebar: this Mac, its setup, and the
+/// The top of the Connections view's sidebar: this Mac, its setup, and the
 /// folders it shares. The body is the checklist until every setup item is
 /// done, and the list of shared folders from then on. Folders already
 /// shared keep sharing while the checklist is up; their rows wait for
@@ -10,8 +10,8 @@ import SwiftUI
 /// Share Folder… is not on the card: it is the window's toolbar item, on
 /// every page, as ⌘N is.
 ///
-/// It is also where the window says the service is in trouble. The Macs
-/// view has no notice of its own — service trouble belongs in the
+/// It is also where the window says the service is in trouble. The
+/// Connections view has no notice of its own — service trouble belongs in the
 /// checklist — so a service that answers and then reports an inventory it
 /// could not read leaves the Background sharing item unfinished with that
 /// text as its detail and a Try Again under it.

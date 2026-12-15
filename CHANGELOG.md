@@ -18,24 +18,24 @@ macOS 27 and Thunderbolt 5.
   File menu or the menu bar, by dragging it from Finder onto the RotorFS
   window or RotorFS's icon in the Dock, or in Finder with **Services → Share
   with RotorFS…**. Each share is **Read Only** or **Read & Write** for every
-  paired Mac. Changing a share's access disconnects only the Macs using that
-  share.
+  paired Mac. Changing a share's access disconnects only the computers using
+  that share.
 - A shared folder's row says when another Mac is using it. Turning off the
-  switch of a folder in use asks first, as **Remove Share…** always does,
-  and the alert says which Mac, or how many Macs, will be disconnected.
-- Pair two Macs once, over a Thunderbolt cable. Click the other Mac in the
-  Macs view: its panel shows the six-character pairing code, the same on
-  both Macs. Click **Pair…** there: the two Macs are paired only once the
-  person at each Mac clicks **Pair**, and the other Mac can also answer
-  **Later** or **Decline**. Pairing needs RDMA over Thunderbolt on both
-  Macs: turn it on in **System Settings → Privacy & Security → Developer
+  switch of a folder in use asks first, as **Remove Share…** always does, and
+  the alert says which Mac, or how many computers, will be disconnected.
+- Pair two Mac computers once, over a Thunderbolt cable. Click the other Mac
+  in the Connections view: its panel shows the six-character pairing code, the
+  same on both computers. Click **Pair…** there: the two computers are paired
+  only once the person at each Mac clicks **Pair**, and the other Mac can also
+  answer **Later** or **Decline**. Pairing needs RDMA over Thunderbolt on both
+  computers: turn it on in **System Settings → Privacy & Security → Developer
   Tools**, then restart the Mac.
 - Pairing covers every folder either Mac shares, now or later, between the
-  macOS users who paired. Once two Macs are paired, they can also connect
-  over Ethernet or Wi-Fi. **Unpair…**, under **Details…** in a Mac's panel
-  or in the **Mac** menu, ends the pairing on both Macs and deletes no
-  folder or file.
-- Open a paired Mac's folder with **Connect**. While two or more of its
+  macOS users who paired. Once two computers are paired, they can also connect
+  over Ethernet or Wi-Fi. **Unpair…**, under **Details…** in the panel of a
+  Mac or in the **Mac** menu, ends the pairing on both computers and deletes
+  no folder or file.
+- Open a folder on a paired Mac with **Connect**. While two or more of its
   folders can be opened and none is open, **Connect All** opens them all at
   once. Apps can list folders, read file information and free space, read and
   write, create, delete, truncate and atomically rename files, and use
@@ -69,38 +69,37 @@ macOS 27 and Thunderbolt 5.
   example read-only where it was read and write, RotorFS asks you to eject
   it in Finder and connect again.
 - Read and write over two to four Thunderbolt cables between the same two
-  Macs, each on a standalone port outside Thunderbolt Bridge. Reads gain the
-  most. If one of the cables loses its link, RotorFS downgrades the folder's
-  connection to the cables still up at once, without a notification. A read in
-  flight runs again there, so apps wait a few seconds rather than getting an
-  error, and a write in flight fails. When the cable comes back, RotorFS
-  upgrades the connection again, as for any faster link.
+  computers, each on a standalone port outside Thunderbolt Bridge. Reads gain
+  the most. If one of the cables loses its link, RotorFS downgrades the
+  folder's connection to the cables still up at once, without a notification.
+  A read in flight runs again there, so apps wait a few seconds rather than
+  getting an error, and a write in flight fails. When the cable comes back,
+  RotorFS upgrades the connection again, as for any faster link.
   [RDMALink](https://github.com/dev7a/rdmalink) sets up the ports.
-- All the folders open between two Macs over a Thunderbolt cable use one
+- All the folders open between two computers over a Thunderbolt cable use one
   RDMA connection on that cable, in both directions, whichever Mac shares
   them. The background service on each Mac holds that connection, and each
-  folder's reads and writes over RDMA go through it. However many folders
-  are open, that leaves the port's other RDMA connections to other apps. If
-  other apps hold every RDMA connection a port allows on your Mac, RotorFS
-  connects the folder over a slower route, and the folder's row says why:
-  quit the app that uses RDMA on that port, then click **Use Faster Link**.
-  If the full port is on the sharing Mac, the row says only **Thunderbolt is
-  available.**
-- Over RDMA, a folder you can write to sends its writes on channels of
-  their own, beside the ones it reads on. Reading a file and copying another
-  into the same folder run side by side, rather than one waiting for the
-  other. Over two cables, each can run at about 9 GB/s at once when the
-  sharing Mac's disk keeps up. The write channels use the RDMA connection
-  each cable already has.
-- Each Thunderbolt port has a switch that turns it on or off for RotorFS.
-  It's **Use for RotorFS** in the port's panel in the Macs view, and the
-  switch beside the port under **Ports** in the window's sidebar. **Settings
-  → Connections** has the same switches under **Thunderbolt ports RotorFS
-  can use**, each port named by where it is, such as **Back, far left**. All
-  are on by default. Turn a port off to leave its cable to another app that
-  uses RDMA. A cable carries folders only if both Macs have its port on. A
-  port that's off still finds other Macs and pairs with them, and paired
-  Macs tell each other as soon as a port changes.
+  folder's reads and writes over RDMA go through it. However many folders are
+  open, that leaves the port's other RDMA connections to other apps. If other
+  apps hold every RDMA connection a port allows on your Mac, RotorFS connects
+  the folder over a slower route, and the folder's row says why: quit the app
+  that uses RDMA on that port, then click **Use Faster Link**. If the full
+  port is on the sharing Mac, the row says only **Thunderbolt is available.**
+- Over RDMA, a folder you can write to sends its writes on channels of their
+  own, beside the ones it reads on. Reading a file and copying another into
+  the same folder run side by side, rather than one waiting for the other.
+  Over two cables, each can run at about 9 GB/s at once when the disk on the
+  sharing Mac keeps up. The write channels use the RDMA connection each cable
+  already has.
+- Each Thunderbolt port has a switch that turns it on or off for RotorFS. It's
+  **Use for RotorFS** in the port's panel in the Connections view, and the
+  switch beside the port under **Ports** in the window's sidebar. **Settings →
+  Connections** has the same switches under **Thunderbolt ports RotorFS can
+  use**, each port named by where it is, such as **Back, far left**. All are
+  on by default. Turn a port off to leave its cable to another app that uses
+  RDMA. A cable carries folders only if both computers have its port on. A
+  port that's off still finds the Mac on its other end and pairs with it, and
+  paired computers tell each other as soon as a port changes.
 - A folder that uses a cable keeps running when its port is turned off.
   RotorFS downgrades the folder's connection to the cables that are left, or
   to the network, and apps reading or writing it wait for a moment. When
@@ -109,17 +108,17 @@ macOS 27 and Thunderbolt 5.
   connections automatically** is on. A paired Mac that can't be reached when
   a port changes isn't told. Its folders on that cable are interrupted about
   20 seconds later and reconnect like any other.
-- RotorFS saves processor time on both Macs during large transfers over
+- RotorFS saves processor time on both computers during large transfers over
   RDMA. While a read's data crosses the cable, RotorFS sleeps until shortly
   before it can have arrived rather than checking for it without pause.
   Thunderbolt checks every frame on the cable, so RotorFS checks every
   message's header, every small message and the contents of about one large
   message in 64, a sample that moves across every buffer and so catches a
   fault that repeats. Over TCP, RotorFS checks every byte.
-- When a file's data has to come from the sharing Mac's disk, the sharing
+- When a file's data has to come from the disk on the sharing Mac, the sharing
   Mac asks the disk for the data of each read over RDMA ahead of time, for a
-  folder on an APFS volume, so a fast disk or RAID has enough requests
-  waiting to run at its full speed.
+  folder on an APFS volume, so a fast disk or RAID has enough requests waiting
+  to run at its full speed.
 - An app that reads a large file from start to end through a memory map,
   such as `llama-server` loading an AI model, loads it faster over
   Thunderbolt RDMA. RotorFS notices the sequential reads and asks macOS to
@@ -133,62 +132,62 @@ macOS 27 and Thunderbolt 5.
   and the prompt, turn off **Read ahead in large files** in **Settings →
   Advanced** before you connect.
 - RotorFS has one window and a menu bar item. The window has two views,
-  **Macs** and **Monitoring**, which the control in the middle of the
-  toolbar switches between, as do **View → Macs** (⌘1) and **View →
+  **Connections** and **Monitoring**, which the control in the middle of the
+  toolbar switches between, as do **View → Connections** (⌘1) and **View →
   Monitoring** (⌘2). It opens at the size and place you left it, on the view
   you left, and can go full screen. Hiding or minimizing it keeps RotorFS in
   the Dock, and closing it leaves RotorFS in the menu bar while the menu bar
   item is on. **Window → RotorFS** (⌘0) opens the window or brings it to the
   front, and **Help → RotorFS Help** (⌘?) and **Troubleshooting** open the
   website's guide and troubleshooting pages.
-- The Macs view draws this Mac and every Mac RotorFS knows in three
-  dimensions, each as its model on a grid floor, with every Thunderbolt
-  cable in the ports it uses. For a cable on the Thunderbolt Bridge, the
-  other Mac's end is drawn at a free port. A Mac that RotorFS has no drawing
-  for stands as a plain slab. Under each Mac's name, a line says how it's
+- The Connections view draws this Mac and every Mac RotorFS knows in three
+  dimensions, each as its model on a grid floor, with every Thunderbolt cable
+  in the ports it uses. For a cable on the Thunderbolt Bridge, the end at the
+  other Mac is drawn at a free port. A Mac that RotorFS has no drawing for
+  stands as a plain slab. Under the name of each Mac, a line says how it's
   reached and what of it is open, such as **Thunderbolt · 1 of 2 folders
-  open**. While two cables carry folders, the line starts with **Thunderbolt
-  · 2 links**. While data moves, the read and write rates follow, in
-  RotorFS's own colors, whatever accent color macOS uses.
-- In the Macs view, a cable that carries folders is solid and brightens in
-  steps as the rates rise, except in Low Power Mode. A cable whose port is
+  open**. While two cables carry folders, the line starts with **Thunderbolt ·
+  2 links**. While data moves, the read and write rates follow, in RotorFS's
+  own colors, whatever accent color macOS uses.
+- In the Connections view, a cable that carries folders is solid and brightens
+  in steps as the rates rise, except in Low Power Mode. A cable whose port is
   off for RotorFS at either end is gray, one to a Mac that isn't paired is
-  dashed gray, and one whose connection is coming back is dashed orange. A
-  Mac reached over Ethernet or Wi-Fi has a dotted line on the floor, and
-  while it's reached over Ethernet, a cable also runs from this Mac's
-  Ethernet port. A Mac that's away is drawn faint. A legend along the bottom
-  names the kinds drawn now.
-- The window's sidebar holds this Mac's work. **This Mac**, at the top, has
-  the setup checklist until every item is done, then the folders this Mac
-  shares, each with a switch. **Ports** lists this Mac's Thunderbolt ports,
-  each with what its cable goes to. **Other Macs** has a row for each other
-  Mac, with the same line and rates as under its name. The sidebar floats
-  over the view on glass, so a Mac under it shows through, except with
+  dashed gray, and one whose connection is coming back is dashed orange. A Mac
+  reached over Ethernet or Wi-Fi has a dotted line on the floor, and while
+  it's reached over Ethernet, a cable also runs from the Ethernet port of this
+  Mac. A Mac that's away is drawn faint. A legend along the bottom names the
+  kinds drawn now.
+- The window's sidebar holds the work on this Mac. **This Mac**, at the top,
+  has the setup checklist until every item is done, then the folders this Mac
+  shares, each with a switch. **Ports** lists the Thunderbolt ports on this
+  Mac, each with what its cable goes to. **Other computers** has a row for
+  each other Mac, with the same line and rates as under its name. The sidebar
+  floats over the view on glass, so a Mac under it shows through, except with
   **Reduce Transparency** or **Increase Contrast** on.
-- To use another Mac's folders, click it, its name or its row in **Other
-  Macs**. The view turns to it and its panel opens, with its folders,
-  **Connect All** and **Details…**, or with the pairing code and **Pair…**
-  for a Mac on the cable that isn't paired yet. From the keyboard, the Left
-  and Right Arrow keys go from Mac to Mac and Return opens one; Esc, the
-  panel's × or a click on the empty floor closes it. Click a port, or its
-  row under **Ports**, to see what's at the other end of its cable. Drag to
-  turn the view and scroll to zoom. To move the view, drag with two fingers
-  pressed on the trackpad, with a mouse's right button, or with Shift held.
-  **View → Fit All Macs**, or the Fit button, brings every Mac back into
-  view, and **View → Stack Desktop Macs** draws Mac Studio and Mac mini
-  computers on top of each other, as they're often kept. With **Reduce
-  Motion** turned on in macOS, the view goes to a Mac without gliding.
+- To use the folders on another Mac, click it, its name or its row in **Other
+  computers**. The view turns to it and its panel opens, with its folders,
+  **Connect All** and **Details…**, or with the pairing code and **Pair…** for
+  a Mac on the cable that isn't paired yet. From the keyboard, the Left and
+  Right Arrow keys go from Mac to Mac and Return opens one; Esc, the panel's ×
+  or a click on the empty floor closes it. Click a port, or its row under
+  **Ports**, to see what's at the other end of its cable. Drag to turn the
+  view and scroll to zoom. To move the view, drag with two fingers pressed on
+  the trackpad, with a mouse's right button, or with Shift held. **View → Fit
+  All Computers**, or the Fit button, brings every Mac back into view, and
+  **View → Stack Desktop Computers** draws Mac Studio and Mac mini computers
+  on top of each other, as they're often kept. With **Reduce Motion** turned
+  on in macOS, the view goes to a Mac without gliding.
 - The **Folder** and **Mac** menus act on the Mac whose panel is open and
   on the folder you click in it, or on a folder you click under **This
   Mac**. They list every command, such as **Connect**, **Show in Finder**,
   **Change Access…**, **Pair…** and **Unpair…**, and dim the ones that
   don't apply. A folder's **…** button, or a Control-click on its row,
   opens a menu of that folder's commands.
-- A paired Mac on Ethernet or Wi-Fi shows as online in the Macs view before
-  any of its folders is open, with **Ethernet** or **Wi-Fi** under its name.
-  RotorFS looks once a minute for each paired Mac that isn't online, which
-  may wake a Mac that's asleep. To stop that, turn off **Look for paired
-  Macs on the network** in **Settings → Advanced**. Such a Mac is then
+- A paired Mac on Ethernet or Wi-Fi shows as online in the Connections view
+  before any of its folders is open, with **Ethernet** or **Wi-Fi** under its
+  name. RotorFS looks once a minute for each paired Mac that isn't online,
+  which may wake a Mac that's asleep. To stop that, turn off **Look for paired
+  computers on the network** in **Settings → Advanced**. Such a Mac is then
   online while one of its folders is open, and you can still connect its
   folders from its panel.
 - **Monitoring** shows reads and writes over a time range from one minute to
@@ -196,16 +195,16 @@ macOS 27 and Thunderbolt 5.
   the highest rate that direction reached in the range, a chart draws both
   rates with the totals under it, **By Mac** has a row for each paired Mac
   that moved data in the range or has a folder open with this Mac now, and a
-  table lists the Macs using this Mac's folders now.
-- Where RotorFS reports a problem, a small gray chip under the sentence
-  shows its report code, which starts with `RFS-`. Clicking the chip copies
-  a report, with the code, the sentence, the RotorFS build, the Mac's name,
+  table lists the computers using folders on this Mac now.
+- Where RotorFS reports a problem, a small gray chip under the sentence shows
+  its report code, which starts with `RFS-`. Clicking the chip copies a
+  report, with the code, the sentence, the RotorFS build, the name of the Mac,
   the route and the time, to paste when you ask for help.
 - Rates and sizes follow your region's number format, and VoiceOver reads a
-  pairing code character by character. The menu bar item lists the same Macs
-  and folders as the Macs view, with a symbol for each kind of Mac. Once you
-  turn notifications on with **Turn On…**, under **This Mac** in the
-  window's sidebar or in **Settings → General**, and macOS allows them,
+  pairing code character by character. The menu bar item lists the same
+  computers and folders as the Connections view, with a symbol for each kind
+  of Mac. Once you turn notifications on with **Turn On…**, under **This Mac**
+  in the window's sidebar or in **Settings → General**, and macOS allows them,
   RotorFS tells you when another Mac asks to pair with this one or a
   connection is interrupted, and clicking a notification opens the copy of
   RotorFS in Applications.
@@ -217,105 +216,105 @@ macOS 27 and Thunderbolt 5.
   and a switch for each Thunderbolt port. **Advanced** has **Use extra
   processor cores for shared folders**, **Use an extra processor core for
   small reads** and **Read ahead in large files** under **Read speed**, and
-  **Recheck missing items from other Macs**, **Watch for items other Macs
-  remove** and **Look for paired Macs on the network** under **Folders and
-  network**. **Recheck missing items from other Macs** needs macOS 27.2 or
-  later. With **Watch for items other Macs remove**, your Mac forgets a file
-  or folder within about 5 seconds of another Mac deleting, moving or
-  replacing it. Every switch but **Open at login** is on by default.
-  **Status** shows the setup checklist and the identifier of the build
-  that's running. The
-  [user guide](https://github.com/dev7a/rotorfs/blob/main/docs/USER_GUIDE.md#settings)
+  **Recheck missing items from other computers**, **Watch for items removed on
+  other computers** and **Look for paired computers on the network** under
+  **Folders and network**. **Recheck missing items from other computers**
+  needs macOS 27.2 or later. With **Watch for items removed on other
+  computers**, your Mac forgets a file or folder within about 5 seconds of
+  another Mac deleting, moving or replacing it. Every switch but **Open at
+  login** is on by default. **Status** shows the setup checklist and the
+  identifier of the build that's running. The [user
+  guide](https://github.com/dev7a/rotorfs/blob/main/docs/USER_GUIDE.md#settings)
   says what each switch does and costs.
 - Each macOS user has their own P-256 identity in the Keychain. Every
-  connection checks the other Mac's pinned identity with mutual TLS 1.3, and
-  pairing adds a proof over RDMA on the cable. A Mac's name or address never
-  grants access.
+  connection checks the pinned identity of the other Mac with mutual TLS 1.3,
+  and pairing adds a proof over RDMA on the cable. The name or address of a
+  Mac never grants access.
 - The app, the background service and the file system extension run in the
   App Sandbox, and nothing runs as root. A connected Mac reaches only what is
   inside the shared folder.
-- On the Thunderbolt cable, each Mac announces its name, identity
-  fingerprint, model identifier, such as `Mac15,14`, and Thunderbolt hardware
-  addresses, so that Macs can pair. The model identifier also tells the Mac's
-  chip family. Before two Macs are paired, either one can see the other's
+- On the Thunderbolt cable, each Mac announces its name, identity fingerprint,
+  model identifier, such as `Mac15,14`, and Thunderbolt hardware addresses, so
+  that two computers can pair. The model identifier also tells the chip family
+  of the Mac. Before two computers are paired, either one can see the other's
   name and the names and access of its shared folders over the cable, but
-  can't open them. On Ethernet and Wi-Fi, a Mac announces itself only while
-  it is paired with another Mac, or for at most 24 hours while it finishes
-  unpairing from one, and then only with a random tag that its paired Macs
-  recognize. Over their authenticated connection, a paired Mac also gets a
-  list of this Mac's Thunderbolt ports, with where each one is, its hardware
-  address and whether it's off for RotorFS. RotorFS also asks the network
-  for other Macs that run it: on every network for 2 seconds at login, on
-  the cable while it looks for a Mac to pair with, on every network while
-  the Mac is paired, and after an unpairing until the other Mac confirms
+  can't open them. On Ethernet and Wi-Fi, a Mac announces itself only while it
+  is paired with another Mac, or for at most 24 hours while it finishes
+  unpairing from one, and then only with a random tag that its paired
+  computers recognize. Over their authenticated connection, a paired Mac also
+  gets a list of the Thunderbolt ports on this Mac, with where each one is,
+  its hardware address and whether it's off for RotorFS. RotorFS also asks the
+  network for other computers that run it: on every network for 2 seconds at
+  login, on the cable while it looks for a Mac to pair with, on every network
+  while the Mac is paired, and after an unpairing until the other Mac confirms
   it, on every network for the first 24 hours and then only on the cable.
 - RotorFS sends nothing to its developer or to any server: no analytics, no
-  crash reports and no update checks. It logs only to the macOS log, where
-  the names of Macs, folders and files show as `<private>` unless a
+  crash reports and no update checks. It logs only to the macOS log, where the
+  names of computers, folders and files show as `<private>` unless a
   configuration profile on that Mac tells macOS to record private data.
 - A per-user background service shares folders and keeps connections open from
   login to logout, also while the window is closed and after you quit RotorFS.
   The first time you choose **Quit RotorFS**, or press ⌘Q, while a folder is
   shared or open, an alert says so. Saved connections never open on their own.
-- Install by dragging RotorFS from the disk image onto Applications, then
-  work through the setup checklist under **This Mac**, at the top of the
-  window's sidebar. The first time, **Welcome to RotorFS** above it says
-  what to do next. Each item says what it's for until it's done. An item
-  that needs your approval names its switch in System Settings, such as
-  **Background App Activity** or **File System Extensions**, with an **Open
-  System Settings…** button. Until RotorFS is on under **Background App
-  Activity**, **Finder integration** and **Identity** may say **Waiting for
-  Background sharing**, and **Other Macs** says **Turn on Background sharing
-  to find other Macs.** For a moment after the window opens, **This Mac**
-  says **Checking…** while RotorFS reads its state. Releases are signed with
+- Install by dragging RotorFS from the disk image onto Applications, then work
+  through the setup checklist under **This Mac**, at the top of the window's
+  sidebar. The first time, **Welcome to RotorFS** above it says what to do
+  next. Each item says what it's for until it's done. An item that needs your
+  approval names its switch in System Settings, such as **Background App
+  Activity** or **File System Extensions**, with an **Open System Settings…**
+  button. Until RotorFS is on under **Background App Activity**, **Finder
+  integration** and **Identity** may say **Waiting for Background sharing**,
+  and **Other computers** says **Turn on Background sharing to find other
+  computers.** For a moment after the window opens, **This Mac** says
+  **Checking…** while RotorFS reads its state. Releases are signed with
   Developer ID and notarized, and each one comes with a `SHA256SUMS` file and
   a `release.json` receipt.
 - **This Mac** says **Ready** once every setup item is done, and then lists
   the folders this Mac shares. If an item needs you again, for example
   **Finder integration** after an update, the checklist comes back. Folders
-  already shared stay shared meanwhile, and the menu bar still lists them.
-  You can't share another folder until setup is done: **Share Folder…** is
-  dimmed in the toolbar, the **File** menu and the menu bar, the window
-  doesn't accept a dropped folder, and a folder sent from Finder's
-  **Services** menu or dropped on the Dock icon gets the reason on the
-  **Share a Folder** sheet. While **Finder integration** is off,
-  **Connect**, **Connect All** and **Reconnect** are dimmed too, and the
-  menu bar says why in a notice with an **Open System Settings…** button.
-  Paired Macs and their folders stay in the Macs view meanwhile.
+  already shared stay shared meanwhile, and the menu bar still lists them. You
+  can't share another folder until setup is done: **Share Folder…** is dimmed
+  in the toolbar, the **File** menu and the menu bar, the window doesn't
+  accept a dropped folder, and a folder sent from the **Services** menu in
+  Finder or dropped on the Dock icon gets the reason on the **Share a Folder**
+  sheet. While **Finder integration** is off, **Connect**, **Connect All** and
+  **Reconnect** are dimmed too, and the menu bar says why in a notice with an
+  **Open System Settings…** button. Paired computers and their folders stay in
+  the Connections view meanwhile.
 - Hold the pointer over a dimmed **Connect** or **Share Folder…** to see why
   it's dimmed. For **Connect**, **Connect All** and **Reconnect**, VoiceOver
   reads the reason as the button's hint. A dimmed **Pair…** shows its reason
   under it.
-- RotorFS needs the Local Network permission to find and reach other Macs,
-  over Thunderbolt too: click **Allow** when macOS asks. Without it, once
-  the Macs are paired or joined by a cable, **Background sharing** says
-  RotorFS is waiting for Local Network permission, and its **Open System
-  Settings…** button opens **Privacy & Security → Local Network**, where
-  RotorFS is listed as **RotorFSAgent**. RotorFS notices when you turn it
-  on, and the Macs find each other a few seconds later.
-- Install this version on every Mac. A Mac with an earlier version of
-  RotorFS still appears and stays paired, and its folders are listed, but
-  neither Mac can open the other's folders, and the error doesn't mention
-  the version. It also can't pair with this Mac: update every Mac before you
-  pair them, and don't unpair two Macs until both are updated. To update,
-  eject this Mac's RotorFS volumes, quit RotorFS and replace it in
-  Applications. macOS turns Finder integration off whenever the app is
-  replaced, so the checklist asks you to turn it on again. Other Macs can
-  keep using this Mac's folders meanwhile, and the update finishes once they
-  eject them. Shares, saved connections and paired Macs carry over. Moving
-  RotorFS to the Trash stops its sharing within about 10 seconds.
-- If RotorFS can't read its configuration, it offers **Reset RotorFS…**,
-  which clears the configuration: this Mac's shares, saved connections and
-  paired Macs. It keeps your folders, their files, your identity and your
+- RotorFS needs the Local Network permission to find and reach other
+  computers, over Thunderbolt too: click **Allow** when macOS asks. Without
+  it, once the computers are paired or joined by a cable, **Background
+  sharing** says RotorFS is waiting for Local Network permission, and its
+  **Open System Settings…** button opens **Privacy & Security → Local
+  Network**, where RotorFS is listed as **RotorFSAgent**. RotorFS notices when
+  you turn it on, and the computers find each other a few seconds later.
+- Install this version on every Mac. A Mac with an earlier version of RotorFS
+  still appears and stays paired, and its folders are listed, but neither Mac
+  can open the other's folders, and the error doesn't mention the version. It
+  also can't pair with this Mac: update every Mac before you pair them, and
+  don't unpair two computers until both are updated. To update, eject the
+  RotorFS volumes on this Mac, quit RotorFS and replace it in Applications.
+  macOS turns Finder integration off whenever the app is replaced, so the
+  checklist asks you to turn it on again. Other computers can keep using
+  folders on this Mac meanwhile, and the update finishes once they eject them.
+  Shares, saved connections and paired computers carry over. Moving RotorFS to
+  the Trash stops its sharing within about 10 seconds.
+- If RotorFS can't read its configuration, it offers **Reset RotorFS…**, which
+  clears the configuration: the shares, saved connections and paired computers
+  of this Mac. It keeps your folders, their files, your identity and your
   preferences.
 
 Known limitations:
 
 - File data that moves over RDMA on the Thunderbolt cable is not encrypted,
   and neither are the read and write requests that travel with it.
-- Two Macs that change the same file aren't kept in step. Apps must
+- Two computers that change the same file aren't kept in step. Apps must
   coordinate conflicting edits themselves.
-- A write returns before its data reaches the sharing Mac's disk. RotorFS
+- A write returns before its data reaches the disk on the sharing Mac. RotorFS
   saves a file's data there when the file closes, but `fsync`, `F_FULLFSYNC`
   and `sync` don't wait for it. Eject volumes before you unplug a cable or
   shut down a Mac.

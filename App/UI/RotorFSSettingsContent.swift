@@ -48,7 +48,7 @@ struct RotorFSSettingsContent: View {
 /// The Status pane: every setup item this Mac has, with its state and its
 /// remedy, and the identifier of the build that is running.
 ///
-/// The card in the Macs view draws the same checklist only while a setup
+/// The card in the Connections view draws the same checklist only while a setup
 /// item is not done, and hands the space to the "Shared from this Mac"
 /// list the moment everything passes. Here it has a place that does not
 /// move, readable before anything has gone wrong and while something has.

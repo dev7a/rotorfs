@@ -19,9 +19,9 @@ Then open <http://localhost:8000/>.
 
 - `build.py` deletes `site/dist` and copies `site/src` into it. On the way it
   gives every page the shared head, header and footer from `src/_partials`,
-  adds a table of contents to the docs pages, puts the home-lab drawing from
-  `docs/images/lab-dark.svg` into the home page, copies the guide's
-  screenshots of the Macs view from `docs/images`, and writes `sitemap.xml`.
+  adds a table of contents to the docs pages, puts the hero's drawing from
+  `hero.py` into the home page, copies the guide's
+  screenshots of the Connections view from `docs/images`, and writes `sitemap.xml`.
   Its docstring has the details. The same input always gives byte-identical
   output.
 - `check.py` fails with one line per problem unless every page has its title,
@@ -46,6 +46,7 @@ README's copies of its hero, and on `main` in dev7a/rotorfs it publishes
 ```
 site/
   build.py              src → dist, standard library only
+  hero.py               draws the home page's hero, for the page, the README and the link preview
   check.py              the checks above
   tools/og.html, og.sh  the link preview image, rendered with Google Chrome
   tools/readme_lab.py   writes the README's copies of the home page's hero
@@ -59,40 +60,40 @@ site/
     privacy/            the privacy policy
     404.html            the page GitHub Pages serves for a missing path
     styles.css          every style; dark by default, light under prefers-color-scheme
-    site.js             the home page's motion: the dive into the Macs view, the
+    site.js             the home page's motion: the dive into the Connections view, the
                         race, the routes and the pairing codes, and the Pause
                         button
     assets/
       fonts/            Geist, Geist Mono and Instrument Serif (latin), with their licences
       icon-*.png        the app icon, from App/AppIcon.icon
       og.png            the 1200 × 630 link preview image
-      shots/tour-*.png  the screenshots of the Macs view and Monitoring for the
+      shots/tour-*.png  the screenshots of the Connections view and Monitoring for the
                         home page's tour
   dist/                 the built site (not committed)
 ```
 
-The drawing and the guide's screenshots come from `docs/images`, where the
-README shows the same screenshots. The home page's tour has screenshots of its
-own, `assets/shots/tour-*.png`, taken on the Mac Studio with M3 Ultra.
-`styles.css` repaints the drawing as a blueprint, in dark and light mode.
+The hero's drawing comes from `hero.py`: NVMe storage on a board in one Mac,
+two Thunderbolt 5 cables, and memory on a board in another, wide for wider
+screens and turned upright for phones. It paints nothing itself: `styles.css`
+paints its classes as a blueprint, in dark and light mode, and plays its loop,
+in which the second cable plugs in. The guide's screenshots come from
+`docs/images`, where the README shows the same screenshots. The home page's
+tour has screenshots of its own, `assets/shots/tour-*.png`, taken on the Mac
+Studio with M3 Ultra.
 
 The README can't use the page's styles, so it shows the hero from copies of
 its own, `docs/images/lab-blueprint-dark.svg` and `lab-blueprint-light.svg`.
-`readme_drawing()` in `build.py` makes each one from the same drawing, floor
-plan, pulses and `styles.css` rules as the page. After changing any of them,
-run `python3 site/tools/readme_lab.py`; `check.py` fails until the copies
-match.
+`readme_drawing()` in `build.py` makes each one from the same drawing and
+`styles.css` rules as the page, with both cables plugged in. After changing
+either, run `python3 site/tools/readme_lab.py`; `check.py` fails until the
+copies match.
 
 The home page's motion is fitted to the drawing and the screenshots.
-The pulses in `index.html`
-retrace the drawing's cables and are clipped out of its label boxes, and
-`site.js` maps the screenshot of the Macs view onto the drawing's MacBook Pro
-screen; `check.py` fails if the drawing stops matching any of them, or
-animates a class that `styles.css` doesn't hold still for the Pause button and
-the dive. The light sweep across the drawing's floor is drawn by `styles.css`
-(`.lab-sweep`) from the drawing's numbers, so that Safari can move it without
-drawing the floor again; `build.py` takes it out of the drawing and stops if
-those numbers change, so that `styles.css` can be updated to match. In
+`site.js` lands the screenshot of the app's window on the drawing's right
+board, at `DIVE_FACE` in `hero.py`; `check.py` fails if the two differ, if
+`styles.css` and the drawing disagree on its classes, if a pulse leaves the
+drawing's lit paths, or if `styles.css` animates a class that it doesn't hold
+still for the Pause button and the dive. In
 `site.js`, `WIN` is the app's window in the screenshots' pixels, which gives
 the tour's frame its shape and crops the screenshots to it, and the tour's
 stops are boxes measured in the same pixels. Several texts repeat what the
@@ -117,7 +118,7 @@ sips -z 180 180 "$out/AppIcon.iconset/icon_128x128@2x.png" --out site/src/assets
 python3 script/strip_png_metadata.py site/src/assets/icon-*.png
 ```
 
-The last step removes the EXIF and XMP metadata that macOS's image tools
+The last step removes the EXIF and XMP metadata that the macOS image tools
 write into the files, which changes nothing on screen. Then run
 `site/tools/og.sh`, which renders the link preview image with the new icon.
 Run it again whenever the hero changes, after `site/tools/readme_lab.py`:

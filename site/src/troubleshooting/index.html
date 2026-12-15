@@ -20,15 +20,15 @@
   <article class="doc-body">
 
 <h2 id="other-mac">The other Mac doesn’t appear or can’t be paired</h2>
-<p>On both Macs, check that:</p>
+<p>On both computers, check that:</p>
 <ul>
   <li><strong>This Mac</strong>, at the top of the sidebar, says <strong>Ready</strong>.</li>
   <li>RDMA over Thunderbolt is on. The <a href="../get-started/#turn-on-rdma">Get started</a> page shows how to turn it on.</li>
   <li><strong>RotorFSAgent</strong> is on under <strong>System Settings → Privacy &amp; Security → Local Network</strong>. That’s the name RotorFS has in that list.</li>
-  <li>Both Macs run the same release of RotorFS.</li>
-  <li>Both Macs have Thunderbolt 5. A Mac with Thunderbolt 4 can’t pair.</li>
+  <li>Both computers run the same release of RotorFS.</li>
+  <li>Both computers have Thunderbolt 5. A Mac with Thunderbolt 4 can’t pair.</li>
 </ul>
-<p>If <strong>Pair…</strong> is dimmed in the other Mac’s panel, the reason is written under it.</p>
+<p>If <strong>Pair…</strong> is dimmed in the panel for the other Mac, the reason is written under it.</p>
 
 <h2 id="finder-integration">Finder integration is off after an update</h2>
 <p>Click <strong>Open System Settings…</strong> next to <strong>Finder integration</strong> and turn RotorFS on under <strong>File System Extensions</strong>. macOS turns it off every time the app is replaced, so expect this after each update.</p>
@@ -39,7 +39,7 @@
 <ul>
   <li><strong>Finder integration</strong> says <strong>Not allowed yet</strong>: click <strong>Open System Settings…</strong> and turn RotorFS on under <strong>File System Extensions</strong>.</li>
   <li><strong>Background sharing</strong> says <strong>Not allowed yet</strong>: click <strong>Open System Settings…</strong>, scroll to <strong>Background App Activity</strong> and turn RotorFS on.</li>
-  <li><strong>Background sharing</strong> says RotorFS is waiting for Local Network permission: click <strong>Open System Settings…</strong> and turn on <strong>RotorFSAgent</strong> under <strong>Privacy &amp; Security → Local Network</strong>. The checklist goes away by itself, and the Macs find each other a few seconds later.</li>
+  <li><strong>Background sharing</strong> says RotorFS is waiting for Local Network permission: click <strong>Open System Settings…</strong> and turn on <strong>RotorFSAgent</strong> under <strong>Privacy &amp; Security → Local Network</strong>. The checklist goes away by itself, and the computers find each other a few seconds later.</li>
   <li><strong>Background sharing</strong> shows another message: click <strong>Try Again</strong>, or do what the message says.</li>
 </ul>
 
@@ -52,8 +52,8 @@
 <p>While RotorFS is open, it checks again every two seconds, and the message clears once macOS stops using the other copy. If Finder integration then needs approval, turn it back on as you would <a href="#finder-integration">after an update</a>.</p>
 
 <h2 id="finishing-update">RotorFS says it’s finishing an update</h2>
-<p>Eject this Mac’s RotorFS volumes, and on your other Macs eject this Mac’s folders. The update then finishes by itself. Until then, the previous version keeps serving the folders that are still open.</p>
-<p>If the message stays when no volume is mounted here and no other Mac is using this Mac’s folders, turn RotorFS off and on again under <strong>System Settings → General → Login Items &amp; Extensions</strong>.</p>
+<p>Eject the RotorFS volumes on this Mac, and on your other computers eject the folders from this Mac. The update then finishes by itself. Until then, the previous version keeps serving the folders that are still open.</p>
+<p>If the message stays when no volume is mounted here and no other Mac is using folders on this Mac, turn RotorFS off and on again under <strong>System Settings → General → Login Items &amp; Extensions</strong>.</p>
 
 <h2 id="reset-offer">RotorFS offers to reset itself</h2>
 <p>RotorFS can’t read its saved configuration on this Mac. If the message says a newer version of RotorFS saved it, install that version to keep your configuration. Otherwise the file is damaged: check <a href="../guide/#reset">what a reset forgets</a>, then click <strong>Reset RotorFS…</strong> under <strong>This Mac</strong> in the sidebar.</p>
@@ -64,7 +64,7 @@
 <p>A write in progress when the route went away fails, and the file can be left partly written. Reconnecting doesn’t resend it, so check any file you were saving at that moment.</p>
 
 <h2 id="rdma-in-use">A folder can’t use RDMA although the cable is plugged in</h2>
-<p>macOS gives each Thunderbolt port three RDMA connections, shared by all the apps on a Mac. RotorFS uses one per cable, which counts against the port at each end, and every folder the two Macs open from each other over that cable shares it. If other apps hold all three, RotorFS opens the folder over a slower TCP route instead.</p>
+<p>macOS gives each Thunderbolt port three RDMA connections, shared by all the apps on a Mac. RotorFS uses one per cable, which counts against the port at each end, and every folder the two computers open from each other over that cable shares it. If other apps hold all three, RotorFS opens the folder over a slower TCP route instead.</p>
 <p>When the port is full on your Mac, the folder’s row says <strong>Another app is using all the RDMA connections this Thunderbolt port allows, so RotorFS can’t use the faster link.</strong> Quit the app that uses RDMA on that port, then click <strong>Use Faster Link</strong> to upgrade the connection, or keep using the slower one. If the folder couldn’t connect at all, quit that app, then click <strong>Connect</strong>.</p>
 <p>When the port is full on the sharing Mac, your Mac can’t tell, and the row says only <strong>Thunderbolt is available.</strong> Quit the app that uses RDMA on the sharing Mac, then click <strong>Use Faster Link</strong>.</p>
 
@@ -73,26 +73,26 @@
 <p>If it was the service on your Mac, the folder’s row says that RotorFS restarted: eject the volume if it’s still in Finder, then click <strong>Connect</strong>. If it was the service on the sharing Mac, the folder’s connection was interrupted, and RotorFS can reconnect it, as the section on <a href="#interrupted">interrupted connections</a> above explains.</p>
 
 <h2 id="file-not-found">A file created on another Mac can’t be found</h2>
-<p>With <strong>Recheck missing items from other Macs</strong> on in <strong>Settings → Advanced</strong>, as it is by default from macOS 27.2, the file turns up within seconds. On an earlier macOS, with the switch off, or at the top level of the shared folder, eject the volume and click <strong>Connect</strong>. <strong>Reconnect</strong> doesn’t help, because it resumes the same volume.</p>
+<p>With <strong>Recheck missing items from other computers</strong> on in <strong>Settings → Advanced</strong>, as it is by default from macOS 27.2, the file turns up within seconds. On an earlier macOS, with the switch off, or at the top level of the shared folder, eject the volume and click <strong>Connect</strong>. <strong>Reconnect</strong> doesn’t help, because it resumes the same volume.</p>
 <p>This happens because macOS remembers a name it looked for and didn’t find. If an app looked for the file before another Mac created it, macOS can keep reporting <code>No such file or directory</code>, even though the folder listing shows the file.</p>
 
 <h2 id="name-taken">A name another Mac deleted is still taken</h2>
 <p>If the sharing Mac deletes, moves or replaces a file or folder your Mac has seen, macOS still remembers the old item, and making a new folder or alias with that name can fail with <code>File exists</code>. Making a file with that name works.</p>
-<p>With <strong>Watch for items other Macs remove</strong> on in <strong>Settings → Advanced</strong>, as it is by default, RotorFS has macOS forget the old item within about 5 seconds, unless an app on your Mac still has it open. Right after you connect, or when the other Mac changes thousands of items at once, it can miss some.</p>
+<p>With <strong>Watch for items removed on other computers</strong> on in <strong>Settings → Advanced</strong>, as it is by default, RotorFS has macOS forget the old item within about 5 seconds, unless an app on your Mac still has it open. Right after you connect, or when the other Mac changes thousands of items at once, it can miss some.</p>
 <p>For an item it missed, or with the switch off, wait until about 10 seconds have passed since your Mac last looked at the name, then look it up again, for example with <code>ls -l</code> followed by the name. The name is then free for a folder or alias.</p>
 
 <h2 id="stale-handle">A folder shows “Stale NFS file handle”</h2>
-<p>This happens when the sharing Mac deletes a folder and makes a new one with the same name, and macOS on your Mac still remembers the old one. With <strong>Watch for items other Macs remove</strong> on, RotorFS has macOS forget the old folder within about 5 seconds. With the switch off, or within those seconds, the first app that lists the folder or opens something in it gets <code>No such file or directory</code> once. The next try finds the new folder, even at the top level of the shared folder.</p>
-<p>If an app keeps getting <code>Stale NFS file handle</code> for the folder, eject the volume and click <strong>Connect</strong>. The message mentions NFS, but it’s macOS’s standard text for this error.</p>
+<p>This happens when the sharing Mac deletes a folder and makes a new one with the same name, and macOS on your Mac still remembers the old one. With <strong>Watch for items removed on other computers</strong> on, RotorFS has macOS forget the old folder within about 5 seconds. With the switch off, or within those seconds, the first app that lists the folder or opens something in it gets <code>No such file or directory</code> once. The next try finds the new folder, even at the top level of the shared folder.</p>
+<p>If an app keeps getting <code>Stale NFS file handle</code> for the folder, eject the volume and click <strong>Connect</strong>. The message mentions NFS, but it’s the standard macOS text for this error.</p>
 
 <h2 id="slow-copies">Copying large files is slow</h2>
 <p>Use Finder or <code>ditto</code> for large files, not <code>cp</code> or <code>rsync</code>:</p>
 <pre><code>ditto /Volumes/hub/large-file.bin ~/Downloads/large-file.bin</code></pre>
 <p><code>cp</code> is slow on any volume that a file system extension provides, RotorFS included. It copies a file without the file cache, one 1 MiB piece at a time, each waiting for the last, and ran at about 2.4 GB/s in testing. The <code>rsync</code> that comes with macOS is slower still.</p>
-<p>Any copy is limited by the slower of two disks: the sharing Mac’s disk, for files that aren’t already in its memory, and the disk you copy to. In the same tests, over two Thunderbolt 5 cables, copying the way Finder does ran at about 12.7 GB/s from the sharing Mac’s memory, as fast as the receiving Mac’s internal SSD could write. Files the sharing Mac had to read from its disk copied at about the speed that disk reads them on the sharing Mac itself.</p>
+<p>Any copy is limited by the slower of two disks: the disk of the sharing Mac, for files that aren’t already in its memory, and the disk you copy to. In the same tests, over two Thunderbolt 5 cables, copying the way Finder does ran at about 12.7 GB/s from memory on the sharing Mac, as fast as the internal SSD of the receiving Mac could write. Files the sharing Mac had to read from its disk copied at about the speed that disk reads them on the sharing Mac itself.</p>
 
 <h2 id="report">Copy a report of a problem</h2>
-<p>Where RotorFS reports a problem, such as a setup step that failed or a pairing that didn’t complete, click the small gray chip under the message. It shows a report code that starts with <code>RFS-</code>, and clicking it copies a report with the code, the message, the RotorFS build, the Mac’s name, the route and the time. For a problem on a folder’s row, click the <strong>…</strong> button next to the folder and choose <strong>Copy Report</strong>. Paste the report when you <a href="../support/">ask for help</a>.</p>
+<p>Where RotorFS reports a problem, such as a setup step that failed or a pairing that didn’t complete, click the small gray chip under the message. It shows a report code that starts with <code>RFS-</code>, and clicking it copies a report with the code, the message, the RotorFS build, the name of the Mac, the route and the time. For a problem on a folder’s row, click the <strong>…</strong> button next to the folder and choose <strong>Copy Report</strong>. Paste the report when you <a href="../support/">ask for help</a>.</p>
 
 <p class="more">The <a href="https://github.com/dev7a/rotorfs/blob/main/docs/USER_GUIDE.md#troubleshooting">user guide on GitHub</a> has more on each of these. Still stuck? See <a href="../support/">Support</a>.</p>
 

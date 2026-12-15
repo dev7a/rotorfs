@@ -6950,7 +6950,7 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             return queue.sync {
                 RotorFSServiceReply(
                     success: false,
-                    message: "RotorFS’s background service isn’t listening for other Macs, so the pairing request can’t be answered here.",
+                    message: "RotorFS’s background service isn’t listening for other computers, so the pairing request can’t be answered here.",
                     status: statusLocked())
             }
         }

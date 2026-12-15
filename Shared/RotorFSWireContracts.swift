@@ -894,7 +894,7 @@ enum RotorFSMultiLinkConnectionFailure: String, Error, LocalizedError, CaseItera
     var recovery: String {
         switch self {
         case .trustRequired:
-            return "Review the pairing on the Mac's card, then connect again."
+            return "Review the pairing on the card for that Mac, then connect again."
         case .inconsistentLinks:
             return "Check the Thunderbolt links, or turn off “Use multiple Thunderbolt links” in Settings → Connections, then connect again."
         }

@@ -90,7 +90,7 @@ enum RotorFSQuitNotice {
     static let key = "RotorFSQuitNoticeShown"
     static let title = "Shared folders stay on after you quit RotorFS."
     static let message =
-        "RotorFS’s background service keeps sharing this Mac’s folders and keeps folders from other Macs open. To stop sharing a folder, turn off its switch. To close a folder from another Mac, eject it in Finder."
+        "RotorFS’s background service keeps sharing the folders on this Mac and keeps folders from other computers open. To stop sharing a folder, turn off its switch. To close a folder from another Mac, eject it in Finder."
 
     /// Whether this Quit is the one that says it: something is shared or
     /// open, nobody has been told yet, and the Quit came from RotorFS's own

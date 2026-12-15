@@ -59,7 +59,7 @@ team's own, and the signature carries it.
 A Developer ID release carries provisioning profiles for the Agent
 (`com.dev7a.RotorFS.agent`) and the FSKit extension
 (`com.dev7a.RotorFS.agent.filesystem`). A development build that
-`script/build_and_run.sh` signs uses Xcode's automatic signing
+`script/build_and_run.sh` signs uses automatic signing in Xcode
 (`-allowProvisioningUpdates`) for every target, so Xcode must be signed in to
 the team.
 
@@ -129,8 +129,8 @@ version is tagged `vX.Y.Z-beta.N`; its disk image carries the `-beta.N`
 label, and the app inside keeps the plain `X.Y.Z`. See
 [Cutting a beta](../script/release/README.md#cutting-a-beta). Set
 `CURRENT_PROJECT_VERSION` to a new, increasing integer before distributing a
-new build, including a rebuild of the same commit. Macs that install the same
-artifact have the same version and build number.
+new build, including a rebuild of the same commit. Every Mac that installs the
+same artifact has the same version and build number.
 
 **RotorFS → About RotorFS** shows the release version and numeric build, plus
 the selectable source build identifier (commit, source-state hash and build
@@ -149,10 +149,10 @@ ROTORFS_NOTARY_PROFILE=your-profile ./script/package_dmg.sh
 The command signs with a Developer ID Application identity from your keychain
 and two Developer ID provisioning profiles made by hand, not by Xcode: one for
 the Agent (`com.dev7a.RotorFS.agent`) and one for the FSKit module
-(`com.dev7a.RotorFS.agent.filesystem`). It looks for them in Xcode's profile
+(`com.dev7a.RotorFS.agent.filesystem`). It looks for them in the Xcode profile
 directory, `~/Library/Developer/Xcode/UserData/Provisioning Profiles`, or in
 the directory that `ROTORFS_DEVELOPER_ID_PROFILES` names, which must hold
-exactly the two. In Xcode's directory it ignores expired profiles,
+exactly the two. In the Xcode directory it ignores expired profiles,
 development profiles and the profiles Xcode manages, and it stops if more
 than one profile remains for either component; remove the stale ones, or use
 `ROTORFS_DEVELOPER_ID_PROFILES`. The identity is the one whose certificate
@@ -196,15 +196,15 @@ verify and install one.
 
 Open the disk image, drag `RotorFS.app` onto its `Applications` link, eject
 the disk image, and open `/Applications/RotorFS.app`. An update installs the
-same way, after this Mac's RotorFS volumes are ejected and the app is quit.
+same way, after you eject the RotorFS volumes on this Mac and quit the app.
 The README's [Update](../README.md#update) section gives users the steps, and
 the [user guide](USER_GUIDE.md#finishing-an-update) explains what happens
 while an update finishes.
 
 The Agent from the old copy notices that its app was replaced. It keeps going
 until nothing is using it, and then exits, and launchd starts the new Agent.
-A RotorFS volume on this Mac, or another Mac's session on a folder this Mac
-shares, keeps the old Agent running for as long as the volume or session
+A RotorFS volume on this Mac, or a session from another Mac on a folder this
+Mac shares, keeps the old Agent running for as long as the volume or session
 lasts. Other work in flight, such as a pairing or an access change, keeps it
 running for six minutes at most. A share that no other Mac is using does not
 keep it running. Until it exits, the app says RotorFS is finishing an update,
@@ -265,8 +265,8 @@ It refuses to run while:
 
 - a RotorFS volume is mounted on this Mac, since the Agent it stops is the one
   serving that volume. Eject every RotorFS volume in Finder first;
-- another Mac is connected to a share this Mac serves. It lists that Mac's
-  network address; eject the volume on that Mac;
+- another Mac is connected to a share this Mac serves. It lists the network
+  address of that Mac; eject the volume on that Mac;
 - another user of this Mac is running RotorFS.
 
 It checks again just before it stops the Agent, and again before it replaces
@@ -305,7 +305,7 @@ installed, or one whose copy proves no team, it is the team
    update therefore leaves the File System Extensions switch as it was.
 9. It runs `script/install_hygiene.sh --repair`, so the FSKit module FSKit
    elects is the installed one and no other.
-10. It reports Gatekeeper's verdict on the installed app.
+10. It reports the Gatekeeper verdict on the installed app.
 11. It opens the app. With `--no-open`, it prints a line saying to open the
     app instead. Step 7 has registered the Agent either way.
 
@@ -327,7 +327,7 @@ To install on a second Mac, copy the disk image, `script/install_release.sh`
 and `script/install_hygiene.sh` there, keeping the scripts under a `script`
 directory as here, and run the command on that Mac. Running it over ssh works:
 `open` starts the app in the window session of the user who runs the command.
-When that user has no session at that Mac's screen, the last line of the
+When that user has no session at the screen of that Mac, the last line of the
 output says to open the installed app there instead.
 
 ## Configuration format changes

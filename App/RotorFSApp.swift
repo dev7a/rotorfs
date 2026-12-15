@@ -617,7 +617,7 @@ private struct RotorFSHost: App {
                 performance: appDelegate.performance)
                 .background { RotorFSWindowTag(kind: .management) }
         }
-        // The 920 pt the Macs view's sidebar and stage take, and 640 pt of
+        // The 920 pt the Connections view's sidebar and stage take, and 640 pt of
         // page under the 52 pt toolbar.
         .defaultSize(width: 920, height: 692)
         .defaultLaunchBehavior(.suppressed)
@@ -634,7 +634,8 @@ private struct RotorFSHost: App {
                     let paragraph = NSMutableParagraphStyle()
                     paragraph.alignment = .center
                     let credits = NSAttributedString(
-                        string: String(localized: "Build identifier\n\(buildIdentifier)"),
+                        string: String(localized: "Build identifier\n\(buildIdentifier)")
+                            + "\n\n" + RotorFSTrademarkNotice.text,
                         attributes: [
                             .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
                             .foregroundColor: NSColor.secondaryLabelColor,
@@ -650,7 +651,7 @@ private struct RotorFSHost: App {
                 RotorFSShareFolderCommand(store: appDelegate.store)
             }
             // Folder and Mac: the rows' and the cards' own verbs, for
-            // whatever a click in the Macs view last selected.
+            // whatever a click in the Connections view last selected.
             CommandMenu("Folder") {
                 RotorFSMapCommands(
                     store: appDelegate.store,

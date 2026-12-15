@@ -65,6 +65,8 @@ fi
   python3 "$(dirname "${BASH_SOURCE[0]}")/changelog.py" "$section" < CHANGELOG.md
 } > "$notes"
 printf '\n%s\n' "A signed and notarized RotorFS build for Mac computers with Apple silicon and Thunderbolt 5, with RDMA over Thunderbolt turned on, running macOS 27 or later. To install it, on each Mac: open the disk image, drag RotorFS onto Applications, and eject the disk image. Open RotorFS from Applications, click Open System Settings… under Finder integration in its setup checklist, and turn RotorFS on. To update, eject RotorFS volumes in Finder and quit RotorFS, drag the new RotorFS onto Applications and choose Replace, open it, and turn Finder integration on again the same way. SHA256SUMS verifies the stapled image; release.json records the source commit and the notarization of the app and of the image." >> "$notes"
+# The trademark notice the website's footer and About RotorFS carry.
+printf '\n%s\n' "Apple, Mac, Mac Studio, Mac mini, MacBook Pro, macOS, Finder, Keychain, iCloud, iCloud Keychain, Bonjour and Metal are trademarks of Apple Inc., registered in the U.S. and other countries and regions. Thunderbolt is a trademark of Intel Corporation or its subsidiaries. RotorFS is an independent project, not affiliated with or endorsed by Apple or Intel." >> "$notes"
 # Require the same verified annotated tag object, not only the same peeled commit.
 [[ "$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" == "$RELEASE_TAG_OBJECT" ]] || exit 1
 remote_sha="$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)"

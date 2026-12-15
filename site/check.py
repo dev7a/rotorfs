@@ -20,13 +20,12 @@ Exits 1 with one line per problem unless all of these hold:
   <!-- build: placeholder.
 - The text uses only characters in the fonts' latin subsets, plus → and ⌘, which the system font draws.
 - sitemap.xml lists every page but 404.html, and og:image is a 1200 × 630 PNG.
-- Every fill and stroke color in the home page's drawing has a repaint rule in styles.css, every such
-  rule names a color the drawing uses, and the gradients the repaint rules recolor exist.
-- Every class that the drawing's own <style> animates is one that styles.css holds still for the Pause
-  button and the dive, and the drawing animates nothing but classes.
-- The pulses on the drawing follow paths it draws, their clip leaves out exactly its label boxes, and
-  the MacBook Pro screen that site.js maps the screenshot of the Macs view onto (SCREEN and LIFT) is
-  the one the drawing draws.
+- The home page has the hero's two drawings from site/hero.py, the wide one and the tall one. styles.css
+  paints every class they draw, under .lab-art, and has no rule for a class they don't draw. Every
+  class it animates there is one it holds still for the Pause button and the dive, and the drawings
+  animate nothing themselves.
+- The pulses on the drawings follow their lit paths, and the place where site.js lands the screenshot
+  of the app's window (SCREEN) is DIVE_FACE in site/hero.py.
 - The README's drawings, docs/images/lab-blueprint-dark.svg and lab-blueprint-light.svg, are the home page's hero
   as build.py's readme_drawing() makes it now; site/tools/readme_lab.py writes them again.
 Standard library only.
@@ -43,6 +42,7 @@ DIST = SITE / "dist"
 sys.dont_write_bytecode = True  # no __pycache__ in the checkout
 sys.path.insert(0, str(SITE))
 from build import README_DRAWINGS, REPO, SITE_URL, readme_drawing  # noqa: E402
+import hero  # noqa: E402
 
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
        "font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'")
@@ -57,9 +57,6 @@ LATIN = [(0x0000, 0x00FF), (0x0131, 0x0131), (0x0152, 0x0153), (0x02BB, 0x02BC),
 SYSTEM_GLYPHS = {"→", "⌘"}
 URL_ATTRS = {"src", "href", "srcset", "poster", "data", "xlink:href", "action", "formaction"}
 LOADING_TAGS = {"link", "script", "img", "source", "style", "svg", "video", "audio", "iframe", "object"}
-LAB_COLOR = re.compile(r'\b(fill|stroke)="(#[0-9a-fA-F]{3,6})"')
-REPAINT_RULE = re.compile(r'\.lab-art \[(fill|stroke)="(#[0-9a-fA-F]{3,6})"\]')
-REPAINT_GRADIENT = re.compile(r"\.lab-art #(b-[a-z]+) stop")
 
 problems = []
 
@@ -261,71 +258,46 @@ def check_css(name):
     check_style(name, (DIST / name).parent, text)
 
 
-def check_lab():
-    """The repaint rules in styles.css cover the drawing's colors, and only those."""
+def check_hero():
+    """The home page's drawings are hero.py's, and styles.css and site.js fit them."""
     page = (DIST / "index.html").read_text(encoding="utf-8")
-    drawing = re.search(r'<svg class="lab-art".*?</svg>', page, re.S)
-    if not drawing:
-        problem("index.html has no drawing (<svg class=\"lab-art\">)")
+    drawings = {m.group(1): m.group(0) for m in re.finditer(r'<svg class="lab-art (wide|tall)".*?</svg>', page, re.S)}
+    if sorted(drawings) != ["tall", "wide"]:
+        problem('index.html should have the hero\'s two drawings (<svg class="lab-art wide"> and "lab-art tall")')
         return
-    css = (DIST / "styles.css").read_text(encoding="utf-8")
-    used = {(kind, color.lower()) for kind, color in LAB_COLOR.findall(drawing.group(0))}
-    ruled = {(kind, color.lower()) for kind, color in REPAINT_RULE.findall(css)}
-    for kind, color in sorted(used - ruled):
-        problem(f"styles.css has no repaint rule for the drawing's {kind} {color}")
-    for kind, color in sorted(ruled - used):
-        problem(f"styles.css has a repaint rule for {kind} {color}, which the drawing doesn't use")
-    for gradient in sorted(set(REPAINT_GRADIENT.findall(css))):
-        if f'id="{gradient}"' not in drawing.group(0):
-            problem(f"styles.css recolors #{gradient}, which the drawing doesn't define")
+    art = "".join(drawings.values())
+    css = re.sub(r"/\*.*?\*/", "", (DIST / "styles.css").read_text(encoding="utf-8"), flags=re.S)
 
-    # Pause and the dive hold the drawing's animations by the classes that its own <style> animates.
-    hold = re.search(r"\.see-art:is\(\.is-paused, \.is-diving\) :is\(([^)]*)\) \{ animation-play-state: paused", css)
+    # styles.css paints every class the drawings draw, and nothing else under .lab-art.
+    drawn = {name for names in re.findall(r'class="([^"]+)"', art) for name in names.split()} - {"lab-art", "wide", "tall"}
+    for name in sorted(drawn):
+        if not re.search(rf"\.lab-art\b[^{{}}]*\.{re.escape(name)}(?![\w-])", css):
+            problem(f"styles.css has no .lab-art rule for the drawing's class .{name}")
+    for name in sorted(set(re.findall(r"^\s*\.lab-art \.([\w-]+)", css, re.M)) - drawn):
+        problem(f"styles.css has a rule for .lab-art .{name}, which the drawing doesn't draw")
+
+    # Pause and the dive hold the drawing's animations by the classes that styles.css animates.
+    hold = re.search(r"\.see-art:is\(\.is-paused, \.is-diving\) \.lab-art :is\(([^)]*)\) \{ animation-play-state: paused", css)
     held = set(re.findall(r"\.([\w-]+)", hold.group(1))) if hold else set()
     if not hold:
         problem("styles.css has no rule that holds the drawing's animations for Pause and the dive")
-    for style in re.findall(r"<style[^>]*>(.*?)</style>", drawing.group(0), re.S):
-        for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", style):
-            if not re.search(r"animation(?:-name)?\s*:\s*(?!none\b)", body):
-                continue
-            for selector in selectors.split(","):
-                name = re.fullmatch(r"\s*\.([\w-]+)\s*", selector)
-                if not name:
-                    problem(f"the drawing animates '{selector.strip()}', which styles.css can only hold by a class")
-                elif hold and name.group(1) not in held:
-                    problem(f"styles.css doesn't hold the drawing's animated class .{name.group(1)} for Pause and "
-                            "the dive")
+    for name in sorted(set(re.findall(r"^\.lab-art \.([\w-]+)[^{]*\{[^}]*\banimation(?:-name)?\s*:\s*(?!none\b)", css, re.M))):
+        if hold and name not in held:
+            problem(f"styles.css doesn't hold the drawing's animated class .{name} for Pause and the dive")
+    if re.search(r"<style|animation", art):
+        problem("the drawing animates something itself, which styles.css can't hold for Pause and the dive")
 
-    # The home page's motion is drawn over the drawing, so it has to match it.
-    art = drawing.group(0)
-    pulses = re.search(r'<svg class="lab-pulses".*?</svg>', page, re.S)
-    if not pulses:
-        problem('index.html has no pulses (<svg class="lab-pulses">)')
-    else:
-        for path in sorted(set(re.findall(r'<path class="pulse-[a-z]+"[^>]* d="([^"]+)"', pulses.group(0)))):
-            if f' d="{path}"' not in art:
-                problem(f"index.html has a pulse on a path the drawing doesn't draw: {path}")
-        # The clip is the whole drawing with a hole at each label box, out to the outer edge of its 1px border.
-        clip = re.search(r'<clipPath id="pulse-clip"><path clip-rule="evenodd" d="M0 0 H1200 V700 H0 Z((?: M[^"Z]+Z)*)"',
-                         pulses.group(0))
-        holes = re.findall(r" M([\d.]+) ([\d.]+) h([\d.]+) v([\d.]+) h-\3 Z", clip.group(1)) if clip else []
-        boxes = re.findall(r'<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)" rx="3" fill="#04070e"', art)
-        drawn = sorted((float(x), float(y), float(w), float(h)) for x, y, w, h in boxes)
-        cut = sorted((float(x) + .5, float(y) + .5, float(w) - 1, float(h) - 1) for x, y, w, h in holes)
-        if not clip or not drawn or drawn != cut:
-            problem("index.html's pulse clip (#pulse-clip) doesn't leave out exactly the drawing's label boxes")
-        if 'clip-path="url(#pulse-clip)"' not in pulses.group(0):
-            problem("index.html's pulses don't use their clip (#pulse-clip)")
+    # The pulses ride the lit paths, and the dive lands where hero.py says.
+    for layout, svg in sorted(drawings.items()):
+        lit = set(re.findall(r'<path class="lit" d="([^"]+)"', svg))
+        for path in sorted(set(re.findall(r'<path class="pulse-core"[^>]* d="([^"]+)"', svg))):
+            if path not in lit:
+                problem(f"the {layout} drawing has a pulse on a path it doesn't light: {path}")
     script = (DIST / "site.js").read_text(encoding="utf-8")
-    screen = re.search(r"var SCREEN = \[\[([\d.]+), ([\d.]+)\], \[([\d.]+), ([\d.]+)\], \[([\d.]+), ([\d.]+)\]\], "
-                       r"LIFT = (-?[\d.]+);", script)
-    if not screen:
-        problem("site.js has no SCREEN and LIFT for the drawing's MacBook Pro screen")
-    else:
-        x0, y0, x1, y1, x2, y2, lift = (re.escape(value) for value in screen.groups())
-        if not re.search(rf'<g transform="translate\(0,{lift}\)">(?:(?!</g>).)*? d="M{x0} {y0} L{x1} {y1} '
-                         rf'L[\d.]+ [\d.]+ L{x2} {y2} Z"', art, re.S):
-            problem("site.js's SCREEN and LIFT aren't the MacBook Pro's screen in the drawing")
+    screen = re.search(r"var SCREEN = \[\[([\d.]+), ([\d.]+)\], \[([\d.]+), ([\d.]+)\], \[([\d.]+), ([\d.]+)\]\];", script)
+    face = [float(v) for corner in hero.DIVE_FACE for v in corner]
+    if not screen or [float(v) for v in screen.groups()] != face:
+        problem("site.js's SCREEN isn't DIVE_FACE in site/hero.py")
 
 
 def check_readme_drawings():
@@ -364,7 +336,7 @@ def main():
                 check_text(name, script)
                 if re.search(r"https?://|[\"'`]//", script):
                     problem(f"{name} has an absolute or protocol-relative URL")
-    check_lab()
+    check_hero()
     check_readme_drawings()
 
     for image in sorted(i for i in og_images if i):

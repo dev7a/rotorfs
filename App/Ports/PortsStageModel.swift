@@ -50,7 +50,7 @@ enum PortsNetwork: Equatable, Sendable {
     /// A network link nothing named.
     case other
 
-    /// The name the Macs view prints the same link by.
+    /// The name the Connections view prints the same link by.
     var title: String {
         switch self {
         case .ethernet: RotorFSLinkClass.ethernet.routeTitle
@@ -62,7 +62,7 @@ enum PortsNetwork: Equatable, Sendable {
     /// The link a Mac that is online is reached over.
     ///
     /// - Parameters:
-    ///   - route: the link the Macs view names the Mac under, which is the
+    ///   - route: the link the Connections view names the Mac under, which is the
     ///     link its open folders travel.
     ///   - lastAuthenticated: the link the newest route to it answered on,
     ///     which names the network for a Mac with no folder open.
@@ -217,7 +217,7 @@ final class PortsStageModel {
     /// How bright each Mac's cables are drawn for its traffic, from 0 for
     /// none to `trafficSteps`, by the other Mac's id.
     var traffic: [PortsStageMac.ID: Int] = [:]
-    /// Each other Mac's read and write rate, as the Macs view writes them,
+    /// Each other Mac's read and write rate, as the Connections view writes them,
     /// for the Macs that are moving bytes.
     var rates: [PortsStageMac.ID: PortsRateText] = [:]
     /// Counts opens and closes, so opening the Mac that is already open

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Write the README's home-lab drawings, docs/images/lab-blueprint-dark.svg and lab-blueprint-light.svg.
+"""Write the README's copies of the home page's hero, docs/images/lab-blueprint-dark.svg and lab-blueprint-light.svg.
 
     python3 site/tools/readme_lab.py
 
 Each is the home page's hero as build.readme_drawing() makes it for that theme. Run this whenever
-docs/images/lab-dark.svg, site/src/index.html's floor plan or pulses, or the drawing's rules in
-site/src/styles.css change: site/check.py fails until the files match. Standard library only.
+site/hero.py or the drawing's rules in site/src/styles.css change: site/check.py fails until the files
+match. Standard library only.
 """
 import pathlib
 import sys

@@ -163,7 +163,7 @@ enum RotorFSAutoReconnectPreference {
     }
 }
 
-/// "Look for paired Macs on the network": the App asks each paired Mac that
+/// "Look for paired computers on the network": the App asks each paired Mac that
 /// is not online for its folders once a minute, which is the one way a Mac
 /// on Ethernet or Wi-Fi is found while no folder of its is open. On unless
 /// the user turned it off. The App writes it from Settings and reads it
@@ -278,7 +278,7 @@ enum RotorFSReadAheadPreference {
     }
 }
 
-/// "Recheck missing items from other Macs": after a lookup in a folder
+/// "Recheck missing items from other computers": after a lookup in a folder
 /// from another Mac misses, this Mac checks that Mac's change journal and
 /// clears the miss from the kernel's name cache once a name may have
 /// appeared, on unless the user turned it off. The App writes it from
@@ -304,7 +304,7 @@ enum RotorFSFolderUpdatesPreference {
     }
 }
 
-/// "Watch for items other Macs remove": while a folder from another Mac is
+/// "Watch for items removed on other computers": while a folder from another Mac is
 /// connected, this Mac checks that Mac's change journal every 5 seconds and
 /// has macOS forget the items that Mac removed, moved or replaced, so a new
 /// item can take the name, on unless the user turned it off. The App writes

@@ -871,7 +871,7 @@ enum RotorFSTrustWorkflowTests {
         for (failure, code, recovery) in [
             (RotorFSPeerDiscoveryError.bridgeUnavailable,
              "thunderbolt_bridge_unavailable",
-             "Try again. If it keeps failing, check the Thunderbolt cable between the two Macs."),
+             "Try again. If it keeps failing, check the Thunderbolt cable between the two computers."),
             (.browseFailed(-65537), "peer_discovery_failed", loginItemsRecovery),
             (.commandFailed("/sbin/ifconfig"), "peer_mapping_failed",
              loginItemsRecovery),
@@ -912,14 +912,14 @@ enum RotorFSTrustWorkflowTests {
         for (failure, recovery) in [
             (RotorFSPeerControlClientError.disabledPeer(
                 "this Mac has no unambiguous Thunderbolt bridge-member identity"),
-             "Try again. If it keeps failing, check the Thunderbolt cable between the two Macs."),
-            (.otherVersion, "Update RotorFS on both Macs and retry."),
+             "Try again. If it keeps failing, check the Thunderbolt cable between the two computers."),
+            (.otherVersion, "Update RotorFS on both computers and retry."),
             (.unexpectedEnd,
              "Check that the other Mac is awake and connected, then try again."),
             (.remote(RotorFSPeerControlFailure(
                 code: "request_rejected", message: "refused",
                 retryable: false)),
-             "Open the Mac’s details from its card to review the pairing before reconnecting."),
+             "Open the details for that Mac from its card to review the pairing before reconnecting."),
         ] {
             let mapped = RotorFSPeerCatalogService.commandError(
                 failure, step: "peer_trust")
@@ -1638,7 +1638,7 @@ enum RotorFSTrustWorkflowTests {
         let restart =
             "Try again in a few minutes. If it still fails, turn RotorFS off and on in System Settings → General → Login Items & Extensions."
         let retry =
-            "Try again. If it keeps failing, check the Thunderbolt cable between the two Macs."
+            "Try again. If it keeps failing, check the Thunderbolt cable between the two computers."
         func mapped(_ error: Error) -> RotorFSCommandError {
             RotorFSPeerCatalogService.commandError(error, step: "peer_trust")
         }

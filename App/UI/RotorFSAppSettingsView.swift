@@ -347,7 +347,7 @@ struct RotorFSAppSettingsView: View {
                         folderUpdates = RotorFSFolderUpdatesPreference.isEnabled()
                     })) {
                     switchLabel(
-                        "Recheck missing items from other Macs",
+                        "Recheck missing items from other computers",
                         detail: RotorFSFolderUpdatesPreference.isSupported
                             ? Self.folderUpdatesFooter
                             : "Requires macOS 27.2 or later. \(Self.folderUpdatesFooter)")
@@ -363,7 +363,7 @@ struct RotorFSAppSettingsView: View {
                         removals = RotorFSRemovalsPreference.isEnabled()
                     })) {
                     switchLabel(
-                        "Watch for items other Macs remove",
+                        "Watch for items removed on other computers",
                         detail: Self.removalsFooter)
                 }
 
@@ -376,7 +376,7 @@ struct RotorFSAppSettingsView: View {
                         networkPresence = RotorFSNetworkPresencePreference.isEnabled()
                     })) {
                     switchLabel(
-                        "Look for paired Macs on the network",
+                        "Look for paired computers on the network",
                         detail: Self.networkPresenceFooter)
                 }
             } header: {
@@ -417,14 +417,14 @@ struct RotorFSAppSettingsView: View {
     static let portLinked = "Cable connected"
 
     static let portsFooter =
-        "A cable carries folders only if both Macs have its port on. With a port off, RotorFS leaves its cable to other apps, and still finds and pairs with Macs on it."
+        "A cable carries folders only if both computers have its port on. With a port off, RotorFS leaves its cable to other apps, and still finds and pairs with the Mac on its other end."
 
     static let readSpeedHeader = "Read speed"
 
     static let foldersAndNetworkHeader = "Folders and network"
 
     static let fastReadsFooter =
-        "Other Macs read this Mac\u{2019}s folders faster. Uses up to two more processor cores for each Thunderbolt link while they read."
+        "Other computers read folders from this Mac faster. Uses up to two more processor cores for each Thunderbolt link while they read."
 
     static let smallReadsFooter =
         "About 10% faster when an app reads a folder on another Mac in many small pieces. Uses one more processor core for each such folder."
@@ -433,7 +433,7 @@ struct RotorFSAppSettingsView: View {
         "Faster memory-mapped reads over Thunderbolt RDMA. Uses processor time and asks once for Network Volumes. Starts on connect."
 
     static let folderUpdatesFooter =
-        "Finds an item another Mac adds after an app has looked for it, within seconds, except at the top level of a shared folder. Takes a little extra work on both Macs."
+        "Finds an item another Mac adds after an app has looked for it, within seconds, except at the top level of a shared folder. Takes a little extra work on both computers."
 
     static let removalsFooter =
         "Forgets an item another Mac deletes, moves or replaces within about 5 seconds, so its name can be used again. Checks every 5 seconds while a folder is connected."

@@ -49,6 +49,19 @@
   --pulse-glow: #4de3ff;
   --pulse-core-in: #f6f3ff;
   --pulse-glow-in: #c6bdff;
+  --hero-edge: #ffffff;
+  --hero-wire: #8ff3ff;
+  --hero-glow: #4de3ff;
+  --hero-glow-opacity: .6;
+  --hero-name: #ffffff;
+  --hero-role: #b8d0f7;
+  --hero-mark: rgba(14, 15, 17, .55);
+  --hero-board: rgba(255, 255, 255, .07);
+  --hero-body-1: rgba(255, 255, 255, .8);
+  --hero-body-2: rgba(238, 245, 255, .64);
+  --hero-pane-1: rgba(227, 237, 255, .56);
+  --hero-pane-2: rgba(214, 228, 255, .42);
+  --hero-backglow: rgba(40, 74, 150, .38);
   --spot-dim: rgba(6, 7, 9, .58);
   --ease: cubic-bezier(.22, .61, .36, 1);
   --serif: 'Instrument Serif', 'Iowan Old Style', Georgia, serif;
@@ -86,6 +99,19 @@
     --pulse-glow: #2f6bdf;
     --pulse-core-in: #5b4fc4;
     --pulse-glow-in: #6d5dfc;
+    --hero-edge: #2f6bdf;
+    --hero-wire: #0a9fd6;
+    --hero-glow: #4de3ff;
+    --hero-glow-opacity: .45;
+    --hero-name: #0f1f3d;
+    --hero-role: #4a5f85;
+    --hero-mark: rgba(47, 107, 223, .7);
+    --hero-board: rgba(47, 107, 223, .06);
+    --hero-body-1: rgba(255, 255, 255, .95);
+    --hero-body-2: rgba(228, 237, 255, .8);
+    --hero-pane-1: rgba(211, 226, 255, .75);
+    --hero-pane-2: rgba(195, 214, 251, .5);
+    --hero-backglow: rgba(47, 107, 223, .1);
     --spot-dim: rgba(29, 29, 31, .38);
     color-scheme: light;
   }
@@ -174,61 +200,87 @@ pre code { padding: 0; background: none; font-size: .86rem; }
    The dive zooms the drawing past the sides of the window, so .see clips it: clip, unlike hidden, leaves
    the stage free to stick. */
 .see { position: relative; overflow-x: clip; }
-/* The floor plan's back corner rises 110 units above the drawing's 1200 by 700, so .see-art keeps that much
-   room above it (::before) and is 1200 by 810 units in all: no taller than the screen, so the Pause button
-   at its foot is in view as the stage pins, and at most 1040px wide, which caps it at about 700px tall. */
-.see-art { position: relative; isolation: isolate; max-width: min(1040px, calc((100vh - 24px) * 40 / 27)); max-width: min(1040px, calc((100svh - 24px) * 40 / 27)); margin: 8px auto 0; }
-.see-art::before { content: ""; display: block; padding-top: calc(110 / 1200 * 100%); }
+/* The drawing is 1200 by 560 units and comes from site/hero.py (build.py). .see-art is no taller than the
+   screen, with room at its foot for the Pause button, so the button is in view as the stage pins, and at
+   most 1040px wide, which caps the drawing at about 485px tall. */
+.see-art { position: relative; isolation: isolate; max-width: min(1040px, calc((100vh - 68px) * 15 / 7)); max-width: min(1040px, calc((100svh - 68px) * 15 / 7)); margin: 8px auto 0; padding-bottom: 44px; }
 .lab-zoom { position: relative; transform-origin: 0 0; }
-/* The floor plan under the drawing (index.html): walls, each machine's footprint and ruler ticks. */
-.lab-plan { position: absolute; inset: auto 0 0; width: 100%; height: auto; aspect-ratio: 1200 / 810; fill: none; stroke: #ffffff; stroke-width: 1; pointer-events: none; mask-image: radial-gradient(50% 75% at 50% 47%, #000 60%, transparent); }
-.plan-wall { stroke-opacity: .55; }
-.plan-foot { stroke-opacity: .45; stroke-dasharray: 6 5; }
-.plan-tick { stroke-opacity: .6; }
-.lab-art { position: relative; display: block; width: 100%; overflow: visible; }
-.lab-art text { font-family: var(--sans); }
-/* The light sweep across the drawing's floor, from the drawing's own numbers (build.py takes it out of the
-   drawing and checks them): a band 420 by 900 of the drawing's units, from 100 above its top, skewed about
-   the drawing's top-left corner, that crosses the floor in 9 s and fades out with it. The layer reaches 110
-   units above the drawing, as the floor and the plan do, so it is 1200 by 810. Drawn under the drawing
-   as a layer of its own, it moves without Safari drawing the floor again, as it would inside the SVG.
-   The layer clips the band to the drawing, as its mask already does on screen: a band reaching past the
-   drawing would make the drawing the part of the page that Chrome holds in place when the window changes
-   size, even for a reader at the tour's heading below it. Nor is the moving band ever that part itself. */
-.lab-sweep { position: absolute; inset: -15.7143% 0 0; pointer-events: none; overflow: clip; overflow-anchor: none; mask-image: radial-gradient(39.1667% 58.0247% at 50% 54.321%, #000, rgb(0 0 0 / .45) 70%, transparent); mask-repeat: no-repeat; }
-.lab-sweep span { position: absolute; left: 0; top: 1.2346%; width: 35%; height: 111.1111%; background: linear-gradient(90deg, rgb(255 255 255 / 0), rgb(255 255 255 / .12), rgb(255 255 255 / 0)); transform-origin: 0 11.1111%; transform: skewX(-30deg); animation: lab-sweep 9s linear infinite; }
-@keyframes lab-sweep { from { transform: translateX(-123.8095%) skewX(-30deg); } to { transform: translateX(314.2857%) skewX(-30deg); } }
+.lab-zoom::before { content: ""; position: absolute; inset: -6% -12%; background: radial-gradient(50% 50% at 50% 55%, var(--hero-backglow), transparent 72%); pointer-events: none; }
+/* Phones get the same scene turned upright (.tall), which keeps the labels large enough to read. */
+.lab-art { position: relative; display: block; width: 100%; height: auto; overflow: visible; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.lab-art.tall { display: none; max-width: 420px; margin-inline: auto; }
+@media (max-width: 639px) { .lab-art.wide { display: none; } .lab-art.tall { display: block; } }
 
-/* Light moving along each cable: out of the Mac Studio to the Mac mini and the MacBook Pro, and in from the storage.
-   The glow is ten faint strokes under the core, each wider than the last (index.html), whose opacities add
-   up to the falloff of a blur, rather than a blur filter, which Safari would redraw on every frame. */
-.lab-pulses { position: absolute; inset: 0; width: 100%; height: 100%; fill: none; stroke-linecap: round; pointer-events: none; }
-.lab-pulses path { stroke-dasharray: 3 47; animation: pulse-out 1.6s linear infinite; animation-delay: var(--pulse-delay, 0s); }
-.lab-pulses .pulse-in path { animation-name: pulse-in; animation-duration: 2.6s; }
-.pulse-glow { stroke: var(--pulse-glow); }
-.pulse-core { stroke: var(--pulse-core); stroke-width: 2.4; }
-.pulse-in .pulse-glow { stroke: var(--pulse-glow-in); }
-.pulse-in .pulse-core { stroke: var(--pulse-core-in); stroke-width: 2.2; }
+/* The blueprint: frosted parts with white edges, or blue ones in the light theme, on cut pieces of circuit
+   board. Only the two paths of light glow, from the drive through each cable to the memory. Every class
+   here is one that hero.py draws, and check.py holds the two to each other. */
+.lab-art .edge { stroke: var(--hero-edge); stroke-width: 1.4; }
+.lab-art .edge-soft { stroke: var(--hero-edge); stroke-opacity: .45; stroke-width: 1; }
+.lab-art .edge-faint { stroke: var(--hero-edge); stroke-opacity: .25; stroke-width: 1; }
+.lab-art .hidden-line { stroke: var(--hero-edge); stroke-opacity: .55; stroke-width: 1; stroke-dasharray: 4 3; }
+.lab-art .knock { fill: var(--bg); }
+.lab-art .board { fill: var(--hero-board); }
+.lab-art .board-edge { stroke: var(--hero-edge); stroke-opacity: .75; stroke-width: 1.2; }
+.lab-art .break { stroke: var(--hero-edge); stroke-opacity: .32; stroke-width: 1; }
+.lab-art .trace { stroke: var(--hero-edge); stroke-opacity: .34; stroke-width: 1; }
+.lab-art .pins { stroke: var(--hero-edge); stroke-opacity: .6; stroke-width: 1.5; }
+.lab-art .via { stroke: var(--hero-edge); stroke-opacity: .3; stroke-width: 1; }
+.lab-art .jacket { fill-opacity: .35; stroke: var(--hero-edge); stroke-opacity: .5; stroke-width: 1; }
+.lab-art .body-1 { stop-color: var(--hero-body-1); }
+.lab-art .body-2 { stop-color: var(--hero-body-2); }
+.lab-art .pane-1 { stop-color: var(--hero-pane-1); }
+.lab-art .pane-2 { stop-color: var(--hero-pane-2); }
+.lab-art .lit-glow { stroke: var(--hero-glow); stroke-opacity: var(--hero-glow-opacity); }
+.lab-art .lit { stroke: var(--hero-wire); stroke-width: 1.6; }
+.lab-art .leader { stroke: var(--hero-edge); stroke-opacity: .6; stroke-width: 1; }
+.lab-art .dot { fill: var(--bg); stroke: var(--hero-edge); stroke-width: 1; }
+/* Labels knock the lines out behind them. */
+.lab-art text { paint-order: stroke; stroke: var(--bg); stroke-width: 5px; stroke-linejoin: round; }
+.lab-art .name { fill: var(--hero-name); font: 600 15px var(--sans); letter-spacing: 3px; }
+.lab-art .role { fill: var(--hero-role); font: 400 11px var(--mono); letter-spacing: 1.2px; }
+.lab-art .pill { fill: var(--bg); stroke: var(--hero-edge); stroke-opacity: .5; stroke-width: 1; }
+.lab-art .pill-text { fill: var(--hero-name); font: 500 11px var(--mono); letter-spacing: 1.2px; stroke-width: 0; }
+.lab-art .silk { fill: var(--hero-role); font: 500 9px var(--mono); letter-spacing: 1px; stroke-width: 0; }
+.lab-art .mark { fill: var(--hero-mark); font: 600 9px var(--mono); letter-spacing: 1px; stroke-width: 0; }
+
+/* Light moving along each path, from the drive to the memory. The glow is four faint strokes under the core,
+   each wider than the last (hero.py), rather than a blur filter, which Safari would draw again on every frame. */
+.lab-art .pulse path { stroke-dasharray: 3 47; animation: pulse-out 1.6s linear infinite; animation-delay: var(--pulse-delay, 0s); }
+.lab-art .pulse-glow { stroke: var(--pulse-glow); }
+.lab-art .pulse-core { stroke: var(--pulse-core); stroke-width: 2.4; }
 @keyframes pulse-out { from { stroke-dashoffset: 100; } to { stroke-dashoffset: 0; } }
-@keyframes pulse-in { from { stroke-dashoffset: 0; } to { stroke-dashoffset: 100; } }
 
-.pause { position: absolute; right: 16px; bottom: 16px; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line-strong); background: color-mix(in srgb, var(--bg) 70%, transparent); color: var(--ink-2); font: 500 .85rem/1.2 var(--sans); cursor: pointer; }
+/* The loop, 8 s: one cable carries the light and the rate reads 1 LINK; at 2.5 s the second cable's plugs
+   slide into their ports, its light comes on and the rate reads 2 LINKS; it holds, then lets go. */
+.lab-art .first { animation: hero-first 8s ease-in-out infinite; }
+.lab-art .second { animation: hero-second 8s ease-in-out infinite; }
+.lab-art .plug-l { animation: hero-plug-l 8s ease-in-out infinite; }
+.lab-art .plug-r { animation: hero-plug-r 8s ease-in-out infinite; }
+@keyframes hero-first { 0%, 32% { opacity: 1; } 40%, 92% { opacity: 0; } 100% { opacity: 1; } }
+@keyframes hero-second { 0%, 32% { opacity: 0; } 40%, 92% { opacity: 1; } 100% { opacity: 0; } }
+@keyframes hero-plug-l { 0%, 22% { transform: translateX(24px); } 32%, 94% { transform: none; } 100% { transform: translateX(24px); } }
+@keyframes hero-plug-r { 0%, 22% { transform: translateX(-24px); } 32%, 94% { transform: none; } 100% { transform: translateX(-24px); } }
+
+.pause { position: absolute; right: 16px; bottom: 4px; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line-strong); background: color-mix(in srgb, var(--bg) 70%, transparent); color: var(--ink-2); font: 500 .85rem/1.2 var(--sans); cursor: pointer; }
 .pause:hover { color: var(--ink); border-color: var(--ink-3); }
-/* Pause and the dive (site.js) hold what moves: the classes the drawing's own <style> animates, which check.py
-   holds to the drawing, and the page's pulses and sweep. Only those, because every element the rule matches
-   has its style worked out again when either class changes, which Safari shows as a dropped frame. */
-.see-art:is(.is-paused, .is-diving) :is(.b-led, .b-breathe, .b-load, .lab-pulses path, .lab-sweep span) { animation-play-state: paused !important; }
+/* Pause and the dive (site.js) hold what moves, the classes animated above, which check.py holds to them. Only
+   those, because every element the rule matches has its style worked out again when either class changes,
+   which Safari shows as a dropped frame. */
+.see-art:is(.is-paused, .is-diving) .lab-art :is(.pulse path, .first, .second, .plug-l, .plug-r) { animation-play-state: paused !important; }
 /* Once the camera has left the top (site.js, .is-diving), the drawing's animations wait, so the Pause button
    steps aside, unless it has keyboard focus: a hidden button loses its focus, and a keyboard can't press it. */
 .pause { transition: opacity .2s ease, visibility .2s; }
 .see-art.is-diving .pause:not(:focus-visible) { opacity: 0; visibility: hidden; }
+/* Under Reduce Motion the drawing holds the loop's last state: both cables plugged in, without the pulses. */
 @media (prefers-reduced-motion: reduce) {
-  .pause, .lab-pulses, .ra-pulse, .pair-cable .flow { display: none !important; }
-  .lab-sweep span { animation: none; }
+  .pause, .lab-art .pulse, .ra-pulse, .pair-cable .flow { display: none !important; }
+  .lab-art :is(.first, .second, .plug-l, .plug-r) { animation: none; }
+  .lab-art .first { opacity: 0; }
 }
 /* Narrow screens show a caption under the drawing, and the Pause button moves below it. */
 .art-caption { display: none; color: var(--ink-3); font-size: .92rem; }
 @media (max-width: 900px) {
+  .see-art { padding-bottom: 0; }
   .art-foot { display: flex; flex-direction: column; align-items: flex-end; gap: 12px; padding-bottom: 16px; }
   .art-caption { display: block; }
   .pause { position: static; }
@@ -278,61 +330,6 @@ pre code { padding: 0; background: none; font-size: .86rem; }
 .see.is-live .see-shot figcaption { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; } /* as .sr-only */
 .see.is-live .see-spot { display: block; position: absolute; opacity: 0; border-radius: 10px; box-shadow: 0 0 0 1.5px var(--cyan), 0 0 26px color-mix(in srgb, var(--cyan) 35%, transparent), 0 0 0 4000px var(--spot-dim); transition: left .9s var(--ease), top .9s var(--ease), width .9s var(--ease), height .9s var(--ease), opacity .5s ease; }
 .see.is-live .see-chip { display: block; position: absolute; opacity: 0; width: max-content; max-width: 90%; margin: 0; padding: 7px 11px; border-radius: 8px; background: color-mix(in srgb, var(--bg) 92%, transparent); border: 1px solid color-mix(in srgb, var(--cyan) 55%, transparent); color: var(--ink); font: 500 .8rem/1.2 var(--mono); transition: opacity .3s ease; }
-
-/* The drawing comes from docs/images/lab-dark.svg; these rules repaint it as a blueprint on the page:
-   frosted models with white edges, or blue ones in the light theme. Only the cables glow: cyan for RDMA,
-   lilac for the storage's Thunderbolt cable. The cables are the groups of round-capped strokes. */
-.lab-art [stroke="#9eefff"], .lab-art [stroke="#c6bdff"], .lab-art [stroke="#b9afff"] { stroke: #ffffff; }
-.lab-art [stroke="#4de3ff"] { stroke: #e6f7ff; }
-.lab-art [stroke="#8b7bff"] { stroke: #d9d1ff; }
-.lab-art [fill="#04070e"] { fill: var(--bg); }
-.lab-art [fill="#4de3ff"] { fill: #ffffff; }
-.lab-art [fill="#8b7bff"] { fill: #d9d1ff; }
-.lab-art [fill="#e2dcff"], .lab-art [fill="#bfeeff"], .lab-art [fill="#eaf6ff"] { fill: #ffffff; }
-.lab-art [fill="#d6d0ff"] { fill: #ece8ff; }
-.lab-art [fill="#86a3cc"] { fill: #b8d0f7; }
-.lab-art [fill="#9d93d9"] { fill: #d0c8ff; }
-.lab-art g[fill="none"][stroke-linejoin="round"] [stroke="#9eefff"] { stroke: #8ff3ff; }
-.lab-art g[fill="none"][stroke-linejoin="round"] [stroke="#4de3ff"] { stroke: #4de3ff; stroke-opacity: .6; }
-.lab-art g[fill="none"][stroke-linejoin="round"] [stroke="#c6bdff"] { stroke: #e3dcff; }
-.lab-art g[fill="none"][stroke-linejoin="round"] [stroke="#8b7bff"] { stroke: #c6bdff; stroke-opacity: .5; }
-.lab-art [filter][stroke-opacity="0.28"], .lab-art [filter][stroke-opacity="0.25"] { display: none; }
-.lab-art [fill="#4de3ff"][opacity="0.45"], .lab-art [fill="#4de3ff"][opacity="0.4"] { opacity: .1; }
-.lab-art [fill="#8b7bff"][opacity="0.5"] { opacity: .12; }
-.lab-art [fill-opacity="0.05"] { fill-opacity: .1; }
-.lab-art [stroke="url(#b-grid)"] { stroke-opacity: .13; }
-.lab-art #b-grid stop { stop-color: #ffffff; }
-.lab-art #b-top stop:first-child { stop-color: #ffffff; stop-opacity: .8; }
-.lab-art #b-top stop:last-child { stop-color: #eef5ff; stop-opacity: .64; }
-.lab-art #b-left stop:first-child { stop-color: #e3edff; stop-opacity: .56; }
-.lab-art #b-left stop:last-child { stop-color: #d6e4ff; stop-opacity: .42; }
-.lab-art #b-right stop:first-child { stop-color: #cddcfa; stop-opacity: .44; }
-.lab-art #b-right stop:last-child { stop-color: #bcd0f6; stop-opacity: .32; }
-/* Labels knock the plan's lines out behind them. */
-.lab-art text { paint-order: stroke; stroke: var(--bg); stroke-width: 5px; stroke-linejoin: round; }
-@media (prefers-color-scheme: light) {
-  .lab-art [stroke="#9eefff"], .lab-art [stroke="#4de3ff"] { stroke: #2f6bdf; }
-  .lab-art [stroke="#c6bdff"], .lab-art [stroke="#b9afff"], .lab-art [stroke="#8b7bff"] { stroke: #6d5dfc; }
-  .lab-art [fill="#4de3ff"] { fill: #2f6bdf; }
-  .lab-art [fill="#e2dcff"], .lab-art [fill="#8b7bff"] { fill: #6d5dfc; }
-  .lab-art [fill="#bfeeff"] { fill: #1d4fc4; }
-  .lab-art [fill="#d6d0ff"], .lab-art [fill="#9d93d9"] { fill: #5b4fc4; }
-  .lab-art [fill="#eaf6ff"] { fill: #0f1f3d; }
-  .lab-art [fill="#86a3cc"] { fill: #4a5f85; }
-  .lab-art g[fill="none"][stroke-linejoin="round"] [stroke="#9eefff"] { stroke: #0a9fd6; }
-  .lab-art g[fill="none"][stroke-linejoin="round"] [stroke="#4de3ff"] { stroke: #4de3ff; stroke-opacity: .45; }
-  .lab-art g[fill="none"][stroke-linejoin="round"] [stroke="#c6bdff"] { stroke: #7b6cff; }
-  .lab-art g[fill="none"][stroke-linejoin="round"] [stroke="#8b7bff"] { stroke: #a99dff; stroke-opacity: .45; }
-  .lab-art #b-grid stop { stop-color: #2f6bdf; }
-  .lab-art #b-top stop:first-child { stop-color: #ffffff; stop-opacity: .95; }
-  .lab-art #b-top stop:last-child { stop-color: #e4edff; stop-opacity: .8; }
-  .lab-art #b-left stop:first-child { stop-color: #d3e2ff; stop-opacity: .75; }
-  .lab-art #b-left stop:last-child { stop-color: #c3d6fb; stop-opacity: .5; }
-  .lab-art #b-right stop:first-child { stop-color: #bcd1f8; stop-opacity: .7; }
-  .lab-art #b-right stop:last-child { stop-color: #a9c3f3; stop-opacity: .45; }
-  .lab-plan { stroke: #2f6bdf; }
-  .lab-sweep span { background: linear-gradient(90deg, rgb(47 107 223 / 0), rgb(47 107 223 / .1), rgb(47 107 223 / 0)); }
-}
 
 /* Home: sections */
 .section { padding: 96px 0 0; }
@@ -436,8 +433,8 @@ pre code { padding: 0; background: none; font-size: .86rem; }
 /* The stage: the drawing and the readout under it. */
 .roam-stage { grid-area: stage; align-self: start; display: grid; gap: 12px; }
 
-/* The drawing (index.html): the hero's Mac Studio, MacBook Pro and the two cables between them, in the hero's
-   coordinates and paint, over a floor plan, with an Ethernet or Wi-Fi route above them. */
+/* The drawing (index.html): a desktop, a laptop and the two cables between them, over a floor plan, with
+   an Ethernet or Wi-Fi route above them. */
 .roam-art { display: block; width: 100%; height: auto; overflow: visible; fill: none; stroke-linecap: round; stroke-linejoin: round; --ra-off: #ffc46b; --ra-net: #e3dcff; }
 .roam-art .ra-ln, .ra-port { stroke: #ffffff; }
 .roam-art .ra-ln2 { stroke: #e6f7ff; }
