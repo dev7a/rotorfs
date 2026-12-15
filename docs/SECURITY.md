@@ -2,8 +2,8 @@
 
 ## At a glance
 
-- **Who RotorFS trusts.** RotorFS shares folders between Macs that a person
-  pairs. Pairing two Macs needs a Thunderbolt cable between them and a press
+- **Who RotorFS trusts.** RotorFS shares folders between Mac computers that a
+  person pairs. Pairing needs a Thunderbolt cable between the two and a press
   of **Pair** on each Mac. After that, each Mac trusts the other: either can
   open the other's shares over the cable, Ethernet or Wi-Fi, until someone
   unpairs them.
@@ -19,22 +19,22 @@
   metadata operations, and file data over TCP.
 - **What is not encrypted.** File data that moves over RDMA on the Thunderbolt
   cable is not encrypted. Neither are the read and write control frames that
-  travel with it. RotorFS relies on the direct cable between the two Macs to
-  protect that traffic. The [data protection limits](#data-protection-limits)
+  travel with it. RotorFS relies on the direct cable between the two computers
+  to protect that traffic. The [data protection limits](#data-protection-limits)
   section below has the details.
 - **Local network exposure.** Each Mac announces itself with DNS-SD on its
   Thunderbolt Bridge and its verified standalone Thunderbolt ports, and each
-  announcement stays on its own link. For pairing, it carries the Mac's
-  computer name, identity fingerprint, protocol version, model identifier
+  announcement stays on its own link. For pairing, it carries the computer
+  name of the Mac, its identity fingerprint, protocol version, model identifier
   and the link's hardware addresses, unencrypted. On Ethernet and Wi-Fi a Mac
   announces itself, and opens its peer-control port, only while it is paired
   with another Mac, or is finishing unpairing from one (at most 24 hours),
   and that announcement carries only the protocol version and a random tag
   that a paired Mac recognizes: no name, fingerprint, model or hardware
   address.
-  Like every DNS-SD record, it points to the Mac's local hostname. A running
-  share listens on every interface and presents the Mac's certificate to any
-  device that connects.
+  Like every DNS-SD record, it points to the local hostname of the Mac. A
+  running share listens on every interface and presents the certificate of the
+  Mac to any device that connects.
   Off the cable, peer control accepts a connection only from a Mac this Mac
   has paired with, and serves it only what its trust state allows.
 - **Confinement.** The app, the Agent and the FSKit extension run in the App
@@ -53,8 +53,8 @@
   Mac reaches only what is inside the shared folder.
 - **Reset.** **Reset RotorFS…** appears only when RotorFS can't read its
   configuration. It forgets the folders this Mac shares, its saved
-  connections and the Macs it is paired with. It keeps the folders and their
-  files, the Keychain identity and RotorFS preferences.
+  connections and the computers it is paired with. It keeps the folders and
+  their files, the Keychain identity and RotorFS preferences.
 
 RotorFS never treats a name, address, DNS-SD record, interface or cached
 catalog as identity.
@@ -65,7 +65,7 @@ Each signed-in user has one RotorFS identity: a P-256 private key and a
 self-signed certificate. Both are in the data protection Keychain, in the
 RotorFS identity access group. They are not in the file-based login keychain,
 so Keychain Access does not list them. The private key is usable after the
-Mac's first unlock and stays on this Mac. It does not sync through iCloud
+first unlock of the Mac and stays on this Mac. It does not sync through iCloud
 Keychain, and backup or migration does not carry it to another Mac. A new Mac
 therefore creates a new identity, and every peer must pair with it again. A
 lowercase SHA-256 fingerprint of the public key (its SPKI) names the identity.
@@ -82,15 +82,15 @@ secrets, and it never receives private key material.
 The Agent creates the identity when the app first runs and none exists. Its
 self-signed certificate is valid for 10 years. The shipped app has no command
 that renews or replaces the identity. A new key would have a new
-fingerprint. No peer admits it under an old trust epoch, so the Macs would
-have to pair again.
+fingerprint. No peer admits it under an old trust epoch, so the two computers
+would have to pair again.
 
 ## First trust
 
-In the app, first trust is called pairing. A person pairs two Macs once, and
-each Mac stores the result as a trust record for the other. This document says
-pair for what a person does and sees in the app, and trust for that record and
-what it authorizes.
+In the app, first trust is called pairing. A person pairs two computers once,
+and each Mac stores the result as a trust record for the other. This document
+says pair for what a person does and sees in the app, and trust for that record
+and what it authorizes.
 
 A new peer can be discovered, and its bounded share catalog read, only
 through the IPv4 Thunderbolt Bridge or a verified standalone Thunderbolt IPv6
@@ -140,7 +140,7 @@ seconds and withdraws a request that nobody has polled for fifteen seconds.
 So a requester that canceled, quit or was unplugged leaves no question
 standing.
 
-Mutual trust is between the signed-in RotorFS users on the two Macs. It
+Mutual trust is between the signed-in RotorFS users on the two computers. It
 covers every current and future share, in both directions.
 
 ### Pairing code
@@ -149,8 +149,8 @@ Wherever the app shows a peer's fingerprint, it also shows a six-character
 pairing code. Each Mac derives the code from the two SPKI fingerprints alone:
 SHA-256 over the two canonical fingerprints, sorted and joined by a newline,
 whose first 30 bits index an alphabet without 0, 1, I and O. The code is
-fixed for an identity pair, and both Macs derive it without talking to each
-other. A different code on the two screens proves that the Macs do not hold
+fixed for an identity pair, and each Mac derives it without talking to the
+other. A different code on the two screens proves that they do not hold
 the same identity pair. The same code makes that very likely, but it is not a
 proof. The code has 30 bits, and a party that generates its own identity can
 search for one whose code collides with a known fingerprint. Trust rests
@@ -160,7 +160,7 @@ A person gates activation, and the code is what that person reads. The cable
 authorizes the transaction, and the confirmation turns it into a trust. The
 Mac that did not start it shows a decision sheet with the code, and nothing
 is active on either Mac while that sheet is up. `Pair` lets the requester
-commit. `Decline` aborts the prepared epoch on both Macs. A mismatch is
+commit. `Decline` aborts the prepared epoch on both computers. A mismatch is
 therefore stopped, not remedied afterward. An unanswered request can be
 answered for the transaction's five-minute lifetime.
 
@@ -179,21 +179,22 @@ gets the banner after all. A request answered or withdrawn in the meantime
 posts no banner. A posted banner leaves Notification Center as soon as its
 request stops awaiting an answer, so a banner never outlives its question.
 
-While a request is pending, the Mac's panel in the Macs view offers `Pair…`.
+While a request is pending, the panel for that Mac in the Connections view
+offers `Pair…`.
 So does the menu bar item while **Show in menu bar** is on, which is the
 default.
 The menu bar item also shows a shield badge, unless it is showing a service
 problem instead. Between them, the panel and the menu bar item carry a request
 the window was closed on, or one that arrived while the app was quit, whether
 or not notifications are on. So the decision does not expire with the banner.
-`Unpair…`, in the Mac's details popover and in the Mac menu, removes a trust
-that is already active. Details… in the Mac's panel in the Macs view opens
-that popover.
+`Unpair…`, in the details popover for the Mac and in the Mac menu, removes a
+trust that is already active. Details… in the panel for the Mac in the
+Connections view opens that popover.
 
-In a discovered Mac's panel and in the pairing sheet, the code covers the
+In the panel for a discovered Mac and in the pairing sheet, the code covers the
 fingerprint the other Mac advertised over DNS-SD, which is not pinned yet. The
-decision sheet, the request notification and a paired Mac's details popover
-show the code for the pinned identity. The code is not a secret and not a
+decision sheet, the request notification and the details popover for a paired
+Mac show the code for the pinned identity. The code is not a secret and not a
 session value: anyone with both public fingerprints can compute it. It adds no
 replay resistance and no authentication.
 
@@ -223,7 +224,7 @@ revoking or revoked one. Prepare and commit never work off the cable.
 Before trust, a peer on the cable can read two things: the describe response
 and the share catalog. The describe response carries only:
 
-- the Mac's display name, which is its computer name;
+- the display name of the Mac, which is its computer name;
 - its host name;
 - its SPKI fingerprint, and the discovery ID derived from it;
 - the control port, `19819`;
@@ -244,7 +245,7 @@ Neither one ever returns local paths, secrets, mount paths, resume state or
 file content.
 
 After trust, the catalog a Mac serves to a peer that names its active trust
-epoch also lists that Mac's Thunderbolt ports, at most 16. Each port row
+epoch also lists the Thunderbolt ports of that Mac, at most 16. Each port row
 carries only:
 
 - the receptacle's number;
@@ -260,8 +261,8 @@ catalog asked for without a trust epoch carries no port list, on the cable or
 off it, and no discovery record carries any of it. The peer keeps the list in
 memory while the trust is active, and stores none of it.
 
-A catalog request that names its active trust epoch carries the asking Mac's
-own list in the same form. The answering Mac takes it only under that epoch
+A catalog request that names its active trust epoch carries the list the
+asking Mac keeps, in the same form. The answering Mac takes it only under that epoch
 and the fingerprint TLS authenticated, keeps it the same way, and ignores one
 that breaks its bounds. A request with no trust epoch carries none, and one it
 carries all the same is not read.
@@ -309,23 +310,23 @@ pairs:
 - `v`, the peer-control protocol version;
 - `id`, the discovery ID, which is derived from the fingerprint and adds no
   separate identifier;
-- `name`, the Mac's computer name from System Settings, which can contain a
-  person's name;
+- `name`, the computer name of the Mac from System Settings, which can contain
+  a person's name;
 - `fp`, the full SPKI fingerprint;
 - `ll`, the link's hardware addresses, when the Mac can read them: the
   bridge members' on the bridge, the port's own on a standalone port;
-- `model`, the Mac's model identifier, when the Mac knows it;
+- `model`, the model identifier of the Mac, when the Mac knows it;
 - `n` and `t`, the contact tag that every record carries, described below.
 
 These values are public identity, not secrets. Any device on the same
 Thunderbolt link can read them, and the fingerprint is the same on every
 link.
 
-The model is one line of at most 64 bytes: the Mac's `hw.model` identifier,
+The model is one line of at most 64 bytes: the `hw.model` identifier,
 such as `Mac15,14`. It names one model, which every Mac of that model shares,
 so it carries no serial number or per-device identifier, and it is never bound
 into the trust transcript. It is more specific than the marketing name: two
-Macs that are both a Mac Studio (2025), `Mac15,14` and `Mac16,9`, differ by
+models sold as Mac Studio (2025), `Mac15,14` and `Mac16,9`, differ by
 their chip, M3 Ultra and M4 Max, so a peer on the cable learns the chip family
 before pairing. The receiving Mac looks the identifier up only in the types its
 own macOS declares, to draw the model's picture; an identifier it does not
@@ -339,7 +340,7 @@ describe response.
 Peer control listens on an Ethernet or Wi-Fi interface, and announces there,
 only while the Mac is paired with another Mac, or is finishing unpairing from
 one (at most 24 hours): while it holds an active trust, one that waits for the
-other Mac's confirmation, or a removal whose notice the other Mac acknowledged
+other Mac to confirm, or a removal whose notice the other Mac acknowledged
 less than five minutes ago or has not acknowledged yet, for at most 24 hours
 after this Mac revoked it. The acknowledgment is recorded on this Mac before
 its reply reaches the other Mac, which retries every thirty seconds until one
@@ -357,7 +358,7 @@ link-local route names, or the bridge for a saved IPv4 route. So no attempt
 goes out over Ethernet or Wi-Fi, however the routing table would send its
 address, and it dials no host name. A Mac that never comes back then costs
 this Mac nothing on those networks. One that does learns of the removal the
-next time a cable joins the two Macs, or when someone chooses **Unpair…** for
+next time a cable joins it to this Mac, or when someone chooses **Unpair…** for
 this Mac there. Until then it keeps a trust that this Mac refuses. The removal
 of a Mac that this Mac pairs with again stops counting: the Agent stops
 asking that Mac about it, and the new trust is what keeps the listeners open.
@@ -377,32 +378,32 @@ Such a record names no identity. It carries three keys:
 - `v`, the peer-control protocol version;
 - `n`, a random 128-bit nonce, in hexadecimal;
 - `t`, the contact tag: the HMAC-SHA256 of the nonce's bytes, keyed by the
-  32 bytes of this Mac's SPKI fingerprint and cut to its first 128 bits, in
-  hexadecimal.
+  32 bytes of the SPKI fingerprint of this Mac and cut to its first 128 bits,
+  in hexadecimal.
 
 Its instance name is `rfs-` and the nonce. Each listener draws its own
 nonce when it starts: at login, when its interface or the interface's
 address changes, when macOS reports a change to the interface's link or
 addresses, such as on joining another network that hands out the same
 address, when a trust opens the listener again, and when a failed listener
-is started again. So the Mac's
-Ethernet and Wi-Fi records never share a nonce, and a listener that starts
+is started again. So the records a Mac publishes on
+Ethernet and Wi-Fi never share a nonce, and a listener that starts
 again on the same network announces a new one.
 
-A paired Mac holds this Mac's fingerprint, so it computes the tag from the
+A paired Mac holds the fingerprint of this Mac, so it computes the tag from the
 nonce, recognizes the record, and finds this Mac on that network. A device
 that only reads the record learns that a Mac there runs RotorFS, and with
 which protocol version. It can't tell from the record which Mac that is, and
-it can't match it to the same Mac's record on another network or after the
-next login. Like every DNS-SD service, the record also points to the Mac's
-local hostname, such as `Example-Mac.local`, which macOS itself announces on
-every network the Mac joins.
+it can't match it to a record of the same Mac on another network or after the
+next login. Like every DNS-SD service, the record also points to the local
+hostname of the Mac, such as `Example-Mac.local`, which macOS itself announces
+on every network the Mac joins.
 
 The tag does not hide the Mac from a device that already knows its
 fingerprint. That includes a Mac that has been on a Thunderbolt link with
 it, and any device that opens a TLS connection to port `19819` while it is
-open, or to the port of a running share: each presents the Mac's
-certificate during the handshake, as every TLS server does, before it
+open, or to the port of a running share: each presents the certificate of the
+Mac during the handshake, as every TLS server does, before it
 refuses a Mac it is not paired with. The tag is a lookup key, never
 authority. The pinned TLS handshake decides who answered.
 
@@ -595,7 +596,7 @@ resume. The broker socket is in the App Group container, and the module's
 `LOCAL_PEERPID` check and the credential's identity checks apply in every one
 of those windows. Attempts are bounded in time: a ladder of waits from 2
 seconds to 5 minutes for an hour, then only on an interface change. Between
-Macs a person paired, that is a trade the switch lets them make.
+computers a person paired, that is a trade the switch lets them make.
 **Upgrade connections automatically** arms the broker without a press too,
 whatever **Reconnect folders automatically** says, as the section below on
 [upgrading a connection](#upgrading-a-connection) describes. So does the first
@@ -652,7 +653,7 @@ folder's connection on its own at most once for each interface change.
 
 Multi-link mode (**Use multiple Thunderbolt links** in **Settings →
 Connections**, on by default) applies only to trusts that are already active.
-It adds no way to establish trust: Macs pair only through the Thunderbolt
+It adds no way to establish trust: pairing runs only over the Thunderbolt
 Bridge or a verified standalone Thunderbolt port, as the section on
 [first trust](#first-trust) describes. A mount takes the share's grant on one
 lane, on several, or on the ordinary route a connection takes when no lane
@@ -680,7 +681,7 @@ the section on [automatic reconnect](#automatic-reconnect) describes.
 These checks contain file sessions. They do not prevent an Ethernet loop in
 the macOS network stack. The guide to
 [Thunderbolt connections with IPv6](THUNDERBOLT_IPV6.md) explains how to take
-each port out of every bridge on both Macs before adding a parallel cable, and
+each port out of every bridge on each Mac before adding a parallel cable, and
 how to keep one cable attached while restoring a bridge.
 
 ### No fallback authority
@@ -739,8 +740,8 @@ live session or an unproved volume still fences, and forgets each of them on
 the maintenance pass that first proves its volume gone. Forgetting removes
 records, never authority. It runs after the `revoked` record is saved, and a
 refusal leaves a disabled record behind instead of failing a revocation that
-is already complete. A revocation that arrives from the peer forgets that
-Mac's records the same way.
+is already complete. A revocation that arrives from the peer forgets the
+records for that Mac the same way.
 
 A revoked certificate may perform only revoke and revoke acknowledgment for
 the same epoch. If the remote Mac is offline, RotorFS keeps a pending
@@ -841,7 +842,7 @@ trust transaction and the authenticated RDMA route probe run in the Rust core
 on Agent threads, hosted by the Agent's Swift helper host, and the Agent lists
 the RDMA devices in-process through librdma. The only processes the Agent
 launches are two read-only macOS tools at fixed paths, which read the state of
-this Mac's bridge interfaces:
+the bridge interfaces on this Mac:
 
 - `/sbin/ifconfig bridge0` reads whether the Thunderbolt Bridge has an active
   link, and which member port each hardware address in its address cache was
@@ -851,8 +852,8 @@ this Mac's bridge interfaces:
   `bridge0`, reads that bridge's member ports. The Agent runs it to tell a
   standalone Thunderbolt port from a bridge member, and to find the
   Thunderbolt Bridge members whose hardware addresses it advertises to peers.
-- `/usr/sbin/ipconfig getifaddr bridge0` reads this Mac's IPv4 address on the
-  Thunderbolt Bridge. The Agent runs it for its readiness check, which
+- `/usr/sbin/ipconfig getifaddr bridge0` reads the IPv4 address of this Mac on
+  the Thunderbolt Bridge. The Agent runs it for its readiness check, which
   reports that address and whether peer discovery can run.
 
 Each runs under a time limit and inherits the Agent's sandbox. A reading
@@ -888,7 +889,7 @@ object, so that a name an Agent left behind can be unlinked. Beyond that:
   (`com.apple.security.temporary-exception.files.absolute-path.read-only` for
   `"/Volumes/"`). At the sandbox layer that exception covers every volume under
   `/Volumes/`, not only RotorFS mounts: secondary internal volumes are not
-  TCC-gated, and once the person allows macOS's Network Volumes prompt
+  TCC-gated, and once the person allows the macOS Network Volumes prompt
   (`NSNetworkVolumesUsageDescription`), the TCC grant is recorded under
   `RotorFS` (`com.dev7a.RotorFS`, covering the app and its embedded
   `RotorFSAgent`) and covers all network volumes. Only the Agent's own checks
@@ -958,15 +959,15 @@ grants nothing and starts nothing.
 
 Removing RotorFS must end what it shares. A person removes it by dragging it
 to the Trash, whether or not they empty the Trash, or by deleting it. The
-running Agent keeps its old image, so it would go on serving this Mac's
-shares to paired Macs until logout, and at the next login macOS may start
-it again from the copy in the Trash. An Agent whose app is not installed
+running Agent keeps its old image, so it would go on serving the folders this
+Mac shares to paired computers until logout, and at the next login macOS may
+start it again from the copy in the Trash. An Agent whose app is not installed
 stops instead. Installed means the app it started from is the one at
 `/Applications/RotorFS.app`, the only place RotorFS runs from, compared by
 device and inode: an app in the Trash is not installed, whether or not the
 Trash is emptied, and neither is a copy anywhere else. Once its app has not
 been installed for ten seconds, the Agent stops sharing whatever is in use:
-it closes its listeners, ends the sessions other Macs hold and stops peer
+it closes its listeners, ends the sessions other computers hold and stops peer
 control, then exits. An Agent that starts from an app that is not installed
 never starts sharing. An update leaves the installed place empty for
 milliseconds, and whatever stands there within the ten seconds is checked as
@@ -1000,8 +1001,8 @@ folder comes from one of two places:
 
 - The person chooses it in the Agent's own open panel.
 - The person selects it in Finder and chooses the **Share with RotorFS…**
-  service. The app then receives Finder's temporary access to that one
-  folder. It checks that the folder is a plain directory, not a file, package,
+  service. The app then receives temporary access to that one folder from
+  Finder. It checks that the folder is a plain directory, not a file, package,
   alias or symbolic link. It passes the access to the Agent as a transient
   bookmark that is never saved, and releases its own access once the Agent
   has replied.
@@ -1027,8 +1028,8 @@ encrypt later RDMA traffic.
 
 On an RDMA session, each lane's per-transaction read and write control travels
 as fixed-size RDMA SEND frames on the queue pair of the link the lane runs
-on, next to the file data. Two Macs keep one such queue pair over a route, in
-their Agents. It carries every folder they share over that route, in both
+on, next to the file data. Two computers keep one such queue pair over a route,
+in their Agents. It carries every folder they share over that route, in both
 directions. These are the read requests and acknowledgments, the write requests, the
 write window acknowledgments and the final write result. Like the data, these
 frames rely on the physical cable and the connection's nonce-bound RDMA proof,
@@ -1060,10 +1061,10 @@ do the proof's challenge, confirmation and acceptance. The proof's client and
 server frames are the two RDMA SENDs that cross the cable, and they carry the
 nonce and both GIDs. The TLS channel remains each session's liveness anchor.
 
-RotorFS is built for Macs whose users pair and trust each other, joined by a
-Thunderbolt cable they control. Someone who can observe that cable can read
-RDMA file data and the RDMA control frames. Someone who can inject frames
-into a link's queue pair can alter data in flight and, within the checks
+RotorFS is built for Mac computers whose users pair and trust each other,
+joined by a Thunderbolt cable they control. Someone who can observe that cable
+can read RDMA file data and the RDMA control frames. Someone who can inject
+frames into a link's queue pair can alter data in flight and, within the checks
 above, start reads and writes on files that the sessions on that link have
 open. No setting turns
 RDMA off: Connect tries the cable first whenever it is there. Over TCP, peer
@@ -1075,7 +1076,7 @@ timing, transfer sizes and the DNS-SD announcement stay visible.
 
 RotorFS writes diagnostics only to the macOS unified log, under the subsystem
 `com.dev7a.RotorFS`. It writes no log files and sends no logs or telemetry off
-the Mac. macOS's own frameworks log under their own subsystems, by their own
+the Mac. The macOS frameworks log under their own subsystems, by their own
 rules.
 
 A line names its event in fixed words and shows only these values in readable
@@ -1120,7 +1121,7 @@ points.
 ## Privacy
 
 RotorFS sends nothing to its developer or to any server. It connects only to
-other Macs. It announces itself on the local network, as the section on
+other Mac computers. It announces itself on the local network, as the section on
 [discovery](#discovery-on-the-local-network) describes, and it sends file
 data, file attributes and the size and free space of a shared folder's volume
 only to a Mac this Mac is paired with. It has no analytics, no crash reporting
@@ -1128,8 +1129,8 @@ and no tracking.
 
 The app, the Agent and the FSKit extension each carry a privacy manifest,
 `Contents/Resources/PrivacyInfo.xcprivacy`. Each one declares no tracking and
-no collected data. Each one also lists the categories of Apple's
-required-reason APIs that its executable uses, with Apple's approved reason
+no collected data. Each one also lists the categories of Apple
+required-reason APIs that its executable uses, with the reason Apple approves
 for each. The Rust core is a static library linked into the Agent and the
 extension, so their manifests cover its calls. The extension links the Rust
 share server too, but only the Agent runs it: the extension reads no disk
@@ -1148,12 +1149,12 @@ Mac reports.
 | Agent | File timestamps | `3B52.1` | The items in a folder that the person chose to share. The share server reports their attributes, modification times included, to the paired Mac that opens the share. |
 | Agent | Disk space | `85F4.1` | The size and free space of a shared folder's volume. The Agent reads them only to answer the statfs request of the paired Mac that opened the share, and sends them only in that reply, over the cable or the local network, so Finder on that Mac can show them for the mounted volume. |
 | Agent | System boot time | `35F9.1` | The grace periods the Agent counts after its app is replaced or removed. |
-| Extension | User defaults | `1C8F.1` | **Use an extra processor core for small reads**, **Recheck missing items from other Macs** and **Watch for items other Macs remove**, from the RotorFS App Group. |
+| Extension | User defaults | `1C8F.1` | **Use an extra processor core for small reads**, **Recheck missing items from other computers** and **Watch for items removed on other computers**, from the RotorFS App Group. |
 | Extension | File timestamps | `C617.1` | The broker's socket and its folders in the RotorFS App Group container. |
 
 Four reads fall outside these reasons, and none of the values leaves the Mac.
 The app reads the system's folder color, `AppleIconAppearanceTintColor`, so
-that its folder tiles match Finder's folders. The Agent compares the device
+that its folder tiles match Finder folders. The Agent compares the device
 and inode of the installed `RotorFS.app`, of its own executable and of its own
 `Info.plist` with those it started from, to notice a replacement. When the
 Agent opens a session on a shared folder, it reads the type of the folder's
@@ -1175,8 +1176,8 @@ a private regular file (mode 0600). A configuration RotorFS cannot read is
 refused and left untouched, and nothing rewrites it on a read path. That
 covers a damaged configuration, one with the wrong mode, and one that a newer
 RotorFS saved. RotorFS then offers **Reset RotorFS…** in the sidebar of the
-Macs view, in the menu bar item and in **Settings → Status**, and only in that
-state.
+Connections view, in the menu bar item and in **Settings → Status**, and only
+in that state.
 
 The reset asks for confirmation first. It refuses while a shared folder or a
 connection is running, and while a RotorFS volume of this user is mounted. It
@@ -1186,9 +1187,9 @@ the reset restores the private mode and keeps the configuration. In every
 other case it erases the configuration. A directory or file that another user
 could write to counts as such a case, because nobody can vouch for what it
 holds, and the reset makes it private first. The erase forgets the folders
-this Mac shares, its saved connections and the Macs it is paired with. The
+this Mac shares, its saved connections and the computers it is paired with. The
 reset then sweeps the broker root under the same proofs as an Agent start. It
-keeps the folders and their files, this Mac's identity in the Keychain, and
+keeps the folders and their files, the identity of this Mac in the Keychain, and
 RotorFS preferences. A Mac that was paired with this one keeps its trust
 record until someone chooses **Unpair…** for this Mac there.
 

@@ -21,7 +21,7 @@ in the app and extension bundles.
 ## libc: Darwin system types and calls
 
 `libc` is one of the third-party crates the Rust core ships. It declares
-Darwin's system calls, records and constants, which the core uses instead of
+the Darwin system calls, records and constants, which the core uses instead of
 copying them.
 
 | | |
@@ -34,7 +34,7 @@ copying them.
 
 ## rustix: safe system calls for the socket layer
 
-`rustix` provides safe functions over Darwin's system calls. The socket layer
+`rustix` provides safe functions over the Darwin system calls. The socket layer
 (`control.rs`, `broker.rs`, `relay.rs` and `watch.rs`) makes its poll, recv,
 send, shutdown, dup, socket, connect, fcntl (F_SETFD, F_GETFL and F_SETFL),
 setsockopt, stat, lstat and geteuid calls through them instead of in `unsafe`
@@ -59,7 +59,7 @@ getsockopt(LOCAL_PEERPID), stay `libc` calls.
 | Fetched | As for `libc`. |
 | License | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT; RotorFS uses it under MIT. Its MIT text names no copyright holder, so `ThirdParty/rustix-LICENSE.txt` gives the sentence of its `COPYRIGHT` file that does, then the text. The file is in the app and extension bundles. |
 | Build script | Reviewed statically. On macOS, `build.rs` reads cargo's environment and checks whether one of its own source files exists. To learn which language features the compiler has, it runs `$RUSTC` (through `RUSTC_WRAPPER` when one is set) twice with `--emit=metadata` on a one-line program from its standard input, writing a probe file in `OUT_DIR` that it removes when it is done, and prints `cargo:` configuration lines. The probes only choose `cfg` flags for compiler features, which point 3 of the policy below allows: they probe nothing of the system but the compiler, and the build compiles no C and reads no network. |
-| Run time | On the read path. `control.rs` moves the TCP read path's request headers, response headers and payloads (`client.rs`) and the metadata channel's transactions, and `relay.rs` moves the broker relay's bytes through the same receive and transmit. Each wrapper adds a call and a return around its system call, except poll's, which is inlined; against direct `libc` calls on an AF_UNIX socketpair, for small round trips, large reads and writes and zero-timeout polls, the wrappers make no measurable difference. Both ends of the AF_UNIX sockets between the extension and the Agent ask for 256 KiB of send and of receive space (`control.rs`'s `SOCKET_BUFFER_BYTES`, set through rustix's `sockopt`). At macOS's default 8 KiB (`net.local.stream.sendspace` and `recvspace`), transmit on a non-blocking socket makes a send and a poll for each 8 KiB the peer drains, which runs slower than write(2) on a blocking socket; at 256 KiB the two run alike. Only the writer's send buffer moves the rate. A larger buffer would add throughput that no TCP link between two Macs carries, and would only hold more bytes queued in the kernel when the TLS side drains slower than the socket fills. |
+| Run time | On the read path. `control.rs` moves the TCP read path's request headers, response headers and payloads (`client.rs`) and the metadata channel's transactions, and `relay.rs` moves the broker relay's bytes through the same receive and transmit. Each wrapper adds a call and a return around its system call, except poll's, which is inlined; against direct `libc` calls on an AF_UNIX socketpair, for small round trips, large reads and writes and zero-timeout polls, the wrappers make no measurable difference. Both ends of the AF_UNIX sockets between the extension and the Agent ask for 256 KiB of send and of receive space (`control.rs`'s `SOCKET_BUFFER_BYTES`, set through rustix's `sockopt`). At the macOS default of 8 KiB (`net.local.stream.sendspace` and `recvspace`), transmit on a non-blocking socket makes a send and a poll for each 8 KiB the peer drains, which runs slower than write(2) on a blocking socket; at 256 KiB the two run alike. Only the writer's send buffer moves the rate. A larger buffer would add throughput that no TCP link between two computers carries, and would only hold more bytes queued in the kernel when the TLS side drains slower than the socket fills. |
 
 ## bitflags: flag sets for rustix
 
