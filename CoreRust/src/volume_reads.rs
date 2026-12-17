@@ -12,7 +12,10 @@
 //! spins that long for the next one before it ends, so steady reads find it
 //! awake and wake nothing.
 use super::*;
-use crate::{lanes, read_trace, reader::read_operations};
+use crate::{
+    file_record::Data as Record, lanes, read_trace, reader::read_operations,
+    volume::backend::Projection,
+};
 use std::{
     collections::VecDeque,
     sync::{
@@ -1285,13 +1288,19 @@ impl Core {
     /// retirement. The caller holds the volume condition.
     pub(super) unsafe fn cancel_advice(&self, file: Option<u64>) {
         // SAFETY: the caller serializes all changes to the scan.
-        let (action, engaged) = unsafe {
+        let (action, was_engaged, engaged) = unsafe {
             self.state(|s| {
+                let was_engaged = s.reads.scan.engaged();
+                if !was_engaged {
+                    return (crate::kernel_advice::Action::None, false, false);
+                }
                 let action = s.reads.scan.reset(file);
-                (action, s.reads.scan.engaged())
+                (action, true, s.reads.scan.engaged())
             })
         };
-        self.scan_engaged.store(engaged, Ordering::Release);
+        if engaged != was_engaged {
+            self.scan_engaged.store(engaged, Ordering::Release);
+        }
         if action == crate::kernel_advice::Action::Withdraw
             && let Some(port) = self.reader().port()
         {
@@ -1299,49 +1308,85 @@ impl Core {
         }
     }
 
-    /// A successful foreground completion may offer one bounded range to
-    /// the Agent. No file access, callbacks or waiting for the Agent here.
-    unsafe fn advise_scan(&self, request: &Request, amount: usize) {
-        use crate::kernel_advice::Action;
-        if amount != protocol::TLSharePayloadBytes as usize
-            && !self.scan_engaged.load(Ordering::Acquire)
-        {
-            return;
-        }
-        let Some(port) = self.reader().port() else {
-            return;
+    /// Builds a successful read's attribute projection and updates kernel
+    /// read-ahead scan tracking under one volume condition lock. Concurrent
+    /// reads when no scan is engaged finish with two state checks and never
+    /// touch the port mutex, shared-memory `adviceEnable` word, or
+    /// `scan_engaged`.
+    unsafe fn projection_and_advise(&self, request: &Request, amount: usize) -> Projection {
+        let file_ptr = request.prepared.file.pointer;
+        let held = self.lock();
+        // SAFETY: request retains its file record and the volume condition is held.
+        let (projection, record, reference, was_engaged, check_advice) = unsafe {
+            self.state(|s| {
+                let (projection, record, reference) =
+                    self.projection_in_state(s, file_ptr, ptr::null_mut());
+                let engaged = s.reads.scan.engaged();
+                let serial = s.reads.active == 1 && s.reads.ranges.len() == 1;
+                (
+                    projection,
+                    record,
+                    reference,
+                    engaged,
+                    engaged || (serial && amount == protocol::TLSharePayloadBytes as usize),
+                )
+            })
         };
-        let region = port.region();
-        if !region.advice_enabled() {
-            return;
+        if check_advice {
+            // SAFETY: condition held; request retains its file record and range fence.
+            unsafe { self.advise_scan_locked(request, amount, record, reference, was_engaged) };
         }
-        let _held = self.lock();
+        drop(held);
+        projection
+    }
+
+    /// Updates kernel read-ahead scan state while the volume condition is held.
+    /// No file access, callbacks or waiting for the Agent here.
+    unsafe fn advise_scan_locked(
+        &self,
+        request: &Request,
+        amount: usize,
+        record: Record,
+        reference: FileRef,
+        was_engaged: bool,
+    ) {
+        use crate::kernel_advice::Action;
         let offset = request.input.offset as u64;
         let key = request.input.key;
         let size = request.prepared.size;
         let file_ptr = request.prepared.file.pointer;
         // SAFETY: the request retains its file record and the volume condition is held.
-        let record = unsafe { self.record_locked(file_ptr) };
-        // SAFETY: the request retains its file record and the volume condition is held.
         let unsynchronized = unsafe { self.unsynchronized(file_ptr) };
         // SAFETY: the request retains its file record and the volume condition is held.
         let write_open = unsafe { self.write_open(file_ptr) };
+        let record_disqualified = amount != protocol::TLSharePayloadBytes as usize
+            || record.writable
+            || write_open
+            || unsynchronized
+            || record.handle != request.prepared.handle
+            || record.revocation != crate::volume::RotorFSFileRevocationNone as u64;
+        if !was_engaged {
+            if key.is_none() || record_disqualified {
+                return;
+            }
+            let Some(port) = self.reader().port() else {
+                return;
+            };
+            if !port.region().advice_enabled() {
+                return;
+            }
+        }
         // SAFETY: the condition orders scan publication against withdrawal.
         let (action, engaged) = unsafe {
             self.state(|s| {
                 let action = match key {
                     None => s.reads.scan.reset(None),
                     Some(key) => {
-                        if amount != protocol::TLSharePayloadBytes as usize
+                        if record_disqualified
                             || s.stopping
                             || s.holding
                             || s.invalidated
                             || s.reads.failed
-                            || record.writable
-                            || write_open
-                            || unsynchronized
-                            || record.handle != request.prepared.handle
-                            || record.revocation != crate::volume::RotorFSFileRevocationNone as u64
                             || s.writes.has_file(file_ptr)
                             || s.flight == Some(key)
                         {
@@ -1360,27 +1405,53 @@ impl Core {
                 (action, s.reads.scan.engaged())
             })
         };
-        self.scan_engaged.store(engaged, Ordering::Release);
         match action {
-            Action::None => (),
-            Action::Withdraw => region.publish_advice(None),
+            Action::None => {
+                if engaged != was_engaged {
+                    self.scan_engaged.store(engaged, Ordering::Release);
+                }
+            }
+            Action::Withdraw => {
+                if engaged != was_engaged {
+                    self.scan_engaged.store(engaged, Ordering::Release);
+                }
+                if let Some(port) = self.reader().port() {
+                    port.region().publish_advice(None);
+                }
+            }
             Action::Issue => {
-                // SAFETY: the request keeps the record alive and its immutable
-                // reference and namespace are read under the condition.
-                let file = unsafe { self.file_reference(request.prepared.file.pointer) };
-                // SAFETY: no borrow of the namespace escapes this lock.
-                let paths = unsafe { (&*self.ns()).paths(file) };
-                let hint = paths
-                    .into_iter()
-                    .find(|path| path.len() < 1024)
-                    .map(|path| crate::region::Advice {
-                        file: file.identifier,
-                        size,
-                        offset: offset + amount as u64,
-                        issued_ns: monotonic(),
-                        path,
-                    });
-                region.publish_advice(hint.as_ref());
+                let port = self.reader().port();
+                if let Some(port) = port.as_ref().filter(|p| p.region().advice_enabled()) {
+                    if engaged != was_engaged {
+                        self.scan_engaged.store(engaged, Ordering::Release);
+                    }
+                    // SAFETY: no borrow of the namespace escapes this lock.
+                    let paths = unsafe { (&*self.ns()).paths(reference) };
+                    let hint = paths
+                        .into_iter()
+                        .find(|path| path.len() < 1024)
+                        .map(|path| crate::region::Advice {
+                            file: reference.identifier,
+                            size,
+                            offset: offset + amount as u64,
+                            issued_ns: monotonic(),
+                            path,
+                        });
+                    port.region().publish_advice(hint.as_ref());
+                } else {
+                    // Advice was disabled or the port detached during the run;
+                    // disengage and withdraw any previously active hint.
+                    // SAFETY: condition held.
+                    let reset_action = unsafe { self.state(|s| s.reads.scan.reset(None)) };
+                    if was_engaged {
+                        self.scan_engaged.store(false, Ordering::Release);
+                    }
+                    if reset_action == Action::Withdraw
+                        && let Some(port) = port
+                    {
+                        port.region().publish_advice(None);
+                    }
+                }
             }
         }
     }
@@ -1425,8 +1496,6 @@ unsafe fn finish_request(core: &Core, request: &Request) -> Completion {
             read_operations::demand_finished(core.reader, amount);
         }
     }
-    // SAFETY: all member fences and the request's file lease are still held.
-    unsafe { core.advise_scan(request, amount) };
     // Exactly once per admitted request.
     crate::read_report::finished(amount);
     crate::read_profile::record_read(
@@ -1434,9 +1503,22 @@ unsafe fn finish_request(core: &Core, request: &Request) -> Completion {
         amount,
         error.is_some(),
     );
-    // SAFETY: retained inputs and the read's range cover the native attribute
-    // snapshot.
-    let result = unsafe { result(core, Some(&request.prepared.file), amount, error) };
+    let result = if error.is_none() {
+        // SAFETY: retained inputs and the read's range cover the native
+        // attribute snapshot and scan-advice tracking under one lock.
+        unsafe {
+            let projection = core.projection_and_advise(request, amount);
+            (core.io.read_result)(&projection, amount)
+        }
+    } else {
+        if core.scan_engaged.load(Ordering::Acquire) {
+            let held = core.lock();
+            // SAFETY: condition held; cancel any engaged scan on read error.
+            unsafe { core.cancel_advice(None) };
+            drop(held);
+        }
+        ptr::null_mut()
+    };
     Completion {
         reply,
         result,

@@ -1733,7 +1733,7 @@ private func kernelScanHint(readOnly: Bool) {
     }
 
     /// Runs a 64 MiB sequential scan that must NOT engage tracking or publish
-    /// a hint. Because `advise_scan` unconditionally resets `scan_engaged` on
+    /// a hint. Because `advise_scan_locked` leaves tracking disengaged after
     /// any disqualified 1 MiB read regardless of wall-clock gaps (whereas an
     /// eligible 1 MiB read engages tracking immediately), asserting
     /// `!RotorFSVolumeScanEngaged` after every read is timing-free.
@@ -1831,8 +1831,42 @@ private func kernelScanHint(readOnly: Bool) {
     // A competing read on another file withdraws immediately.
     settledRead(f, f.secondFile, f.secondSource!, 0, 16 * 1024)
     check(pathLen(head) == 0, "a competing file withdraws advice")
+    check(!RotorFSVolumeScanEngaged(fCore), "competing file disengages scan tracking")
 
     if readOnly {
+        // Clearing adviceEnable mid-ramp-up prevents hint publication and
+        // disengages the tracker when the 64 MiB threshold is reached; with
+        // adviceEnable still clear, a subsequent serial 1 MiB read never
+        // re-engages tracking.
+        var disengagedOnDisabledIssue = false
+        for _ in 0..<maxScanAttempts {
+            head.storeBytes(of: UInt32(1), toByteOffset: enableOffset, as: UInt32.self)
+            settledRead(f, f.file, source, 0, payloadBytes)
+            check(
+                RotorFSVolumeScanEngaged(fCore),
+                "first serial 1 MiB read engages tracking while adviceEnable is set")
+            head.storeBytes(of: UInt32(0), toByteOffset: enableOffset, as: UInt32.self)
+            for mib in 1..<64 {
+                settledRead(f, f.file, source, mib * payloadBytes, payloadBytes)
+                check(
+                    pathLen(head) == 0,
+                    "no hint publishes after adviceEnable is cleared mid-scan")
+            }
+            if !RotorFSVolumeScanEngaged(fCore) {
+                disengagedOnDisabledIssue = true
+                break
+            }
+            settledRead(f, f.secondFile, f.secondSource!, 0, 16 * 1024)
+        }
+        check(
+            disengagedOnDisabledIssue,
+            "reaching 64 MiB with adviceEnable cleared disengages scan tracking")
+        settledRead(f, f.file, source, 64 * payloadBytes, payloadBytes)
+        check(
+            !RotorFSVolumeScanEngaged(fCore) && pathLen(head) == 0,
+            "serial 1 MiB read while adviceEnable is clear stays unengaged")
+        head.storeBytes(of: UInt32(1), toByteOffset: enableOffset, as: UInt32.self)
+
         // Closing the scanned file withdraws immediately.
         publishScan(
             f, f.file, source, head, expectedLen: 7, expectedName: "fixture",
