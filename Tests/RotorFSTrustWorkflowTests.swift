@@ -829,19 +829,28 @@ enum RotorFSTrustWorkflowTests {
 
         // The requester stopped asking: the responder withdraws.
         try ask()
+        // Completing the fixture wakes the proof worker; the withdrawal pass
+        // counts only a request whose own receipt is durable. Require it first.
+        try coordinator.synchronize(reference, expiresAt: transaction.expiresAt)
         responder.withdrawUnpolledTrustRequests(
             at: Date().addingTimeInterval(-100))
         responder.withdrawUnpolledTrustRequests(
             at: Date().addingTimeInterval(
                 RotorFSPeerControlStoreService
                     .unpolledRequestWithdrawalInterval + 1))
+        let kept = try responderStore.load().peerTrustTransactions.first
+        let withdrawn = try waited()
         try check(
-            try waited() == .declined &&
+            withdrawn == .declined &&
                 responderStore.load().peerTrustTransactions.isEmpty &&
                 requesterStore.load().peerTrusts.first?.state == .prepared &&
                 requesterStore.load().peerTrustTransactions.first?
                     .hasActivationCommitment == false,
-            "a withdrawn request left a commitment or stayed on the wire")
+            "a withdrawn request left a commitment or stayed on the wire" +
+                " (the requester read \(withdrawn); the responder's receipt " +
+                (kept == nil ? "went with its request)"
+                    : kept?.localPreparationReceipt == nil ? "was unsaved)"
+                    : "was saved)"))
         try forget()
 
         // The sentences the sheet shows, and the codes it keys on.
