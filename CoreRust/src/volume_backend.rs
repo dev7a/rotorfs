@@ -258,12 +258,15 @@ impl Core {
         drop(held);
     }
     /// The projection of `file`, whose parent is `parent` or, for null, the
-    /// namespace's; thread-safe.
-    pub(super) unsafe fn projection(&self, file: *mut c_void, parent: *mut c_void) -> Projection {
-        let held = self.lock();
-        // SAFETY: caller lends native record(s); the condition protects their
-        // metadata and the graph lookup. All facts are copied.
-        let projection = unsafe {
+    /// namespace's. The caller holds the volume condition and supplies `s`.
+    pub(super) unsafe fn projection_in_state(
+        &self,
+        s: &State,
+        file: *mut c_void,
+        parent: *mut c_void,
+    ) -> (Projection, Record, FileRef) {
+        // SAFETY: caller holds the condition and lends live native record(s).
+        unsafe {
             let reference = self.file_reference(file);
             let parent = if parent.is_null() {
                 crate::namespace::parent(self.ns(), reference)
@@ -275,14 +278,27 @@ impl Core {
             } else {
                 self.file_reference(parent)
             };
-            let mut facts = self.record_locked(file).facts;
-            facts.size = self.state(|s| s.writes.visible_size(file, facts.size));
-            Projection {
-                facts,
-                identifier: reference.identifier,
-                parent: parent.identifier,
-            }
-        };
+            let record = self.record_locked(file);
+            let mut facts = record.facts;
+            facts.size = s.writes.visible_size(file, facts.size);
+            (
+                Projection {
+                    facts,
+                    identifier: reference.identifier,
+                    parent: parent.identifier,
+                },
+                record,
+                reference,
+            )
+        }
+    }
+    /// The projection of `file`, whose parent is `parent` or, for null, the
+    /// namespace's; thread-safe.
+    pub(super) unsafe fn projection(&self, file: *mut c_void, parent: *mut c_void) -> Projection {
+        let held = self.lock();
+        // SAFETY: caller lends native record(s); the condition protects their
+        // metadata and the graph lookup. All facts are copied.
+        let projection = unsafe { self.state(|s| self.projection_in_state(s, file, parent).0) };
         drop(held);
         projection
     }

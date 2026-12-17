@@ -133,7 +133,7 @@ Studio while it writes another file into the same folder:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/monitoring-dark.png">
-  <img src="docs/images/monitoring-light.png" width="820" alt="RotorFS's Monitoring view on a Mac Studio during a two-cable read and write. The read and write gauges each show about 9 GB/s, the one-minute chart holds both near 9 GB/s, and the row for the other Mac Studio shows about 540 GB read and as much written in the last minute.">
+  <img src="docs/images/monitoring-light.png" width="820" alt="RotorFS's Monitoring view on a Mac Studio during a two-cable read and write. The read and write gauges each show about 8.5 to 9 GB/s, the one-minute chart holds both near 9 GB/s, and the row for the other Mac Studio shows about 525 GB read and as much written in the last minute.">
 </picture>
 
 ## How it works
@@ -145,7 +145,7 @@ for each folder you open from another Mac.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/macs-dark.png">
-  <img src="docs/images/macs-light.png" width="820" alt="The Connections view of the RotorFS window on a Mac Studio, with a second Mac Studio stacked on it and a MacBook Pro beside them, joined by Thunderbolt cables. The sidebar lists the two folders this Mac shares, its six Thunderbolt ports and the other computers. This Mac has a folder from the other Mac Studio open over two cables, reading and writing it at about 9 GB/s each way.">
+  <img src="docs/images/macs-light.png" width="820" alt="The Connections view of the RotorFS window on a Mac Studio, with a second Mac Studio stacked on it and a MacBook Pro beside them, joined by Thunderbolt cables. The sidebar lists the three folders this Mac shares, its six Thunderbolt ports and the other computers. This Mac has a folder from the other Mac Studio open over two cables, reading and writing it at about 9 GB/s each way.">
 </picture>
 
 When you open a folder from another Mac, the extension reads and writes it

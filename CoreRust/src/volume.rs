@@ -403,8 +403,8 @@ pub struct Core {
     /// exists.
     flight_or_crossed: AtomicBool,
     /// True while `State::reads.scan` tracks or actively advises a file.
-    /// Updated under `monitor` so non-1 MiB read completions skip taking the
-    /// port mutex and volume condition when no scan is engaged.
+    /// Updated under `monitor` only on state transitions so failed read
+    /// completions skip taking the volume condition when no scan is engaged.
     scan_engaged: AtomicBool,
     namespace: UnsafeCell<crate::namespace::Namespace>,
     state: UnsafeCell<State>,
