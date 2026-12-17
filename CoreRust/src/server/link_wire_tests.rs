@@ -106,6 +106,7 @@ impl LaneChannel for Reading {
             }
             FINAL => {
                 assert_ne!(header.flags & REFUSED, 0, "a read's FINAL refuses it");
+                assert_eq!(next, 0, "a refused read gets no DATA cell");
                 reads.done.push((id, Err(header.status)));
                 reads.open = None;
             }
@@ -419,6 +420,20 @@ impl<'scope> Attached<'scope> {
         let modes = protocol::TLShareRequestFlagOpenRead as u32;
         fs.unwrap().open_handle(name, modes).unwrap().0
     }
+    /// The reads the session's server reported served. The server reports
+    /// a read once its closing ACK landed and the read is over, and takes
+    /// no request behind it after that: the session's next request finds
+    /// the session idle.
+    fn served(&self) -> usize {
+        let world = self.shared.world();
+        let served = |event: &&String| event.starts_with("served ");
+        world.events.iter().filter(served).count()
+    }
+    /// Revokes the session's peer, as its share's owner does.
+    fn revoke(&self) {
+        let mut state = self.server.lock();
+        state.resolve_mut(self.r).unwrap().authorized = false;
+    }
     /// Closes the session's TLS channel, as its client's end does.
     fn hangup(&self) {
         self.shared.world().closed = true;
@@ -629,11 +644,14 @@ fn an_attach_that_names_no_link_of_its_peer_is_stale() {
     assert_eq!(rig.failures(), [""; 0]);
 }
 
-/// A session whose peer is revoked ends at its next request, and its
-/// channel with it: the request gets no cell, and the link drops what
-/// still lands for the channel. A session whose client sends a cell no
-/// open request expects ends the same way. Neither touches the link or the
-/// other session, which goes on reading.
+/// A session whose peer is revoked ends at the next request it takes idle,
+/// and its channel with it: the request gets no cell, and the link drops
+/// what still lands for the channel. A session whose client sends a cell
+/// no open request expects ends the same way. Neither touches the link or
+/// the other session, which goes on reading. Each fault comes once the
+/// session's server has ended the read before it: a request that lands
+/// while the server still serves a read is checked behind that read
+/// (a_revoked_request_behind_a_read_is_refused).
 #[test]
 fn a_session_that_ends_takes_its_channel_alone() {
     for fault in ["revoked", "stray"] {
@@ -648,18 +666,19 @@ fn a_session_that_ends_takes_its_channel_alone() {
             let _hangup = rig.hangup();
             let read = client.read(1, two.handle, 0, MIB);
             assert_eq!(client.ends(1, read), Ok(MIB), "{fault}");
+            // The client has every cell before its closing ACK leaves, so
+            // the read may still be open at its server.
+            until("the read's end at its server", || two.second.served() == 1);
             if fault == "revoked" {
-                let attached = &two.second;
-                let mut state = attached.server.lock();
-                state.resolve_mut(attached.r).unwrap().authorized = false;
-                drop(state);
+                two.second.revoke();
                 client.read(1, two.handle, 0, MIB);
             } else {
                 client.stray(1);
             }
             // No test closed its TLS channel: the session ended itself.
             two.second.join();
-            assert_eq!(client.done(1).len(), 1, "{fault}");
+            assert_eq!(client.done(1), [(read, Ok(MIB))], "{fault}");
+            assert_eq!(two.second.served(), 1, "{fault}");
             assert_eq!(two.link.retired(), None, "{fault}");
             for round in 0..3 {
                 let read = client.read(0, s.handle, round * 4096, 2 * MIB);
@@ -672,6 +691,50 @@ fn a_session_that_ends_takes_its_channel_alone() {
         client.close();
         assert_eq!(rig.failures(), [""; 0]);
     }
+}
+
+/// A request that lands while its session's server still serves a read is
+/// checked at once, behind that read. Once the peer is revoked it is
+/// refused: it gets one FINAL with EACCES and no DATA cell, and the session
+/// ends once the read before it is over, with its channel. The link and
+/// the other session take no harm.
+#[test]
+fn a_revoked_request_behind_a_read_is_refused() {
+    let (file, second) = (file(), other());
+    let (rig, device) = Rig::connect(1000.);
+    let s = share("link-revoked-behind", &file);
+    let registry = registry(QUICK);
+    let mut client = Scripted::new(device);
+    thread::scope(|scope| {
+        let files = [&file, &second];
+        let mut two = Two::start(scope, &rig, registry, &s, &mut client, files, "behind");
+        let _hangup = rig.hangup();
+        // The read stays open at its server, which has sent every cell and
+        // waits for the closing ACK.
+        client.hold(1, true);
+        let read = client.read(1, two.handle, 0, MIB);
+        assert_eq!(client.ends(1, read), Ok(MIB));
+        two.second.revoke();
+        let refused = client.read(1, two.handle, 0, MIB);
+        assert_eq!(client.ends(1, refused), Err(libc::EACCES as u32));
+        assert_eq!(two.second.served(), 0);
+        client.hold(1, false);
+        // No test closed its TLS channel: the session ended itself.
+        two.second.join();
+        let done = [(read, Ok(MIB)), (refused, Err(libc::EACCES as u32))];
+        assert_eq!(client.done(1), done);
+        assert_eq!(two.second.served(), 1);
+        assert_eq!(two.link.retired(), None);
+        for round in 0..3 {
+            let read = client.read(0, s.handle, round * 4096, 2 * MIB);
+            assert_eq!(client.ends(0, read), Ok(2 * MIB), "{round}");
+        }
+        rig.close();
+        assert_eq!(two.first.join().unwrap(), -1);
+        assert_eq!(two.link.retired(), Some(libc::ENOTCONN));
+    });
+    client.close();
+    assert_eq!(rig.failures(), [""; 0]);
 }
 
 /// The session that brought the queue pair may end first: its channel is
