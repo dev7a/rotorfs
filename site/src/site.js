@@ -129,10 +129,10 @@
     var WIN = [75, 51, 1490, 1013];
     var STOPS = [
       { img: 0, s: 1, x: 0, y: 0, spot: [0, 0, 100, 100], chip: '', at: [0, 0] },
-      frameBox(0, [1188, 144, 1545, 410], 'This Mac shares Documents and Downloads'),
-      frameBox(0, [1188, 790, 1545, 960], 'Other computers · both paired over Thunderbolt'),
-      frameBox(0, [100, 232, 506, 334], 'Folders on the other Mac Studio · Show in Finder'),
-      frameBox(0, [655, 164, 990, 532], 'Thunderbolt · 2 links · about 9 GB/s each way'),
+      frameBox(0, [1188, 144, 1545, 470], 'This Mac shares Documents, Downloads and hub'),
+      frameBox(0, [1188, 856, 1545, 1026], 'Other computers · both paired over Thunderbolt'),
+      frameBox(0, [100, 224, 506, 540], 'Folders on the other Mac Studio · Show in Finder'),
+      frameBox(0, [655, 164, 1000, 530], 'Thunderbolt · 2 links · about 9 GB/s each way'),
       frameBox(1, [129, 156, 1511, 674], 'Reads and writes over the last minute'),
     ];
     var shotWidth = Number(img.getAttribute('width'));
