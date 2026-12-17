@@ -669,8 +669,10 @@ private func queuedBatch(_ scenario: Int) {
         for index in 0..<2 {
             // Queued behind the batch of the nine misses, they go as its
             // successor once at most 3 MiB of it are left to land, which is
-            // from its first cell: before entry 4's failure is found. The
-            // retry leaves the successor as it is, and the server sends the
+            // from its first cell. The gate holds the batch's second group,
+            // which carries entry 4, until the successor's REQUEST went, so
+            // the REQUEST goes before entry 4's failure is found. The retry
+            // leaves the successor as it is, and the server sends the
             // batch's pass again behind the successor's cells.
             burstRead(f, laneOffset(lane, (13 + index) * payloadBytes), 4096, tailed)
         }
@@ -736,6 +738,26 @@ private func queuedBatch(_ scenario: Int) {
             check(!arrived(stopped), "the stop waits")
         }
     }
+    let closingAcks = DispatchSemaphore(value: 0)
+    if queuedRetry {
+        // The batch's REQUEST was taken, and the leader is a READ: every
+        // batch ACK from here is the retry, the batch's closing ACK or the
+        // successor's. The retry's carries EBADMSG.
+        let requested = DispatchSemaphore(value: 0)
+        f.lanes[lane].beforeRequest = { behind in
+            if behind { requested.signal() }
+            return true
+        }
+        f.lanes[lane].beforeBatchAck = { ack in
+            if host32(ack.status) == 0 { closingAcks.signal() }
+        }
+        // Only the batch's first group lands, entries 0 to 2. The owner
+        // offers the successor once it sees them ready, while the gate
+        // holds the group with entry 4.
+        f.gate.releaseNext(lane)
+        awaitSignal(requested, "the successor's REQUEST")
+        check(f.gate.retryAcks.count == 0, "the successor's REQUEST goes ahead of the retry")
+    }
     f.gate.releaseLane(lane)
     while awaited < count {
         awaitSignal(completed)
@@ -747,9 +769,22 @@ private func queuedBatch(_ scenario: Int) {
     if queuedRetry {
         awaitSignal(tailed)
         awaitSignal(tailed)
+        // A batch's read replies once its bytes are copied, which can be
+        // before its lane publishes DONE, and DONE comes once the batch's
+        // closing ACK is queued, ahead of its post. The hook runs before
+        // the server counts an ACK, and the server answers the successor's
+        // ACK only once it answered the batch's: the second closing ACK
+        // shows the first one counted.
+        for _ in 0..<2 { awaitSignal(closingAcks, "a batch's closing ACK") }
+        check(!arrived(closingAcks), "two closing ACKs")
+        let successorAcks = f.gate.successorAcks.count
+        let batches = f.gate.batches[lane].count - batchesBefore
         check(
-            f.gate.successorAcks.count == 1 && f.gate.batches[lane].count == batchesBefore + 2,
-            "the successor went once, ahead of the batch's closing ACK")
+            successorAcks == 1 && batches == 2,
+            "the successor went once, ahead of the batch's closing ACK: "
+                + "\(successorAcks) successor ACKs, \(batches) batches")
+        f.lanes[lane].beforeRequest = nil
+        f.lanes[lane].beforeBatchAck = nil
     }
     if scenario == 0 { awaitSignal(closed) }
     if scenario == 3 { awaitSignal(stopped) }
