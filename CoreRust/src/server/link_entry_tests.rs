@@ -969,8 +969,13 @@ fn a_folders_hello_cannot_end_the_link_its_sibling_reads_through() {
             Port::new(scope, macs.server, &second.0, admit, None)
         };
         // Its extension names another link in its attaching hello, and
-        // then another route.
-        let mut other_link = macs.attaching(&second.0, [0x4d; 16]);
+        // then another route. The other link's ID is the link's with one bit
+        // changed: the model's server draws an ID as one byte repeated, from
+        // a count every test of the process moves (`draw`), so a fixed ID
+        // may be the link's own.
+        let mut unknown = b.link_id;
+        unknown[0] ^= 1;
+        let mut other_link = macs.attaching(&second.0, unknown);
         let mut other_route = macs.attaching(&second.0, b.link_id);
         other_route.0[96..112].copy_from_slice(&HIGH);
         other_route.0[112..128].copy_from_slice(&LOW);
