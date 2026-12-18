@@ -645,6 +645,18 @@ fn producer_keeps_its_handle_when_foreground_selects_another_file() {
 mod concurrent {
     use super::*;
     use std::time::{Duration, Instant};
+    /// Waits until `done`, with a guard of 60 s against a hang: whether it
+    /// came.
+    fn within(done: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !done() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
     #[test]
     fn stop_wakes_waiter_before_producer_completion_and_spurious_wake_does_not_resubmit() {
         let f = Fixture::new();
@@ -666,23 +678,28 @@ mod concurrent {
                 );
                 status
             });
-            // The waiter submits under the condition before it waits.
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while f.submitted() == 0 {
-                assert!(Instant::now() < deadline);
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            // A genuine spurious wake under the same condition: taking the
-            // lock waits for the waiter to release it in its wait.
-            {
+            // The waiter submits under the condition before it waits, and
+            // counts the wait under it. Each count is read before the stop
+            // and asserted after it, so a failed check ends the waiter's
+            // wait and the scope.
+            let waits = || f.worker.waits.load(Ordering::SeqCst);
+            let waited = within(|| waits() != 0).then(|| {
+                // A genuine spurious wake under the same condition: taking
+                // the lock waits for the waiter to release it in its wait.
                 let _condition = f.worker.condition.lock();
                 f.worker.condition.notify();
-            }
-            std::thread::sleep(Duration::from_millis(20));
-            assert_eq!(f.submitted(), 1);
+                (waits(), f.submitted())
+            });
+            // The waiter waits again only after it rechecked its bank.
+            let rechecked = waited.is_some_and(|(waited, _)| within(|| waits() > waited));
+            let submitted = f.submitted();
             // SAFETY: stop may race the waiter and the producer; it does not join.
             unsafe { stop(address as *mut Worker) };
             assert_eq!(waiter.join().unwrap(), libc::ECANCELED);
+            let (_, before) = waited.expect("no wait of the waiter within 60 s");
+            assert_eq!(before, 1);
+            assert!(rechecked, "no second wait of the waiter within 60 s");
+            assert_eq!(submitted, 1, "the spurious wake submitted again");
         });
         assert_eq!(f.finished.get(), 0);
         // SAFETY: the waiter joined, and the kept producer has not completed.
@@ -712,23 +729,36 @@ fn join_returns_on_its_own_executor_and_waits_elsewhere() {
     let context = Box::into_raw(Box::new((Arc::clone(&worker), finished)));
     // SAFETY: the job consumes its box.
     unsafe { worker.executor.submit(context.cast(), joined) };
-    done.recv_timeout(std::time::Duration::from_secs(5))
-        .expect("a join on its own executor returned");
-    // Elsewhere join waits for the executor's earlier work.
+    // The job starts on libdispatch's threads, which the tests share: the
+    // wait is only a guard against a join that waits for itself.
+    done.recv_timeout(std::time::Duration::from_secs(60))
+        .expect("a join on its own executor did not return within 60 s");
+    // Elsewhere join waits for the executor's earlier work: a job that ends
+    // only once a caller is inside join.
     let ran = Arc::new(AtomicBool::new(false));
     unsafe extern "C" fn mark(context: *mut c_void) {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        // SAFETY: the test's boxed flag, consumed once.
-        unsafe { Box::from_raw(context.cast::<Arc<AtomicBool>>()) }.store(true, Ordering::SeqCst);
+        // SAFETY: the test's boxed pair, consumed once.
+        let (worker, ran) =
+            *unsafe { Box::from_raw(context.cast::<(Arc<Worker>, Arc<AtomicBool>)>()) };
+        // A guard against a join that never comes: the job then ends
+        // without its mark.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while worker.joining.load(Ordering::SeqCst) == 0 {
+            if std::time::Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        ran.store(true, Ordering::SeqCst);
     }
+    let context = Box::into_raw(Box::new((Arc::clone(&worker), Arc::clone(&ran))));
     // SAFETY: the job consumes its box.
-    unsafe {
-        worker
-            .executor
-            .submit(Box::into_raw(Box::new(Arc::clone(&ran))).cast(), mark)
-    };
+    unsafe { worker.executor.submit(context.cast(), mark) };
     worker.join();
-    assert!(ran.load(Ordering::SeqCst));
+    assert!(
+        ran.load(Ordering::SeqCst),
+        "join returned before the job it was called behind"
+    );
 }
 #[test]
 fn the_executor_runs_at_the_user_initiated_qos() {
@@ -1038,6 +1068,9 @@ fn control_end_with_a_demand_lease_fences_the_lane_and_begin_refuses() {
         let error = unsafe { idle_error_locked(ptr::from_ref(f.worker.as_ref())) };
         assert_eq!(error, 0);
     }
+    // The peer ends its socket, which a child that is mid-spawn and holds a
+    // copy of the descriptor cannot hold back, as it could a close alone.
+    peer.shutdown(std::net::Shutdown::Both).unwrap();
     drop(peer);
     // SAFETY: the worker, its watch and the session outlive the call, and
     // the source keeps the duplicate open.

@@ -25,8 +25,9 @@
 //! server slice, moves it: no wait of the server reaches a deadline. An
 //! end whose poll finds nothing sleeps a little in it, in real time, and
 //! so does a server session that keeps warm, in its TLS check, so no
-//! thread spins while another works. A test that outlives its horizon
-//! closes TLS, which ends the server's waits through its liveness checks.
+//! thread spins while another works. A test in which no cell moves for
+//! the model's horizon, or that runs past its lifetime, closes TLS, which
+//! ends the server's waits through its liveness checks, and fails.
 use super::*;
 use crate::{
     cell,
@@ -54,7 +55,7 @@ use std::{
     os::unix::fs::MetadataExt,
     slice,
     sync::{
-        LazyLock, Mutex, MutexGuard, PoisonError,
+        Condvar, LazyLock, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
     thread::{self, ScopedJoinHandle, ThreadId},
@@ -103,9 +104,18 @@ const BAD: u32 = libc::EBADMSG as u32;
 /// The empty polls in a row an end makes before each further one sleeps.
 const SPINS: u32 = 32;
 const NAP: Duration = Duration::from_micros(50);
-/// Longer than any test's whole run, in real time, and than until()'s
-/// deadline: a stalled wait reports what it waited for before TLS closes.
-const HORIZON: Duration = Duration::from_secs(60);
+/// How long a lane thread's pread waits for a helper's before it reads on
+/// and notes that it gave up: a hang guard, which helpers that run never
+/// reach.
+const HELPER_WAIT: Duration = Duration::from_secs(60);
+/// How long no cell may move on the wire, in real time, before the model
+/// closes TLS and fails the test: longer than any wait's guard, until()'s
+/// and a pread's, so a stalled wait reports what it waited for first.
+const HORIZON: Duration = Duration::from_secs(120);
+/// How long a test may run, in real time, before the model closes TLS and
+/// fails it: a hang guard for ends that trade cells and never finish, far
+/// past any test's whole run.
+const LIFETIME: Duration = Duration::from_secs(600);
 
 fn pattern(position: usize) -> u8 {
     (position * 31 + position / 257) as u8
@@ -142,6 +152,9 @@ fn doorbell() -> Vec<u8> {
 /// What the wire's tap saw, and what it does to the cells a test names.
 #[derive(Default)]
 struct Tapped {
+    /// When either end last posted a SEND: the test's sign of progress,
+    /// which the horizon counts from.
+    moved: Option<Instant>,
     /// Every cell posted, in order: the end that sent it and its header.
     cells: Vec<(usize, cell::Header)>,
     /// SENDs that were no cell: another length, a header that does not
@@ -183,6 +196,9 @@ struct World {
     slices: usize,
     /// Keep-warm TLS checks that found TLS open and empty.
     quiet_checks: usize,
+    /// The session's liveness checks: each look at whether TLS closed
+    /// (`closed`), which a lane makes once per CHECK_POLLS idle steps.
+    checks: usize,
     tls_writes: usize,
     events: Vec<String>,
     /// The serving Mac's fastReads setting is off; the times a lane read it.
@@ -199,6 +215,22 @@ struct World {
     /// The server's session ended and its channel is detached.
     left: bool,
     started: Instant,
+    /// When bytes last moved on a link hello's made-up TLS channel, which
+    /// link_hello_tests.rs and the wired server's `reply` keep up to date:
+    /// that channel times its waits from here.
+    moved: Instant,
+    /// Why the model closed TLS: no cell moved for HORIZON, or the test
+    /// ran past LIFETIME.
+    outlived: Option<String>,
+}
+impl World {
+    /// The reads the server reported served. The server reports a read
+    /// once its closing ACK landed and the read is over: a read whose
+    /// every cell its client has may still be open at the server.
+    fn served(&self) -> usize {
+        let served = |event: &&String| event.starts_with("served ");
+        self.events.iter().filter(served).count()
+    }
 }
 struct Shared {
     world: Mutex<World>,
@@ -218,6 +250,7 @@ impl Shared {
                 doorbells: 0,
                 slices: 0,
                 quiet_checks: 0,
+                checks: 0,
                 tls_writes: 0,
                 events: Vec::new(),
                 fast_reads_off: false,
@@ -227,6 +260,8 @@ impl Shared {
                 finishes: 0,
                 left: false,
                 started: Instant::now(),
+                moved: Instant::now(),
+                outlived: None,
             }),
             tapped: Mutex::new(Tapped::default()),
         })
@@ -248,6 +283,7 @@ impl Shared {
     /// One SEND that `end` posts: recorded, and what becomes of it.
     fn tap(&self, end: usize, bytes: &mut [u8]) -> Fate {
         let mut tapped = self.tapped();
+        tapped.moved = Some(Instant::now());
         let header = Some(&*bytes)
             .filter(|bytes| bytes.len() == CELL)
             .and_then(|bytes| cell::Header::decode(bytes, crc));
@@ -337,9 +373,11 @@ fn here<R>(call: impl FnOnce(&Shared, usize) -> R) -> Option<R> {
 }
 /// An end's poll of either completion queue. After SPINS empty polls in a
 /// row each further one sleeps, so an end that waits for the other does not
-/// spin; the server's fake clock never reaches a deadline, so past the
-/// horizon the sleeping end closes TLS, and the server's liveness checks
-/// end its waits.
+/// spin; the server's fake clock never reaches a deadline, so once no cell
+/// has moved for HORIZON, or the test has run for LIFETIME, the sleeping
+/// end closes TLS, and the server's liveness checks end its waits. It notes
+/// why, which fails the test (`Rig::failures`): a slow test is not cut
+/// short while its cells move, and a stalled one never passes by the close.
 unsafe extern "C" fn paced_poll(
     cq: *mut ibv::ibv_cq,
     limit: c_int,
@@ -371,9 +409,20 @@ unsafe extern "C" fn paced_poll(
     EMPTY.set(empty);
     if empty > SPINS {
         here(|shared, _| {
+            let moved = shared.tapped().moved;
             let mut world = shared.world();
-            if !world.closed && world.started.elapsed() > HORIZON {
-                eprintln!("cell wire model: the test outlived {HORIZON:?}; closing TLS");
+            let why = if world.closed {
+                None
+            } else if moved.unwrap_or(world.started).elapsed() > HORIZON {
+                Some(format!("no cell moved for {HORIZON:?}"))
+            } else if world.started.elapsed() > LIFETIME {
+                Some(format!("the test ran past {LIFETIME:?}"))
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                eprintln!("cell wire model: {why}; closing TLS");
+                world.outlived = Some(why);
                 world.closed = true;
             }
         });
@@ -461,7 +510,8 @@ unsafe extern "C" fn readable(native: *mut c_void, milliseconds: c_int) -> c_int
 }
 unsafe extern "C" fn closed(native: *mut c_void) -> c_int {
     // SAFETY: the lane's connection.
-    let world = unsafe { shared(native) }.world();
+    let mut world = unsafe { shared(native) }.world();
+    world.checks += 1;
     if world.stopped {
         libc::EINTR
     } else if world.closed {
@@ -529,11 +579,15 @@ struct Files {
     /// is a prepare helper's.
     lane: Mutex<Option<ThreadId>>,
     /// Preads the server's prepare helpers made.
-    helped: AtomicUsize,
+    helped: Mutex<usize>,
+    /// Wakes a lane thread's pread that waits for a helper's.
+    help: Condvar,
     /// While `helped` is below it, a lane thread's pread waits for a
-    /// helper's, so a lane with helpers has them prepare its parts. A lane
-    /// without them clears it after five seconds.
+    /// helper's, so a lane with helpers has them prepare its parts.
     await_helped: AtomicUsize,
+    /// A lane thread's pread waited HELPER_WAIT for a helper's, cleared
+    /// `await_helped` and read on.
+    gave_up: AtomicBool,
     /// The file fills at this offset: a write past it is cut there, and one
     /// that starts there fails with ENOSPC.
     full_at: Mutex<Option<u64>>,
@@ -541,18 +595,26 @@ struct Files {
     broken_at: Mutex<Option<u64>>,
 }
 impl Files {
+    /// The preads the server's prepare helpers made so far.
+    fn helped(&self) -> usize {
+        *self.helped.lock().unwrap_or_else(PoisonError::into_inner)
+    }
     /// A pread of the share's file. Failures read as EIO.
     fn pread(&self, fd: c_int, bytes: *mut u8, count: usize, offset: u64) -> isize {
         let lane = *self.lane.lock().unwrap_or_else(PoisonError::into_inner);
         if lane != Some(thread::current().id()) {
-            self.helped.fetch_add(1, Relaxed);
+            *self.helped.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+            self.help.notify_all();
         } else {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while self.helped.load(Relaxed) < self.await_helped.load(Relaxed) {
-                if Instant::now() > deadline {
-                    self.await_helped.store(0, Relaxed);
-                }
-                thread::sleep(NAP);
+            let helped = self.helped.lock().unwrap_or_else(PoisonError::into_inner);
+            let short = |helped: &mut usize| *helped < self.await_helped.load(Relaxed);
+            let waited = self.help.wait_timeout_while(helped, HELPER_WAIT, short);
+            let (helped, waited) = waited.unwrap_or_else(PoisonError::into_inner);
+            // The read below runs with no lock held, beside the helpers'.
+            drop(helped);
+            if waited.timed_out() {
+                self.gave_up.store(true, Relaxed);
+                self.await_helped.store(0, Relaxed);
             }
         }
         let broken = *self
@@ -905,19 +967,29 @@ impl Rig {
     fn doorbells(&self, count: usize) {
         until("the doorbell read", || self.world(|w| w.doorbells == count));
     }
+    /// The reads the session's server reported served (`World::served`).
+    fn served(&self) -> usize {
+        self.world(|w| w.served())
+    }
     /// The read failures the server reported. Every SEND so far was a
-    /// whole cell with zero padding.
+    /// whole cell with zero padding, and no stall or overrun of the test
+    /// let the model close TLS.
     fn failures(&self) -> Vec<String> {
         assert_eq!(self.tapped(|t| t.unclean), 0);
         self.world(|w| {
+            if let Some(why) = &w.outlived {
+                panic!("{why}: the model closed TLS");
+            }
             let failures = w.events.iter().filter(|e| e.starts_with("failure"));
             failures.cloned().collect()
         })
     }
 }
-/// Waits, in real time, until `ready` holds.
+/// Waits, in real time, until `ready` holds. It fails after 60 s, naming
+/// `what`: a hang guard, which a wait for an event that comes never
+/// reaches.
 fn until(what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !ready() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         thread::sleep(Duration::from_micros(200));

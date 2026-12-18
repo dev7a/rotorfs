@@ -1077,6 +1077,7 @@ private func rdmaSetupFailureTests() {
 private enum RotorFSFileSystemTests {
     static func main() {
         checkReplyGetters()
+        keepReadWarmthOff()
         startBroker()
         installAgentLinks()
         let cases: [(String, () -> Void)] = [
@@ -1100,6 +1101,7 @@ private enum RotorFSFileSystemTests {
         for (name, run) in cases where selected.isEmpty || selected.contains(name) {
             autoreleasepool { run() }
         }
+        checkReadWarmthStayedOff()
         removeTemporaryPaths()
         if selected.isEmpty {
             print(

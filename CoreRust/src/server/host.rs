@@ -220,12 +220,18 @@ struct Retained {
 pub(super) struct Events {
     descriptor: OwnedFd,
     lock: Mutex<()>,
+    /// The session events that came to the event lock, each counted as it
+    /// is about to take it.
+    #[cfg(test)]
+    arrivals: std::sync::atomic::AtomicUsize,
 }
 impl Events {
     pub(super) fn new(descriptor: OwnedFd) -> Self {
         Self {
             descriptor,
             lock: Mutex::new(()),
+            #[cfg(test)]
+            arrivals: std::sync::atomic::AtomicUsize::new(0),
         }
     }
     /// Writes one whole line; the caller holds the event lock. A reader that
@@ -268,6 +274,8 @@ impl Events {
         link: Option<&str>,
         page: *const crate::telemetry::Page,
     ) {
+        #[cfg(test)]
+        self.arrivals.fetch_add(1, SeqCst);
         let guard = lock(&self.lock);
         let mut session = [0; 16];
         let (mut read, mut written) = (0, 0);
@@ -977,7 +985,14 @@ pub(super) const IO: Io = Io {
 fn control_request(descriptor: c_int, stop: &AtomicBool) -> Option<[u8; 188]> {
     let mut wire = [0; 188];
     let mut done = 0;
-    let deadline = seconds() + crate::server::TLShareServerControlTimeoutSeconds as f64;
+    // The library's tests write a record in parts from a thread this loop
+    // never waits for, so there a record has an hour to arrive whole.
+    let timeout = if cfg!(test) {
+        3600.
+    } else {
+        crate::server::TLShareServerControlTimeoutSeconds as f64
+    };
+    let deadline = seconds() + timeout;
     while done < wire.len() {
         if stop.load(SeqCst) {
             return None;

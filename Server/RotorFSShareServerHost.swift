@@ -233,6 +233,15 @@ final class RotorFSRustShareServer {
         return destroyed
     }
 
+#if ROTORFS_SERVICE_TESTING
+    /// Test seams: the streams the folder's watch started, and whether the
+    /// watch is due to start a new stream at its next maintain() pass
+    /// because the folder moved, as its running stream reported or as its
+    /// start found.
+    var watchStreamsStarted: Int { watch.streamsStarted }
+    var watchMoveReported: Bool { watch.moveReported }
+#endif
+
     /// A server released without destroy() still stops its folder's
     /// watch, whose stream reaches the watch unretained; the Rust server
     /// and its threads keep running.
@@ -299,6 +308,15 @@ final class RotorFSShareWatch {
     private let restart = Atomic<Bool>(false)
     /// Whether the last start failed, so that a failure logs once.
     private var failing = false
+#if ROTORFS_SERVICE_TESTING
+    /// Test seam: the streams this watch started, counted on the thread
+    /// that calls maintain().
+    private(set) var streamsStarted = 0
+    /// Test seam: whether the next maintain() pass is due to start a new
+    /// stream because the folder moved, as the running stream reported or
+    /// as start() found.
+    var moveReported: Bool { restart.load(ordering: .sequentiallyConsistent) }
+#endif
 
     /// The watch of the folder `root` opens, a descriptor the watch takes
     /// and closes in stop(). No stream runs until the journal wants one.
@@ -390,6 +408,9 @@ final class RotorFSShareWatch {
             }
         } else {
             RotorFSLog.nativeRDMA.info("changes watch started")
+#if ROTORFS_SERVICE_TESTING
+            streamsStarted += 1
+#endif
         }
         failing = failed != nil
     }

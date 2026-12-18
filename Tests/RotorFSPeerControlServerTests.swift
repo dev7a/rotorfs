@@ -185,6 +185,7 @@ private final class RotorFSPeerControlServerFixtureListener:
 {
     private let failure: @Sendable (String) -> Void
     private let failWhenStarted: Bool
+    private let onStart: @Sendable () -> Void
     private let state = RotorFSPeerControlServerTestBox(
         (started: false, cancelled: false))
     private let announced: RotorFSPeerControlServerTestBox<
@@ -193,10 +194,12 @@ private final class RotorFSPeerControlServerFixtureListener:
     init(
         failure: @escaping @Sendable (String) -> Void,
         failWhenStarted: Bool = false,
-        announcement: RotorFSPeerControlListenerAnnouncement = .announced
+        announcement: RotorFSPeerControlListenerAnnouncement = .announced,
+        onStart: @escaping @Sendable () -> Void = {}
     ) {
         self.failure = failure
         self.failWhenStarted = failWhenStarted
+        self.onStart = onStart
         announced = RotorFSPeerControlServerTestBox(announcement)
     }
 
@@ -209,6 +212,7 @@ private final class RotorFSPeerControlServerFixtureListener:
 
     func start() {
         state.withLock { $0.started = true }
+        onStart()
         if failWhenStarted { failure("fixture listener failed") }
     }
     func cancel() { state.withLock { $0.cancelled = true } }
@@ -228,11 +232,12 @@ private final class RotorFSPeerControlServerListenerRecorder:
         _ configuration: RotorFSPeerControlListenerConfiguration,
         failure: @escaping @Sendable (String) -> Void,
         failWhenStarted: Bool = false,
-        announcement: RotorFSPeerControlListenerAnnouncement = .announced
+        announcement: RotorFSPeerControlListenerAnnouncement = .announced,
+        onStart: @escaping @Sendable () -> Void = {}
     ) -> RotorFSPeerControlServerFixtureListener {
         let listener = RotorFSPeerControlServerFixtureListener(
             failure: failure, failWhenStarted: failWhenStarted,
-            announcement: announcement)
+            announcement: announcement, onStart: onStart)
         values.withLock {
             $0.configurations.append(configuration)
             $0.listeners.append(listener)
@@ -337,6 +342,11 @@ private final class RotorFSPeerProofFixtureSystem: @unchecked Sendable {
 }
 
 struct RotorFSPeerControlServerTests {
+    /// How long a test waits for an event that is sure to come before it
+    /// fails: the product core tests' hang guard, never a budget the code
+    /// under test is held to.
+    private static let hangGuard = DispatchTimeInterval.seconds(
+        TLSLoopbackPair.boundSeconds)
     private static let fingerprint = String(repeating: "a", count: 64)
     private static let trustID = UUID(
         uuidString: "22222222-2222-4222-8222-222222222222")!
@@ -1179,14 +1189,15 @@ struct RotorFSPeerControlServerTests {
         do {
             // No active device is a reading of its own: the interfaces are
             // not read at all, and the answer is an empty inventory rather
-            // than none.
-            TLRDMADeviceEnumeration.install { [] }
-            defer { TLRDMADeviceEnumeration.install(nil) }
+            // than none. The devices are the test's own, so no enumeration
+            // thread runs against the probe budget.
             let interfaceReads = RotorFSPeerControlServerTestBox(0)
-            try check(RotorFSThunderboltInterfaces.liveInventory(interfaces: {
-                          interfaceReads.withLock { $0 += 1 }
-                          return nil
-                      }) == RotorFSThunderboltInventory(evidence: [], livePorts: []) &&
+            try check(RotorFSThunderboltInterfaces.liveInventory(
+                          activeRDMADevices: { [] },
+                          interfaces: {
+                              interfaceReads.withLock { $0 += 1 }
+                              return nil
+                          }) == RotorFSThunderboltInventory(evidence: [], livePorts: []) &&
                       interfaceReads.get() == 0,
                       "a Mac with no active device read its interfaces, or was reported as unreadable")
         }
@@ -1965,10 +1976,34 @@ struct RotorFSPeerControlServerTests {
         // This binary is one getifaddrs redacts on macOS 27.2, so the live
         // reading must hold every real address SystemConfiguration names:
         // the list's own where it gave a real one, SystemConfiguration's
-        // where it gave the redacted one. Only the names are reported.
+        // where it gave the redacted one. The readings compared are taken
+        // from one getifaddrs list and one SystemConfiguration walk, as
+        // `read()` takes them, so an interface that comes, goes or changes
+        // while the test runs cannot set one against the other. Only the
+        // names are reported.
+        var liveList: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&liveList) == 0 else {
+            throw RotorFSPeerControlServerTestFailure(
+                description: "the live interface list could not be read")
+        }
+        defer { freeifaddrs(liveList) }
+        let flagSocket = socket(AF_INET6, SOCK_DGRAM, 0)
+        try check(flagSocket >= 0, "an IPv6 datagram socket did not open")
+        defer { close(flagSocket) }
         let system = RotorFSInterfaceSnapshot.systemInterfaces().hardwareAddresses
-        guard let listed = RotorFSInterfaceSnapshot.read(hardwareAddresses: { [:] }),
-              let joined = RotorFSInterfaceSnapshot.read() else {
+        func liveReading(
+            hardwareAddresses: [String: String]
+        ) -> RotorFSInterfaceSnapshot? {
+            RotorFSInterfaceSnapshot(
+                entries: liveList, hardwareAddresses: { hardwareAddresses }
+            ) { name, address in
+                RotorFSInterfaceSnapshot.addressFlags(
+                    descriptor: flagSocket, interfaceName: name,
+                    address: address)
+            }
+        }
+        guard let listed = liveReading(hardwareAddresses: [:]),
+              let joined = liveReading(hardwareAddresses: system) else {
             throw RotorFSPeerControlServerTestFailure(
                 description: "the live interface list could not be read")
         }
@@ -1983,6 +2018,27 @@ struct RotorFSPeerControlServerTests {
             !system.isEmpty && disagreeing.isEmpty,
             "SystemConfiguration named no hardware address, or the live reading " +
                 "did not hold its address for \(disagreeing)")
+
+        // `read()` makes that join with a walk of its own. The walks taken
+        // before and after it name the interfaces SystemConfiguration held
+        // throughout, and every one of those that `read()` lists with a
+        // hardware address holds a real one, never the redacted one.
+        guard let readJoined = RotorFSInterfaceSnapshot.read() else {
+            throw RotorFSPeerControlServerTestFailure(
+                description: "the live interface list could not be read")
+        }
+        let walkedAfter = RotorFSInterfaceSnapshot.systemInterfaces().hardwareAddresses
+        let held = system.keys.filter { walkedAfter[$0] != nil }.sorted()
+            .compactMap { name in
+                readJoined.interfaces[name]?.linkLayerAddress.map { (name, $0) }
+            }
+        let redacted = held.filter {
+            RotorFSPeerLinkLayerAddress.canonical($0.1) == nil
+        }.map(\.0)
+        try check(
+            !held.isEmpty && redacted.isEmpty,
+            "the live reading held no hardware address SystemConfiguration names, " +
+                "or held a redacted one for \(redacted)")
     }
 
     /// Every address of this Mac as getnameinfo prints it, by interface:
@@ -2082,9 +2138,11 @@ struct RotorFSPeerControlServerTests {
             "autoconf": UInt32(IN6_IFF_AUTOCONF),
         ]
         let compared = words.values.reduce(0, |)
+        // ifconfig runs under the hang guard rather than the product's
+        // two seconds: a loaded host may be slow to start it.
         guard let live = RotorFSInterfaceSnapshot.read(),
               let printed = RotorFSPeerReadOnlyCommand.output(
-                "/sbin/ifconfig", ["-a"]) else {
+                "/sbin/ifconfig", ["-a"], timeout: hangGuard) else {
             throw RotorFSPeerControlServerTestFailure(
                 description: "the live interface list or ifconfig could not be read")
         }
@@ -2251,18 +2309,29 @@ struct RotorFSPeerControlServerTests {
             "a bridge that could be read again was not read")
 
         // The live bridges read as complete answers on this Mac, whatever
-        // bridges it has; a bridge that moved between the reading and the
-        // command is read again.
+        // bridges it has. A bridge that moved between the reading and the
+        // command leaves the next reading different from it, so the
+        // bridges are read again for as long as each reading differs from
+        // the one before, up to the hang guard: a failure the interfaces
+        // did not change for is not one a move explains. Each command runs
+        // under the guard too, rather than the product's two seconds.
         var liveMembers: [String: Set<String>]?
         var liveReading: RotorFSInterfaceSnapshot?
-        for _ in 0..<3 where liveMembers == nil {
+        var triedReading: RotorFSInterfaceSnapshot?
+        let liveDeadline = DispatchTime.now() + hangGuard
+        repeat {
+            triedReading = liveReading
             liveReading = RotorFSInterfaceSnapshot.read()
             liveMembers = liveReading.flatMap {
                 RotorFSBridgeMembership(
-                    commandOutput: { RotorFSPeerReadOnlyCommand.output($0, $1) },
+                    commandOutput: {
+                        RotorFSPeerReadOnlyCommand.output(
+                            $0, $1, timeout: hangGuard)
+                    },
                     now: { DispatchTime.now().uptimeNanoseconds }).allMembers(of: $0)
             }
-        }
+        } while liveMembers == nil && liveReading != nil &&
+            liveReading != triedReading && DispatchTime.now() < liveDeadline
         let liveNames = Set(liveReading?.interfaces.keys.map { $0 } ?? [])
         try check(
             liveMembers.map { members in
@@ -4240,31 +4309,43 @@ struct RotorFSPeerControlServerTests {
 
     /// The same recovery through the run loop, with no interface change
     /// and no restart: the loop asks while the record is missing and
-    /// replaces the listener once macOS allows the network.
+    /// replaces the listener once macOS allows the network. The run loop
+    /// watches this Mac's own interfaces, so the fixture's interface has a
+    /// name no Ethernet port or bridge can have: a real port that changes
+    /// while the test runs cannot replace its listener.
     private static func testRunLoopAnnouncesOnceLocalNetworkIsAllowed()
         throws
     {
         let metadata = try RotorFSPeerControlServerMetadata(
             displayName: "Studio", hostName: "peer-a.local",
             identityFingerprint: fingerprint)
-        let en6 = RotorFSPeerControlInterfaceBinding(
-            interfaceName: "en6", localAddress: "fe80::1%en6")
+        let fixtureName = "rotorfsfixture6"
+        try check(
+            fixtureName.range(
+                of: RotorFSPeerControlInterfaceChanges.watchedInterfaceRegex,
+                options: .regularExpression) == nil,
+            "the fixture interface has a name the run loop watches")
+        let fixture = RotorFSPeerControlInterfaceBinding(
+            interfaceName: fixtureName, localAddress: "fe80::1%\(fixtureName)")
         let recorder = RotorFSPeerControlServerListenerRecorder()
         let made = RotorFSPeerControlServerTestBox(
             RotorFSPeerControlListenerAnnouncement.missing)
         let required = DispatchSemaphore(value: 0)
         let restored = DispatchSemaphore(value: 0)
+        let starts = RotorFSPeerControlCounter()
         let stopRequested = RotorFSPeerControlServerTestBox(false)
+        let stopAsks = RotorFSPeerControlCounter()
         let runFinished = DispatchSemaphore(value: 0)
         let server = RotorFSPeerControlServer(
             metadata: metadata, handler: handler(peer: activePeer()),
             accessPolicy: accessPolicy(peer: activePeer()),
             system: RotorFSPeerControlServerSystem(
-                interfaces: { [en6] },
+                interfaces: { [fixture] },
                 makeListener: { configuration, _, failure in
                     recorder.make(
                         configuration, failure: failure,
-                        announcement: made.get())
+                        announcement: made.get(),
+                        onStart: { starts.increment() })
                 },
                 localNetworkDenied: { _ in
                     // The first answer refuses; the permission is on by
@@ -4280,22 +4361,33 @@ struct RotorFSPeerControlServerTests {
             label: "RotorFSPeerControlServerTests.announce-loop"
         ).async {
             defer { runFinished.signal() }
-            try? server.run(stopRequested: { stopRequested.get() })
+            try? server.run(stopRequested: {
+                stopAsks.increment()
+                return stopRequested.get()
+            })
         }
         defer { stopRequested.withLock { $0 = true } }
-        guard required.wait(timeout: .now() + .seconds(5)) == .success else {
+        guard required.wait(timeout: .now() + hangGuard) == .success else {
             throw RotorFSPeerControlServerTestFailure(
                 description: "the run loop did not report a listener whose record Local Network keeps back")
         }
-        guard restored.wait(timeout: .now() + .seconds(10)) == .success else {
+        guard restored.wait(timeout: .now() + hangGuard) == .success else {
             throw RotorFSPeerControlServerTestFailure(
                 description: "the run loop did not start the listener again when Local Network was allowed")
         }
-        // The replacement is made in the pass that retired the old one.
-        let deadline = Date().addingTimeInterval(5)
-        while !(recorder.listeners.count == 2 &&
-                    recorder.listeners[1].started), Date() < deadline {
-            usleep(20_000)
+        // The replacement is made in the pass that retired the old one,
+        // and that pass starts it.
+        guard starts.wait(untilAtLeast: 2) else {
+            throw RotorFSPeerControlServerTestFailure(
+                description: "the run loop did not start a listener in place of the unannounced one")
+        }
+        // The loop asks whether to stop two or three times in each pass,
+        // so four more asks reach the end of the pass after the
+        // replacement: a loop that replaced the new listener too would
+        // have made a third listener by then.
+        guard stopAsks.wait(untilAtLeast: stopAsks.value + 4) else {
+            throw RotorFSPeerControlServerTestFailure(
+                description: "the run loop took no further pass after it replaced the listener")
         }
         try check(
             recorder.listeners.count == 2 && recorder.listeners[0].cancelled &&
@@ -4303,7 +4395,7 @@ struct RotorFSPeerControlServerTests {
                 !recorder.listeners[1].cancelled,
             "the run loop did not replace the unannounced listener exactly once")
         stopRequested.withLock { $0 = true }
-        guard runFinished.wait(timeout: .now() + .seconds(3)) == .success else {
+        guard runFinished.wait(timeout: .now() + hangGuard) == .success else {
             throw RotorFSPeerControlServerTestFailure(
                 description: "the announcing run loop did not exit")
         }
@@ -4332,9 +4424,10 @@ struct RotorFSPeerControlServerTests {
                         failWhenStarted: true)
                 }),
             waitAfterListenerFailure: {
+                // The delay ends only when the test releases it; every way
+                // out of the test releases it.
                 retryWaitEntered.signal()
-                _ = retryWaitRelease.wait(
-                    timeout: .now() + .seconds(5))
+                retryWaitRelease.wait()
             })
         DispatchQueue(label: "RotorFSPeerControlServerTests.run-loop").async {
             defer { runFinished.signal() }
@@ -4350,7 +4443,7 @@ struct RotorFSPeerControlServerTests {
         }
 
         guard retryWaitEntered.wait(
-            timeout: .now() + .seconds(2)) == .success else {
+            timeout: .now() + hangGuard) == .success else {
             throw RotorFSPeerControlServerTestFailure(
                 description: "the failed listener did not enter its retry delay")
         }
@@ -4360,7 +4453,7 @@ struct RotorFSPeerControlServerTests {
 
         retryWaitRelease.signal()
         guard retryWaitEntered.wait(
-            timeout: .now() + .seconds(2)) == .success else {
+            timeout: .now() + hangGuard) == .success else {
             throw RotorFSPeerControlServerTestFailure(
                 description: "the server did not perform one released retry")
         }
@@ -4371,7 +4464,7 @@ struct RotorFSPeerControlServerTests {
         stopRequested.withLock { $0 = true }
         retryWaitRelease.signal()
         guard runFinished.wait(
-            timeout: .now() + .seconds(2)) == .success else {
+            timeout: .now() + hangGuard) == .success else {
             throw RotorFSPeerControlServerTestFailure(
                 description: "the stopped run loop did not exit")
         }
@@ -5130,6 +5223,7 @@ struct RotorFSPeerControlServerTests {
         let remoteRelease = DispatchSemaphore(value: 0)
         let remoteCalls = RotorFSPeerControlServerTestBox(0)
         let transactionIDs = RotorFSPeerControlServerTestBox([UUID]())
+        let waits = RotorFSPeerControlCounter()
         let maintainer = RotorFSPeerRevocationMaintainer(
             store: store,
             runtimeLifecycle: RotorFSPeerControlRuntimeLifecycle(
@@ -5149,16 +5243,16 @@ struct RotorFSPeerControlServerTests {
                         description: "a simultaneous retry made a second remote call")
                 }
                 remoteEntered.signal()
-                guard remoteRelease.wait(
-                    timeout: .now() + .seconds(2)) == .success else {
-                    throw RotorFSPeerControlServerTestFailure(
-                        description: "the remote revocation release timed out")
-                }
+                remoteRelease.wait()
                 return revokedAt.addingTimeInterval(1)
-            })
+            },
+            operationCoordinator: RotorFSPeerTrustOperationCoordinator(
+                onWait: { waits.increment() }))
+        // The first remote call returns only when the test releases it;
+        // every way out of the test releases it.
+        defer { remoteRelease.signal() }
         let outcomes = RotorFSPeerControlServerTestBox([Bool]())
         let firstDone = DispatchSemaphore(value: 0)
-        let secondStarted = DispatchSemaphore(value: 0)
         let secondDone = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .userInitiated).async {
             let succeeded: Bool
@@ -5172,13 +5266,11 @@ struct RotorFSPeerControlServerTests {
             outcomes.withLock { $0.append(succeeded) }
             firstDone.signal()
         }
-        guard remoteEntered.wait(
-            timeout: .now() + .seconds(2)) == .success else {
+        guard remoteEntered.wait(timeout: .now() + hangGuard) == .success else {
             throw RotorFSPeerControlServerTestFailure(
                 description: "the first remote revocation did not start")
         }
         DispatchQueue.global(qos: .userInitiated).async {
-            secondStarted.signal()
             let succeeded: Bool
             do {
                 let result = try maintainer.attempt(trustID: trustID)
@@ -5190,14 +5282,16 @@ struct RotorFSPeerControlServerTests {
             outcomes.withLock { $0.append(succeeded) }
             secondDone.signal()
         }
-        guard secondStarted.wait(
-            timeout: .now() + .seconds(2)) == .success else {
+        // The retry is released only once it waits behind the first
+        // call's remote operation, so the two overlap however the threads
+        // are scheduled.
+        guard waits.wait(untilAtLeast: 1) else {
             throw RotorFSPeerControlServerTestFailure(
-                description: "the simultaneous maintenance retry did not start")
+                description: "the simultaneous maintenance retry did not wait for the first")
         }
         remoteRelease.signal()
-        guard firstDone.wait(timeout: .now() + .seconds(2)) == .success,
-              secondDone.wait(timeout: .now() + .seconds(2)) == .success else {
+        guard firstDone.wait(timeout: .now() + hangGuard) == .success,
+              secondDone.wait(timeout: .now() + hangGuard) == .success else {
             throw RotorFSPeerControlServerTestFailure(
                 description: "simultaneous revocation maintenance did not finish")
         }
@@ -5244,6 +5338,7 @@ struct RotorFSPeerControlServerTests {
         let runtimeEntered = DispatchSemaphore(value: 0)
         let runtimeRelease = DispatchSemaphore(value: 0)
         let runtimeCalls = RotorFSPeerControlServerTestBox(0)
+        let waits = RotorFSPeerControlCounter()
         let service = try proofService(
             store: store,
             coordinator: RotorFSPeerPhysicalProofServerCoordinator(
@@ -5258,13 +5353,14 @@ struct RotorFSPeerControlServerTests {
                     }
                     if call == 1 {
                         runtimeEntered.signal()
-                        guard runtimeRelease.wait(
-                            timeout: .now() + .seconds(2)) == .success else {
-                            throw RotorFSPeerControlServerTestFailure(
-                                description: "fixture revocation release timed out")
-                        }
+                        runtimeRelease.wait()
                     }
-                }))
+                }),
+            operationCoordinator: RotorFSPeerTrustOperationCoordinator(
+                onWait: { waits.increment() }))
+        // The first runtime removal returns only when the test releases
+        // it; every way out of the test releases it.
+        defer { runtimeRelease.signal() }
         let revokeID = RotorFSPeerRevocationTransactionID.make(for: trustID)
         let request = RotorFSPeerControlEnvelope(message: .revokeRequest(
             RotorFSPeerControlRevokeRequest(
@@ -5273,7 +5369,6 @@ struct RotorFSPeerControlServerTests {
         let responses = RotorFSPeerControlServerTestBox(
             [RotorFSPeerControlEnvelope]())
         let firstDone = DispatchSemaphore(value: 0)
-        let secondStarted = DispatchSemaphore(value: 0)
         let secondDone = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .userInitiated).async {
             let response = service.handler.response(
@@ -5281,26 +5376,25 @@ struct RotorFSPeerControlServerTests {
             responses.withLock { $0.append(response) }
             firstDone.signal()
         }
-        guard runtimeEntered.wait(
-            timeout: .now() + .seconds(2)) == .success else {
+        guard runtimeEntered.wait(timeout: .now() + hangGuard) == .success else {
             throw RotorFSPeerControlServerTestFailure(
                 description: "the first revocation did not reach runtime removal")
         }
         DispatchQueue.global(qos: .userInitiated).async {
-            secondStarted.signal()
             let response = service.handler.response(
                 to: request, context: proofContext())
             responses.withLock { $0.append(response) }
             secondDone.signal()
         }
-        guard secondStarted.wait(
-            timeout: .now() + .seconds(2)) == .success else {
+        // The duplicate is released only once it waits behind the first
+        // revocation's epoch operation.
+        guard waits.wait(untilAtLeast: 1) else {
             throw RotorFSPeerControlServerTestFailure(
-                description: "the duplicate revocation did not start")
+                description: "the duplicate revocation did not wait for the first")
         }
         runtimeRelease.signal()
-        guard firstDone.wait(timeout: .now() + .seconds(2)) == .success,
-              secondDone.wait(timeout: .now() + .seconds(2)) == .success else {
+        guard firstDone.wait(timeout: .now() + hangGuard) == .success,
+              secondDone.wait(timeout: .now() + hangGuard) == .success else {
             throw RotorFSPeerControlServerTestFailure(
                 description: "simultaneous revocation did not finish")
         }
@@ -5348,6 +5442,10 @@ struct RotorFSPeerControlServerTests {
             let firstEntered = DispatchSemaphore(value: 0)
             let firstRelease = DispatchSemaphore(value: 0)
             let events = RotorFSPeerControlServerTestBox([String]())
+            // Counts each time a caller finds the epoch's operation taken
+            // and waits for it, and the resolve's answer where the resolve
+            // comes second.
+            let reached = RotorFSPeerControlCounter()
             let service = try proofService(
                 store: store,
                 coordinator: RotorFSPeerPhysicalProofServerCoordinator(
@@ -5358,24 +5456,21 @@ struct RotorFSPeerControlServerTests {
                         events.withLock { $0.append("activate") }
                         if resolveFirst {
                             firstEntered.signal()
-                            guard firstRelease.wait(
-                                timeout: .now() + .seconds(2)) == .success else {
-                                throw RotorFSPeerControlServerTestFailure(
-                                    description: "resolve release timed out")
-                            }
+                            firstRelease.wait()
                         }
                     },
                     revoke: { _ in
                         events.withLock { $0.append("revoke") }
                         if !resolveFirst {
                             firstEntered.signal()
-                            guard firstRelease.wait(
-                                timeout: .now() + .seconds(2)) == .success else {
-                                throw RotorFSPeerControlServerTestFailure(
-                                    description: "revoke release timed out")
-                            }
+                            firstRelease.wait()
                         }
-                    }))
+                    }),
+                operationCoordinator: RotorFSPeerTrustOperationCoordinator(
+                    onWait: { reached.increment() }))
+            // The first operation returns only when the test releases it;
+            // every way out of the test releases it.
+            defer { firstRelease.signal() }
             let reference = RotorFSPeerControlTransactionReference(
                 transactionID: requestID, trustID: trustID)
             let revokeID = RotorFSPeerRevocationTransactionID.make(for: trustID)
@@ -5384,7 +5479,6 @@ struct RotorFSPeerControlServerTests {
             let revokeResponse = RotorFSPeerControlServerTestBox<
                 RotorFSPeerControlEnvelope?>(nil)
             let firstDone = DispatchSemaphore(value: 0)
-            let secondStarted = DispatchSemaphore(value: 0)
             let secondDone = DispatchSemaphore(value: 0)
             if resolveFirst {
                 DispatchQueue.global(qos: .userInitiated).async {
@@ -5407,14 +5501,12 @@ struct RotorFSPeerControlServerTests {
                     firstDone.signal()
                 }
             }
-            guard firstEntered.wait(
-                timeout: .now() + .seconds(2)) == .success else {
+            guard firstEntered.wait(timeout: .now() + hangGuard) == .success else {
                 throw RotorFSPeerControlServerTestFailure(
                     description: "the first epoch operation did not start")
             }
             if resolveFirst {
                 DispatchQueue.global(qos: .userInitiated).async {
-                    secondStarted.signal()
                     let value = service.handler.response(
                         to: RotorFSPeerControlEnvelope(message: .revokeRequest(
                             RotorFSPeerControlRevokeRequest(
@@ -5426,25 +5518,30 @@ struct RotorFSPeerControlServerTests {
                 }
             } else {
                 DispatchQueue.global(qos: .userInitiated).async {
-                    secondStarted.signal()
                     let value = service.handler.response(
                         to: RotorFSPeerControlEnvelope(
                             message: .resolveRequest(reference)),
                         context: proofContext())
                     resolveResponse.withLock { $0 = value }
+                    reached.increment()
                     secondDone.signal()
                 }
             }
-            guard secondStarted.wait(
-                timeout: .now() + .seconds(2)) == .success else {
+            // The first operation is released only once the second has
+            // reached the epoch. A revoke that arrives during a resolve
+            // waits behind the resolve's epoch operation. A resolve that
+            // arrives during a revoke either waits behind it too, or is
+            // refused at once, since the revoke marks the epoch revoking
+            // before its runtime removal; either keeps the two apart.
+            guard reached.wait(untilAtLeast: 1) else {
                 throw RotorFSPeerControlServerTestFailure(
-                    description: "the second epoch operation did not start")
+                    description: resolveFirst
+                        ? "the revoke did not wait for the resolve's epoch operation"
+                        : "the resolve neither waited for the revoke's epoch operation nor answered")
             }
             firstRelease.signal()
-            guard firstDone.wait(
-                timeout: .now() + .seconds(2)) == .success,
-                  secondDone.wait(
-                    timeout: .now() + .seconds(2)) == .success else {
+            guard firstDone.wait(timeout: .now() + hangGuard) == .success,
+                  secondDone.wait(timeout: .now() + hangGuard) == .success else {
                 throw RotorFSPeerControlServerTestFailure(
                     description: "resolve and revoke did not finish")
             }
@@ -5777,7 +5874,11 @@ struct RotorFSPeerControlServerTests {
                 $0.id == trustID && $0.approval == .awaitingLocalApproval
             }
         }
-        let operations = RotorFSPeerTrustOperationCoordinator()
+        // Counts each time an answer finds this epoch's operation taken
+        // and waits for it.
+        let operationWaits = RotorFSPeerControlCounter()
+        let operations = RotorFSPeerTrustOperationCoordinator(
+            onWait: { operationWaits.increment() })
         let service = try proofService(
             store: store,
             coordinator: RotorFSPeerPhysicalProofServerCoordinator(
@@ -6057,25 +6158,30 @@ struct RotorFSPeerControlServerTests {
                     challenge: challenge, receiptID: responderReceipt)))
             let policyHelper = RotorFSPeerProofFixtureSystem(
                 sessions: [policySession])
+            let policyCoordinator = RotorFSPeerPhysicalProofServerCoordinator(
+                store: policyStore, system: policyHelper.system)
             let policyService = try proofService(
                 store: policyStore,
-                coordinator: RotorFSPeerPhysicalProofServerCoordinator(
-                    store: policyStore, system: policyHelper.system),
+                coordinator: policyCoordinator,
                 lifecycle: RotorFSPeerControlRuntimeLifecycle(
                     activate: { _ in }, revoke: { _ in }),
                 approvalPolicy: policy)
             let createdAt = Date()
+            let expiresAt = createdAt.addingTimeInterval(300)
             guard case .prepareResponse = policyService.handler.response(
                 to: RotorFSPeerControlEnvelope(
                     requestID: requestID,
                     message: .prepareRequest(prepareRequest(
-                        createdAt: createdAt,
-                        expiresAt: createdAt.addingTimeInterval(300)))),
+                        createdAt: createdAt, expiresAt: expiresAt))),
                 context: proofContext()).message else {
                 throw RotorFSPeerControlServerTestFailure(
                     description: "the \(policy.rawValue) responder did not prepare")
             }
             let held = try policyStore.peerTrust(id: trustID).approval
+            // The proof worker saves the receipt on its own queue. The
+            // requester polls once its proof has landed, and a save after
+            // the loop removes this root would make the root again.
+            try policyCoordinator.synchronize(reference, expiresAt: expiresAt)
             let polled = policyService.handler.response(
                 to: RotorFSPeerControlEnvelope(
                     message: .statusRequest(reference)),
@@ -6104,22 +6210,27 @@ struct RotorFSPeerControlServerTests {
         }
 
         // Both answers wait for whatever else this epoch is doing, the
-        // way resolve does.
+        // way resolve does: each one is seen waiting on the epoch's
+        // operation before that operation ends, and answers only after.
         for answer in ["approve", "decline"] {
             let entered = DispatchSemaphore(value: 0)
             let release = DispatchSemaphore(value: 0)
             let held = DispatchSemaphore(value: 0)
+            // The held operation ends only when the test releases it;
+            // every way out of this pass releases it.
+            defer { release.signal() }
             DispatchQueue.global(qos: .userInitiated).async {
                 operations.withOperation(trustID: trustID) {
                     entered.signal()
-                    _ = release.wait(timeout: .now() + .seconds(5))
+                    release.wait()
                 }
                 held.signal()
             }
-            guard entered.wait(timeout: .now() + .seconds(2)) == .success else {
+            guard entered.wait(timeout: .now() + hangGuard) == .success else {
                 throw RotorFSPeerControlServerTestFailure(
                     description: "the epoch operation did not start")
             }
+            let waitsBefore = operationWaits.value
             let answered = DispatchSemaphore(value: 0)
             DispatchQueue.global(qos: .userInitiated).async {
                 if answer == "approve" {
@@ -6129,14 +6240,17 @@ struct RotorFSPeerControlServerTests {
                 }
                 answered.signal()
             }
+            guard operationWaits.wait(untilAtLeast: waitsBefore + 1) else {
+                throw RotorFSPeerControlServerTestFailure(
+                    description: "\(answer) did not wait for the epoch's other operation")
+            }
             try check(
-                answered.wait(timeout: .now() + .milliseconds(300)) ==
-                    .timedOut,
-                "\(answer) did not wait for the epoch's other operation")
+                answered.wait(timeout: .now()) == .timedOut,
+                "\(answer) answered while the epoch's other operation held it")
             release.signal()
             try check(
-                answered.wait(timeout: .now() + .seconds(2)) == .success &&
-                    held.wait(timeout: .now() + .seconds(2)) == .success,
+                answered.wait(timeout: .now() + hangGuard) == .success &&
+                    held.wait(timeout: .now() + hangGuard) == .success,
                 "\(answer) did not run once the epoch was free")
         }
     }
@@ -6292,10 +6406,11 @@ struct RotorFSPeerControlServerTests {
                 receiptID: responderReceipt)))
         let helper = RotorFSPeerProofFixtureSystem(
             sessions: [mismatchSession])
+        let mismatchCoordinator = RotorFSPeerPhysicalProofServerCoordinator(
+            store: store, system: helper.system)
         let service = try proofService(
             store: store,
-            coordinator: RotorFSPeerPhysicalProofServerCoordinator(
-                store: store, system: helper.system),
+            coordinator: mismatchCoordinator,
             lifecycle: RotorFSPeerControlRuntimeLifecycle(
                 activate: { _ in }, revoke: { _ in }))
         let request = prepareRequest(
@@ -6306,6 +6421,12 @@ struct RotorFSPeerControlServerTests {
         guard case .prepareResponse = prepared.message else {
             throw RotorFSPeerControlServerTestFailure(
                 description: "the mismatch fixture did not reach proof readiness")
+        }
+        // The proof worker rejects the receipt on its own queue, and a
+        // status poll does not wait for it. Synchronizing waits for the
+        // rejection, or finds the proof already gone, and throws either way.
+        try expectFailure("the mismatched responder receipt was accepted") {
+            try mismatchCoordinator.synchronize(reference, expiresAt: expiresAt)
         }
         let failedStatus = service.handler.response(
             to: RotorFSPeerControlEnvelope(message: .statusRequest(reference)),
@@ -6409,7 +6530,13 @@ struct RotorFSPeerControlServerTests {
             isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let configurationURL = root.appendingPathComponent("config.json")
-        let store = TLProductStore(configurationURL: configurationURL)
+        // Told when a save finds the configuration lock held by the
+        // helper process and waits for it. Only the proof worker saves
+        // while the helper holds the lock.
+        let saveWaits = DispatchSemaphore(value: 0)
+        let store = TLProductStore(
+            configurationURL: configurationURL,
+            lockContended: { saveWaits.signal() })
         let createdAt = Date()
         let transaction = try trustTransaction(createdAt: createdAt)
         let expiresAt = transaction.expiresAt
@@ -6462,23 +6589,26 @@ struct RotorFSPeerControlServerTests {
             lockReady.withLock { $0 = value }
             lockReadyDone.signal()
         }
-        guard lockReadyDone.wait(
-            timeout: .now() + .seconds(2)) == .success,
+        guard lockReadyDone.wait(timeout: .now() + hangGuard) == .success,
               lockReady.get() == Data([0x4c]) else {
             throw RotorFSPeerControlServerTestFailure(
                 description: "the config-lock helper did not become ready")
         }
         session.releaseReceipt()
-        guard receiptReturned.wait(
-            timeout: .now() + .seconds(2)) == .success else {
+        guard receiptReturned.wait(timeout: .now() + hangGuard) == .success else {
             throw RotorFSPeerControlServerTestFailure(
                 description: "the proof helper did not return its receipt")
+        }
+        // The cancel lands while the worker's save waits on the locked
+        // configuration, which is the case this test is for.
+        guard saveWaits.wait(timeout: .now() + hangGuard) == .success else {
+            throw RotorFSPeerControlServerTestFailure(
+                description: "the proof receipt's save did not wait on the locked configuration")
         }
         coordinator.cancel(reference)
         lockInput.fileHandleForWriting.write(Data([0x52]))
         try lockInput.fileHandleForWriting.close()
-        guard lockExited.wait(
-            timeout: .now() + .seconds(2)) == .success,
+        guard lockExited.wait(timeout: .now() + hangGuard) == .success,
               lockProcess.terminationStatus == 0 else {
             throw RotorFSPeerControlServerTestFailure(
                 description: "the config-lock helper did not exit cleanly")
@@ -6601,7 +6731,11 @@ struct RotorFSPeerControlServerTests {
             }
             finished.signal()
         }
-        guard finished.wait(timeout: .now() + .seconds(2)) == .success else {
+        // A launch or ready callback that held the map lock would
+        // deadlock against its own cancel, so the prepare never finishes;
+        // the hang guard is how long the test waits to call that a
+        // deadlock.
+        guard finished.wait(timeout: .now() + hangGuard) == .success else {
             throw RotorFSPeerControlServerTestFailure(
                 description: "proof helper launch or ready callback held the coordinator map lock")
         }

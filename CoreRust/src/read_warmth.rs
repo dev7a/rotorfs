@@ -52,28 +52,54 @@ pub(crate) struct Warmth {
     /// isolated onto its own cache line).
     #[cfg(test)]
     spells: CacheLine<AtomicU64>,
+    /// The times the thread parked so far (tests only).
+    #[cfg(test)]
+    parks: AtomicU64,
+    /// The test's own time, which both a read's start and the thread read;
+    /// zero for the raw uptime clock (tests only).
+    #[cfg(test)]
+    time: AtomicU64,
 }
 
 impl Warmth {
-    pub(crate) const fn new() -> Self {
+    /// A warmth that may keep the clock up, when `allowed`, until told
+    /// otherwise.
+    pub(crate) const fn new(allowed: bool) -> Self {
         Self {
             latest: CacheLine(AtomicU64::new(0)),
             parked: CacheLine(AtomicBool::new(false)),
-            allowed: AtomicBool::new(true),
+            allowed: AtomicBool::new(allowed),
             worker: OnceLock::new(),
             #[cfg(test)]
             spells: CacheLine(AtomicU64::new(0)),
+            #[cfg(test)]
+            parks: AtomicU64::new(0),
+            #[cfg(test)]
+            time: AtomicU64::new(0),
         }
     }
-    /// A read started at `now`. The thread looks at `latest` after it said
-    /// it parks, and this looks at `parked` after it stored `latest`, so
-    /// one of the two sees the other. While the thread is already awake and
+    /// The time now: on the raw uptime clock, or in a test that set a time
+    /// of its own, that time.
+    fn now(&self) -> u64 {
+        #[cfg(test)]
+        {
+            let time = self.time.load(SeqCst);
+            if time != 0 {
+                return time;
+            }
+        }
+        clock()
+    }
+    /// A read started now. The thread looks at `latest` after it said it
+    /// parks, and this looks at `parked` after it stored `latest`, so one of
+    /// the two sees the other. While the thread is already awake and
     /// `latest` is within `TOUCH_INTERVAL_NS` (<< `HOLD_NS`), skip the
     /// `SeqCst` store/load completely.
-    fn touch(&'static self, now: u64) {
+    fn touch(&'static self) {
         if !self.allowed.load(Acquire) {
             return;
         }
+        let now = self.now();
         let previous = self.latest.0.load(Relaxed);
         if previous != 0
             && now.saturating_sub(previous) < TOUCH_INTERVAL_NS
@@ -112,16 +138,18 @@ impl Warmth {
         // SAFETY: sets the class of this thread, which is this function's.
         unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
         loop {
-            if self.due(clock()) {
+            if self.due(self.now()) {
                 for _ in 0..SPINS {
                     std::hint::spin_loop();
                 }
                 #[cfg(test)]
-                self.spells.0.fetch_add(1, Relaxed);
+                self.spells.0.fetch_add(1, SeqCst);
                 continue;
             }
             self.parked.0.store(true, SeqCst);
-            if !self.due(clock()) {
+            if !self.due(self.now()) {
+                #[cfg(test)]
+                self.parks.fetch_add(1, SeqCst);
                 std::thread::park();
             }
             self.parked.0.store(false, SeqCst);
@@ -139,11 +167,13 @@ fn clock() -> u64 {
     crate::clock::nanoseconds(libc::CLOCK_UPTIME_RAW)
 }
 
-static WARMTH: Warmth = Warmth::new();
+/// The process's warmth. The crate's tests start it not allowed, so a test
+/// that reads leaves no thread spinning beside the others.
+static WARMTH: Warmth = Warmth::new(cfg!(not(test)));
 
 /// A read of a mounted folder started.
 pub(crate) fn touch() {
-    WARMTH.touch(clock());
+    WARMTH.touch();
 }
 
 /// Lets the process keep the clock up while it reads, or not. It may until

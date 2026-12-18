@@ -11,14 +11,16 @@ import Synchronization
 // and Condvar among them; every other image keeps the system's. The volume's
 // core keeps its state under one std Mutex and waits on one std Condvar
 // (CoreRust/src/volume.rs), so a case watches the volume's condition here: it
-// finds the volume's mutex as the first one a root lookup locks, sees each
-// wait on it begin, holds a foreground thread's next lock of it, and takes it
-// itself to change a file's record as the core would. The core creates its
-// serial executor as com.dev7a.RotorFS.filesystem; the executable's
-// dispatch_queue_create hands each one it sees to `noteQueueCreated`, which
-// keeps it for the volume being made on that thread.
+// finds the volume's mutex as the first one a root lookup locks, sees the
+// waits on it that the volume's executor begins and those a call the case
+// makes on a thread of its own begins, holds a foreground thread's next lock
+// of it, and takes it itself to change a file's record as the core would.
+// The core creates its serial executor as com.dev7a.RotorFS.filesystem; the
+// executable's dispatch_queue_create hands each one it sees to
+// `noteQueueCreated`, which keeps it for the volume being made on that
+// thread, and `recordingExecutor` marks it.
 
-/// Marks a fixture volume's executor.
+/// Marks a volume's executor.
 let executorKey = DispatchSpecificKey<Bool>()
 
 private typealias MutexFunction = @convention(c) (UnsafeMutablePointer<pthread_mutex_t>?) -> Int32
@@ -32,12 +34,15 @@ private let systemRelativeWait = systemFunction(
     "pthread_cond_timedwait_relative_np", as: RelativeWaitFunction.self)
 
 /// A volume's condition as a case sees it: the mutex its core locks, each
-/// wait that begins on it, and a lock a case holds a foreground thread at.
+/// wait its executor begins on it, and a lock a case holds a foreground
+/// thread at.
 final class VolumeCondition: @unchecked Sendable {
     let mutex: UnsafeMutablePointer<pthread_mutex_t>
-    /// Signalled as each wait on the condition begins, while this condition
-    /// is watched.
-    let entered = DispatchSemaphore(value: 0)
+    /// Signalled as the volume's executor begins each wait on the condition,
+    /// while this condition is watched. A wait on any other thread, a read's
+    /// or a caller's, signals nothing here: a call's own waits are the
+    /// call's (`call`).
+    let executorEntered = DispatchSemaphore(value: 0)
     private let park = Atomic<Bool>(false)
     private let parkLock = NSLock()
     private var parkedSignal = DispatchSemaphore(value: 0)
@@ -61,9 +66,9 @@ final class VolumeCondition: @unchecked Sendable {
         park.store(true, ordering: .sequentiallyConsistent)
     }
 
-    /// Drains the waits reported so far.
+    /// Drains the executor's waits reported so far.
     func drainEntered() {
-        while entered.wait(timeout: .now()) == .success {}
+        while executorEntered.wait(timeout: .now()) == .success {}
     }
 
     /// Runs `body` holding the volume's condition, as the core does when it
@@ -125,10 +130,102 @@ func rotorFSVolumeRelativeWait(
     _ condition: UnsafeMutablePointer<pthread_cond_t>?,
     _ mutex: UnsafeMutablePointer<pthread_mutex_t>?, _ interval: UnsafePointer<timespec>?
 ) -> Int32 {
-    if let mutex, UInt(bitPattern: mutex) == watchedMutex.load(ordering: .sequentiallyConsistent) {
-        watched.withLock { $0 }?.entered.signal()
+    if let mutex {
+        if UInt(bitPattern: mutex) == watchedMutex.load(ordering: .sequentiallyConsistent),
+            DispatchQueue.getSpecific(key: executorKey) != nil
+        {
+            watched.withLock { $0 }?.executorEntered.signal()
+        }
+        if let call = pthread_getspecific(callKey) {
+            Unmanaged<ConditionCall>.fromOpaque(call).takeUnretainedValue().noteWait(on: mutex)
+        }
     }
     return systemRelativeWait(condition, mutex, interval)
+}
+
+/// A call a case makes on a thread of its own, as FSKit calls a volume on
+/// threads of its own: the case sees each wait the call begins on its
+/// volume's condition, and the call's return.
+final class ConditionCall: @unchecked Sendable {
+    private let mutex: UnsafeMutablePointer<pthread_mutex_t>
+    private let changed = NSCondition()
+    // Guarded by `changed`.
+    private var waits = 0
+    private var waitsTaken = 0
+    private var returned = false
+
+    fileprivate init(mutex: UnsafeMutablePointer<pthread_mutex_t>) { self.mutex = mutex }
+
+    fileprivate func noteWait(on waited: UnsafeMutablePointer<pthread_mutex_t>) {
+        guard waited == mutex else { return }
+        changed.lock()
+        waits += 1
+        changed.broadcast()
+        changed.unlock()
+    }
+
+    fileprivate func noteReturn() {
+        changed.lock()
+        returned = true
+        changed.broadcast()
+        changed.unlock()
+    }
+
+    /// Waits for the call's next wait on the condition, and checks that the
+    /// call has not returned: a call that returns without waiting fails the
+    /// case at once.
+    func awaitWait(_ what: String, file: StaticString = #fileID, line: UInt = #line) {
+        let deadline = Date(timeIntervalSinceNow: TimeInterval(hangGuardSeconds))
+        changed.lock()
+        defer { changed.unlock() }
+        while waits == waitsTaken && !returned {
+            check(
+                changed.wait(until: deadline), "\(what) (no wait in \(hangGuardSeconds) seconds)",
+                file: file, line: line)
+        }
+        check(waits > waitsTaken && !returned, "\(what): the call returned", file: file, line: line)
+        waitsTaken += 1
+    }
+
+    /// Waits for the call to return. A call that must return without
+    /// waiting on the condition fails the case at its first wait.
+    func awaitReturn(
+        _ what: String, withoutWaiting: Bool = false, file: StaticString = #fileID,
+        line: UInt = #line
+    ) {
+        let deadline = Date(timeIntervalSinceNow: TimeInterval(hangGuardSeconds))
+        changed.lock()
+        defer { changed.unlock() }
+        while true {
+            check(!withoutWaiting || waits == 0, "\(what): the call waits", file: file, line: line)
+            if returned { return }
+            check(
+                changed.wait(until: deadline),
+                "\(what) (no return in \(hangGuardSeconds) seconds)", file: file, line: line)
+        }
+    }
+}
+
+/// The call this thread runs, unretained.
+private let callKey: pthread_key_t = {
+    var key = pthread_key_t()
+    precondition(pthread_key_create(&key, nil) == 0)
+    return key
+}()
+
+extension VolumeCondition {
+    /// Runs `body` on a thread of its own as a call whose waits on this
+    /// condition the case sees.
+    func call(_ body: @escaping @Sendable () -> Void) -> ConditionCall {
+        let call = ConditionCall(mutex: mutex)
+        DispatchQueue.global(qos: .userInitiated).async {
+            pthread_setspecific(callKey, Unmanaged.passUnretained(call).toOpaque())
+            body()
+            pthread_setspecific(callKey, nil)
+            call.noteReturn()
+        }
+        return call
+    }
 }
 
 nonisolated(unsafe) private var volumeConditionKey: UInt8 = 0
@@ -170,8 +267,8 @@ private let creatingKey: pthread_key_t = {
     return key
 }()
 
-/// Makes a volume with `make`, recording the serial executor its core
-/// creates on this thread.
+/// Makes a volume with `make`, recording and marking the serial executor
+/// its core creates on this thread.
 func recordingExecutor(_ make: () -> FSVolume?) -> FSVolume? {
     var queue: DispatchQueue?
     let volume = withUnsafeMutablePointer(to: &queue) { slot in
@@ -180,6 +277,7 @@ func recordingExecutor(_ make: () -> FSVolume?) -> FSVolume? {
         return make()
     }
     if let volume, let queue {
+        queue.setSpecific(key: executorKey, value: true)
         objc_setAssociatedObject(volume, &volumeExecutorKey, queue, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
     }
     return volume

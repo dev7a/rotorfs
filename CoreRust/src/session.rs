@@ -73,6 +73,10 @@ pub(crate) struct Monitor {
     lock: Mutex<()>,
     /// The holding thread, zero for none. Only its holder writes it.
     holder: AtomicUsize,
+    /// How many entries found the monitor held and began to wait for it,
+    /// for a monitor its test counts them on (`counting`).
+    #[cfg(test)]
+    waiters: Option<AtomicUsize>,
 }
 /// A hold on the monitor, released on drop.
 pub(crate) struct Held<'a> {
@@ -94,7 +98,23 @@ impl Monitor {
         Self {
             lock: Mutex::new(()),
             holder: AtomicUsize::new(0),
+            #[cfg(test)]
+            waiters: None,
         }
+    }
+    /// A monitor that counts the entries that wait for it.
+    #[cfg(test)]
+    pub(crate) fn counting() -> Self {
+        Self {
+            waiters: Some(AtomicUsize::new(0)),
+            ..Self::new()
+        }
+    }
+    /// How many entries found the monitor held and began to wait for it.
+    #[cfg(test)]
+    pub(crate) fn waiters(&self) -> usize {
+        let waiters = self.waiters.as_ref().expect("a counting monitor");
+        waiters.load(Ordering::SeqCst)
     }
     /// Waits for and takes the monitor. This thread's own earlier store is the
     /// only way the holder can name it, so the check needs no ordering.
@@ -105,7 +125,17 @@ impl Monitor {
             me,
             "the reader monitor is not re-entrant"
         );
-        let guard = self.lock.lock().expect("reader monitor poisoned");
+        #[cfg(test)]
+        let guard = match &self.waiters {
+            Some(waiters) => self.lock.try_lock().or_else(|_| {
+                waiters.fetch_add(1, Ordering::SeqCst);
+                self.lock.lock()
+            }),
+            None => self.lock.lock(),
+        };
+        #[cfg(not(test))]
+        let guard = self.lock.lock();
+        let guard = guard.expect("reader monitor poisoned");
         self.holder.store(me, Ordering::Relaxed);
         Held {
             monitor: self,

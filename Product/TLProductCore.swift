@@ -1804,18 +1804,22 @@ enum TLRDMADeviceEnumeration {
     /// abandoned when a stop is requested or the budget passes. An
     /// abandoned enumeration keeps running, and the next caller waits on
     /// that one instead of starting another. However the wait ends,
-    /// `measuredHostGap` is told the longest the host held it.
+    /// `measuredHostGap` is told the longest the host held it. `now` is the
+    /// clock the budget and the result's age are read on; a test passes
+    /// one that stands still.
     static func boundedActiveThunderboltDevices(
         shouldStop: () -> Bool,
         deadlineSeconds: TimeInterval = TLConnectionRelayInterruptionPolicy
             .maximumSynchronousRDMAProbeSeconds,
-        measuredHostGap: (UInt64) -> Void = { _ in }
+        measuredHostGap: (UInt64) -> Void = { _ in },
+        now: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
     ) -> Result? {
-        let requestedAt = DispatchTime.now().uptimeNanoseconds
-        let outcome = enumerationInFlight()
+        let requestedAt = now()
+        let outcome = enumerationInFlight(now: now)
         outcome.record(.requested, requestedAtNanoseconds: requestedAt)
         let budgetNanoseconds = UInt64(deadlineSeconds * 1_000_000_000)
-        let deadline = DispatchTime.now() + .nanoseconds(Int(budgetNanoseconds))
+        let deadline = TLMonotonicTimePolicy.addingSaturated(
+            budgetNanoseconds, to: now())
         var lastPolledAt = requestedAt
         var longestPollGap: UInt64 = 0
         func hostGap() -> UInt64 {
@@ -1828,7 +1832,7 @@ enum TLRDMADeviceEnumeration {
         }
         defer { measuredHostGap(hostGap()) }
         while true {
-            let polledAt = DispatchTime.now().uptimeNanoseconds
+            let polledAt = now()
             longestPollGap = max(
                 longestPollGap,
                 polledAt > lastPolledAt ? polledAt - lastPolledAt : 0)
@@ -1837,8 +1841,9 @@ enum TLRDMADeviceEnumeration {
                 // A caller that joined an enumeration already running
                 // waits only for the rest of it, so the result may be
                 // older than this caller's budget.
-                let age = DispatchTime.now().uptimeNanoseconds -
-                    outcome.startedAtNanoseconds
+                let takenAt = now()
+                let age = takenAt > outcome.startedAtNanoseconds
+                    ? takenAt - outcome.startedAtNanoseconds : 0
                 guard age <= budgetNanoseconds else {
                     outcome.record(.stale, requestedAtNanoseconds: requestedAt,
                                    hostGapNanoseconds: hostGap())
@@ -1857,7 +1862,7 @@ enum TLRDMADeviceEnumeration {
                 outcome.record(.cancelled, requestedAtNanoseconds: requestedAt)
                 return nil
             }
-            if DispatchTime.now() >= deadline {
+            if now() >= deadline {
                 outcome.record(.timeout, requestedAtNanoseconds: requestedAt,
                                hostGapNanoseconds: hostGap())
                 return nil
@@ -1884,13 +1889,16 @@ enum TLRDMADeviceEnumeration {
             ranAt > waitingSince ? ranAt - waitingSince : 0)
     }
 
-    /// The running enumeration, or a new one on a thread of its own.
-    private static func enumerationInFlight() -> RotorFSEnumerationOutcome {
+    /// The running enumeration, or a new one on a thread of its own,
+    /// begun at `now`.
+    private static func enumerationInFlight(
+        now: () -> UInt64
+    ) -> RotorFSEnumerationOutcome {
         let (outcome, enumerator) = lock.withLock {
             () -> (RotorFSEnumerationOutcome, Enumerator?) in
             if let inFlight { return (inFlight, nil) }
             let started = RotorFSEnumerationOutcome(
-                startedAtNanoseconds: DispatchTime.now().uptimeNanoseconds,
+                startedAtNanoseconds: now(),
                 diagnostic: diagnosticHandler)
             inFlight = started
             return (started, installed ?? { nil })
@@ -1986,19 +1994,23 @@ struct TLDirectConnectionProfile: Equatable, Sendable {
 
     /// The active devices, read under the probe budget. A health monitor
     /// passes `measuredHostGap` to learn how long the host held the read.
+    /// `now` is the clock the budget and the freshness are read on.
     static func detectActiveRDMADevices(
         shouldStop: () -> Bool = { false },
-        measuredHostGap: (UInt64) -> Void = { _ in }
+        measuredHostGap: (UInt64) -> Void = { _ in },
+        now: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
     ) ->
         TLDirectRDMADeviceProbeResult {
         guard !shouldStop() else { return .unavailable }
         guard let enumeration = TLRDMADeviceEnumeration
                 .boundedActiveThunderboltDevices(
-                    shouldStop: shouldStop, measuredHostGap: measuredHostGap)
+                    shouldStop: shouldStop, measuredHostGap: measuredHostGap,
+                    now: now)
         else { return .unavailable }
         return timedRDMADeviceProbeResult(
             devices: enumeration.devices,
-            startedAtNanoseconds: enumeration.startedAtNanoseconds)
+            startedAtNanoseconds: enumeration.startedAtNanoseconds,
+            observedAtNanoseconds: now)
     }
 
     /// An enumeration that took too long is no fresher than a stalled
@@ -2573,24 +2585,26 @@ enum TLPeerTrustVolumeFence {
 /// Serves the mount's credential requests until fskitd answers it. The
 /// session gives up waiting at `totalTimeoutSeconds`: once its broker
 /// stops answering, the extension's own socket timeout ends the request,
-/// so the caller's wait for fskitd's answer is bounded as well.
+/// so the caller's wait for fskitd's answer is bounded as well. `now` is
+/// the clock both budgets are read on; only tests pass one.
 func TLServeMountCredentialRequests(
     mountIsRunning: () -> Bool,
     stopRequested: () -> Bool,
     initialTimeoutSeconds: TimeInterval = 15,
     totalTimeoutSeconds: TimeInterval,
+    now: () -> Date = Date.init,
     servePending: (_ deadline: Date) throws -> Bool
 ) throws {
-    let started = Date()
+    let started = now()
     let initialDeadline = started.addingTimeInterval(initialTimeoutSeconds)
     let totalDeadline = started.addingTimeInterval(totalTimeoutSeconds)
     var servedInitialRequest = false
     while mountIsRunning() && !stopRequested() {
-        if !servedInitialRequest && Date() >= initialDeadline {
+        if !servedInitialRequest && now() >= initialDeadline {
             throw TLProductError.system(
                 "The filesystem extension did not request credentials.")
         }
-        if Date() >= totalDeadline {
+        if now() >= totalDeadline {
             throw TLProductError.system(
                 "The volume did not finish mounting in time.")
         }
@@ -2600,7 +2614,7 @@ func TLServeMountCredentialRequests(
         } catch {
             // A pass the deadline cut short answers with the deadline,
             // not with whatever it was in the middle of.
-            if !stopRequested() && Date() >= totalDeadline {
+            if !stopRequested() && now() >= totalDeadline {
                 throw TLProductError.system(
                     "The volume did not finish mounting in time.")
             }
@@ -4990,11 +5004,17 @@ struct TLProductConfiguration: Codable, Equatable, Sendable {
 
 final class TLRuntimeLease {
     /// How long a held lock is asked again before the answer stands.
-    private static let busyRecheckNanoseconds: UInt64 = 100_000_000
+    static let busyRecheckNanoseconds: UInt64 = 100_000_000
 
     private var descriptor: Int32
 
-    init(lockURL: URL, unavailableMessage: String, inheritedByExec: Bool) throws {
+    /// `now` is the clock the recheck bound is read on, and `recheckPause`
+    /// runs between two asks of a held lock. Only tests pass either.
+    init(
+        lockURL: URL, unavailableMessage: String, inheritedByExec: Bool,
+        now: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        recheckPause: () -> Void = { usleep(1_000) }
+    ) throws {
         let openedDescriptor = open(
             lockURL.path,
             O_CREAT | O_RDWR | O_NOFOLLOW | (inheritedByExec ? 0 : O_CLOEXEC),
@@ -5029,7 +5049,8 @@ final class TLRuntimeLease {
         }
         do {
             try Self.lockExclusively(
-                leaseDescriptor, unavailableMessage: unavailableMessage)
+                leaseDescriptor, unavailableMessage: unavailableMessage,
+                now: now, recheckPause: recheckPause)
         } catch {
             close(leaseDescriptor)
             throw error
@@ -5057,20 +5078,21 @@ final class TLRuntimeLease {
     /// connection's lease has taken nothing and mounted nothing, and says
     /// so with its exit status.
     private static func lockExclusively(
-        _ descriptor: Int32, unavailableMessage: String
+        _ descriptor: Int32, unavailableMessage: String,
+        now: () -> UInt64, recheckPause: () -> Void
     ) throws {
-        let deadline = DispatchTime.now().uptimeNanoseconds +
-            busyRecheckNanoseconds
+        let deadline = TLMonotonicTimePolicy.addingSaturated(
+            busyRecheckNanoseconds, to: now())
         while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
             let refusal = errno
             guard refusal == EWOULDBLOCK else {
                 throw TLProductError.system(
                     "Could not take the runtime lock: \(String(cString: strerror(refusal)))")
             }
-            guard DispatchTime.now().uptimeNanoseconds < deadline else {
+            guard now() < deadline else {
                 throw TLProductError.busy(unavailableMessage)
             }
-            usleep(1_000)
+            recheckPause()
         }
     }
 
@@ -5231,14 +5253,19 @@ final class TLProductStore {
         "Another remote mount change is already in progress."
     let configurationURL: URL
     private let saveFault: ((TLConfigurationSaveStage) -> Int32?)?
+    /// Told when a blocking caller finds the configuration lock held
+    /// elsewhere, just before it waits for it. Only tests pass one.
+    private let lockContended: (() -> Void)?
 
     init(
         configurationURL: URL? = nil,
-        saveFault: ((TLConfigurationSaveStage) -> Int32?)? = nil
+        saveFault: ((TLConfigurationSaveStage) -> Int32?)? = nil,
+        lockContended: (() -> Void)? = nil
     ) {
         self.configurationURL =
             configurationURL ?? Self.defaultConfigurationURL()
         self.saveFault = saveFault
+        self.lockContended = lockContended
     }
 
     static func defaultConfigurationURL(
@@ -8155,7 +8182,7 @@ final class TLProductStore {
         try prepareConfigurationDirectory()
         return try Self.withDirectoryLock(
             configurationURL.deletingLastPathComponent(),
-            givingUpWhen: giveUp
+            givingUpWhen: giveUp, contended: lockContended
         ) {
             try cleanupOrphanConfigurationTempsUnderLock()
             return try operation()
@@ -8169,9 +8196,12 @@ final class TLProductStore {
     /// debugger in the middle of a mutation; `giveUp` is asked only while
     /// the lock is held elsewhere. Every other caller blocks, so a waiter
     /// takes the lock as soon as it is released rather than losing it,
-    /// between polls, to a caller that came later.
+    /// between polls, to a caller that came later. A blocking caller with
+    /// `contended` first tries the lock without waiting, and tells it when
+    /// the lock is held elsewhere.
     private static func withDirectoryLock<Result>(
         _ directory: URL, givingUpWhen giveUp: (() -> Bool)?,
+        contended: (() -> Void)?,
         _ operation: () throws -> Result
     ) throws -> Result {
         let lockURL = directory
@@ -8199,9 +8229,22 @@ final class TLProductStore {
                 }
                 usleep(1_000)
             }
-        } else if flock(descriptor, LOCK_EX) != 0 {
-            throw TLProductError.system(
-                "Could not lock the configuration: \(String(cString: strerror(errno)))")
+        } else {
+            var locked = false
+            if let contended {
+                if flock(descriptor, LOCK_EX | LOCK_NB) == 0 {
+                    locked = true
+                } else if errno == EWOULDBLOCK {
+                    contended()
+                } else {
+                    throw TLProductError.system(
+                        "Could not lock the configuration: \(String(cString: strerror(errno)))")
+                }
+            }
+            if !locked, flock(descriptor, LOCK_EX) != 0 {
+                throw TLProductError.system(
+                    "Could not lock the configuration: \(String(cString: strerror(errno)))")
+            }
         }
         defer { flock(descriptor, LOCK_UN) }
         return try operation()

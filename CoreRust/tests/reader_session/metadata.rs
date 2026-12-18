@@ -9,7 +9,7 @@ use crate::{
     big_endian::{put_u32, put_u64, u32_at, u64_at},
     broker::{Spy, install},
     core::{Metadata, Operation, Options, Reader},
-    hooks::POLL_MILLISECONDS,
+    hooks::{RESUME_QUEUE, hold_polls, polls},
     peer::{
         File, Session, assert_peer_open, expect_request, next_request, rdma_session, response,
         settle, tcp_session,
@@ -23,7 +23,6 @@ use std::{
     io::{Read, Write},
     net::Shutdown,
     os::{fd::AsRawFd, unix::net::UnixStream},
-    sync::atomic::Ordering,
     thread,
 };
 
@@ -145,7 +144,7 @@ pub(crate) fn read_admission_and_invalid_cells() {
     reader.invalidate();
     server.join().unwrap();
 
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     for invalid in [0, 7, protocol::TLShareCellPayloadBytes as u32 + 1, u32::MAX] {
         let options = Options::rdma(false);
         let files = vec![File {
@@ -183,18 +182,23 @@ pub(crate) fn read_admission_and_invalid_cells() {
         assert_eq!(endpoint.controls(), controls, "nothing was asked");
         control.assert_closed();
         reader.invalidate();
+        assert_eq!(
+            polls(&reader.queue(RESUME_QUEUE)),
+            (1, 0),
+            "payload length {invalid}"
+        );
     }
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 
 /// A lookup's canonical name is checked as Foundation reads it: a name that
 /// is a byte-order mark alone, or one before "." or "..", reads as an empty
 /// or dot name and ends the session (EPROTO). Any other name keeps its mark
 /// and comes back byte for byte, a second mark included, and so does the
-/// share root's own name. The failed sessions' resume poll is held off, so
-/// none reaches the next case's broker.
+/// share root's own name. The failed sessions' resume poll is held, so none
+/// reaches the next case's broker.
 pub(crate) fn lookup_bom_semantics() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     let names: [Vec<u8>; 6] = [
         BOM.to_vec(),
         [BOM, b"."].concat(),
@@ -225,8 +229,14 @@ pub(crate) fn lookup_bom_semantics() {
             assert!(!reader.failed());
         }
         reader.invalidate();
+        let failed = usize::from(index < 3);
+        assert_eq!(
+            polls(&reader.queue(RESUME_QUEUE)),
+            (failed, 0),
+            "name {index}"
+        );
     }
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 
 /// The names a listing case's server answers with: valid ones, a mark that
@@ -253,7 +263,7 @@ fn listing_names(fault: u8) -> Vec<Vec<u8>> {
 /// session (EPROTO) and reports once; the caller is handed neither the
 /// listing's generation nor the directory's attributes.
 pub(crate) fn listing_projection_and_partial_failure() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     for fault in 0..4 {
         let options = Options::tcp(true);
         let (reader, mut peer) = tcp_session(options);
@@ -331,8 +341,14 @@ pub(crate) fn listing_projection_and_partial_failure() {
             assert!(reader.failed() && spy.terminal() == 1);
         }
         reader.invalidate();
+        let failed = usize::from(fault != 0);
+        assert_eq!(
+            polls(&reader.queue(RESUME_QUEUE)),
+            (failed, 0),
+            "fault {fault}"
+        );
     }
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 
 /// A handle's metadata in order, one request ID after another: an open for
@@ -680,7 +696,7 @@ pub(crate) fn invalid_request_paths_do_not_consume_channel() {
 /// than the write ends it too (EPROTO), reporting nothing written or
 /// charged.
 pub(crate) fn tcp_committed_prefix_accounting() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     for fault in 0..3 {
         let (reader, mut peer) = tcp_session(Options::tcp(true));
         let server = thread::spawn(move || {
@@ -738,8 +754,14 @@ pub(crate) fn tcp_committed_prefix_accounting() {
         }
         let _peer = server.join().unwrap();
         reader.invalidate();
+        let failed = usize::from(fault != 0);
+        assert_eq!(
+            polls(&reader.queue(RESUME_QUEUE)),
+            (failed, 0),
+            "fault {fault}"
+        );
     }
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 
 /// A TCP write of several ranges is one TLS Write per range. When a later
@@ -747,7 +769,7 @@ pub(crate) fn tcp_committed_prefix_accounting() {
 /// none, not the earlier range's, which no longer describe the file; it
 /// reports both ranges' committed bytes, and the session goes on.
 pub(crate) fn tcp_ranges_report_the_last_committed_attributes() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     let (reader, mut peer) = tcp_session(Options::tcp(true));
     let server = thread::spawn(move || {
         assert_eq!(serve_open(&mut peer, 91, 0, 0), 1);
@@ -800,7 +822,8 @@ pub(crate) fn tcp_ranges_report_the_last_committed_attributes() {
     assert!(!reader.failed());
     let _peer = server.join().unwrap();
     reader.invalidate();
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    assert_eq!(polls(&reader.queue(RESUME_QUEUE)), (0, 0));
+    drop(resume_polls);
 }
 
 /// A lookup reports the server's spelling of the name; an empty spelling,
@@ -809,10 +832,10 @@ pub(crate) fn tcp_ranges_report_the_last_committed_attributes() {
 /// it comes, a byte-order mark counted with the rest. StatFS reports the
 /// share's case behavior, which is sensitive or insensitive and preserving:
 /// none ends the session, and so does a later answer that changes it. The
-/// failed sessions' resume poll is held off, so none reaches the next case's
+/// failed sessions' resume poll is held, so none reaches the next case's
 /// broker.
 pub(crate) fn lookup_spelling_and_case_protocol() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     let limit = protocol::NAME_MAX as usize;
     let names: [(Vec<u8>, bool); 9] = [
         (b"MiXeD".to_vec(), true),
@@ -849,6 +872,12 @@ pub(crate) fn lookup_spelling_and_case_protocol() {
             assert!(reader.failed());
         }
         reader.invalidate();
+        let failed = usize::from(!accepted);
+        assert_eq!(
+            polls(&reader.queue(RESUME_QUEUE)),
+            (failed, 0),
+            "name {index}"
+        );
     }
     for format in 0..=protocol::TLShareCaseInsensitivePreserving {
         let (reader, mut peer) = tcp_session(Options::tcp(true));
@@ -880,8 +909,13 @@ pub(crate) fn lookup_spelling_and_case_protocol() {
         assert!(reader.failed(), "format {format}");
         let _peer = server.join().unwrap();
         reader.invalidate();
+        assert_eq!(
+            polls(&reader.queue(RESUME_QUEUE)),
+            (1, 0),
+            "format {format}"
+        );
     }
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 
 /// A stat of an open handle asks for the object, not its name: an unknown

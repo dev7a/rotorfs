@@ -503,6 +503,10 @@ pub struct Attachment {
     writes: bool,
     /// A leaf lock for the link's thread: no channel takes it.
     state: Mutex<State>,
+    /// The binds that began (`bind`), each counted before it takes the
+    /// state.
+    #[cfg(test)]
+    binds: std::sync::atomic::AtomicU32,
 }
 impl Attachment {
     /// A folder's attachment to `link`: holds the link, until the
@@ -546,6 +550,8 @@ impl Attachment {
                 bound: None,
                 failed: 0,
             }),
+            #[cfg(test)]
+            binds: std::sync::atomic::AtomicU32::new(0),
         })
     }
     /// The attachment's link, whose ID the extension's hello names.
@@ -597,6 +603,8 @@ impl Attachment {
     /// (relay.rs). A bell that cannot be made leaves the folder without
     /// one, which fails nothing: the extension then rings nothing.
     pub(crate) fn bind(&self, config: &[u8; CONFIG], bell: bool) -> Result<Passed, c_int> {
+        #[cfg(test)]
+        self.binds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.failed != 0 {
             return Err(state.failed);
@@ -623,7 +631,14 @@ impl Attachment {
                     extension = Some(other);
                     agent
                 });
-            let client = agent_client::Client::new(Arc::clone(&self.region), channel, agent)?;
+            let region = Arc::clone(&self.region);
+            #[cfg(not(test))]
+            let client = agent_client::Client::new(region, channel, agent)?;
+            // A test's channel waits on the slowed clock (clock_hooks.rs),
+            // so its stall is a hang guard: a test's extension feeds a
+            // write from a thread that may run late.
+            #[cfg(test)]
+            let client = agent_client::Client::timed(region, channel, agent_client::SLOWED, agent)?;
             let client = match held {
                 Some(held) => client.holding(held),
                 None => client.writing(),
@@ -1251,6 +1266,10 @@ impl Attachment {
     /// waits until what this returns is dropped.
     pub(crate) fn hold(&self) -> impl Sized + '_ {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// How many binds began: one the test holds (`hold`) has begun.
+    pub(crate) fn binds(&self) -> u32 {
+        self.binds.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

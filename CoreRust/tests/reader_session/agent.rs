@@ -444,6 +444,10 @@ impl Folder {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ))
         .unwrap();
+        // A run that was killed leaves its names, and a later process may
+        // have its ID: such a name goes before the attach makes the region.
+        // SAFETY: a terminated name.
+        unsafe { libc::shm_unlink(name.as_ptr()) };
         let dial_context = Dial {
             route,
             fingerprint: peer.0,
@@ -635,12 +639,12 @@ impl Folder {
         });
         server
     }
-    /// Waits up to two seconds for the folder's relay to end and the folder
-    /// to be detached, then checks that nothing of it is left: its region
-    /// has no name.
+    /// Waits, up to HORIZON, for the folder's relay to end and the folder to
+    /// be detached, then checks that nothing of it is left: its region has
+    /// no name.
     pub(crate) fn assert_released(&self) {
         assert!(
-            self.0.ended.wait(2.0),
+            self.0.ended.wait(),
             "the folder's relay ended and the folder was detached"
         );
         // It stays ended for the next that asks.
@@ -728,7 +732,7 @@ pub(crate) fn retire_link(peer: Peer, route: &Route, trust: [u8; 16], share: [u8
     assert!(folder.detach());
     assert!(!folder.named());
     assert!(
-        crate::peer::eventually(2.0, || !peer.linked(route)),
+        crate::peer::eventually(|| !peer.linked(route)),
         "the link retired"
     );
 }

@@ -243,6 +243,29 @@ final class RotorFSAgentRetirementMonitor: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var watches: [String: Watch] = [:]
     private var recheckScheduled = false
+#if ROTORFS_SERVICE_TESTING
+    /// Test seams: `fileChangeTestObserver` runs on the monitor's queue as
+    /// a watch reports a change, `lookTestObserver` after a look has armed
+    /// the watches for the next change, and `deferralTestObserver` is
+    /// given the status and reason of each deferral the log reports. A
+    /// test sets them on its own thread.
+    var fileChangeTestObserver: (@Sendable () -> Void)? {
+        get { testSeamLock.withLock { fileChangeTestObserverValue } }
+        set { testSeamLock.withLock { fileChangeTestObserverValue = newValue } }
+    }
+    var lookTestObserver: (@Sendable () -> Void)? {
+        get { testSeamLock.withLock { lookTestObserverValue } }
+        set { testSeamLock.withLock { lookTestObserverValue = newValue } }
+    }
+    var deferralTestObserver: (@Sendable (Int, String) -> Void)? {
+        get { testSeamLock.withLock { deferralTestObserverValue } }
+        set { testSeamLock.withLock { deferralTestObserverValue = newValue } }
+    }
+    private let testSeamLock = NSLock()
+    private var fileChangeTestObserverValue: (@Sendable () -> Void)?
+    private var lookTestObserverValue: (@Sendable () -> Void)?
+    private var deferralTestObserverValue: (@Sendable (Int, String) -> Void)?
+#endif
 
     private struct FileIdentity: Equatable {
         let device: dev_t
@@ -381,6 +404,9 @@ final class RotorFSAgentRetirementMonitor: @unchecked Sendable {
             if phase != .deferred {
                 RotorFSLog.agent.notice(
                     "RotorFS.app changed on disk and does not validate yet; looking again shortly: status \(status, privacy: .public) \(reason, privacy: .private)")
+#if ROTORFS_SERVICE_TESTING
+                deferralTestObserver?(status, reason)
+#endif
                 if case .waiting = phase { publish(nil) }
             }
             phase = .deferred
@@ -554,6 +580,9 @@ final class RotorFSAgentRetirementMonitor: @unchecked Sendable {
         }
         schedule(after: next)
         armWatches()
+#if ROTORFS_SERVICE_TESTING
+        lookTestObserver?()
+#endif
     }
 
     private func schedule(after interval: TimeInterval) {
@@ -569,6 +598,9 @@ final class RotorFSAgentRetirementMonitor: @unchecked Sendable {
     }
 
     private func fileChanged() {
+#if ROTORFS_SERVICE_TESTING
+        fileChangeTestObserver?()
+#endif
         guard let delay = noteFileChange() else { return }
         schedule(after: delay)
     }

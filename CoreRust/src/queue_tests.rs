@@ -5,7 +5,7 @@
 use super::*;
 use crate::ibv::fake::{self, Device};
 use errno::{Errno, errno, set_errno};
-use std::{cell::RefCell, collections::VecDeque, ptr, time::Instant};
+use std::{cell::RefCell, collections::VecDeque, ptr};
 
 const SLOT: usize = 4096;
 const SLOTS: usize = 6;
@@ -231,9 +231,11 @@ fn completion_fields() {
 
 /// A completion wait ends with EINTR once stopped, checked before every
 /// poll, and with its liveness check's errno, made once per 1024 polls that
-/// find nothing, well before its 10 s deadline.
+/// find nothing. The test's raw clock stands still, so its 10 s deadline
+/// never ends the wait, however long the polls take.
 #[test]
 fn completion_waits_end_with_stop_and_channel() {
+    let _clock = crate::clock_hooks::arm(|| 0., None);
     let mut f = Fixture::new();
     let q = f.queue();
     let flag = AtomicI32::new(0);
@@ -243,7 +245,6 @@ fn completion_waits_end_with_stop_and_channel() {
         process: &process,
     };
     let mut checks = 0;
-    let started = Instant::now();
     // SAFETY: the fixture's device; this thread is its only consumer.
     let result = unsafe {
         q.poll_completions(7, 1, true, stop, || {
@@ -253,7 +254,6 @@ fn completion_waits_end_with_stop_and_channel() {
     };
     assert!(result.is_err() && errno().0 == libc::ECONNRESET);
     assert_eq!(script(|s| s.empty), 3 * CHECK_POLLS);
-    assert!(started.elapsed().as_secs_f64() < 5.);
     for flag in [&flag, &process] {
         flag.store(1, Ordering::SeqCst);
         script(|s| s.empty = 0);
@@ -426,10 +426,10 @@ fn a_fenced_queue_ends_its_completion_wait() {
 /// refused before the provider sees a request.
 #[test]
 fn a_lane_connection_whose_peer_interface_ends_posts_nothing() {
-    crate::iokit_hooks::interface(b"rdma_test60", 360);
+    crate::iokit_hooks::interface(b"rdma_test62", 362);
     let mut f = Fixture::new();
     let fence = std::sync::Arc::new(Fence::new());
-    let _watched = crate::link_watch::watch(b"rdma_test60", &fence);
+    let _watched = crate::link_watch::watch(b"rdma_test62", &fence);
     let (slab, bytes) = (f.slab.as_mut_ptr(), f.slab.len());
     let view = f.device.view(slab, bytes, SLOTS * SLOT);
     // SAFETY: the fixture's live memory region and the watched fence.
@@ -438,7 +438,7 @@ fn a_lane_connection_whose_peer_interface_ends_posts_nothing() {
     // SAFETY: the fixture's slab and device.
     unsafe { q.post_receives(1, 1) }.unwrap();
     assert_eq!(requests().len(), 1);
-    assert_eq!(crate::iokit_hooks::end(Some(360)), 0);
+    assert_eq!(crate::iokit_hooks::end(Some(362)), 0);
     assert!(q.fenced());
     // SAFETY: as above.
     unsafe {

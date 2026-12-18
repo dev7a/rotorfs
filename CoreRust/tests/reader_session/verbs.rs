@@ -98,7 +98,7 @@ pub(crate) struct Hold {
 }
 /// How a refusal's FINAL is damaged: not at all, by naming another request,
 /// or by a wrong header checksum.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Damage {
     None,
     Request,
@@ -1145,7 +1145,7 @@ unsafe extern "C" fn post_send(
         assert!(server.write.is_some(), "a DATA cell of a write");
         drop(server);
         hold.entered.signal();
-        assert!(hold.release.wait(5.0), "the case released the SEND");
+        assert!(hold.release.wait(), "the case released the SEND");
         return libc::EIO;
     }
     // The first cell after the proof is cell 1.
@@ -1394,7 +1394,7 @@ unsafe extern "C" fn poll_cq(cq: *mut ibv_cq, limit: c_int, out: *mut ibv_wc) ->
         let (_, hold) = server.held.take().unwrap();
         drop(server);
         hold.entered.signal();
-        assert!(hold.release.wait(5.0), "the case released the READ");
+        assert!(hold.release.wait(), "the case released the READ");
         server = endpoint.server.lock().unwrap();
     }
     // The cells of a READ the case keeps open wait for its release.

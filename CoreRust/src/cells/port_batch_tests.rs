@@ -629,7 +629,6 @@ fn a_batch_given_up_at_its_deadline_is_eio_and_returns_its_slots() {
     let rig = Rig::new(SLOTS);
     let job = Job::new(7, &[PAGE, MESSAGE, PAGE]);
     let delivered = Gate::new();
-    let _clock = port_rig::freeze(500.);
     rig.lend(|io| {
         let outcome = play(
             || {

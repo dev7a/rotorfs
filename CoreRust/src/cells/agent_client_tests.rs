@@ -70,9 +70,10 @@ const SERVED: u16 = 512;
 const TURNS: usize = 20_000;
 /// A second folder's channel on the same link.
 const OTHER: u32 = CHANNEL + 2;
-/// Longer than any test's thread waits for what must happen: a wait that
-/// lasts this long failed.
-const LONG: Duration = Duration::from_secs(30);
+/// How long a thread that watches a seat may look: only a guard against a
+/// hang. It ends on the Done it waits for, or on the Stop flag its test
+/// sets however it ends, while the test's own waits count TURNS.
+const LONG: Duration = Duration::from_secs(60);
 
 /// Sets a flag when it drops, so that a thread that runs until the flag
 /// stops however its test ends.
@@ -90,7 +91,11 @@ impl Name {
     fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let next = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self(CString::new(format!("/rfs-a{}-{next}", std::process::id())).unwrap())
+        let name = CString::new(format!("/rfs-a{}-{next}", std::process::id())).unwrap();
+        // A run that was killed leaves its names, and a later process may
+        // have its ID: such a name goes before a region is made under it.
+        let _ = region::unlink(&name);
+        Self(name)
     }
 }
 impl Drop for Name {
@@ -752,6 +757,9 @@ struct Rig {
     model: Model,
     /// The cells that landed at the Agent.
     landed: u64,
+    /// The waits and clocks of the rig's folders' channels, unless a test
+    /// names others (`folder_timed`).
+    timing: Timing,
 }
 impl Rig {
     fn new() -> Self {
@@ -767,12 +775,13 @@ impl Rig {
             server: Server::new(second, served),
             model: Model::default(),
             landed: 0,
+            timing: PRODUCT,
         }
     }
     /// A folder with a slab of `slots` slots, its channel `channel` open on
     /// the Agent's lane.
     fn folder(&mut self, channel: u32, slots: u16) -> Folder {
-        self.folder_timed(channel, slots, PRODUCT)
+        self.folder_timed(channel, slots, self.timing)
     }
     /// A folder whose channel waits for its extension as `timing` says.
     fn folder_timed(&mut self, channel: u32, slots: u16, timing: Timing) -> Folder {
@@ -783,7 +792,7 @@ impl Rig {
     fn belled(&mut self, channel: u32, slots: u16) -> (Folder, UnixDatagram) {
         let (agent, extension) = UnixDatagram::pair().unwrap();
         agent.set_nonblocking(true).unwrap();
-        let folder = self.folder_with(channel, slots, PRODUCT, Some(agent.into()));
+        let folder = self.folder_with(channel, slots, self.timing, Some(agent.into()));
         (folder, extension)
     }
     /// A folder whose channel's bell is confirmed: the extension's first
@@ -798,7 +807,7 @@ impl Rig {
     /// A folder's write lane: a folder whose channel opens writes only
     /// (`Client::writing`).
     fn writer(&mut self, channel: u32, slots: u16) -> Folder {
-        self.folder_as(channel, slots, PRODUCT, None, true)
+        self.folder_as(channel, slots, self.timing, None, true)
     }
     /// A folder whose channel waits as `timing` says, with `bell` as the
     /// Agent's end of its bell.
@@ -1048,6 +1057,13 @@ fn a_bell_closes_the_descriptors_a_datagram_passes() {
             client.listen();
             assert!(client.confirmed());
         }
+        // The bell's read closed them before it returned. The stream reads
+        // its end after a wait only while a child that is mid-spawn holds
+        // a copy.
+        crate::child_process::await_end(
+            &kept,
+            &format!("the stream whose other end {count} descriptors passed"),
+        );
         let mut byte = [0_u8; 1];
         match kept.read(&mut byte) {
             Ok(read) => assert_eq!(read, 0, "{count} descriptors"),
@@ -1329,6 +1345,22 @@ fn a_refused_read_ends_with_the_servers_errno() {
     rig.settle();
 }
 
+thread_local! {
+    /// The uptime the channels a test makes with UPTIMED read, in
+    /// nanoseconds: a rig turns its lane on its test's thread, so each test
+    /// has a clock of its own, which only the test moves. It starts at
+    /// BOOTED, so an OPEN with no stamp times nothing, as in the product.
+    static UPTIME: Cell<u64> = const { Cell::new(BOOTED) };
+}
+fn uptime() -> u64 {
+    UPTIME.get()
+}
+/// The product's timing, on this thread's uptime.
+const UPTIMED: Timing = Timing { uptime, ..PRODUCT };
+/// An uptime a test starts its clock at: past the second of ring time an
+/// OPEN's stamp may show, so a stamp of zero times nothing.
+const BOOTED: u64 = 5_000_000_000;
+
 /// An OPEN's push time, which the extension stamps in its `b`, times its
 /// wait in the ring, from the push to the channel's pop, and the longest
 /// wait. Other tests' OPENs add to the same counts, so the test asserts
@@ -1336,13 +1368,15 @@ fn a_refused_read_ends_with_the_servers_errno() {
 #[test]
 fn an_open_counts_the_time_from_its_push() {
     let mut rig = Rig::new();
+    rig.timing = UPTIMED;
     let folder = rig.folder(CHANNEL, 64);
     let request = read(0, 3 * PAYLOAD);
     let slots = scattered(3, 64);
     let before = profile();
-    let pushed = crate::clock::nanoseconds(libc::CLOCK_UPTIME_RAW);
+    // The channel pops the OPEN 2 ms after its push.
+    let pushed = BOOTED;
+    UPTIME.set(pushed + 2_000_000);
     folder.open_stamped(0, 4, &request, &slots, pushed);
-    thread::sleep(Duration::from_millis(2));
     rig.until("the read", |_| folder.done(0).is_some());
     let after = profile();
     assert!(after.opens_other > before.opens_other);
@@ -1371,15 +1405,16 @@ fn an_open_is_rung_only_when_pushed_before_the_wake() {
 #[test]
 fn a_rung_open_counts_from_the_wake_to_its_pop() {
     let mut rig = Rig::new();
+    rig.timing = UPTIMED;
     let (folder, _bell) = rig.confirmed(CHANNEL, 64);
     let request = read(0, 3 * PAYLOAD);
     let slots = scattered(3, 64);
-    let uptime = || crate::clock::nanoseconds(libc::CLOCK_UPTIME_RAW);
     let before = profile();
-    folder.open_stamped(0, 4, &request, &slots, uptime());
-    thread::sleep(Duration::from_millis(1));
-    let woke = uptime();
-    thread::sleep(Duration::from_millis(1));
+    // Pushed, a wake 1 ms later, and the pop 1 ms after that.
+    let pushed = BOOTED;
+    let woke = pushed + 1_000_000;
+    UPTIME.set(woke + 1_000_000);
+    folder.open_stamped(0, 4, &request, &slots, pushed);
     rig.agent.lane.rung(CHANNEL, woke);
     rig.until("the read", |_| folder.done(0).is_some());
     let after = profile();
@@ -1388,9 +1423,9 @@ fn a_rung_open_counts_from_the_wake_to_its_pop() {
     assert!(after.open_wake_to_pop_ns >= before.open_wake_to_pop_ns + 1_000_000);
     assert_eq!(folder.done(0), Some((0, DONE)));
     folder.holds(4, &request, &slots);
-    // Pushed at the wake, but popped by a later feed.
+    // Pushed at the wake, but popped by a later feed, 2 ms after it.
+    UPTIME.set(woke + 2_000_000);
     folder.open_stamped(0, 6, &request, &slots, woke);
-    thread::sleep(Duration::from_millis(2));
     rig.until("the second read", |_| folder.done(0).is_some());
     let last = profile();
     assert!(last.opens_other > after.opens_other);
@@ -1773,8 +1808,10 @@ fn a_cancel_past_the_bound_waits_for_the_turns_landing() {
 #[test]
 fn a_wake_marks_the_first_feed_after_it() {
     let mut rig = Rig::new();
+    rig.timing = UPTIMED;
     let (folder, bell) = rig.confirmed(CHANNEL, 64);
-    let uptime = || crate::clock::nanoseconds(libc::CLOCK_UPTIME_RAW);
+    // The pushes, the wakes and the pops all read one moment.
+    UPTIME.set(BOOTED);
     assert!(!rig.agent.lane.arm(1));
     rig.agent.lane.disarm();
     let woke = uptime();
@@ -1832,6 +1869,7 @@ fn a_wake_marks_the_first_feed_after_it() {
 fn a_wake_marks_every_feed_of_its_turn_when_the_first_finds_no_slot() {
     const AGO: u64 = 100_000_000;
     let mut rig = Rig::over(RECEIVES as u16 + 1, SERVED);
+    rig.timing = UPTIMED;
     let (folder, _bell) = rig.confirmed(CHANNEL, 64);
     let other = rig.folder(OTHER, 64);
     let wanted = read(0, 3 * PAYLOAD);
@@ -1843,7 +1881,7 @@ fn a_wake_marks_every_feed_of_its_turn_when_the_first_finds_no_slot() {
     rig.until("the other folder's REQUEST", |rig| {
         rig.wire.posted(0).0 == 1
     });
-    let uptime = || crate::clock::nanoseconds(libc::CLOCK_UPTIME_RAW);
+    UPTIME.set(BOOTED + AGO);
     let woke = uptime() - AGO;
     let first = batch(&[(7, 0, 70_000)]);
     let second = batch(&[(8, 0, 70_000)]);
@@ -2389,7 +2427,10 @@ fn a_seat_never_shows_what_no_request_reaches() {
             let (mut most, mut samples) = (0, 0_u64);
             let start = Instant::now();
             while !stop.load(Ordering::Relaxed) {
-                assert!(start.elapsed() < LONG, "the read did not end");
+                assert!(
+                    start.elapsed() < LONG,
+                    "the read did not end within {LONG:?}"
+                );
                 if extension.serving(0) != 5 {
                     std::hint::spin_loop();
                     continue;
@@ -2431,7 +2472,10 @@ fn a_seat_never_shows_what_no_request_reaches() {
             let (mut passes, mut samples) = (0, 0_u64);
             let start = Instant::now();
             while !stopped.load(Ordering::Relaxed) {
-                assert!(start.elapsed() < LONG, "the write did not end");
+                assert!(
+                    start.elapsed() < LONG,
+                    "the write did not end within {LONG:?}"
+                );
                 if extension.serving(WRITE_SEAT) != id {
                     std::hint::spin_loop();
                     continue;
@@ -2488,7 +2532,11 @@ fn later(seconds: f64) {
 }
 /// The product's stall time on this thread's clock, which only `later`
 /// moves.
-const SLOW: Timing = Timing { stall: 10., clock };
+const SLOW: Timing = Timing {
+    stall: 10.,
+    clock,
+    ..PRODUCT
+};
 
 /// A write whose extension feeds nothing is not busy, so the link does not
 /// count its silence against the peer. The channel bounds that wait

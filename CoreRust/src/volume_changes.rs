@@ -114,7 +114,8 @@
 //! does.
 //!
 //! The decisions are `State`'s, over the times its caller reads, so its tests
-//! pass the clock in; `Core` runs them.
+//! pass the clock in; `Core` runs them on the raw monotonic clock, or on the
+//! volume's own once a test holds it (RotorFSVolumeHoldChangesClock).
 use super::*;
 use crate::{
     protocol::Request,
@@ -621,6 +622,11 @@ impl State {
     pub(super) fn idle(&self) -> bool {
         self.pending.is_none()
     }
+    /// Whether nothing is under way until the next tick: no purge being
+    /// made or queued, no check queued and no turn of the pump waiting.
+    fn settled(&self) -> bool {
+        self.pending.is_none() && self.queue.is_empty() && self.removed.is_empty() && !self.turning
+    }
     /// Folder updates are off: nothing stays armed or queued, with no purge.
     /// A purge being made completes, and its directory stays disarmed.
     fn unfollow(&mut self) {
@@ -754,6 +760,14 @@ unsafe extern "C" fn finish_purge(context: *mut c_void) {
 }
 
 impl Core {
+    /// The time the folder changes read: the raw monotonic clock, or the
+    /// time a test holds (RotorFSVolumeHoldChangesClock).
+    fn changes_now(&self) -> u64 {
+        match self.changes_clock.load(Ordering::Acquire) {
+            0 => monotonic(),
+            held => held,
+        }
+    }
     /// The user's folder-updates switch at `now`, as followChanges answers
     /// it, at most once a second. Serial executor, no condition held.
     unsafe fn follows_changes(&self, now: u64) -> bool {
@@ -774,7 +788,7 @@ impl Core {
     /// and from the first after the switch turned on. Serial executor, no
     /// condition held.
     pub(super) unsafe fn follow_removals(&self) {
-        let now = monotonic();
+        let now = self.changes_now();
         // SAFETY: serial executor, no condition held.
         if !unsafe { self.follows_removals(now) } {
             return;
@@ -803,7 +817,7 @@ impl Core {
     /// not cover while the switch is on.
     pub(super) unsafe fn missed(&self, directory: FileRef, inode: u64, path: &str) {
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let now = monotonic();
+        let now = self.changes_now();
         // SAFETY: serial executor, no condition held.
         let follows = unsafe { self.follows_changes(now) };
         let held = self.lock();
@@ -878,7 +892,7 @@ impl Core {
     /// native volume. With folder updates off, it drops whatever is armed or
     /// queued, with no purge, and with removals off too, ends ticking.
     pub(super) unsafe fn tick(&self, generation: u64) {
-        let started = monotonic();
+        let started = self.changes_now();
         // SAFETY: serial executor, no condition held.
         let (follows, removals) = unsafe {
             (
@@ -919,7 +933,7 @@ impl Core {
         // SAFETY: the core's live reader, read atomically.
         let insensitive = unsafe { crate::reader::RotorFSReaderCaseFormat(self.reader) }
             != protocol::TLShareCaseSensitive as u32;
-        let now = monotonic();
+        let now = self.changes_now();
         let held = self.lock();
         let namespace = self.ns();
         // SAFETY: condition held for the state and the namespace, whose walks
@@ -1062,7 +1076,7 @@ impl Core {
                 // Only the share answers ENOENT or ENOTDIR: a session that is
                 // down, or a request that failed, answers otherwise.
                 let code = failure.map_or(libc::EIO, |failure| failure.code());
-                let now = monotonic();
+                let now = self.changes_now();
                 let held = self.lock();
                 // SAFETY: condition held.
                 unsafe { self.state(|s| s.changes.hold(directory, code, now)) };
@@ -1071,7 +1085,7 @@ impl Core {
                 unsafe { self.next_turn() };
                 return;
             }
-            let now = monotonic();
+            let now = self.changes_now();
             let held = self.lock();
             // SAFETY: condition held; a stop that came meanwhile issues
             // nothing.
@@ -1167,6 +1181,57 @@ impl Core {
             return;
         }
     }
+}
+
+/// Holds the volume's folder-change clock at `nanoseconds`, a time no
+/// earlier than any the volume read on the raw monotonic clock: from then on
+/// the folder changes read that time, which only the next call moves. No
+/// product code calls it: only the volume suite holds it, and runs each tick
+/// it keeps from the executor once it moved the clock to the tick
+/// (Tests/RotorFSVolumeHooks.swift).
+///
+/// # Safety
+/// The caller lends a live volume core.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn RotorFSVolumeHoldChangesClock(core: *const Core, nanoseconds: u64) {
+    // SAFETY: caller lends a live volume core; the clock is atomic.
+    unsafe { &*core }
+        .changes_clock
+        .store(nanoseconds.max(1), Ordering::Release);
+}
+
+/// When the volume's scheduled folder-change tick is due, on the time the
+/// folder changes read, or 0 while none is scheduled. Only the volume suite
+/// reads it.
+///
+/// # Safety
+/// The caller lends a live volume core.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn RotorFSVolumeChangesTickDue(core: *const Core) -> u64 {
+    // SAFETY: caller lends a live volume core.
+    let core = unsafe { &*core };
+    let held = core.lock();
+    // SAFETY: condition held; only a copy leaves the state.
+    let due = unsafe { core.state(|s| s.changes.tick.map_or(0, |(_, due)| due)) };
+    drop(held);
+    due
+}
+
+/// Whether the volume's folder changes have nothing under way until the
+/// next tick: no purge being made or queued, no check queued and no turn of
+/// the pump waiting. Only the volume suite reads it.
+///
+/// # Safety
+/// The caller lends a live volume core.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn RotorFSVolumeChangesSettled(core: *const Core) -> bool {
+    // SAFETY: caller lends a live volume core.
+    let core = unsafe { &*core };
+    let held = core.lock();
+    // SAFETY: condition held; only a copy leaves the state.
+    let settled = unsafe { core.state(|s| s.changes.settled()) };
+    drop(held);
+    settled
 }
 
 #[cfg(test)]

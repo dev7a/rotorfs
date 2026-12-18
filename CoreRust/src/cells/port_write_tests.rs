@@ -437,7 +437,6 @@ fn a_write_given_up_at_its_deadline_is_eio_with_its_slots_back() {
     for length in [data(300, 0), data(3, 0)] {
         let rig = Rig::new(SLOTS);
         let job = Job::new(length);
-        let _clock = port_rig::freeze(500.);
         let result = rig.lend(|io| {
             play(
                 || {

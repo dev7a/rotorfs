@@ -314,7 +314,6 @@ fn a_read_given_up_at_its_deadline_returns_its_slots_and_discards_its_banks() {
     let gate = Gate::new();
     let length = 3 * BANK;
     let bench = Bench::new(&rig, 5, &gate);
-    let _clock = port_rig::freeze(500.);
     rig.lend(|io| {
         let code = play(
             || {
@@ -710,12 +709,7 @@ fn staged_successor_read_promotes_declines_and_cancels_on_failure() {
                 serve(&rig, 5, &req1, &slots1, 1..3, &gate);
                 rig.agent.finish(0, 0, false, None);
                 // port_read declines promotion and sends CANCEL for seat 1 (id 6).
-                let cancel = loop {
-                    if let Some(d) = rig.agent.pop().unwrap() {
-                        break d;
-                    }
-                    std::thread::yield_now();
-                };
+                let cancel = rig.pop();
                 assert_eq!(
                     (cancel.operation, cancel.seat, cancel.id),
                     (region::TLRegionOperationCancel, 1, 6)
@@ -758,12 +752,7 @@ fn staged_successor_read_promotes_declines_and_cancels_on_failure() {
                 let _ = rig.admit(1, 6);
                 // Fail seat 0 before bank 1 finishes.
                 rig.agent.finish(0, libc::EIO as u32, false, None);
-                let cancel = loop {
-                    if let Some(d) = rig.agent.pop().unwrap() {
-                        break d;
-                    }
-                    std::thread::yield_now();
-                };
+                let cancel = rig.pop();
                 assert_eq!(
                     (cancel.operation, cancel.seat, cancel.id),
                     (region::TLRegionOperationCancel, 1, 6)

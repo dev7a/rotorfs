@@ -107,11 +107,13 @@ func consumeDoorbells(_ descriptor: Int32) {
 /// Waits for the peer's end of a channel, rather than demanding it on the
 /// first look. The session marks itself failed and reports before its
 /// cleanup closes the channel, so a case that watched either of those can
-/// arrive here while the teardown still runs. A peer that never closes still
-/// fails, two seconds later, and anything but an empty channel (or
-/// doorbells) fails at once.
+/// arrive here while the teardown still runs. The wait is poll(2)'s on the
+/// descriptor, which its end or its next bytes wake. A peer that never
+/// closes fails once the hang guard runs out, and anything but an empty
+/// channel (or doorbells) fails at once.
 func checkPeerClosed(_ descriptor: Int32, file: StaticString = #fileID, line: UInt = #line) {
-    for _ in 0..<100 {
+    let deadline = DispatchTime.now() + .seconds(hangGuardSeconds)
+    while true {
         consumeDoorbells(descriptor)
         var byte: UInt8 = 0
         errno = 0
@@ -120,9 +122,16 @@ func checkPeerClosed(_ descriptor: Int32, file: StaticString = #fileID, line: UI
         check(
             peeked == -1 && (errno == EAGAIN || errno == EWOULDBLOCK),
             "the channel holds nothing before its end", file: file, line: line)
-        usleep(20_000)
+        let now = DispatchTime.now()
+        check(
+            now < deadline,
+            "the peer end of the share control channel closes (not in \(hangGuardSeconds) seconds)",
+            file: file, line: line)
+        var watched = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+        let remaining = (deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000 + 1
+        let ready = poll(&watched, 1, Int32(remaining))
+        check(ready >= 0 || errno == EINTR, "poll the channel: errno \(errno)", file: file, line: line)
     }
-    fail("the peer end of the share control channel never closed", file: file, line: line)
 }
 
 func discardBytes(_ descriptor: Int32, _ count: Int) {
@@ -423,9 +432,10 @@ func installAgentLinks() {
     }
 }
 
-/// Waits up to `seconds` for `condition`, asking it every millisecond.
-func eventually(_ seconds: Double = 5, _ condition: () -> Bool) -> Bool {
-    let deadline = DispatchTime.now() + seconds
+/// Waits for `condition`, asking it every millisecond: false once the hang
+/// guard runs out.
+func eventually(_ condition: () -> Bool) -> Bool {
+    let deadline = DispatchTime.now() + .seconds(hangGuardSeconds)
     while !condition() {
         if DispatchTime.now() >= deadline { return false }
         usleep(1000)
@@ -1231,10 +1241,11 @@ final class Gate: @unchecked Sendable {
     func waitForArrivals(_ count: Int, lane: Int, file: StaticString = #fileID, line: UInt = #line)
     {
         condition.lock()
-        let deadline = Date(timeIntervalSinceNow: 5)
+        let deadline = Date(timeIntervalSinceNow: TimeInterval(hangGuardSeconds))
         while arrivals[lane] < count || reads[lane].count == 0 {
             check(
-                condition.wait(until: deadline), "lane \(lane) arrival \(count)", file: file,
+                condition.wait(until: deadline),
+                "lane \(lane) arrival \(count) (not in \(hangGuardSeconds) seconds)", file: file,
                 line: line)
         }
         condition.unlock()
@@ -1725,6 +1736,8 @@ final class ConcurrentFixture: @unchecked Sendable {
     /// The folder of lane zero, as the Agent's part holds it.
     private(set) var folder: AgentFolder!
     var expectedControlRetirements = 2
+    /// Each lane's control as the fixture connected it, lane zero's first.
+    private(set) var connectedControls: [Int32] = []
     /// The primary lane's performance page.
     let telemetryPath = "/private/tmp/rotorfs-concurrent-page-\(UUID().uuidString)"
     private var peers: [Int32] = []
@@ -1775,6 +1788,7 @@ final class ConcurrentFixture: @unchecked Sendable {
             fail("the admission connects a lane of the primary's class")
         }
         borrowedControls[1].arm(lane.controlDescriptor)
+        connectedControls = [readerEnd, lane.controlDescriptor]
         peers += admitted.peers
         peerDone += admitted.served
         if writeLanes {
@@ -1798,7 +1812,6 @@ final class ConcurrentFixture: @unchecked Sendable {
         if second { secondFile = openNamed("second") }
         volumeCondition = VolumeCondition.of(volume)
         volumeCondition.watch()
-        executor(volume).setSpecific(key: executorKey, value: true)
     }
 
     func openNamed(_ name: String) -> RotorFSFileItem {
@@ -1832,6 +1845,23 @@ final class ConcurrentFixture: @unchecked Sendable {
         return release
     }
 
+    /// Waits for each lane's control the fixture connected to retire, by its
+    /// lane and descriptor. A failed family's cleanup closes them on the
+    /// thread that ends its session, which may still be closing them after
+    /// the case saw the session fail and its reads reply. A case waits
+    /// before it arms another control on a lane.
+    func awaitConnectedControlsRetired(
+        _ what: String, file: StaticString = #fileID, line: UInt = #line
+    ) {
+        for (lane, descriptor) in connectedControls.enumerated() {
+            let slot = borrowedControls[lane]
+            awaitSignals(
+                slot.retired, until: { !slot.unretired.contains(descriptor) },
+                "\(what): lane \(lane)'s control on descriptor \(descriptor) retires",
+                file: file, line: line)
+        }
+    }
+
     func retire() {
         gate.releaseLane(0)
         gate.releaseLane(1)
@@ -1840,6 +1870,16 @@ final class ConcurrentFixture: @unchecked Sendable {
         for lane in peers.indices {
             awaitSignal(peerDone[lane], "lane \(lane)'s server ends")
             _ = Darwin.close(peers[lane])
+        }
+        // Each control the case armed closes on the thread that ends its
+        // session, which may still run after the case's last step and after
+        // the control's server ended. The fixture waits for each one's
+        // retirement by its lane and descriptor, and reads the count once
+        // every one has retired.
+        for (lane, slot) in borrowedControls.enumerated() {
+            awaitSignals(
+                slot.retired, until: { slot.unretired.isEmpty },
+                "lane \(lane)'s controls on descriptors \(slot.unretired) retire")
         }
         check(
             gate.controlRetirements.count == expectedControlRetirements,
@@ -1948,7 +1988,7 @@ final class ConcurrentFixture: @unchecked Sendable {
                 return nil
             })
         check(
-            eventually(10) { !primary.sessionFailed },
+            eventually { !primary.sessionFailed },
             "the volume's broker resume rebinds the primary session")
         swapBrokerSpy(outer)
         if let attached = credential.folder {
@@ -2203,3 +2243,22 @@ func laneOffset(_ lane: Int, _ logical: Int) -> Int {
 
 /// Whether `signal` has arrived, without waiting.
 func arrived(_ signal: DispatchSemaphore) -> Bool { signal.wait(timeout: .now()) == .success }
+
+/// Ends the hold a failed family of two lanes put on the volume
+/// (laneLossHold), whose settle the case keeps in `settle` and times on
+/// `clock`, both taken before the failure: once the settle is scheduled,
+/// the reply `held` that the hold keeps back has not arrived; the case then
+/// moves the clock past the settle, queues its job and waits for the reply.
+func endLaneLossHold(
+    _ clock: RawClock, _ settle: HeldDelays, _ held: DispatchSemaphore, _ what: String,
+    file: StaticString = #fileID, line: UInt = #line
+) {
+    awaitSignal(
+        settle.kept, "the failure holds the volume and schedules its settle", file: file,
+        line: line)
+    check(!arrived(held), "\(what) waits out the hold", file: file, line: line)
+    clock.advance(by: laneLossSettle)
+    settle.end()
+    awaitSignal(held, "the settle ends the hold for \(what)", file: file, line: line)
+    clock.release()
+}

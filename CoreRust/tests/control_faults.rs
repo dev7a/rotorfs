@@ -5,15 +5,16 @@
 //! Each forwards to libSystem's through dlsym(RTLD_NEXT); for the one
 //! descriptor a case watches it also counts the call and applies what the
 //! case scripted: an interrupted, would-block, short, failed or overlong
-//! transfer, a poll's result and events, a failed dup, a call held until the
-//! case releases it, and CLOCK_MONOTONIC_RAW reading as the case says; it also
-//! notes how many bytes each transfer was offered or asked for, and signals
-//! when a real poll of that descriptor begins. A case's socket is
-//! blocking, or non-blocking as the broker hands its sockets over, which
-//! makes a write into a full socket wait for room in poll. The control module
-//! is compiled in from its source, so the library carries no test entry
-//! point. Cases run one after another on the main thread; only the lifetime
-//! and wake cases add threads, and they touch only their descriptor.
+//! transfer, a poll's result and events, a real poll that waits without a
+//! timeout, a failed dup, a call held until the case releases it, and
+//! CLOCK_MONOTONIC_RAW reading as the case says; it also notes how many bytes
+//! each transfer was offered or asked for, and signals when a real poll of
+//! that descriptor begins. A case's socket is blocking, or non-blocking as
+//! the broker hands its sockets over, which makes a write into a full socket
+//! wait for room in poll. The control module is compiled in from its source,
+//! so the library carries no test entry point. Cases run one after another
+//! on the main thread; only the lifetime and wake cases add threads, and
+//! they touch only their descriptor.
 use errno::{Errno, set_errno};
 use std::{
     collections::VecDeque,
@@ -23,7 +24,11 @@ use std::{
         fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
         unix::net::UnixStream,
     },
-    sync::{Arc, Condvar, Mutex, MutexGuard, mpsc},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
@@ -34,7 +39,7 @@ use control::{Control, SOCKET_TIMEOUT_SECONDS, create, monotonic, set_nonblockin
 
 /// How long a case waits for a transfer to reach a call or to end before it
 /// fails instead of hanging.
-const STALL: Duration = Duration::from_secs(30);
+const STALL: Duration = Duration::from_secs(60);
 
 /// What one transfer call on the watched descriptor does.
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +67,8 @@ enum Held {
     Read,
     Recv,
     Dup,
+    /// A real poll, before it begins.
+    Poll,
 }
 /// Which call a transfer was, with its flags.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -84,12 +91,24 @@ struct Script {
     dup_error: Option<c_int>,
     shutdowns: usize,
     closes: usize,
-    /// The raw monotonic clock's reading, in seconds, instead of the real one.
-    now: Option<f64>,
+    /// A real poll waits without a timeout, whatever the call asked for, so
+    /// only the descriptor's own events end it.
+    unbounded: bool,
     /// Hold the next such call of the descriptor until released.
     hold: Option<Held>,
 }
 static SCRIPT: Mutex<Option<Script>> = Mutex::new(None);
+/// The raw monotonic clock's reading while a case fakes it, as the bits of
+/// its seconds, or REAL. clock_gettime reads it without a lock, so a thread
+/// that holds the script never turns the case's clock back into the real
+/// one.
+static NOW: AtomicU64 = AtomicU64::new(REAL);
+/// NOW while the clock is the real one: a NaN, which no case's clock reads.
+const REAL: u64 = u64::MAX;
+/// Makes CLOCK_MONOTONIC_RAW read `now` seconds, or the real clock again.
+fn clock(now: Option<f64>) {
+    NOW.store(now.map_or(REAL, f64::to_bits), Ordering::SeqCst);
+}
 /// Whether a held call has entered and whether the case released it.
 static HELD: (Mutex<(bool, bool)>, Condvar) = (Mutex::new((false, false)), Condvar::new());
 /// Whether a real poll of the watched descriptor has begun since the case
@@ -251,17 +270,19 @@ unsafe extern "C" fn poll(fds: *mut libc::pollfd, count: libc::nfds_t, timeout: 
         // SAFETY: the caller's arguments, forwarded unchanged.
         return unsafe { real(fds, count, timeout) };
     }
-    let probe = with(|s| {
+    let (probe, unbounded) = with(|s| {
         s.polls += 1;
         s.timeout = timeout;
-        s.probes.pop_front()
+        (s.probes.pop_front(), s.unbounded)
     });
     match probe.unwrap_or(Probe::Real) {
         Probe::Real => {
+            hold(Held::Poll);
             let (polling, changed) = &POLLING;
             *polling.lock().unwrap_or_else(|e| e.into_inner()) = true;
             changed.notify_all();
-            // SAFETY: the caller's arguments, forwarded unchanged.
+            let timeout = if unbounded { -1 } else { timeout };
+            // SAFETY: the caller's arguments, with the scripted timeout.
             unsafe { real(fds, count, timeout) }
         }
         Probe::Fail(error) => {
@@ -321,12 +342,9 @@ unsafe extern "C" fn close(fd: c_int) -> c_int {
 /// clock_gettime's contract.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn clock_gettime(clock: libc::clockid_t, value: *mut libc::timespec) -> c_int {
-    if clock == libc::CLOCK_MONOTONIC_RAW
-        && let Some(now) = SCRIPT
-            .try_lock()
-            .ok()
-            .and_then(|s| s.as_ref().and_then(|s| s.now))
-    {
+    let now = NOW.load(Ordering::SeqCst);
+    if clock == libc::CLOCK_MONOTONIC_RAW && now != REAL {
+        let now = f64::from_bits(now);
         // SAFETY: the caller's exclusive output record.
         unsafe {
             (*value).tv_sec = now.trunc() as libc::time_t;
@@ -363,6 +381,7 @@ impl Case {
             fd: Some(fd),
             ..Script::default()
         });
+        clock(None);
         Self {
             control: create(fd),
             fd,
@@ -387,6 +406,7 @@ impl Case {
         // SAFETY: observes the closed number without taking it.
         assert!(unsafe { libc::fcntl(self.fd, libc::F_GETFD) } < 0);
         *script() = None;
+        clock(None);
     }
 }
 /// Fills the non-blocking socket `fd` until a send finds no room. The sends
@@ -432,6 +452,21 @@ fn writer(
         let _ = sender.send(code);
     });
     (job, ended)
+}
+/// Waits for the held call to enter, failing at the case's bound.
+fn await_held(what: &str) {
+    let (state, changed) = &HELD;
+    let state = state.lock().unwrap();
+    let (state, _) = changed
+        .wait_timeout_while(state, STALL, |state| !state.0)
+        .unwrap();
+    assert!(state.0, "{what} never reached its held call");
+}
+/// Lets the held call go on.
+fn release_held() {
+    let (state, changed) = &HELD;
+    state.lock().unwrap().1 = true;
+    changed.notify_all();
 }
 /// Waits for a real poll of the watched descriptor to begin, failing at the
 /// case's bound.
@@ -482,8 +517,8 @@ fn short_interrupted_io_and_each_mode_s_calls() {
         // MSG_DONTWAIT, and each polls when it finds no room or nothing.
         // Each is retried through EINTR, EAGAIN and short counts.
         let mut c = Case::new();
+        clock(Some(0.0));
         with(|s| {
-            s.now = Some(0.0);
             s.probes = VecDeque::from([Probe::Fail(libc::EINTR)]);
             s.steps = VecDeque::from([
                 Step::Fail(libc::EAGAIN),
@@ -556,10 +591,8 @@ fn transfer_failures_end_the_transport() {
     ] {
         let mut c = Case::new();
         c.peer.write_all(&[7]).unwrap();
-        with(|s| {
-            s.now = Some(0.0);
-            s.probes.push_back(Probe::Answer(0, 0));
-        });
+        clock(Some(0.0));
+        with(|s| s.probes.push_back(Probe::Answer(0, 0)));
         let mut bytes = [0; 8];
         assert_eq!(c.io(&mut bytes, false, deadline), expected);
         assert_eq!(bytes[0], 7);
@@ -586,10 +619,8 @@ fn transfer_failures_end_the_transport() {
         (None, 2.0, libc::ETIMEDOUT),
     ] {
         let c = Case::new();
-        with(|s| {
-            s.now = Some(now);
-            s.probes.extend(probe);
-        });
+        clock(Some(now));
+        with(|s| s.probes.extend(probe));
         assert_eq!(c.io(&mut [0], false, Some(1.0)), expected);
         assert!(c.control().transport_failed());
         let s = seen();
@@ -618,9 +649,9 @@ fn transfer_failures_end_the_transport() {
     assert!(!c.control().transport_failed());
     with(|s| {
         assert!(s.kinds.is_empty() && s.polls == 0);
-        s.now = Some(0.0);
         s.probes.push_back(Probe::Answer(0, 0));
     });
+    clock(Some(0.0));
     // A distant deadline saturates the poll timeout.
     assert_eq!(c.io(&mut [0], false, Some(1e100)), libc::ETIMEDOUT);
     assert_eq!(seen().timeout, c_int::MAX);
@@ -744,13 +775,7 @@ fn concurrent_invalidation_keeps_borrowed_fd_until_io_and_dup_finish() {
                     unsafe { worker.transfer(byte.as_mut_ptr(), 1, false, None) }
                 }
             });
-            {
-                let (state, changed) = &HELD;
-                let mut state = state.lock().unwrap();
-                while !state.0 {
-                    state = changed.wait(state).unwrap();
-                }
-            }
+            await_held("the transfer or duplicate");
             if invalidate {
                 std::thread::scope(|scope| {
                     for _ in 0..8 {
@@ -771,11 +796,7 @@ fn concurrent_invalidation_keeps_borrowed_fd_until_io_and_dup_finish() {
             assert_eq!(c.peer.read(&mut [0]).unwrap(), 0);
             let replacement = std::fs::File::open("/dev/null").unwrap();
             assert_ne!(replacement.as_raw_fd(), c.fd);
-            {
-                let (state, changed) = &HELD;
-                state.lock().unwrap().1 = true;
-                changed.notify_all();
-            }
+            release_held();
             let result = job.join().unwrap();
             if duplicate {
                 assert_ne!(result, c.fd);
@@ -811,13 +832,18 @@ fn concurrent_invalidation_keeps_borrowed_fd_until_io_and_dup_finish() {
 /// can leave a thread unwoken by a shutdown: it waits in poll, which wakes for
 /// the peer's shutdown and for its own descriptor's. The case holds any
 /// read(2) of the descriptor and never releases it, so a transfer that slept
-/// there would never reach poll, and the case would fail at its bound.
+/// there would never reach poll, and the case would fail at its bound. The
+/// poll asks for the socket timeout and waits without one, so only the
+/// shutdown ends it, however late it comes.
 fn untimed_reads_wait_in_poll_and_never_in_read() {
     for own in [false, true] {
         *HELD.0.lock().unwrap() = (false, false);
         *POLLING.0.lock().unwrap() = false;
         let mut c = Case::new();
-        with(|s| s.hold = Some(Held::Read));
+        with(|s| {
+            s.hold = Some(Held::Read);
+            s.unbounded = true;
+        });
         let owner: Arc<Control> = Arc::from(c.control.take().unwrap());
         let worker = Arc::clone(&owner);
         let (sender, ended) = mpsc::channel();
@@ -916,7 +942,7 @@ fn write_waits_end_at_the_socket_timeout_or_a_hang_up() {
 fn timed_writes_into_a_full_socket_keep_their_deadline() {
     let mut c = Case::nonblocking();
     fill(c.fd);
-    with(|s| s.now = Some(0.0));
+    clock(Some(0.0));
     let owner: Arc<Control> = Arc::from(c.control.take().unwrap());
     let (job, ended) = writer(&owner, 4096, Some(0.5));
     let code = ended
@@ -931,8 +957,8 @@ fn timed_writes_into_a_full_socket_keep_their_deadline() {
     drop(owner);
     c.finish();
     let c = Case::new();
+    clock(Some(0.0));
     with(|s| {
-        s.now = Some(0.0);
         s.steps.push_back(Step::Fail(libc::EAGAIN));
         s.probes.push_back(Probe::Answer(0, 0));
     });
@@ -947,11 +973,15 @@ fn timed_writes_into_a_full_socket_keep_their_deadline() {
 /// A write into a full non-blocking socket never sleeps in send: it waits
 /// for room in poll, an untimed one for the socket timeout. Its own
 /// descriptor's shutdown and the peer's close each wake that poll with a
-/// hang-up, and the send after it fails the write with EPIPE. A peer that
-/// shuts its end down but keeps it open wakes no writer, in poll or in send,
-/// so a timed write waits out its deadline and fails with ETIMEDOUT, with no
-/// second send. Its clock stands still, so the deadline is half a second off
-/// however late the writer starts.
+/// hang-up, and the send after it fails the write with EPIPE: that poll
+/// waits without a timeout, so only the hang-up ends it, however late it
+/// comes. A peer that shuts its end down but keeps it open wakes no writer,
+/// in poll or in send, so a timed write waits out its deadline and fails
+/// with ETIMEDOUT, with no second send. Its clock stands still, so the
+/// deadline is half a second off however late the writer starts. The case
+/// holds that poll at its start until the peer has shut its end down, and
+/// poll reports the state the socket is in, so a shutdown that wakes a
+/// writer would end the poll at once, however late the case comes to it.
 fn writes_into_a_full_socket_wait_in_poll_and_never_in_send() {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum End {
@@ -960,16 +990,27 @@ fn writes_into_a_full_socket_wait_in_poll_and_never_in_send() {
         PeerShutsDown,
     }
     for end in [End::Cancel, End::PeerCloses, End::PeerShutsDown] {
+        *HELD.0.lock().unwrap() = (false, false);
         *POLLING.0.lock().unwrap() = false;
         let mut c = Case::nonblocking();
         fill(c.fd);
         let owner: Arc<Control> = Arc::from(c.control.take().unwrap());
         let deadline = (end == End::PeerShutsDown).then(|| {
-            with(|s| s.now = Some(0.0));
+            clock(Some(0.0));
             0.5
         });
+        with(|s| {
+            s.unbounded = deadline.is_none();
+            if deadline.is_some() {
+                s.hold = Some(Held::Poll);
+            }
+        });
         let (job, ended) = writer(&owner, 4096, deadline);
-        await_polling("the write into a full socket");
+        if deadline.is_some() {
+            await_held("the timed write into a full socket");
+        } else {
+            await_polling("the write into a full socket");
+        }
         let s = seen();
         assert_eq!(s.kinds, [Kind::Send(libc::MSG_NOSIGNAL)], "{end:?}");
         if deadline.is_some() {
@@ -983,7 +1024,10 @@ fn writes_into_a_full_socket_wait_in_poll_and_never_in_send() {
                 &mut c.peer,
                 UnixStream::pair().unwrap().0,
             )),
-            End::PeerShutsDown => c.peer.shutdown(std::net::Shutdown::Both).unwrap(),
+            End::PeerShutsDown => {
+                c.peer.shutdown(std::net::Shutdown::Both).unwrap();
+                release_held();
+            }
         }
         let code = ended
             .recv_timeout(STALL)
@@ -1057,9 +1101,15 @@ fn set_nonblocking_keeps_the_other_status_flags() {
 
 fn the_clock_is_the_raw_monotonic_clock() {
     let before = monotonic();
-    with(|s| s.now = Some(12.25));
-    assert_eq!(monotonic(), 12.25);
-    *script() = None;
+    clock(Some(12.25));
+    // A thread that holds the script leaves the case's clock as it is. The
+    // check comes after the script is let go, as a failed one writes.
+    let read = {
+        let _held = script();
+        monotonic()
+    };
+    assert_eq!(read, 12.25);
+    clock(None);
     let after = monotonic();
     assert!(after >= before && after.is_finite());
 }

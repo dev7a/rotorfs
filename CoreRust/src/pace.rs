@@ -274,7 +274,9 @@ mod tests {
     use super::*;
     use std::{sync::mpsc, thread};
 
-    /// Longer than any test takes: a wait this long ends only on a ring.
+    /// Longer than any test takes: a wait this long ends only on a ring, and
+    /// a nap toward a deadline this far off is a whole one, however late the
+    /// test plans it.
     const HOUR: Duration = Duration::from_secs(3600);
 
     #[test]
@@ -298,7 +300,7 @@ mod tests {
         assert!(nap(now, LONGEST).is_none());
         assert!(nap(now + MARGIN + SHORTEST / 2, LONGEST).is_none());
         let start = Instant::now();
-        let planned = nap(start + Duration::from_millis(10), LONGEST).expect("a nap");
+        let planned = nap(start + HOUR, LONGEST).expect("a nap");
         assert!(planned.start >= start && planned.until == planned.start + LONGEST);
         let waiter = Waiter::new().unwrap();
         assert_eq!(
@@ -313,7 +315,7 @@ mod tests {
     /// close gives neither.
     #[test]
     fn a_listening_nap_lasts_its_cap_at_most() {
-        let far = Instant::now() + Duration::from_millis(10);
+        let far = Instant::now() + HOUR;
         let capped = nap(far, LISTENING).expect("a nap");
         assert_eq!(capped.until - capped.start, LISTENING);
         let open = nap(far, LONGEST).expect("a nap");

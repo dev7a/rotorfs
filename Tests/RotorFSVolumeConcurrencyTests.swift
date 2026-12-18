@@ -139,17 +139,16 @@ private func readerShellTests() {
     }
     reader = nil
     for served in [primaryServed, laneServed] {
-        check(
-            served.wait(timeout: .now() + 5) == .success, "each lane's server sees its channel end")
+        awaitSignal(served, "each lane's server sees its channel end")
     }
     _ = Darwin.close(primaryPeer)
     _ = Darwin.close(lanePeer)
     // Each lane's relay ended with its channel, the Agent's part let the
     // lane go, and the link its last lane left retired.
     primaryLane.folder.awaitReleased()
-    check(
-        eventually { devices.allSatisfy { !$0.carriesQueuePair } },
-        "each link retires once its last lane left it")
+    for device in devices {
+        device.awaitNoQueuePair("each link retires once its last lane left it")
+    }
     offerDevices([])
 }
 
@@ -408,6 +407,7 @@ private func metadataOtherFileProgress() {
     // The second file's stat kept its ready bank.
     check(f.gate.reads[0].count == 1, "the second file stays cached")
     check(!arrived(finished), "the first file's read is held")
+    // Nothing here fails, and each call above replied after its own work.
     check(f.gate.controlRetirements.count == 0, "nothing retired")
     f.gate.releaseLane(1)
     awaitSignal(finished)
@@ -453,6 +453,7 @@ private func metadataCloseOnlyItsFile(reclaim: Bool, sibling: Bool) {
     f.gate.waitForArrivals(2, lane: 0)
     let closed = DispatchSemaphore(value: 0)
     let closes = f.gate.closes.count
+    f.volumeCondition.drainEntered()
     if reclaim {
         handler(f.volume).reclaimItem(f.file) { error in
             check(error == nil, "the reclaim succeeds")
@@ -461,7 +462,7 @@ private func metadataCloseOnlyItsFile(reclaim: Bool, sibling: Bool) {
     } else {
         handler(f.volume).close(f.file, context: testContext()) { closed.signal() }
     }
-    awaitSignal(f.volumeCondition.entered, "the close waits for the first file's read")
+    awaitSignal(f.volumeCondition.executorEntered, "the close waits for the first file's read")
     check(f.gate.closes.count == closes && !arrived(closed), "the close waits for its file's read")
     f.gate.releaseNext(0)
     awaitSignal(doneA)
@@ -470,6 +471,7 @@ private func metadataCloseOnlyItsFile(reclaim: Bool, sibling: Bool) {
     if let channel { check(channel.closes.count == 1, "the sibling carried the close") }
     check(f.file.file.handle == 0, "the closed file holds no handle")
     check(!arrived(doneB), "the second file's read is still held")
+    // Nothing here fails, and each call above replied after its own work.
     check(f.gate.controlRetirements.count == 0, "nothing retired")
     let reads = f.gate.reads[0].count
     startRead(f.volume, f.secondFile, 0, warm, warmRead)
@@ -517,12 +519,14 @@ private func metadataFailureKeepsSiblingDMA(payload: Bool) {
     check(
         corruptReadDescriptor.armed == -1 && f.lanes[0].sessionFailed,
         "the damaged reply failed the session")
+    // The failure that would retire the controls ends before the reply.
     check(
         held.object != nil && f.gate.controlRetirements.count == 0,
         "the held read keeps its buffer and lanes")
     let stopped = DispatchSemaphore(value: 0)
+    f.volumeCondition.drainEntered()
     handler(f.volume).deactivateVolume(options: []) { _ in stopped.signal() }
-    awaitSignal(f.volumeCondition.entered, "the stop waits for the held read")
+    awaitSignal(f.volumeCondition.executorEntered, "the stop waits for the held read")
     check(!arrived(stopped), "the stop waits for the held read")
     f.gate.releaseLane(1)
     awaitSignal(finished)
@@ -553,6 +557,7 @@ private func metadataMutationStillDrains(_ operation: Int, sibling: Bool) {
     f.gate.waitForArrivals(1, lane: 0)
     let mutated = DispatchSemaphore(value: 0)
     let metadata = f.gate.metadata.count
+    f.volumeCondition.drainEntered()
     // Each operation is called off the observing thread, since it may wait.
     DispatchQueue.global(qos: .userInitiated).async {
         switch operation {
@@ -585,7 +590,8 @@ private func metadataMutationStillDrains(_ operation: Int, sibling: Bool) {
         // so it returns while both reads are held.
         awaitSignal(mutated)
     } else {
-        awaitSignal(f.volumeCondition.entered, "the mutation waits for the first file's read")
+        awaitSignal(
+            f.volumeCondition.executorEntered, "the mutation waits for the first file's read")
         check(!arrived(mutated), "the mutation waits")
     }
     check(f.gate.metadata.count == metadata, "no metadata went")
@@ -655,7 +661,12 @@ private func metadataCompletedFamilyCannotFailRebind(sibling: Bool) {
     f.gate.releaseNext(0)
     awaitSignal(completedEntered)
     // The read that fails the session waits out the hold a two-lane failure
-    // starts, a second with no link gone, and then meets the failure.
+    // starts, a second with no link gone, and then meets the failure. The
+    // raw clock holds from before the failure, so the hold lasts until the
+    // case moves the clock past its settle, and the settle's job waits for
+    // the case to queue it once both old controls retired.
+    let clock = RawClock()
+    let settle = holdingDelays(on: executor(f.volume))
     let old = output(4096)
     concurrentRead(f, stripeBytes, old) { result, error in
         check(
@@ -666,7 +677,14 @@ private func metadataCompletedFamilyCannotFailRebind(sibling: Bool) {
     }
     f.gate.waitForArrivals(1, lane: 1)
     f.gate.releaseLane(1)
+    awaitSignal(settle.kept, "the failure holds the volume and schedules its settle")
+    f.awaitConnectedControlsRetired("both old controls retire during the hold")
+    check(gate.controlRetirements.count == 2, "both old controls retired during the hold")
+    check(!arrived(entered), "the old read waits out the hold")
+    clock.advance(by: laneLossSettle)
+    settle.end()
     awaitSignal(entered)
+    clock.release()
     if let oldChannel {
         oldChannel.finish()
         check(
@@ -999,7 +1017,7 @@ private func linkSharedByVolumes() {
         "the reads made no queue pair")
     first.eject()
     second.eject()
-    check(eventually { !device.carriesQueuePair }, "the link retires with its last folder")
+    device.awaitNoQueuePair("the link retires with its last folder")
 }
 
 /// A folder ejected while another of the same peer reads leaves the link up
@@ -1036,11 +1054,10 @@ private func linkOutlivesAnEjectedVolume() {
         queuePairsCreated.load(ordering: .sequentiallyConsistent) == created + 1,
         "the staying folder reads on over the same queue pair")
     staying.eject()
+    device.awaitNoQueuePair("the last folder's leaving retires the link")
     check(
-        eventually {
-            !device.carriesQueuePair
-                && queuePairsDestroyed.load(ordering: .sequentiallyConsistent) == destroyed + 1
-        }, "the last folder's leaving retires the link and destroys its queue pair")
+        queuePairsDestroyed.load(ordering: .sequentiallyConsistent) == destroyed + 1,
+        "the last folder's leaving destroys the link's queue pair")
 }
 
 /// A link that is lost fails every folder on it, each as a lost transport,
@@ -1092,18 +1109,17 @@ private func lostLinkResumesOnce() {
         folders[0].link == folders[1].link && folders[0].link != lostLink
             && folders[0].channel != folders[1].channel,
         "both folders are channels of the new link")
+    lost.awaitNoQueuePair("the lost link's queue pair is destroyed once its folders let it go")
     check(
-        eventually {
-            !lost.carriesQueuePair
-                && queuePairsDestroyed.load(ordering: .sequentiallyConsistent) == destroyed + 1
-        }, "the lost link's queue pair is destroyed once its folders let it go")
+        queuePairsDestroyed.load(ordering: .sequentiallyConsistent) == destroyed + 1,
+        "the lost link's queue pair is the one destroyed")
     for folder in folders {
         check(!folder.reader!.sessionFailed, "the folder's session runs again")
         folder.settledRead(30 * payloadBytes, 2 * payloadBytes)
     }
     let device = linkDevice(folders[0].link)
     for folder in folders { folder.eject() }
-    check(eventually { !device.carriesQueuePair }, "the new link retires with its last folder")
+    device.awaitNoQueuePair("the new link retires with its last folder")
 }
 
 private func agentLinkTests() {
@@ -1128,6 +1144,7 @@ nonisolated(unsafe) private let acceptReclaim:
 private enum RotorFSVolumeConcurrencyTests {
     static func main() {
         checkReplyGetters()
+        keepReadWarmthOff()
         checkGuardedBuffer()
         startBroker()
         installAgentLinks()
@@ -1137,6 +1154,16 @@ private enum RotorFSVolumeConcurrencyTests {
         else { fail("FSKit's reclaim is there to replace") }
         let systemReclaim = method_setImplementation(
             reclaimMethod, imp_implementationWithBlock(acceptReclaim))
+        // Folder updates and removals read off, so no volume of the run
+        // ticks: a tick's poll of the change journal runs on the executor,
+        // and would wait there behind a stream a case holds.
+        nameRunAppGroup()
+        let switches = UserDefaults(suiteName: folderUpdatesSuite)!
+        switches.set(false, forKey: RotorFSVolumeFolderUpdatesKey)
+        switches.set(false, forKey: RotorFSVolumeRemovalsKey)
+        // A link waits far longer for a quiet peer, and a lane's port for
+        // its link, than any case holds a lane's cells at a gate of its own.
+        RotorFSSetPeerWait(600)
         // The default mode runs these in this order, and the concurrent-volume
         // mode the concurrent reads; naming cases runs those alone, as a
         // mutation run of one behavior does.
@@ -1226,6 +1253,8 @@ private enum RotorFSVolumeConcurrencyTests {
             }
         }
         method_setImplementation(reclaimMethod, systemReclaim)
+        forgetRunAppGroup()
+        checkReadWarmthStayedOff()
         removeTemporaryPaths()
         if !named.isEmpty {
             print("RotorFSVolumeConcurrencyTests passed: \(named.sorted().joined(separator: ", "))")
@@ -1296,11 +1325,10 @@ private func linkCarriesMoreFoldersThanAPortHasQueuePairs() {
             staying.settledRead((20 + index) * payloadBytes, 2 * payloadBytes)
         }
     }
+    device.awaitNoQueuePair("the last folder's leaving retires the link")
     check(
-        eventually {
-            !device.carriesQueuePair
-                && queuePairsDestroyed.load(ordering: .sequentiallyConsistent) == destroyed + 1
-        }, "the last folder's leaving retires the link and destroys its queue pair")
+        queuePairsDestroyed.load(ordering: .sequentiallyConsistent) == destroyed + 1,
+        "the last folder's leaving destroys the link's queue pair")
     check(
         queuePairsCreated.load(ordering: .sequentiallyConsistent) == created + 1,
         "the folders made one queue pair between them")
@@ -1339,5 +1367,5 @@ private func linkRefusedWhileThePortHasNoQueuePair() {
     folder.settledRead(0, 2 * payloadBytes)
     let device = linkDevice(folder.link)
     folder.eject()
-    check(eventually { !device.carriesQueuePair }, "the link retires with its folder")
+    device.awaitNoQueuePair("the link retires with its folder")
 }

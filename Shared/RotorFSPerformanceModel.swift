@@ -166,9 +166,21 @@ final class RotorFSPerformanceModel {
     static let maximumBaselines = 256
     private var maximumHistoryContributions: Int { Int(retentionSeconds) * 256 }
     private let retentionSeconds: UInt64
+    private let waitBetweenPolls: @Sendable (Duration) async -> Void
+    private let now: @MainActor () -> UInt64
 
-    init(retentionSeconds: UInt64 = 60) {
+    /// `pause` is the poller's wait between polls, and returns early when
+    /// its task is cancelled. `now` is the model's clock: the first observer
+    /// prunes against it and a failed poll is stamped with it. Tests pass
+    /// their own to end a pause and set the time.
+    init(
+        retentionSeconds: UInt64 = 60,
+        pause: @escaping @Sendable (Duration) async -> Void = { _ = try? await Task.sleep(for: $0) },
+        now: @escaping @MainActor () -> UInt64 = RotorFSPerformanceModel.monotonicNanoseconds
+    ) {
         self.retentionSeconds = min(3600, max(60, retentionSeconds))
+        self.waitBetweenPolls = pause
+        self.now = now
     }
 
     var monitoringSeconds: UInt64 = 60 {
@@ -490,7 +502,7 @@ final class RotorFSPerformanceModel {
             // Agent projections are fixed windows, not retained samples that
             // pruneHistory can age. Refresh them before showing a new surface.
             monitoring = nil
-            pruneHistory(at: Self.monotonicNanoseconds())
+            pruneHistory(at: now())
             monitorPause?.cancel()
         }
     }
@@ -545,7 +557,7 @@ final class RotorFSPerformanceModel {
                     guard !Task.isCancelled else { return }
                     markPollingFailure(
                         error.localizedDescription,
-                        sampledAtNanoseconds: Self.monotonicNanoseconds())
+                        sampledAtNanoseconds: now())
                 }
             }
             await pause(for: Self.pollingInterval(
@@ -556,7 +568,8 @@ final class RotorFSPerformanceModel {
     /// Sleeps for `duration` unless `beginObserving` or the monitor's own
     /// cancellation ends the pause first.
     private func pause(for duration: Duration) async {
-        let sleeper = Task { _ = try? await Task.sleep(for: duration) }
+        let waitBetweenPolls = self.waitBetweenPolls
+        let sleeper = Task { await waitBetweenPolls(duration) }
         monitorPause = sleeper
         defer { monitorPause = nil }
         await withTaskCancellationHandler {

@@ -29,8 +29,10 @@ enum RotorFSPalette {
     /// Finder colours folders, not volumes.
     static let folderColorKey = "AppleIconAppearanceTintColor"
 
-    static func currentFolderColorName() -> String? {
-        UserDefaults.standard.string(forKey: folderColorKey)
+    static func currentFolderColorName(
+        in defaults: UserDefaults = .standard
+    ) -> String? {
+        defaults.string(forKey: folderColorKey)
     }
 
     static func folderColor(named name: String?) -> Color {
@@ -259,13 +261,16 @@ enum RotorFSDateText {
 
     /// "9:14 AM" today — the time alone already says today, and a header
     /// has little room for a word that adds nothing — "yesterday at
-    /// 9:14 AM", then the full date.
+    /// 9:14 AM", then the full date. Today is the day of `now`.
     static func lastSeenText(
-        _ date: Date, calendar: Calendar = .current
+        _ date: Date, calendar: Calendar = .current, now: Date = Date()
     ) -> String {
         let time = date.formatted(date: .omitted, time: .shortened)
-        if calendar.isDateInToday(date) { return time }
-        if calendar.isDateInYesterday(date) { return "yesterday at \(time)" }
+        if calendar.isDate(date, inSameDayAs: now) { return time }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday) {
+            return "yesterday at \(time)"
+        }
         return date.formatted(date: .abbreviated, time: .shortened)
     }
 

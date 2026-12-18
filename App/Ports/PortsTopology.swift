@@ -86,9 +86,11 @@ enum PortsMacState: Equatable, Sendable {
 
     /// The line under the Mac's name.
     ///
-    /// - Parameter link: the link that reaches it when no open folder names
-    ///   one: a cable that carries, or the network.
-    func line(link: String?) -> String {
+    /// - Parameters:
+    ///   - link: the link that reaches it when no open folder names one: a
+    ///     cable that carries, or the network.
+    ///   - now: the moment whose day a last-seen time is named against.
+    func line(link: String?, now: Date = Date()) -> String {
         switch self {
         case let .online(open, total, attention, hasCatalog, route, toEject):
             var parts: [String] = []
@@ -115,7 +117,7 @@ enum PortsMacState: Equatable, Sendable {
         case .away(let lastSeen):
             let line = RotorFSMacCardPresentation.notConnectedLine
             guard let lastSeen else { return line }
-            return "\(line) · Last seen \(RotorFSDateText.lastSeenText(lastSeen))"
+            return "\(line) · Last seen \(RotorFSDateText.lastSeenText(lastSeen, now: now))"
         case .notPaired(let onCable):
             return onCable ? "On the cable, not paired" : "No longer on the cable"
         case .pairing(let words):

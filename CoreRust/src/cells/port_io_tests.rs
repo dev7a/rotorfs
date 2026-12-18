@@ -47,7 +47,6 @@ fn write() -> cell::Request {
 #[test]
 fn rings_before_an_open_on_a_quiet_port() {
     let rig = Rig::new(8);
-    let _clock = port_rig::freeze(100.);
     let mut slots = [0; 4];
     assert!(rig.pool.take(&mut slots));
     // The Agent serves the one cell of the batch on `seat` and ends it.
@@ -106,7 +105,6 @@ fn rings_before_an_open_on_a_quiet_port() {
 #[test]
 fn a_failed_ring_opens_nothing() {
     let rig = Rig::new(8);
-    let _clock = port_rig::freeze(100.);
     let mut slots = [0; 1];
     assert!(rig.pool.take(&mut slots));
     rig.lend(|io| {
@@ -183,7 +181,6 @@ fn a_failed_ring_opens_nothing() {
 #[test]
 fn an_open_that_waits_for_a_place_asks_the_lanes_liveness() {
     let rig = Rig::new(64);
-    let _clock = port_rig::freeze(100.);
     let mut slots = [0; 43];
     assert!(rig.pool.take(&mut slots));
     let long = cell::Request {

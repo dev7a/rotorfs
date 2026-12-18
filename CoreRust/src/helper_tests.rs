@@ -1,10 +1,12 @@
 //! The helper engines' shared pieces, and the fixtures the peer proof, route
 //! probe and route proof tests share: a channel table over one end of a
-//! socketpair that keeps the RotorFSChannelIO contract, and two made-up
-//! devices joined as two Macs' Thunderbolt ports are.
+//! socketpair that keeps the RotorFSChannelIO contract, two made-up devices
+//! joined as two Macs' Thunderbolt ports are, and a frozen clock for the
+//! threads that wait on each other over them.
 use super::*;
 use crate::{
     channel::{ChannelIo, ChannelTable},
+    clock_hooks,
     ibv::{
         self,
         fake::{self, Calls, Device},
@@ -12,6 +14,7 @@ use crate::{
 };
 use errno::errno;
 use std::{
+    cell::Cell,
     collections::VecDeque,
     ffi::c_void,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -20,6 +23,7 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU32, AtomicUsize, Ordering::SeqCst},
     },
+    time::{Duration, Instant},
 };
 
 /// How often a channel's host saw it cancelled and released.
@@ -283,6 +287,9 @@ impl EventFile {
             std::process::id(),
             NEXT.fetch_add(1, SeqCst)
         );
+        // A run killed before the remove below leaves the name, and a later
+        // process may have its ID: such a file goes first.
+        let _ = std::fs::remove_file(&path);
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -509,11 +516,18 @@ pub(crate) fn moves(qp: u32) -> Vec<(u32, u32)> {
 /// Runs `f` with standard error captured, and returns what it wrote. The
 /// descriptor is the process's, so only one capture runs at a time, and a
 /// concurrent test's diagnostic could land in it: callers look for their
-/// own lines.
+/// own lines. A thread reads the capture as it is written, so no writer
+/// waits for room while `f` runs, and reads its end once standard error is
+/// put back.
 pub(crate) fn stderr_of(f: impl FnOnce()) -> String {
     static STDERR: Mutex<()> = Mutex::new(());
     let _held = STDERR.lock().unwrap_or_else(PoisonError::into_inner);
     let (read, write) = pair();
+    let reading = std::thread::spawn(move || {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::fs::File::from(read), &mut text).unwrap();
+        text
+    });
     // SAFETY: standard error duplicated aside and replaced by the pair's
     // writing end.
     let saved = unsafe {
@@ -532,9 +546,63 @@ pub(crate) fn stderr_of(f: impl FnOnce()) -> String {
         libc::dup2(saved, libc::STDERR_FILENO);
         libc::close(saved);
     }
-    let mut text = String::new();
-    std::io::Read::read_to_string(&mut std::fs::File::from(read), &mut text).unwrap();
-    text
+    reading.join().unwrap()
+}
+
+/// How long a frozen clock stands still in real time: a hang guard, far
+/// past any test's whole run.
+const ESCAPE: Duration = Duration::from_secs(120);
+/// What a frozen clock says once a wait outlived ESCAPE.
+const OUTLIVED: &str = "a wait outlived the hang guard of a frozen test clock";
+thread_local! {
+    /// This thread's frozen clock: where it stands, in seconds, when it was
+    /// armed, and whether a wait outlived ESCAPE.
+    static FROZEN: Cell<(f64, Option<Instant>, bool)> = const { Cell::new((0., None, false)) };
+}
+/// This thread's raw monotonic clock (clock_hooks): where freeze() or
+/// advance() left it. Once it has stood still for ESCAPE, it says so on
+/// standard error, and each read moves it on past every deadline, so every
+/// wait on the thread ends with ETIMEDOUT.
+fn frozen() -> f64 {
+    let (now, armed, escaped) = FROZEN.get();
+    if !escaped && !armed.is_some_and(|armed| armed.elapsed() > ESCAPE) {
+        return now;
+    }
+    if !escaped {
+        let _ = writeln!(io::stderr(), "{OUTLIVED} ({ESCAPE:?})");
+    }
+    FROZEN.set((now + 1e6, armed, true));
+    now + 1e6
+}
+/// This thread's frozen clock, armed until it drops. Its drop fails the
+/// test once a wait on the thread outlived ESCAPE, even a wait whose
+/// ETIMEDOUT the code under test absorbed.
+#[must_use]
+pub(crate) struct Frozen {
+    _armed: clock_hooks::Armed,
+}
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        let (_, _, escaped) = FROZEN.replace((0., None, false));
+        if escaped && !std::thread::panicking() {
+            panic!("{OUTLIVED} ({ESCAPE:?})");
+        }
+    }
+}
+/// Freezes this thread's raw monotonic clock at 1000 s until the guard
+/// drops: a deadline passes only when the test moves the clock with
+/// advance(), however long the thread waits for another, or once a wait
+/// outlives ESCAPE, which fails the test.
+pub(crate) fn freeze() -> Frozen {
+    FROZEN.set((1000., Some(Instant::now()), false));
+    Frozen {
+        _armed: clock_hooks::arm(frozen, None),
+    }
+}
+/// Moves this thread's frozen clock to `now`.
+pub(crate) fn advance(now: f64) {
+    let (_, armed, escaped) = FROZEN.get();
+    FROZEN.set((now, armed, escaped));
 }
 
 #[test]
@@ -614,6 +682,9 @@ fn texts_records_stop_and_zeroing() {
 /// nothing left to read, but not one whose bytes are still buffered.
 #[test]
 fn channel_transfers_and_liveness() {
+    // A deadline that only guards against a hang: a call that should end at
+    // once ends long before it, with a result its expiry does not give.
+    const GUARD: f64 = 60.;
     let (ours, theirs) = pair();
     let io = ChannelIo::complete(&SOCKETS).unwrap();
     let channel = Socket::new(ours, &[b'a'; 64], b"").into_channel();
@@ -632,14 +703,14 @@ fn channel_transfers_and_liveness() {
             channel,
             bytes.as_mut_ptr(),
             3,
-            queue::monotonic() + 1.,
+            queue::monotonic() + GUARD,
             &stop
         ),
         0
     );
     assert_eq!(&bytes, b"xyz");
     assert_eq!(
-        io.write_full(channel, b"ok".as_ptr(), 2, queue::monotonic() + 1.),
+        io.write_full(channel, b"ok".as_ptr(), 2, queue::monotonic() + GUARD),
         0
     );
     assert_eq!(
@@ -648,6 +719,9 @@ fn channel_transfers_and_liveness() {
     );
     assert_eq!(io.check(channel, &stop), 0);
     std::io::Write::write_all(&mut theirs, b"w").unwrap();
+    // The peer ends its socket, which a child that is mid-spawn and holds a
+    // copy of the descriptor cannot hold back, as it could a close alone.
+    theirs.shutdown(std::net::Shutdown::Both).unwrap();
     drop(theirs);
     assert_eq!(io.check(channel, &stop), 0);
     assert_eq!(
@@ -655,7 +729,7 @@ fn channel_transfers_and_liveness() {
             channel,
             bytes.as_mut_ptr(),
             1,
-            queue::monotonic() + 1.,
+            queue::monotonic() + GUARD,
             &stop
         ),
         0
@@ -666,7 +740,7 @@ fn channel_transfers_and_liveness() {
             channel,
             bytes.as_mut_ptr(),
             1,
-            queue::monotonic() + 1.,
+            queue::monotonic() + GUARD,
             &stop
         ),
         libc::ECONNRESET
@@ -678,7 +752,7 @@ fn channel_transfers_and_liveness() {
             channel,
             bytes.as_mut_ptr(),
             1,
-            queue::monotonic() + 1.,
+            queue::monotonic() + GUARD,
             &stop
         ),
         libc::EINTR

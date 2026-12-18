@@ -7,10 +7,10 @@ use crate::{
     big_endian::put_u32,
     broker::{Credential, Server, Spy, broker, install},
     core::{Bytes, CLIENT_GID, Name, Options, Reader, Region, SERVER_GID, identity},
-    hooks::POLL_MILLISECONDS,
+    hooks::{RESUME_QUEUE, hold_polls, polls},
     peer::{
         FIRST, Lane, Session, TCP_WRITE, admit, admit_writer, assert_peer_closed, attach, config,
-        expect_hello, rdma_session, released,
+        expect_hello, rdma_session, received, released,
     },
     verbs,
 };
@@ -19,8 +19,7 @@ use std::{
     io::Write,
     net::Shutdown,
     os::{fd::IntoRawFd, unix::net::UnixStream},
-    sync::{atomic::Ordering, mpsc},
-    time::Duration,
+    sync::mpsc,
 };
 
 /// The configuration a share server answers is held to the protocol: its
@@ -222,7 +221,7 @@ pub(crate) fn lane_handshake_starts_the_link_watcher() {
 /// nothing, and an admitted lane, whose route is its credential's. The
 /// lane's refusal fails the admission and, with it, the primary's session.
 pub(crate) fn lane_without_a_region_is_refused() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     let refusal = (libc::EPROTO, "invalid shared lane region".to_owned());
     let mut options = Options::rdma(true);
     options.lanes = 2;
@@ -259,15 +258,20 @@ pub(crate) fn lane_without_a_region_is_refused() {
     });
     let failure = primary.reader.admit(&[broker().socket("LANE01")]).err();
     assert_eq!(failure, Some(refusal));
-    let lane = served.recv_timeout(Duration::from_secs(2)).unwrap();
+    let lane = received(&served);
     assert_peer_closed(&lane);
     assert_eq!(verbs::lists(), lists, "no device was opened");
     assert!(primary.reader.failed());
     assert_eq!((spy.credentials(), spy.terminal()), (1, 1));
     primary.reader.quiesce();
+    assert_eq!(
+        polls(&primary.reader.queue(RESUME_QUEUE)),
+        (1, 0),
+        "the failure's resume poll is held"
+    );
     primary.control.assert_closed();
     released(&primary.folder);
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 
 /// A read lane is admitted only with a credential of its primary's share
@@ -279,7 +283,7 @@ pub(crate) fn lane_without_a_region_is_refused() {
 /// session fails terminally. An empty admission and a second admission are
 /// refused without failing anything.
 pub(crate) fn lane_admission_is_unique_and_atomic() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     let sockets = [broker().socket("LANE01"), broker().socket("LANE02")];
     for fault in 0..12 {
         let mut options = Options::rdma(false);
@@ -351,9 +355,7 @@ pub(crate) fn lane_admission_is_unique_and_atomic() {
         let result = reader.admit(&sockets);
         assert_eq!(result.is_ok(), fault == 0, "fault {fault}");
         assert_eq!(spy.credentials(), 2);
-        let mut peers: Vec<(u8, UnixStream)> = (0..2)
-            .map(|_| served.recv_timeout(Duration::from_secs(2)).unwrap())
-            .collect();
+        let mut peers: Vec<(u8, UnixStream)> = (0..2).map(|_| received(&served)).collect();
         peers.sort_by_key(|(index, _)| *index);
         match result {
             Ok(()) => {
@@ -375,6 +377,12 @@ pub(crate) fn lane_admission_is_unique_and_atomic() {
             }
         }
         reader.quiesce();
+        let failed = usize::from(fault != 0);
+        assert_eq!(
+            polls(&reader.queue(RESUME_QUEUE)),
+            (failed, 0),
+            "fault {fault}"
+        );
         for (_, peer) in &peers {
             assert_peer_closed(peer);
         }
@@ -384,7 +392,7 @@ pub(crate) fn lane_admission_is_unique_and_atomic() {
             retire_link(peer, &Route::lane(2), trust, share);
         }
     }
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 
 /// A session that writes admits a write lane beside its read lane, on that
@@ -400,7 +408,7 @@ pub(crate) fn lane_admission_is_unique_and_atomic() {
 /// nothing, and so does none at all. A reader that does not write connects
 /// none and asks for nothing.
 pub(crate) fn write_lane_admission_is_on_its_read_lanes_link() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     let sockets = [broker().socket("WRITE0")];
     {
         let options = Options::rdma(false);
@@ -468,7 +476,7 @@ pub(crate) fn write_lane_admission_is_on_its_read_lanes_link() {
         let result = reader.admit_writers(&sockets);
         assert_eq!(result.is_ok(), fault == 0, "fault {fault}: {result:?}");
         assert_eq!(spy.credentials(), 1);
-        let (lane_peer, folder) = served.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (lane_peer, folder) = received(&served);
         match result {
             Ok(()) => {
                 let folder = folder.as_ref().unwrap();
@@ -496,6 +504,12 @@ pub(crate) fn write_lane_admission_is_on_its_read_lanes_link() {
             }
         }
         reader.quiesce();
+        let failed = usize::from(fault != 0);
+        assert_eq!(
+            polls(&reader.queue(RESUME_QUEUE)),
+            (failed, 0),
+            "fault {fault}"
+        );
         assert_peer_closed(&lane_peer);
         primary.assert_closed();
         if fault == 0 {
@@ -510,5 +524,5 @@ pub(crate) fn write_lane_admission_is_on_its_read_lanes_link() {
             retire_link(peer, &Route::lane(1), trust, share);
         }
     }
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }

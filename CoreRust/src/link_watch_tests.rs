@@ -89,15 +89,15 @@ fn an_ended_peer_of_no_known_device_fences_nothing() {
 fn a_peer_ending_as_the_watcher_starts_fences_the_first_lane() {
     const CHILD: &str = "ROTORFS_LINK_WATCH_FIRST_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
+        let output = crate::child_process::output(
+            &std::env::current_exe().unwrap(),
+            &[
                 "--exact",
                 "link_watch::tests::a_peer_ending_as_the_watcher_starts_fences_the_first_lane",
                 "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
+            ],
+            &[(CHILD, "1")],
+        );
         // A child that matched no test would also succeed.
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -131,7 +131,12 @@ fn a_lost_link_is_recorded_for_its_device() {
     assert!(!lost_since(b"rdma_test5", 0) && !lost_since(b"rdma_test51", 0));
     let after = crate::clock::nanoseconds(libc::CLOCK_UPTIME_RAW) + 1;
     assert!(!lost_since(b"rdma_test50", after));
-    std::thread::sleep(std::time::Duration::from_millis(1));
+    // The clock moves in steps longer than a nanosecond, so the second loss
+    // waits until the clock reaches `after`: the time it records is then at
+    // or past it.
+    while crate::clock::nanoseconds(libc::CLOCK_UPTIME_RAW) < after {
+        std::hint::spin_loop();
+    }
     lost(b"rdma_test50");
     assert!(lost_since(b"rdma_test50", after));
     // SAFETY: a terminated name, and no name at all.

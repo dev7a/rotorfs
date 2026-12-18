@@ -349,6 +349,10 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    /// How long `settle` waits: only a guard against a hang, as the worker
+    /// runs on a global queue that every test of the process shares.
+    const GUARD: Duration = Duration::from_secs(60);
+
     /// A device no file has (st_dev is 32 bits wide), one per test.
     fn unused(test: u64) -> Arc<Device> {
         device((2 << 32) + test)
@@ -363,11 +367,14 @@ mod tests {
     /// empty, or the device full. A worker that just gave it up takes it back
     /// otherwise.
     fn settle(device: &Device) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + GUARD;
         while device.running.load(SeqCst)
             || (device.queued.load(SeqCst) && device.held() < ADVISED_PER_DEVICE)
         {
-            assert!(Instant::now() < deadline, "the worker never settled");
+            assert!(
+                Instant::now() < deadline,
+                "the device's worker did not settle within {GUARD:?}"
+            );
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -442,6 +449,9 @@ mod tests {
             std::process::id(),
             thread::current().id()
         ));
+        // A run killed before the remove below leaves the name, and a later
+        // process may have its ID: such a file goes first.
+        let _ = std::fs::remove_file(&path);
         let file = std::fs::File::options()
             .read(true)
             .write(true)

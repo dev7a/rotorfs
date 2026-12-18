@@ -692,8 +692,8 @@ final class LocalReader: NSObject, ReaderOwner, @unchecked Sendable {
             failsSession { channel?.shutDown() }, "the server's end failed the client's session")
     }
 
-    /// Runs `action` and returns whether the client's session failed within
-    /// five seconds of it. A failed session's first resume poll asks the
+    /// Runs `action` and returns whether the client's session failed before
+    /// the hang guard ran out. A failed session's first resume poll asks the
     /// broker for a credential under this reader's connection, so the
     /// broker's request shows the failure and the test sends nothing to the
     /// session to find out; a request to a live session's dead channel would
@@ -709,7 +709,7 @@ final class LocalReader: NSObject, ReaderOwner, @unchecked Sendable {
             })
         defer { swapBrokerSpy(outer) }
         action()
-        return polled.wait(timeout: .now() + 5) == .success
+        return polled.wait(timeout: .now() + .seconds(hangGuardSeconds)) == .success
     }
 
     /// Hands the failed client's next resume poll a credential for a fresh
@@ -719,7 +719,10 @@ final class LocalReader: NSObject, ReaderOwner, @unchecked Sendable {
         let pending = PendingCredential(freshCredential())
         installBrokerSpy(BrokerSpy(connection: connection) { _, _, _, _ in pending.take() })
         let resumed = Int(TLConnectionBrokerResumeOutcomeResumed)
-        for _ in 0..<500 where resumeReports(resumed) == 0 { usleep(10_000) }
+        // The attempt reports once its rebind has taken.
+        awaitSignals(
+            resumeReported, until: { resumeReports(resumed) > 0 },
+            "the volume's resume reports it took the credential")
         check(
             resumeReports(resumed) == 1 && !sessionFailed,
             "the volume's resume took the granted credential")
@@ -745,21 +748,16 @@ final class LocalReader: NSObject, ReaderOwner, @unchecked Sendable {
         // The poll that took the credential had started; once every poll that
         // had started has finished, it has too. Only this reader's session is
         // failed, and a poll that is granted schedules no other.
-        let started = resumePollsStarted.load(ordering: .sequentiallyConsistent)
-        for _ in 0..<500
-        where resumePollsFinished.load(ordering: .sequentiallyConsistent) < started {
-            usleep(1000)
-        }
-        check(
-            resumePollsFinished.load(ordering: .sequentiallyConsistent) >= started,
-            "the granted poll finished")
+        awaitStartedResumePolls("the granted poll finished")
     }
 
-    /// Whether the current proxy ends within `seconds`, as it does once the
-    /// reader closes its end.
-    func peerStops(within seconds: Double) -> Bool {
+    /// Whether the current proxy ends before the hang guard runs out, as it
+    /// does once the reader closes its end.
+    func peerStops() -> Bool {
         guard let channel = channelLock.withLock({ channel }) else { return true }
-        guard channel.stopped.wait(timeout: .now() + seconds) == .success else { return false }
+        guard channel.stopped.wait(timeout: .now() + .seconds(hangGuardSeconds)) == .success else {
+            return false
+        }
         channel.stopped.signal()
         return true
     }

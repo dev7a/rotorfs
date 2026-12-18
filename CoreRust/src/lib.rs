@@ -65,6 +65,9 @@ mod tcp;
 mod telemetry;
 mod verbs;
 mod volume;
+// How long a failed session over more than one link waits to learn whether
+// one of its links went down, for the test binaries that move a clock past it.
+pub use volume::RotorFSLaneLossSettleMilliseconds;
 mod watch;
 mod worker;
 mod write_profile;
@@ -77,6 +80,8 @@ mod session;
 
 mod relay;
 
+#[cfg(test)]
+mod child_process;
 #[cfg(test)]
 mod clock_hooks;
 #[cfg(test)]

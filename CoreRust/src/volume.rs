@@ -414,6 +414,9 @@ pub struct Core {
     /// The user's removals switch, as followRemovals answered it last: only
     /// the serial executor reads it (volume_changes.rs).
     follow_removals: UnsafeCell<crate::setting::Setting>,
+    /// The time the folder changes read, in nanoseconds, once a test holds
+    /// it (RotorFSVolumeHoldChangesClock); 0 reads the raw monotonic clock.
+    changes_clock: AtomicU64,
     /// The serial queue the handover notice is read on.
     notice_queue: dispatch::Queue,
     /// The source watching the broker's answer to this volume's standing
@@ -1543,6 +1546,7 @@ pub unsafe extern "C" fn RotorFSVolumeCreate(
         state: UnsafeCell::default(),
         follow_changes: UnsafeCell::new(crate::setting::Setting::new(io.follow_changes, native)),
         follow_removals: UnsafeCell::new(crate::setting::Setting::new(io.follow_removals, native)),
+        changes_clock: AtomicU64::new(0),
         notice_queue: dispatch::Queue::serial(
             c"com.dev7a.RotorFS.handover-notice",
             Some(USER_INITIATED),

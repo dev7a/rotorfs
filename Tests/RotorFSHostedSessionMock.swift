@@ -17,8 +17,101 @@ private final class RotorFSSessionOneShot: @unchecked Sendable {
     }
 }
 
+/// The signals a session answers: SIGTERM and SIGINT stop it, SIGUSR1 is
+/// an eject and SIGUSR2 a handover. They are blocked from the start of
+/// main in every thread, and one thread takes them with sigwait, so a
+/// signal that arrives before the session installs its answer stays
+/// pending and is answered once it does, instead of ending the process by
+/// its default action.
+private final class RotorFSSessionSignals: @unchecked Sendable {
+    private enum Answer {
+        /// Runs on the signal's own serial queue: an answer that waits at
+        /// a gate holds the next answer to the same signal, as a signal
+        /// source's handler does, but not the answers to other signals.
+        case run(@Sendable () -> Void)
+        /// Ends the process by the signal's own default action.
+        case end
+    }
+
+    private static let answered = [SIGTERM, SIGINT, SIGUSR1, SIGUSR2]
+    private let lock = NSLock()
+    private var answers: [Int32: Answer] = [:]
+    private var arrived: Set<Int32> = []
+    private let queues: [Int32: DispatchQueue]
+
+    /// Blocks the signals in the calling thread, whose mask the threads it
+    /// starts inherit; dispatch's worker threads start with them blocked
+    /// too. It runs first in main, before any other thread exists.
+    init() {
+        var signals = Self.signalSet(Self.answered)
+        pthread_sigmask(SIG_BLOCK, &signals, nil)
+        queues = Dictionary(uniqueKeysWithValues: Self.answered.map {
+            ($0, DispatchQueue(label: "rotorfs.mock.signal.\($0)"))
+        })
+        Thread { [self] in receive() }.start()
+    }
+
+    /// Answers `signal` with `handler` from now on, and at once if it
+    /// arrived before.
+    func answer(
+        _ signal: Int32, with handler: @escaping @Sendable () -> Void
+    ) {
+        install(.run(handler), for: signal)
+    }
+
+    /// Ends the process on each of `signals` as the signal's default action
+    /// does.
+    func end(on signals: [Int32]) {
+        for signal in signals { install(.end, for: signal) }
+    }
+
+    private static func signalSet(_ members: [Int32]) -> sigset_t {
+        var signals = sigset_t()
+        sigemptyset(&signals)
+        for signal in members { sigaddset(&signals, signal) }
+        return signals
+    }
+
+    private func install(_ answer: Answer, for signal: Int32) {
+        let pending = lock.withLock { () -> Bool in
+            answers[signal] = answer
+            return arrived.remove(signal) != nil
+        }
+        if pending { perform(answer, for: signal) }
+    }
+
+    private func receive() {
+        var signals = Self.signalSet(Self.answered)
+        while true {
+            var signal: Int32 = 0
+            guard sigwait(&signals, &signal) == 0 else { continue }
+            let answer = lock.withLock { () -> Answer? in
+                if let answer = answers[signal] { return answer }
+                arrived.insert(signal)
+                return nil
+            }
+            if let answer { perform(answer, for: signal) }
+        }
+    }
+
+    private func perform(_ answer: Answer, for signal: Int32) {
+        switch answer {
+        case .run(let handler):
+            queues[signal]?.async(execute: handler)
+        case .end:
+            // Delivered to this thread alone, with nothing to answer it.
+            Darwin.signal(signal, SIG_DFL)
+            var only = Self.signalSet([signal])
+            pthread_sigmask(SIG_UNBLOCK, &only, nil)
+            raise(signal)
+        }
+    }
+}
+
 @main
 private enum RotorFSHostedSessionMock {
+    private static let signals = RotorFSSessionSignals()
+
     private struct RuntimeIdentity: Decodable {
         let id: UUID
     }
@@ -48,6 +141,8 @@ private enum RotorFSHostedSessionMock {
     }
 
     static func main() throws {
+        // The signals are blocked before anything else runs.
+        _ = signals
         var arguments = Array(CommandLine.arguments.dropFirst())
         let resources = URL(fileURLWithPath: CommandLine.arguments[0])
             .resolvingSymlinksInPath()
@@ -120,9 +215,8 @@ private enum RotorFSHostedSessionMock {
     private static func runHostedShareSession(
         shareID: UUID, environment: [String: String]
     ) throws {
-        let stopChoreography = installShareStopChoreography(
-            shareID: shareID, environment: environment)
-        defer { _ = stopChoreography }
+        answerShareStop(shareID: shareID, environment: environment)
+        signals.end(on: [SIGINT, SIGUSR1, SIGUSR2])
         try runShareSessionEvents(
             shareID: shareID, input: STDIN_FILENO, output: STDOUT_FILENO,
             environment: environment)
@@ -211,6 +305,15 @@ private enum RotorFSHostedSessionMock {
             let rdmaDevice = String(
                 decoding: request[124..<188].prefix { $0 != 0 },
                 as: UTF8.self)
+            var mode = ""
+            if let modePath = environment[
+                "ROTORFS_TEST_SERVICE_CONTROL_MODE"], !modePath.isEmpty,
+               let text = try? String(
+                contentsOfFile: modePath, encoding: .utf8) {
+                mode = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            // The request is logged once its mode is read, so a test that
+            // sees the line may change the mode for the next request only.
             if let logPath = environment[
                 "ROTORFS_TEST_SERVICE_CONTROL_LOG"], !logPath.isEmpty {
                 try appendJSONLine([
@@ -224,13 +327,6 @@ private enum RotorFSHostedSessionMock {
                     "clientFingerprint": fingerprint,
                     "rdmaDevice": rdmaDevice,
                 ], toFile: logPath)
-            }
-            var mode = ""
-            if let modePath = environment[
-                "ROTORFS_TEST_SERVICE_CONTROL_MODE"], !modePath.isEmpty,
-               let text = try? String(
-                contentsOfFile: modePath, encoding: .utf8) {
-                mode = text.trimmingCharacters(in: .whitespacesAndNewlines)
             }
             if let separator = mode.firstIndex(of: ":") {
                 let scopedMode = String(mode[..<separator])
@@ -306,6 +402,10 @@ private enum RotorFSHostedSessionMock {
         connectionID: UUID, resumingSessionDirectory: String?,
         environment: [String: String]
     ) throws {
+        // A stop before the session answers it ends the process, as a
+        // session that never started does; an eject or a handover waits
+        // for its answer.
+        signals.end(on: [SIGTERM, SIGINT])
         try awaitReleaseIfRequested(command: "connection before admission")
         try runConnectionSessionEvents(
             connectionID: connectionID,
@@ -360,12 +460,10 @@ private enum RotorFSHostedSessionMock {
         }
         if busy == "true" { endBusy() }
 
-        signal(SIGTERM, SIG_IGN)
-        signal(SIGINT, SIG_IGN)
-        // A session ends once. Two signal sources on two queues could
-        // otherwise both write a terminal event, and the Agent treats
-        // their stop reasons differently, so the outcome would depend on
-        // which one won.
+        // A session ends once. Two answers on two queues could otherwise
+        // both write a terminal event, and the Agent treats their stop
+        // reasons differently, so the outcome would depend on which one
+        // won.
         let terminalOnce = RotorFSSessionOneShot()
         let stopHandler: @Sendable () -> Void = {
             guard terminalOnce.claim() else { return }
@@ -383,23 +481,14 @@ private enum RotorFSHostedSessionMock {
                 stopReason: .administrative), to: descriptor)
             exit(0)
         }
-        let terminationSource = DispatchSource.makeSignalSource(
-            signal: SIGTERM, queue: .global())
-        terminationSource.setEventHandler(handler: stopHandler)
-        terminationSource.resume()
-        let interruptSource = DispatchSource.makeSignalSource(
-            signal: SIGINT, queue: .global())
-        interruptSource.setEventHandler(handler: stopHandler)
-        interruptSource.resume()
+        signals.answer(SIGTERM, with: stopHandler)
+        signals.answer(SIGINT, with: stopHandler)
 
         // SIGUSR1 stands in for the user ejecting the volume in Finder,
         // which is how a mounted connection stops. A signal is the only
         // way in: the session's own loop blocks reading its channel, so
         // a file gate would need a thread of its own to notice.
-        signal(SIGUSR1, SIG_IGN)
-        let ejectSource = DispatchSource.makeSignalSource(
-            signal: SIGUSR1, queue: .global())
-        ejectSource.setEventHandler {
+        signals.answer(SIGUSR1) {
             // The same gates the Stop path uses, so a test can hold the
             // eject between its event and the channel close and exercise
             // the order in which the Agent sees them. The gate is waited
@@ -447,12 +536,6 @@ private enum RotorFSHostedSessionMock {
                     toFile: closedPath, atomically: false, encoding: .utf8)
             }
             exit(0)
-        }
-        ejectSource.resume()
-        defer {
-            _ = terminationSource
-            _ = interruptSource
-            _ = ejectSource
         }
 
         try awaitReleaseIfRequested(command: "connection before ready")
@@ -593,11 +676,9 @@ private enum RotorFSHostedSessionMock {
         // unless the test has it refuse — while the file the environment
         // names exists, read when the signal comes, since a test decides
         // after the session started — and the session then ends as an
-        // interrupted one does, naming the directory its mount names.
-        signal(SIGUSR2, SIG_IGN)
-        let handoverSource = DispatchSource.makeSignalSource(
-            signal: SIGUSR2, queue: .global())
-        handoverSource.setEventHandler {
+        // interrupted one does, naming the directory its mount names. A
+        // request that came before this answer is answered here.
+        signals.answer(SIGUSR2) {
             if let refusePath = environment[
                     "ROTORFS_TEST_SERVICE_CONNECTION_HANDOVER_REFUSE"],
                Darwin.access(refusePath, F_OK) == 0 {
@@ -639,7 +720,6 @@ private enum RotorFSHostedSessionMock {
                 interruption: interruption), to: descriptor)
             exit(0)
         }
-        handoverSource.resume()
 
         // Nothing else arrives on this channel: the Agent has no control
         // command for a connection session. A session ends by signal —
@@ -647,20 +727,21 @@ private enum RotorFSHostedSessionMock {
         // eject — so park on the descriptor to stay alive to be
         // signalled, and end if the Agent closes its end.
         var discarded: UInt8 = 0
-        withExtendedLifetime(handoverSource) {
-            while true {
-                let count = withUnsafeMutableBytes(of: &discarded) {
-                    Darwin.read(descriptor, $0.baseAddress, 1)
-                }
-                if count < 0, errno == EINTR { continue }
-                if count <= 0 { exit(0) }
+        while true {
+            let count = withUnsafeMutableBytes(of: &discarded) {
+                Darwin.read(descriptor, $0.baseAddress, 1)
             }
+            if count < 0, errno == EINTR { continue }
+            if count <= 0 { exit(0) }
         }
     }
 
-    private static func installShareStopChoreography(
+    /// A share's stop is SIGTERM, which ends its server, unless the test
+    /// holds the stop of this share: then the stop says it began and the
+    /// server ends once the release file exists.
+    private static func answerShareStop(
         shareID: UUID, environment: [String: String]
-    ) -> DispatchSourceSignal? {
+    ) {
         guard environment["ROTORFS_TEST_SERVICE_SHARE_STOP_ID"]?
                 .lowercased() == shareID.uuidString.lowercased(),
               let startedPath = environment[
@@ -668,11 +749,11 @@ private enum RotorFSHostedSessionMock {
               !startedPath.isEmpty,
               let releasePath = environment[
                 "ROTORFS_TEST_SERVICE_SHARE_STOP_RELEASE"],
-              !releasePath.isEmpty else { return nil }
-        signal(SIGTERM, SIG_IGN)
-        let source = DispatchSource.makeSignalSource(
-            signal: SIGTERM, queue: .global())
-        source.setEventHandler {
+              !releasePath.isEmpty else {
+            signals.end(on: [SIGTERM])
+            return
+        }
+        signals.answer(SIGTERM) {
             try? "stopping\n".write(
                 toFile: startedPath, atomically: false, encoding: .utf8)
             while Darwin.access(releasePath, F_OK) != 0 {
@@ -680,8 +761,6 @@ private enum RotorFSHostedSessionMock {
             }
             exit(0)
         }
-        source.resume()
-        return source
     }
 
     /// The six alphanumerics a real broker directory is named with, which
@@ -891,6 +970,7 @@ private enum RotorFSHostedSessionMock {
     /// over stdin and stdout. An exit-before-authorization marker means the
     /// session ends before it emits anything.
     private static func runHostedShortestSession(resources: URL) throws {
+        signals.end(on: [SIGTERM, SIGINT, SIGUSR1, SIGUSR2])
         let control = ProcessInfo.processInfo.environment[
             "ROTORFS_TEST_HOSTED_CONTROL_DIR"].map { URL(fileURLWithPath: $0) }
             ?? resources
@@ -923,10 +1003,12 @@ private enum RotorFSHostedSessionMock {
         guard readCount == 1, acknowledgement == 0x41 else {
             throw POSIXError(.EPROTO)
         }
+        // The page the Agent reads lives beside the gates, outside the
+        // bundle this session runs from.
         let finalTelemetry = resources.appendingPathComponent("connection-final-telemetry")
         if FileManager.default.fileExists(atPath: finalTelemetry.path) {
             try replaceFileContents(
-                at: resources.appendingPathComponent("telemetry"),
+                at: control.appendingPathComponent("telemetry"),
                 with: Data(contentsOf: finalTelemetry))
         }
         try writeAll(
@@ -944,6 +1026,7 @@ private enum RotorFSHostedSessionMock {
     private static func runHostedResourceShareSession(
         telemetryPath: String, resources: URL
     ) throws {
+        signals.end(on: [SIGTERM, SIGINT, SIGUSR1, SIGUSR2])
         let control = ProcessInfo.processInfo.environment[
             "ROTORFS_TEST_HOSTED_CONTROL_DIR"].map { URL(fileURLWithPath: $0) }
             ?? resources

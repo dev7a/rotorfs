@@ -12,9 +12,15 @@ use crate::{
     big_endian::{put_u32, put_u64, u64_at},
     broker::{Spy, install},
     core::Options,
-    hooks::{POLL_MILLISECONDS, POLL_PACE, poll_pace},
+    hooks::{
+        HORIZON, POLL_PACE, RESUME_QUEUE, hold_polls, hold_raw_clock, poll_pace, polls,
+        release_raw_clock,
+    },
     lifetime::Family,
-    peer::{File, eventually, page, rdma_session, remove_scratch, scratch},
+    peer::{
+        File, PAST_LANE_LOSS_SETTLE, advance_between_polls, eventually, page, rdma_session,
+        remove_scratch, scratch,
+    },
     tcp::pattern,
 };
 use rotorfs_core::{cell, protocol};
@@ -23,7 +29,7 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU32, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const PAYLOAD: u64 = protocol::TLSharePayloadBytes as u64;
@@ -91,7 +97,7 @@ impl Group {
             let mut state = group.state.lock().unwrap();
             state.1 += 1;
             group.changed.notify_all();
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + HORIZON;
             while !state.1.is_multiple_of(group.lanes) {
                 let now = Instant::now();
                 assert!(now < deadline, "every lane's WRITE arrived");
@@ -122,7 +128,7 @@ impl Group {
 /// ranges, or parts of ranges, its part of the data fills, and the file
 /// holds every range's bytes.
 pub(crate) fn parallel_scattered_write_assembly() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     let range = |offset, length| protocol::WriteExtent { offset, length };
     // The first payload of data is the first range and 100 bytes of the
     // second; the second payload the rest of the second and the third.
@@ -166,8 +172,9 @@ pub(crate) fn parallel_scattered_write_assembly() {
     assert!(state.0 == expected, "the file holds every range's bytes");
     drop(state);
     reader.quiesce();
+    assert_eq!(polls(&reader.queue(RESUME_QUEUE)), (0, 0));
     family.assert_released();
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 
 /// A write longer than a payload is split over every lane of the family,
@@ -185,7 +192,7 @@ pub(crate) fn parallel_scattered_write_assembly() {
 /// its write lanes in the same way, on each link's write channel, and a
 /// family with none over its read lanes.
 pub(crate) fn parallel_write_assembly() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     for (count, writers) in (2..=4u8).flat_map(|count| [(count, false), (count, true)]) {
         for failing in std::iter::once(None).chain((0..count as usize).map(Some)) {
             let size = u64::from(count) * PAYLOAD + 137;
@@ -272,10 +279,16 @@ pub(crate) fn parallel_write_assembly() {
             let on_writers: u32 = endpoints.iter().map(|e| e.writer_writes()).sum();
             assert_eq!(on_writers, if writers { writes() } else { 0 });
             reader.quiesce();
+            let failed = usize::from(failing.is_some());
+            assert_eq!(
+                polls(&reader.queue(RESUME_QUEUE)),
+                (failed, 0),
+                "{count} lanes, failing {failing:?}"
+            );
             family.assert_released();
         }
     }
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 
 /// A session with a write lane sends its writes on it. The WRITE and its
@@ -291,7 +304,7 @@ pub(crate) fn parallel_write_assembly() {
 /// back, a read on the primary's own lane is asked and answered.
 pub(crate) fn a_write_lane_carries_writes_beside_the_read_lane() {
     const MIB: u64 = 1 << 20;
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     let files = |size| {
         vec![
             File {
@@ -376,6 +389,7 @@ pub(crate) fn a_write_lane_carries_writes_beside_the_read_lane() {
     assert_eq!(read(MIB), 2, "a refused write and the next one end no read");
     assert_eq!((spy.credentials(), spy.terminal()), (0, 0));
     reader.quiesce();
+    assert_eq!(polls(&reader.queue(RESUME_QUEUE)), (0, 0));
     family.assert_released();
 
     // A READ open beside the write. Dense forward reads establish
@@ -392,7 +406,7 @@ pub(crate) fn a_write_lane_carries_writes_beside_the_read_lane() {
     family.settle();
     let hold = endpoint.keep_read();
     family.read_forward(65 * MIB, 66 * MIB);
-    assert!(hold.entered.wait(2.0), "the stream asked its next READ");
+    assert!(hold.entered.wait(), "the stream asked its next READ");
     let written = reader.write(124, 7, &[&other], 4096);
     assert!(written.success && written.written == Some(other.len()));
     assert_eq!((endpoint.writes().0, endpoint.writer_writes()), (1, 1));
@@ -408,7 +422,7 @@ pub(crate) fn a_write_lane_carries_writes_beside_the_read_lane() {
     let reads = endpoint.reads().0;
     std::thread::scope(|scope| {
         let writing = scope.spawn(|| reader.write(124, 7, &[&other], 4096));
-        assert!(hold.entered.wait(2.0), "the write's cells are in");
+        assert!(hold.entered.wait(), "the write's cells are in");
         let bytes = reader.read(123, 200 * MIB, MIB as usize);
         assert!(
             bytes
@@ -435,8 +449,9 @@ pub(crate) fn a_write_lane_carries_writes_beside_the_read_lane() {
     assert!(!reader.failed());
     assert_eq!((spy.credentials(), spy.terminal()), (0, 0));
     reader.quiesce();
+    assert_eq!(polls(&reader.queue(RESUME_QUEUE)), (0, 0));
     family.assert_released();
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 
 /// A write lane whose control ends while the server owes a write's last
@@ -458,11 +473,11 @@ pub(crate) fn a_write_lane_that_lost_its_control_ends_the_session_as_a_loss() {
     let data = vec![123u8; 1 << 20];
     let written = std::thread::scope(|scope| {
         let writing = scope.spawn(|| reader.write(123, 7, &[&data], 4096));
-        assert!(hold.entered.wait(2.0), "the write's cells are in");
+        assert!(hold.entered.wait(), "the write's cells are in");
         family.writer_peers[0]
             .shutdown(std::net::Shutdown::Both)
             .expect("the write lane's control ends");
-        let ended = eventually(5.0, || writing.is_finished());
+        let ended = eventually(|| writing.is_finished());
         hold.release.signal();
         assert!(ended, "the write ends with its lane's control");
         writing.join().unwrap()
@@ -485,7 +500,7 @@ pub(crate) fn a_write_lane_that_lost_its_control_ends_the_session_as_a_loss() {
 /// session. The primary's page counts a committed write once, whole, and a
 /// failed one not at all.
 pub(crate) fn parallel_write_accounting() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     for messages in [1u64, 2] {
         for scenario in 0..5u64 {
             let lane_bytes = messages * PAYLOAD;
@@ -565,11 +580,17 @@ pub(crate) fn parallel_write_accounting() {
                 assert_eq!(counted, Some((0, 0)));
             }
             reader.quiesce();
+            let failed = usize::from(matches!(scenario, 1 | 2));
+            assert_eq!(
+                polls(&reader.queue(RESUME_QUEUE)),
+                (failed, 0),
+                "scenario {scenario}"
+            );
             family.assert_released();
             remove_scratch(&directory);
         }
     }
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 
 /// A read across three of four lanes' stripes asks those three lanes, not
@@ -579,7 +600,7 @@ pub(crate) fn parallel_write_accounting() {
 /// (EIO), which the page does not count, and ends the session, which
 /// reports once.
 pub(crate) fn stripe_assembly_and_failure() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     let count = 4u8;
     let size = u64::from(count) * STRIPE + 13;
     let (directory, path) = scratch("page");
@@ -622,9 +643,14 @@ pub(crate) fn stripe_assembly_and_failure() {
     assert_eq!((spy.terminal(), spy.credentials()), (1, 0));
     assert_eq!(counted(), Some((length as u64, 0)));
     reader.invalidate();
+    assert_eq!(
+        polls(&reader.queue(RESUME_QUEUE)),
+        (1, 0),
+        "the failure's resume poll is held"
+    );
     family.assert_released();
     remove_scratch(&directory);
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 
 /// A family that loses one lane's link while another stays up fails as a
@@ -637,7 +663,9 @@ pub(crate) fn stripe_assembly_and_failure() {
 /// errno the link retired with. Which link's peer went is the link
 /// watcher's to say, by IOKit's report that the peer interface of the
 /// lane's device ended, and the session reads the watcher's note whenever
-/// it comes within the settle.
+/// it comes within the settle. The case holds the raw clock from before the
+/// loss, so the session's failure is within the settle until the case moves
+/// the clock past it.
 ///
 /// In the first pass the report comes first: the watcher fences the Agent's
 /// link, which retires with ENOTCONN. In the second the lane fails first,
@@ -663,6 +691,7 @@ pub(crate) fn lost_lane_link_polls_at_the_handover_pace() {
         let reader = &family.primary;
         assert_eq!(reader.open(b"/file", false).handle, 123);
         let spy = install(Spy::new(options.connection));
+        hold_raw_clock();
         POLL_PACE.store(0, Ordering::SeqCst);
         if report_first {
             // The second lane's device, rdma_en8, loses its peer.
@@ -671,7 +700,7 @@ pub(crate) fn lost_lane_link_polls_at_the_handover_pace() {
             endpoints[1].fail_polls();
         }
         assert!(
-            eventually(3.0, || !family.peer.linked(&Route::lane(1))),
+            eventually(|| !family.peer.linked(&Route::lane(1))),
             "the Agent retired the lane's link"
         );
         assert!(
@@ -685,21 +714,15 @@ pub(crate) fn lost_lane_link_polls_at_the_handover_pace() {
         assert_eq!(byte, [0xa5]);
         assert!(reader.failed());
         assert_eq!(spy.terminal(), 0, "a lost link is no terminal end");
-        assert!(
-            eventually(2.0, || poll_pace() == 100),
-            "the handover's pace"
-        );
+        assert!(eventually(|| poll_pace() == 100), "the handover's pace");
         if !report_first {
             // The session failed, and IOKit's report follows it.
             assert_eq!(crate::iokit_hooks::end(Some(8)), 0);
         }
         // Past the settle: the lost link keeps the pace.
-        std::thread::sleep(Duration::from_millis(1200));
-        POLL_PACE.store(0, Ordering::SeqCst);
-        assert!(
-            eventually(1.0, || poll_pace() == 100),
-            "the lost link's pace"
-        );
+        advance_between_polls(&reader.queue(RESUME_QUEUE), PAST_LANE_LOSS_SETTLE);
+        assert!(eventually(|| poll_pace() == 100), "the lost link's pace");
+        release_raw_clock();
         assert_eq!(spy.terminal(), 0);
         reader.quiesce();
         family.assert_released();
@@ -728,7 +751,7 @@ pub(crate) fn an_idle_lane_that_lost_its_link_keeps_a_server_fault_from_ending_t
     // The second lane's device loses its peer, and no read goes to that lane.
     assert_eq!(crate::iokit_hooks::end(Some(8)), 0);
     assert!(
-        eventually(3.0, || !family.peer.linked(&Route::lane(1))),
+        eventually(|| !family.peer.linked(&Route::lane(1))),
         "the Agent retired the lane's link"
     );
     assert!(

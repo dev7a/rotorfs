@@ -294,6 +294,9 @@ fn a_region_that_cannot_be_mapped_fails_the_handshake_with_its_errno() {
     );
     // An object that is no region of that length is refused by the port.
     let name = CString::new(format!("rfs.map.{}", std::process::id())).unwrap();
+    // A run that was killed leaves its name, and a later process may have
+    // its ID: such a name goes before the region is made.
+    let _ = crate::region::unlink(&name);
     let region = crate::region::Region::create(&name, 4, 69_632).unwrap();
     let bytes = region.bytes() as u64;
     assert!(named(name.as_bytes(), bytes).is_ok());
@@ -372,9 +375,11 @@ fn a_descriptor_passed_with_bytes_is_kept_and_extras_closed() {
         UnixDatagram::from(kept).send(&[mark]).unwrap();
         assert_eq!((watch.recv(&mut byte).unwrap(), byte), (1, [mark]));
     }
-    // The read closed them before it returned: a read that does not wait
-    // finds the end of each stream, where one still open would find none.
+    // The read closed them before it returned, and nothing else closes them
+    // before the next read: each stream reads its end, after a wait only
+    // while a child that is mid-spawn holds a copy.
     for mut watch in [extra_watch, late_watch] {
+        crate::child_process::await_end(&watch, "an extra's stream");
         watch.set_nonblocking(true).unwrap();
         assert_eq!(watch.read(&mut byte).unwrap(), 0);
     }

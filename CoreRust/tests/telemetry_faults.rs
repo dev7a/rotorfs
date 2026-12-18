@@ -9,9 +9,9 @@
 use errno::{Errno, errno, set_errno};
 use std::{
     cell::Cell,
-    ffi::{CStr, CString},
+    ffi::{CStr, CString, OsStr},
     fs,
-    os::{fd::RawFd, unix::fs::PermissionsExt},
+    os::{fd::RawFd, unix::ffi::OsStrExt},
     path::PathBuf,
 };
 
@@ -92,14 +92,14 @@ fn closed(fd: RawFd) {
 }
 struct Directory(PathBuf);
 impl Directory {
+    /// A directory mkdtemp makes under /private/tmp, mode 0700, with a name
+    /// no earlier run that was killed holds.
     fn new() -> Self {
-        let path = PathBuf::from(format!(
-            "/private/tmp/rotorfs-telemetry-faults-{}",
-            std::process::id()
-        ));
-        fs::create_dir(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        Self(path)
+        let mut template = b"/private/tmp/rotorfs-telemetry-faults.XXXXXX\0".to_vec();
+        // SAFETY: a writable terminated template.
+        assert!(!unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null());
+        template.pop();
+        Self(PathBuf::from(OsStr::from_bytes(&template)))
     }
     fn file(&self, name: &str) -> CString {
         CString::new(self.0.join(name).into_os_string().into_encoded_bytes()).unwrap()
@@ -172,7 +172,8 @@ fn cross_process(d: &Directory) {
 }
 
 /// A FIFO at the page's path is refused with EACCES, and opening it never
-/// blocks: a child that would wait for a writer is ended by its alarm.
+/// blocks: a child that would wait for a writer is ended by its alarm, which
+/// is only a guard against that hang.
 fn fifo(d: &Directory) {
     let path = d.file("fifo");
     // SAFETY: a terminated path.
@@ -183,7 +184,7 @@ fn fifo(d: &Directory) {
     assert!(child >= 0);
     if child == 0 {
         // SAFETY: a plain timer for this child; its default action ends it.
-        unsafe { libc::alarm(2) };
+        unsafe { libc::alarm(60) };
         let result = open(&path);
         // SAFETY: leave the child without running the parent's destructors.
         unsafe {

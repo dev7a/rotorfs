@@ -30,7 +30,7 @@ use std::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         mpsc::{self, RecvTimeoutError},
     },
-    thread::{self, JoinHandle},
+    thread::{self, JoinHandle, ThreadId},
     time::Duration,
 };
 
@@ -266,6 +266,10 @@ struct Pump {
     done: mpsc::Receiver<()>,
 }
 impl Pump {
+    /// The thread the pump runs on.
+    fn id(&self) -> ThreadId {
+        self.thread.thread().id()
+    }
     /// Waits for the pump to return, failing instead of hanging.
     fn join(self, what: &str) {
         match self.done.recv_timeout(STALL) {
@@ -1005,11 +1009,14 @@ fn destroy_after_both_pumps_end_on_their_own_cancels_the_remote_before_it_releas
     f.end();
 }
 
-/// How many lines of the unified log say that a relay refused a hello by
-/// `rule`. Every line a relay writes about a hello is one of the fixed
-/// lines, at the error level, and so carries nothing of any hello: the
-/// tests' hellos are full of bytes that would show.
-pub(super) fn refusals(rule: &str) -> usize {
+/// The rules by which the relay whose upload pumped on `thread` refused a
+/// hello, one for each line it wrote to the unified log. The upload's pump
+/// writes them, and a test that reads only its own pump's lines counts
+/// nothing of a relay that another test runs beside it. Every line a relay
+/// writes about a hello is one of the fixed lines, at the error level, and
+/// so carries nothing of any hello: the tests' hellos are full of bytes that
+/// would show.
+pub(super) fn refusals(thread: ThreadId) -> Vec<String> {
     const RULES: [&str; 6] = [
         "link_hello",
         "attach_unbound",
@@ -1018,15 +1025,16 @@ pub(super) fn refusals(rule: &str) -> usize {
         "route",
         "link_id",
     ];
-    assert!(RULES.contains(&rule));
-    let lines = crate::iokit_hooks::logged("relay_hello_refused");
-    for (kind, line) in &lines {
-        let rule = line.strip_prefix("event=relay_hello_refused rule=");
-        assert!(rule.is_some_and(|rule| RULES.contains(&rule)), "{line}");
-        assert_eq!(*kind, libc::OS_LOG_TYPE_ERROR);
-    }
-    let line = format!("event=relay_hello_refused rule={rule}");
-    lines.iter().filter(|(_, logged)| *logged == line).count()
+    let lines = crate::iokit_hooks::logged_by(thread, "relay_hello_refused");
+    lines
+        .into_iter()
+        .map(|(kind, line)| {
+            let rule = line.strip_prefix("event=relay_hello_refused rule=");
+            assert!(rule.is_some_and(|rule| RULES.contains(&rule)), "{line}");
+            assert_eq!(kind, libc::OS_LOG_TYPE_ERROR);
+            rule.unwrap().to_owned()
+        })
+        .collect()
 }
 
 /// A relay that is not bound to a folder's attachment passes no link hello
@@ -1089,6 +1097,7 @@ fn a_relay_that_is_not_bound_passes_no_link_and_no_attaching_hello() {
         for cut in [0, AHEAD] {
             let f = install(TlsState::default());
             let up = f.spawn(true);
+            let pump = up.id();
             if cut != 0 {
                 f.peer().write_all(&stream[..cut]).unwrap();
                 // What comes ahead of the flags' last byte says nothing a
@@ -1100,7 +1109,6 @@ fn a_relay_that_is_not_bound_passes_no_link_and_no_attaching_hello() {
                     |s| s.sent == stream[..cut],
                 ));
             }
-            let logged = refused.map(|rule| (rule, refusals(rule)));
             f.peer().write_all(&stream[cut..]).unwrap();
             if passes {
                 f.peer().shutdown(Shutdown::Write).unwrap();
@@ -1118,10 +1126,9 @@ fn a_relay_that_is_not_bound_passes_no_link_and_no_attaching_hello() {
             }
             drop(t);
             // The refusal is in the log when the upload has ended: one line
-            // more that names its rule.
-            if let Some((rule, before)) = logged {
-                assert!(refusals(rule) > before, "{name}, cut at {cut}");
-            }
+            // from its pump that names its rule, and none for a hello that
+            // passes.
+            assert_eq!(refusals(pump), refused.as_slice(), "{name}, cut at {cut}");
             f.finish();
         }
     }

@@ -1,16 +1,45 @@
 import Darwin
 import Foundation
-import OSLog
 import RotorFSCore
 import Security
 import Synchronization
 import UserNotifications
 
+/// How long a test waits for an event it is sure to see. It only guards
+/// against a hang: the event ends the wait as soon as it happens, so a
+/// loaded host never reaches it, and a wait that does reach it fails with
+/// the name of the event.
+private let testEventGuardSeconds = 60
+private let testEventGuard = DispatchTimeInterval.seconds(testEventGuardSeconds)
+
+/// The holds in the tests' fakes and hooks that ended at their guard and
+/// not at the event that releases them. A hold runs on a thread that
+/// cannot fail the test, so it records its name here, and the suite fails
+/// at its end if any did.
+private final class RotorFSTestExpiredHolds: @unchecked Sendable {
+    static let shared = RotorFSTestExpiredHolds()
+    private let lock = NSLock()
+    private var names: [String] = []
+
+    func record(_ name: String) { lock.withLock { names.append(name) } }
+    var all: [String] { lock.withLock { names } }
+}
+
+/// Holds a hook until the test signals `release`, and records the hold if
+/// the guard ends it instead.
+private func holdForTestRelease(_ release: DispatchSemaphore, _ name: String) {
+    if release.wait(timeout: .now() + testEventGuard) == .timedOut {
+        RotorFSTestExpiredHolds.shared.record(name)
+    }
+}
+
 /// Opening both ends and immediately closing can lose a release before the
 /// announced reader enters open(). A write-only open pairs with that reader.
+/// `refused` runs each time the open finds no reader yet.
 @discardableResult
 private func releaseTestFIFO(
-    _ fifo: URL, timeout: DispatchTimeInterval = .seconds(2)
+    _ fifo: URL, timeout: DispatchTimeInterval = testEventGuard,
+    refused: () -> Void = {}
 ) -> Bool {
     let deadline = DispatchTime.now() + timeout
     while true {
@@ -21,8 +50,22 @@ private func releaseTestFIFO(
             return true
         }
         guard errno == ENXIO || errno == EINTR else { return false }
+        if errno == ENXIO { refused() }
         guard DispatchTime.now() < deadline else { return false }
         usleep(1_000)
+    }
+}
+
+/// Appends one line to a test log the test created, with O_APPEND and one
+/// write(2): launches on concurrent queues log at once, and a line written
+/// at an offset read earlier would overwrite another thread's line.
+private func appendTestLogLine(_ line: String, toFile path: String) {
+    let descriptor = Darwin.open(path, O_WRONLY | O_APPEND | O_CLOEXEC)
+    guard descriptor >= 0 else { return }
+    defer { Darwin.close(descriptor) }
+    let bytes = Array((line + "\n").utf8)
+    _ = bytes.withUnsafeBytes {
+        Darwin.write(descriptor, $0.baseAddress, $0.count)
     }
 }
 
@@ -213,26 +256,73 @@ private final class RotorFSTestHostedShareHandle: RotorFSHostedShareHandle,
     }
 }
 
+/// Holds the next launch a test launcher makes, before it starts its
+/// child, until the test releases it: the launch is then certainly still
+/// in flight.
+private final class RotorFSTestLaunchHold: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var armed = false
+    private var holding = false
+
+    /// Holds the next launch.
+    func arm() { condition.withLock { armed = true } }
+
+    /// Whether the armed launch reached the hold.
+    func waitForEntry() -> Bool {
+        let deadline = Date(
+            timeIntervalSinceNow: TimeInterval(testEventGuardSeconds))
+        condition.lock()
+        defer { condition.unlock() }
+        while armed, condition.wait(until: deadline) {}
+        return !armed
+    }
+
+    /// Releases the held launch, or disarms a hold no launch reached.
+    func release() {
+        condition.withLock {
+            armed = false
+            holding = false
+            condition.broadcast()
+        }
+    }
+
+    /// The launcher's side: the armed launch waits here for its release.
+    func pass() {
+        let deadline = Date(
+            timeIntervalSinceNow: TimeInterval(testEventGuardSeconds))
+        condition.lock()
+        defer { condition.unlock() }
+        guard armed else { return }
+        armed = false
+        holding = true
+        condition.broadcast()
+        while holding, condition.wait(until: deadline) {}
+        if holding {
+            RotorFSTestExpiredHolds.shared.record("the held share launch")
+        }
+        holding = false
+    }
+}
+
 private struct RotorFSTestHostedShareLauncher: RotorFSHostedShareLaunching {
     let mockURL: URL
     /// The mock replays the fixture files of the bundle it was copied
     /// into, rather than reading the `ROTORFS_TEST_SERVICE_*` environment.
     var fromResources = false
+    var launchHold: RotorFSTestLaunchHold?
 
     func launch(
         _ request: RotorFSHostedShareRequest,
         onExit: @escaping RotorFSHostedShareExitHandler
     ) throws -> RotorFSHostedShareHandle {
+        launchHold?.pass()
         let environment = ProcessInfo.processInfo.environment
         let itemID = request.shareID.uuidString.lowercased()
         // Each share start, including a refused one, is logged at the
         // launch boundary.
         if let logPath = environment["ROTORFS_TEST_SERVICE_LOG"],
-           !logPath.isEmpty,
-           let logHandle = FileHandle(forWritingAtPath: logPath) {
-            defer { try? logHandle.close() }
-            _ = try? logHandle.seekToEnd()
-            try? logHandle.write(contentsOf: Data("share|\(itemID)\n".utf8))
+           !logPath.isEmpty {
+            appendTestLogLine("share|\(itemID)", toFile: logPath)
         }
         if environment["ROTORFS_TEST_SERVICE_SHARE_START_FAIL"] == itemID {
             throw RotorFSTestHostedShareLaunchFailure(
@@ -429,8 +519,14 @@ private final class RotorFSTestErrorTextCapture: @unchecked Sendable {
         }
     }
 
+    /// The child's error text once its stderr has ended. The exit report
+    /// reads it after the child exited, so the end is sure to come.
     var text: String? {
-        _ = finished.wait(timeout: .now() + .seconds(2))
+        guard finished.wait(timeout: .now() + testEventGuard) == .success
+        else {
+            RotorFSTestExpiredHolds.shared.record("a session's stderr capture")
+            return "The test did not see the session's stderr end within \(testEventGuardSeconds) seconds."
+        }
         lock.lock()
         defer { lock.unlock() }
         let text = String(decoding: captured, as: UTF8.self)
@@ -545,11 +641,8 @@ private final class RotorFSTestHostedPeerControlLauncher:
         lock.unlock()
         let environment = ProcessInfo.processInfo.environment
         if let logPath = environment["ROTORFS_TEST_SERVICE_LOG"],
-           !logPath.isEmpty,
-           let logHandle = FileHandle(forWritingAtPath: logPath) {
-            defer { try? logHandle.close() }
-            _ = try? logHandle.seekToEnd()
-            try? logHandle.write(contentsOf: Data("peer-control|serve\n".utf8))
+           !logPath.isEmpty {
+            appendTestLogLine("peer-control|serve", toFile: logPath)
         }
         let handle = RotorFSTestHostedPeerControlHandle()
         lock.withLock { latestHandleValue = handle }
@@ -560,16 +653,15 @@ private final class RotorFSTestHostedPeerControlLauncher:
             exitDetail =
                 "The test peer-control listener exited before it was healthy."
         }
+        // The listener reports its denial as the server starts. The report
+        // reaches the supervisor queue after the start that is running
+        // there now, so it lands on the server this launch makes.
         if exitDetail == nil,
            let interfaceName = environment[
                "ROTORFS_TEST_SERVICE_PEER_CONTROL_DENY_LOCAL_NETWORK"],
            !interfaceName.isEmpty {
-            DispatchQueue.global(qos: .utility).asyncAfter(
-                deadline: .now() + .milliseconds(50)
-            ) {
-                context.localNetworkPermissionRequired(
-                    interfaceName, Self.firstDeniedListener)
-            }
+            context.localNetworkPermissionRequired(
+                interfaceName, Self.firstDeniedListener)
         }
         handle.run(exitImmediately: exitDetail, onExit: onExit)
         return handle
@@ -662,7 +754,8 @@ private final class RotorFSTestInventoryProvider:
 
     /// Returns true when the hang hook held this call: the test released
     /// it by clearing the hang command, and the call then completes
-    /// without logging, as a killed child never logged.
+    /// without logging, as a killed child never logged. A hold the guard
+    /// ends instead is recorded.
     @discardableResult
     private func hooks(_ command: String) throws -> Bool {
         let environment = self.environment
@@ -683,12 +776,17 @@ private final class RotorFSTestInventoryProvider:
            environment["ROTORFS_TEST_SERVICE_HANG_COMMAND"] == command {
             if let logPath = environment["ROTORFS_TEST_SERVICE_HANG_LOG"],
                !logPath.isEmpty {
-                append(command + "\n", to: logPath)
+                appendTestLogLine(command, toFile: logPath)
             }
-            let deadline = Date().addingTimeInterval(30)
-            while Date() < deadline,
-                  ProcessInfo.processInfo.environment[
-                    "ROTORFS_TEST_SERVICE_HANG_COMMAND"] == command {
+            let deadline = Date(
+                timeIntervalSinceNow: TimeInterval(testEventGuardSeconds))
+            while ProcessInfo.processInfo.environment[
+                "ROTORFS_TEST_SERVICE_HANG_COMMAND"] == command {
+                guard Date() < deadline else {
+                    RotorFSTestExpiredHolds.shared.record(
+                        "the held inventory command \(command)")
+                    break
+                }
                 usleep(20_000)
             }
             return true
@@ -696,18 +794,11 @@ private final class RotorFSTestInventoryProvider:
         return false
     }
 
-    private func append(_ text: String, to path: String) {
-        guard let handle = FileHandle(forWritingAtPath: path) else { return }
-        defer { try? handle.close() }
-        _ = try? handle.seekToEnd()
-        try? handle.write(contentsOf: Data(text.utf8))
-    }
-
     private func log(_ token: String) {
         guard resources == nil,
               let path = environment["ROTORFS_TEST_SERVICE_LOG"],
               !path.isEmpty else { return }
-        append(token + "\n", to: path)
+        appendTestLogLine(token, toFile: path)
     }
 
     private func fixtureURL(_ name: String, _ file: String) throws -> URL {
@@ -1010,6 +1101,56 @@ private final class RotorFSTestInventoryProvider:
     }
 }
 
+/// A hold a test arms on a verb of its fakes: while armed, the verb says
+/// it entered and runs until its stop is requested, as an operation that
+/// walks its routes does, and each held verb that saw its stop is counted.
+private final class RotorFSTestVerbHold: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var armed = false
+    private var entered = false
+    private var stopped = 0
+
+    /// Holds the verbs that arrive from now until `disarm`.
+    func arm() {
+        condition.withLock {
+            armed = true
+            entered = false
+        }
+    }
+
+    func disarm() { condition.withLock { armed = false } }
+
+    /// How many held verbs saw their stop request.
+    var stops: Int { condition.withLock { stopped } }
+
+    /// Whether a verb entered the hold since it was armed.
+    func waitForEntry() -> Bool {
+        let deadline = Date(
+            timeIntervalSinceNow: TimeInterval(testEventGuardSeconds))
+        condition.lock()
+        defer { condition.unlock() }
+        while !entered, condition.wait(until: deadline) {}
+        return entered
+    }
+
+    /// Holds the verb while armed, until its stop is requested. Returns
+    /// whether it held it.
+    func hold(until stopRequested: () -> Bool) -> Bool {
+        let held = condition.withLock { () -> Bool in
+            guard armed else { return false }
+            entered = true
+            condition.broadcast()
+            return true
+        }
+        guard held else { return false }
+        // The stop request is a flag the operation reads, as the
+        // product's operations read it between their steps.
+        while !stopRequested() { usleep(20_000) }
+        condition.withLock { stopped += 1 }
+        return true
+    }
+}
+
 /// The App's peer verbs as the tests drive them: canned discovery and a
 /// canned catalog, and a trusted browse that answers for one trust and
 /// finds no other.
@@ -1020,6 +1161,8 @@ private struct RotorFSTestPeerCatalogProvider: RotorFSAgentPeerCatalogProviding 
         uuidString: "88888888-8888-4888-8888-888888888888")!
     static let browsedTrustID = UUID(
         uuidString: "66666666-6666-4666-8666-666666666666")!
+    /// Holds a catalog until it is stopped.
+    let hold = RotorFSTestVerbHold()
 
     func discover(
         stopRequested: @escaping @Sendable () -> Bool
@@ -1040,10 +1183,8 @@ private struct RotorFSTestPeerCatalogProvider: RotorFSAgentPeerCatalogProviding 
     func catalog(
         discoveryID: UUID, stopRequested: @escaping @Sendable () -> Bool
     ) throws -> [RotorFSRemoteShare] {
-        if ProcessInfo.processInfo.environment[
-            "ROTORFS_TEST_SERVICE_PEER_CATALOG_HOLD"] == "true" {
-            // Walks its routes until the host gives up on it.
-            while !stopRequested() { usleep(20_000) }
+        // A held catalog walks its routes until the host gives up on it.
+        if hold.hold(until: stopRequested) {
             throw TLProductError.system("the catalog was stopped")
         }
         guard discoveryID == Self.physicalPeerID else {
@@ -1079,14 +1220,11 @@ private final class RotorFSTestPeerTrustProvider:
     static let remoteShareID = UUID(
         uuidString: "99999999-9999-4999-8999-999999999999")!
     private let lock = NSLock()
-    private var stoppedVerbs = 0
     private var expectations = [RotorFSTrustLinkExpectation]()
+    /// Holds a trust verb until it is stopped.
+    let hold = RotorFSTestVerbHold()
 
-    var observedStops: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return stoppedVerbs
-    }
+    var observedStops: Int { hold.stops }
 
     /// What the trust-only verb was asked for, in order: the sheet says
     /// which link its request pairs over — by naming it, or by having one
@@ -1128,10 +1266,7 @@ private final class RotorFSTestPeerTrustProvider:
     private func establishTrust(
         discoveryID: UUID, stopRequested: @escaping @Sendable () -> Bool
     ) throws -> Never {
-        if ProcessInfo.processInfo.environment[
-            "ROTORFS_TEST_SERVICE_TRUST_HOLD"] == "true" {
-            while !stopRequested() { usleep(20_000) }
-            lock.lock(); stoppedVerbs += 1; lock.unlock()
+        if hold.hold(until: stopRequested) {
             throw TLProductError.system("the trust transaction was stopped")
         }
         throw TLProductError.notFound(
@@ -1227,11 +1362,6 @@ private final class RotorFSTestPeerTrustProvider:
 /// The inventory deadline of a supervisor whose test holds an inventory
 /// call open on purpose: the test releases the hold, never the clock.
 private let heldInventoryDeadline: DispatchTimeInterval = .seconds(60)
-
-/// The inventory deadline of the scenarios that wait one out: short, but
-/// long enough that a loaded runner still makes each overlapping reload
-/// while the pass it joins is running.
-private let stalledInventoryDeadline: DispatchTimeInterval = .seconds(3)
 
 /// Fixtures model a mounted volume that the host's real mount table knows
 /// nothing about, so supervisors under test report what the fixture means
@@ -1342,12 +1472,8 @@ private final class RotorFSTestHostedConnectionLauncher:
         let logWord = request.resumingSessionDirectory == nil
             ? "connection" : "reconnect"
         if let logPath = environment["ROTORFS_TEST_SERVICE_LOG"],
-           !logPath.isEmpty,
-           let logHandle = FileHandle(forWritingAtPath: logPath) {
-            defer { try? logHandle.close() }
-            _ = try? logHandle.seekToEnd()
-            try? logHandle.write(
-                contentsOf: Data("\(logWord)|\(itemID)\n".utf8))
+           !logPath.isEmpty {
+            appendTestLogLine("\(logWord)|\(itemID)", toFile: logPath)
         }
         if environment["ROTORFS_TEST_SERVICE_CONNECTION_LAUNCH_FAIL"] ==
             itemID {
@@ -1449,6 +1575,101 @@ private final class RotorFSTestReplyBox: @unchecked Sendable {
     var value: RotorFSServiceReply? { lock.withLock { stored } }
 
     func set(_ reply: RotorFSServiceReply) { lock.withLock { stored = reply } }
+}
+
+/// The supervisor's timers a test takes through its timer seam: each one
+/// `picks` chooses is recorded as it is scheduled and comes due only when
+/// the test fires it. The others run on the supervisor's clock.
+private final class RotorFSTestSupervisorTimers: @unchecked Sendable {
+    typealias Kind = RotorFSShareSupervisor.TimerKind
+
+    private struct Taken {
+        let kind: Kind
+        let delay: TimeInterval
+        let fire: @Sendable () -> Void
+        var fired = false
+    }
+
+    private let condition = NSCondition()
+    private let picks: @Sendable (Kind, UUID) -> Bool
+    private var taken: [Taken] = []
+
+    init(picking picks: @escaping @Sendable (Kind, UUID) -> Bool) {
+        self.picks = picks
+    }
+
+    /// The supervisor's `timerTestScheduler`.
+    var scheduler: @Sendable (
+        Kind, UUID, TimeInterval, @escaping @Sendable () -> Void
+    ) -> Bool {
+        { [self] kind, itemID, delay, fire in
+            guard picks(kind, itemID) else { return false }
+            condition.withLock {
+                taken.append(Taken(kind: kind, delay: delay, fire: fire))
+                condition.broadcast()
+            }
+            return true
+        }
+    }
+
+    /// The delays of the timers of `kind` taken so far, in order.
+    func delays(_ kind: Kind) -> [TimeInterval] {
+        condition.withLock { taken.filter { $0.kind == kind }.map(\.delay) }
+    }
+
+    /// The delays of the timers of `kind` once `count` of them were
+    /// taken; nil if fewer were within the test's guard.
+    func delays(_ kind: Kind, count: Int) -> [TimeInterval]? {
+        let deadline = Date(
+            timeIntervalSinceNow: TimeInterval(testEventGuardSeconds))
+        condition.lock()
+        defer { condition.unlock() }
+        while taken.filter({ $0.kind == kind }).count < count,
+              condition.wait(until: deadline) {}
+        let delays = taken.filter { $0.kind == kind }.map(\.delay)
+        return delays.count >= count ? delays : nil
+    }
+
+    /// Waits for a timer of `kind` set `delay` seconds out that the test
+    /// has not fired, and fires the first one taken. False if none came
+    /// within the test's guard. A timer the test never fires models one
+    /// that is not due before the test ends.
+    func fire(_ kind: Kind, after delay: TimeInterval) -> Bool {
+        let deadline = Date(
+            timeIntervalSinceNow: TimeInterval(testEventGuardSeconds))
+        condition.lock()
+        func next() -> Int? {
+            taken.firstIndex {
+                $0.kind == kind && $0.delay == delay && !$0.fired
+            }
+        }
+        while next() == nil, condition.wait(until: deadline) {}
+        guard let index = next() else {
+            condition.unlock()
+            return false
+        }
+        taken[index].fired = true
+        let fire = taken[index].fire
+        condition.unlock()
+        fire()
+        return true
+    }
+
+    /// Fires every timer taken and not fired yet, in the order they were
+    /// taken, and returns how many.
+    @discardableResult
+    func fireAll() -> Int {
+        let fires = condition.withLock { () -> [@Sendable () -> Void] in
+            var fires: [@Sendable () -> Void] = []
+            for index in taken.indices where !taken[index].fired {
+                taken[index].fired = true
+                fires.append(taken[index].fire)
+            }
+            return fires
+        }
+        fires.forEach { $0() }
+        return fires.count
+    }
 }
 
 /// "Reconnect folders automatically" and the interface watcher, as a test
@@ -1769,6 +1990,10 @@ private enum RotorFSServiceTests {
         try FileManager.default.createDirectory(
             at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        // A session's hello, requests and replies are sure to come, so the
+        // share servers this process runs give each control phase the
+        // guard in place of the product's ten seconds.
+        RotorFSSetServerControlPhase(Double(testEventGuardSeconds))
 
         try verifyFIFOGateRelease(root: root)
         try verifyInventoryHookReleasesOnOpen(root: root)
@@ -3044,14 +3269,19 @@ private enum RotorFSServiceTests {
             peerControlRetryMarker.path, 1)
         let peerControlRetryLauncher = RotorFSTestHostedPeerControlLauncher()
         let peerTrustProvider = RotorFSTestPeerTrustProvider()
+        let peerCatalogProvider = RotorFSTestPeerCatalogProvider()
         let peerControlRetrySupervisor = RotorFSShareSupervisor(
             hostedShareLauncher: RotorFSTestHostedShareLauncher(mockURL: bundledMockURL),
             hostedConnectionLauncher: RotorFSTestHostedConnectionLauncher(mockURL: bundledMockURL),
             hostedPeerControlLauncher: peerControlRetryLauncher,
             inventoryProvider: RotorFSTestInventoryProvider(),
-            peerCatalogProvider: RotorFSTestPeerCatalogProvider(),
+            peerCatalogProvider: peerCatalogProvider,
             peerTrustProvider: peerTrustProvider,
                 connectionExactMountInspector: testExactMountIsPresent)
+        // The share access change below waits for its share to stop and
+        // start again, which is sure to come.
+        peerControlRetrySupervisor.shareTransitionTimeoutOverride =
+            TimeInterval(testEventGuardSeconds)
         var peerControlRetryReply = peerControlRetrySupervisor.activate()
         try check(peerControlRetryReply.success,
                   "inventory activation is independent from peer-control retry")
@@ -3393,26 +3623,31 @@ private enum RotorFSServiceTests {
                 .contains { $0.id == browsedTrustID } != true,
             "the peer list read after the next browse is the file as restored")
         // A client that goes away cancels its verb: the wait ends at once
-        // and the operation sees the stop request.
-        setenv("ROTORFS_TEST_SERVICE_PEER_CATALOG_HOLD", "true", 1)
+        // and the operation sees the stop request. The client goes away
+        // once the verb is in its hold, and the hold is lifted once the
+        // verb saw its stop.
+        peerCatalogProvider.hold.arm()
         let catalogCancellation = RotorFSAbandonedFlag()
-        let cancelledCatalogStarted = Date()
-        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(300)) {
-            catalogCancellation.set()
-        }
+        let catalogHeldFirst = cancelInHold(
+            peerCatalogProvider.hold, catalogCancellation)
         let cancelledCatalog = peerControlRetrySupervisor.peerCatalog(
             discoveryID: RotorFSTestPeerCatalogProvider.physicalPeerID,
             cancellation: catalogCancellation)
-        unsetenv("ROTORFS_TEST_SERVICE_PEER_CATALOG_HOLD")
         try check(
-            cancelledCatalog.error?.message.contains("cancelled") == true &&
-                Date().timeIntervalSince(cancelledCatalogStarted) < 5,
+            catalogHeldFirst.value == 1,
+            "the cancelled catalog reached its hold before its client went away")
+        try check(
+            cancelledCatalog.error?.message.contains("cancelled") == true,
             "a cancelled peer verb ends at once instead of waiting for its deadline")
         try waitUntil("the cancelled catalog stopped walking its routes") {
+            peerCatalogProvider.hold.stops == 1
+        }
+        peerCatalogProvider.hold.disarm()
+        try check(
             peerControlRetrySupervisor.peerCatalog(
                 discoveryID: RotorFSTestPeerCatalogProvider.physicalPeerID)
-                .value?.isEmpty == false
-        }
+                .value?.isEmpty == false,
+            "a catalog after the cancelled one answers")
 
         // The App's trust verbs run through the trust provider with the
         // supervisor as their runtime side.
@@ -3425,23 +3660,23 @@ private enum RotorFSServiceTests {
                 discoveryID: UUID(), shareID: UUID())
                 .error?.code == "not_found",
             "the trust-connect verb presents not_found for an absent peer")
-        setenv("ROTORFS_TEST_SERVICE_TRUST_HOLD", "true", 1)
+        peerTrustProvider.hold.arm()
         let trustCancellation = RotorFSAbandonedFlag()
-        let heldTrustStarted = Date()
-        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(300)) {
-            trustCancellation.set()
-        }
+        let trustHeldFirst = cancelInHold(
+            peerTrustProvider.hold, trustCancellation)
         let cancelledTrust = peerControlRetrySupervisor.trustAndConnect(
             discoveryID: UUID(), shareID: UUID(),
             cancellation: trustCancellation)
-        unsetenv("ROTORFS_TEST_SERVICE_TRUST_HOLD")
         try check(
-            cancelledTrust.error?.message.contains("cancelled") == true &&
-                Date().timeIntervalSince(heldTrustStarted) < 5,
+            trustHeldFirst.value == 1,
+            "the cancelled trust transaction reached its hold before its client went away")
+        try check(
+            cancelledTrust.error?.message.contains("cancelled") == true,
             "a cancelled trust transaction ends its wait at once")
         try waitUntil("the cancelled trust transaction observed its stop request") {
             peerTrustProvider.observedStops == 1
         }
+        peerTrustProvider.hold.disarm()
         // The trust-only verb runs the same head on the same queue: the
         // same absent-peer refusal, and a client that goes away stops it.
         try check(
@@ -3449,24 +3684,24 @@ private enum RotorFSServiceTests {
                 discoveryID: UUID(), expectation: .named("en7")).error?.code ==
                 "not_found",
             "the trust verb presents not_found for an absent peer")
-        setenv("ROTORFS_TEST_SERVICE_TRUST_HOLD", "true", 1)
+        peerTrustProvider.hold.arm()
         let trustOnlyCancellation = RotorFSAbandonedFlag()
-        let heldTrustOnlyStarted = Date()
-        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(300)) {
-            trustOnlyCancellation.set()
-        }
+        let trustOnlyHeldFirst = cancelInHold(
+            peerTrustProvider.hold, trustOnlyCancellation)
         let cancelledTrustOnly = peerControlRetrySupervisor.trustPeer(
             discoveryID: UUID(), expectation: .named("en7"),
             cancellation: trustOnlyCancellation)
-        unsetenv("ROTORFS_TEST_SERVICE_TRUST_HOLD")
+        try check(
+            trustOnlyHeldFirst.value == 1,
+            "the cancelled trust-only transaction reached its hold before its client went away")
         try check(
             cancelledTrustOnly.error?.message.contains("cancelled") == true &&
-                cancelledTrustOnly.error?.step == "peer_trust" &&
-                Date().timeIntervalSince(heldTrustOnlyStarted) < 5,
+                cancelledTrustOnly.error?.step == "peer_trust",
             "a cancelled trust-only transaction ends its wait at once")
         try waitUntil("the cancelled trust-only transaction observed its stop request") {
             peerTrustProvider.observedStops == 2
         }
+        peerTrustProvider.hold.disarm()
         // A sheet with one cable to choose between names no port: its
         // request expects that one link, and the provider is asked to
         // prove it rather than a port nobody was shown. A request with no
@@ -3672,6 +3907,16 @@ private enum RotorFSServiceTests {
         // Some of the tests below hold an inventory call open while they
         // wait on a session.
         supervisor.inventoryTimeoutOverride = heldInventoryDeadline
+        // A share's answer to a control request is sure to come, except
+        // where a test has the share keep it back.
+        supervisor.peerControlTimeoutOverride =
+            TimeInterval(testEventGuardSeconds)
+        // So is a share's start or stop, and a connection's pause.
+        supervisor.shareTransitionTimeoutOverride =
+            TimeInterval(testEventGuardSeconds)
+        // And the end of a connection session a peer disconnect stops.
+        supervisor.peerConnectionStopTimeoutOverride =
+            TimeInterval(testEventGuardSeconds)
 
         // Teardown models a Finder eject. The session only observes
         // absence, so it must not infer user intent from this fixture.
@@ -3683,6 +3928,31 @@ private enum RotorFSServiceTests {
                 let status = supervisor.status().status.connections[0]
                 return status.state == .stopped && !status.connection.mounted
             }
+        }
+        // A check that nothing restarts the connection takes the rungs
+        // the supervisor schedules for it from here on. It reads the status
+        // first, behind whatever the supervisor queue still had to handle,
+        // which may set a rung; then it fires every rung taken, and those
+        // they set in turn, and reads the status behind them: whatever
+        // they would start has then started.
+        func takeConnectionTimers() -> RotorFSTestSupervisorTimers {
+            let timers = RotorFSTestSupervisorTimers {
+                $0 == .reconnectRung && $1 == sharedID
+            }
+            supervisor.timerTestScheduler = timers.scheduler
+            return timers
+        }
+        func connectionAfterItsTimers(
+            _ timers: RotorFSTestSupervisorTimers
+        ) -> RotorFSServiceConnectionStatus {
+            _ = supervisor.status()
+            for _ in 0..<3 {
+                guard timers.fireAll() > 0 else { break }
+                _ = supervisor.status()
+            }
+            let status = supervisor.status().status.connections[0]
+            supervisor.timerTestScheduler = nil
+            return status
         }
 
         var reply = supervisor.activate()
@@ -4752,9 +5022,21 @@ private enum RotorFSServiceTests {
         try write([peer, secondPeer, thirdPeer], to: peersURL)
         try Data("timeout:\(secondShare.id.uuidString.lowercased())".utf8)
             .write(to: controlModeURL)
+        let controlsBeforeActivation = try controlRequests(
+            at: controlLogURL).count
+        // The second share keeps its answer back, so the Agent waits for
+        // it with a deadline that has already passed. The other share's
+        // answer always ends its own wait: an answer that came after its
+        // deadline would reach that share's events as an unexpected
+        // control result and mark its sessions stale.
+        supervisor.peerControlExpiredShareTestID = secondShare.id
         reply = supervisor.reconcilePeerTrust(trustID: thirdTrustID)
+        supervisor.peerControlExpiredShareTestID = nil
         try check(
-            !reply.success,
+            !reply.success &&
+                (reply.message ?? "").contains(
+                    "share \(secondShare.id.uuidString.lowercased()) timed out confirming the peer add") &&
+                !(reply.message ?? "").contains(sharedID.uuidString.lowercased()),
             "report one uncertain share while activating an exact trust epoch")
         // The reply names the trust and the share for the log. A person
         // is shown RFS-435's sentence in its place.
@@ -4766,6 +5048,13 @@ private enum RotorFSServiceTests {
                 RotorFSReportCode.display(reply.message ?? "") ==
                     RotorFSReportCode.shownAs["RFS-435"],
             "an incomplete reconciliation is shown as its authored sentence")
+        // A share logs a request once it has read the request and its
+        // mode, which the passed deadline does not wait for, so clearing
+        // the mode below cannot reach the held share's answer.
+        try waitUntil("both running shares read the activation request") {
+            ((try? controlRequests(at: controlLogURL))?.count ?? 0) >=
+                controlsBeforeActivation + 2
+        }
         var peerControlRequests = try controlRequests(at: controlLogURL)
         let activationRequests = Array(peerControlRequests.suffix(2))
         try check(
@@ -5011,6 +5300,12 @@ private enum RotorFSServiceTests {
         try write([share, secondShare], to: sharesURL)
         let startsBeforeFailedReload = try commands(at: logURL)
             .filter { $0 == "share|\(sharedID.uuidString.lowercased())" }.count
+        // The share's retries are taken from the supervisor's clock, so a
+        // retry it scheduled is seen whenever it would come due.
+        let failedReloadRetries = RotorFSTestSupervisorTimers {
+            $0 == .shareRetry && $1 == sharedID
+        }
+        supervisor.timerTestScheduler = failedReloadRetries.scheduler
         setenv(
             "ROTORFS_TEST_SERVICE_SHARE_START_FAIL",
             sharedID.uuidString.lowercased(), 1)
@@ -5035,12 +5330,19 @@ private enum RotorFSServiceTests {
                 unaffectedAfterFailure?.runtimeSessions ==
                     unaffectedBeforeAccess?.runtimeSessions,
             "failed access restart preserves the unrelated share")
-        Thread.sleep(forTimeInterval: 1.25)
+        // The reply came after the failure was handled on the supervisor
+        // queue, where a retry would have been scheduled; the status is
+        // read behind it.
         try check(
-            try commands(at: logURL)
-                .filter { $0 == "share|\(sharedID.uuidString.lowercased())" }
-                .count == startsBeforeFailedReload + 1,
+            supervisor.status().status.shares.first {
+                $0.share.id == sharedID
+            }?.state == .stopped &&
+                failedReloadRetries.delays(.shareRetry).isEmpty &&
+                (try commands(at: logURL))
+                    .filter { $0 == "share|\(sharedID.uuidString.lowercased())" }
+                    .count == startsBeforeFailedReload + 1,
             "a failed explicit reload does not retry the affected share")
+        supervisor.timerTestScheduler = nil
         reply = supervisor.reloadShare(id: sharedID)
         let recoveredReadWriteShare = reply.status.shares.first {
             $0.share.id == sharedID
@@ -5454,6 +5756,18 @@ private enum RotorFSServiceTests {
         let missingIdentity = RotorFSShareRecord(
             id: UUID(), name: "Missing Identity", path: "/tmp/Missing",
             port: 19_821, access: .readOnly)
+        // The failing share's retries are taken from the supervisor's
+        // clock, so each is seen as it is scheduled and comes due when the
+        // test fires it.
+        let missingIdentityRetries = RotorFSTestSupervisorTimers {
+            $0 == .shareRetry && $1 == missingIdentity.id
+        }
+        supervisor.timerTestScheduler = missingIdentityRetries.scheduler
+        func missingIdentityStarts() -> Int? {
+            try? commands(at: logURL).filter {
+                $0 == "share|\(missingIdentity.id.uuidString.lowercased())"
+            }.count
+        }
         try write([missingIdentity], to: sharesURL)
         setenv(
             "ROTORFS_TEST_SERVICE_SHARE_IDENTITY_FAIL",
@@ -5465,37 +5779,28 @@ private enum RotorFSServiceTests {
             return status.state == .failed &&
                 status.detail?.contains("identity is not configured") == true
         }
+        try fire(missingIdentityRetries, .shareRetry, after: 1,
+                 "the failed share's first retry")
         try waitUntil("failed share makes its first retry") {
-            let starts = try? commands(at: logURL)
-                .filter {
-                    $0 == "share|\(missingIdentity.id.uuidString.lowercased())"
-                }.count
-            return starts == 2
+            missingIdentityStarts() == 2
         }
-        Thread.sleep(forTimeInterval: 1.25)
-        try check(
-            try commands(at: logURL)
-                .filter {
-                    $0 == "share|\(missingIdentity.id.uuidString.lowercased())"
-                }.count == 2,
-            "failed share advances beyond its first retry delay")
+        try fire(missingIdentityRetries, .shareRetry, after: 2,
+                 "the failed share's second retry, past its first retry delay")
         try waitUntil("failed share makes its second retry") {
-            let starts = try? commands(at: logURL)
-                .filter {
-                    $0 == "share|\(missingIdentity.id.uuidString.lowercased())"
-                }.count
-            return starts == 3
+            missingIdentityStarts() == 3
         }
+        try checkDelays(
+            missingIdentityRetries, .shareRetry, [1, 2, 5],
+            "failed share advances beyond its first retry delay")
         for _ in 0..<3 {
             reply = supervisor.reload()
-            try check(reply.success, "refresh inventory during retry backoff")
+            try check(
+                reply.success && reply.status.shares[0].state == .failed,
+                "refresh inventory during retry backoff")
         }
-        Thread.sleep(forTimeInterval: 0.25)
         try check(
-            try commands(at: logURL)
-                .filter {
-                    $0 == "share|\(missingIdentity.id.uuidString.lowercased())"
-                }.count == 3,
+            missingIdentityRetries.delays(.shareRetry) == [1, 2, 5] &&
+                missingIdentityStarts() == 3,
             "inventory refresh preserves the pending retry backoff")
         unsetenv("ROTORFS_TEST_SERVICE_SHARE_IDENTITY_FAIL")
 
@@ -5516,6 +5821,15 @@ private enum RotorFSServiceTests {
                     [sharedID] &&
                 decoded.status.peerControl.state == .running,
             "XPC reply preserves secret-free presentation inventory")
+        // The pending retry comes due, and the share starts now that its
+        // identity is there.
+        try fire(missingIdentityRetries, .shareRetry, after: 5,
+                 "the failed share's third retry")
+        try waitUntil("the failed share's third retry starts it") {
+            supervisor.status().status.shares[0].state == .running &&
+                missingIdentityStarts() == 4
+        }
+        supervisor.timerTestScheduler = nil
 
         try write([connection], to: connectionsURL)
         try ejectConnection("the connection before the cleanup-failure test")
@@ -5556,7 +5870,9 @@ private enum RotorFSServiceTests {
                     }
                     guard routeOnce.claim() else { return }
                     readyRouteReached.signal()
-                    _ = readyRouteRelease.wait(timeout: .now() + 5)
+                    holdForTestRelease(
+                        readyRouteRelease,
+                        "the Stop phase loop's ready route hook")
                 }
             } else {
                 setenv("ROTORFS_TEST_HOSTED_BLOCK_COMMAND",
@@ -5594,14 +5910,14 @@ private enum RotorFSServiceTests {
             }
             if phase == "before ready apply" {
                 try check(
-                    mountedRouted.wait(timeout: .now() + 5) == .success,
+                    mountedRouted.wait(timeout: .now() + testEventGuard) == .success,
                     "the mounted event reaches the Agent before the session emits its readiness")
                 // The writer is held until the session is past the gate:
                 // a writer that closed before the session's own open
                 // would leave the fifo without one.
                 openGateRelease()
                 try check(
-                    readyRouteReached.wait(timeout: .now() + 5) == .success,
+                    readyRouteReached.wait(timeout: .now() + testEventGuard) == .success,
                     "ready reaches the pre-apply Stop barrier")
             }
             // A hosted session is the Agent's own process from its launch,
@@ -5715,15 +6031,19 @@ private enum RotorFSServiceTests {
             supervisor.connectionDocumentRouteTestInterleave = {
                 guard routeOnce.claim() else { return }
                 documentRouteReached.signal()
-                _ = documentRouteRelease.wait(timeout: .now() + 5)
+                holdForTestRelease(
+                    documentRouteRelease,
+                    "the final eject's document route hook")
             }
             supervisor.runtimeExitEnqueueTestObserver = {
                 terminationEnqueued.signal()
             }
+            let finalEOFTimers = takeConnectionTimers()
             defer {
                 documentRouteRelease.signal()
                 supervisor.connectionDocumentRouteTestInterleave = nil
                 supervisor.runtimeExitEnqueueTestObserver = nil
+                supervisor.timerTestScheduler = nil
             }
 
             try check(connectionLauncher.ejectSession(for: sharedID),
@@ -5753,19 +6073,19 @@ private enum RotorFSServiceTests {
             try check(releaseTestFIFO(stopRelease),
                       "release the final Stop response after its reader arrives")
             try check(
-                documentRouteReached.wait(timeout: .now() + 5) == .success,
+                documentRouteReached.wait(timeout: .now() + testEventGuard) == .success,
                 "final eject documents reach the pre-apply route barrier")
             try waitUntil("connection closes after its eject event") {
                 FileManager.default.fileExists(atPath: stopClosed.path)
             }
             try check(
-                terminationEnqueued.wait(timeout: .now() + 5) == .success,
+                terminationEnqueued.wait(timeout: .now() + testEventGuard) == .success,
                 "process termination is enqueued before final eject document application")
             documentRouteRelease.signal()
             try check(releaseTestFIFO(reloadRelease),
                       "release the blocked reload after its reader arrives")
             try check(
-                reloadFinished.wait(timeout: .now() + 5) == .success,
+                reloadFinished.wait(timeout: .now() + testEventGuard) == .success,
                 "reload returns after final eject EOF")
             let finalEOFReloadReplies = reloadReplies.snapshot
             try check(finalEOFReloadReplies.count == 1,
@@ -5777,11 +6097,13 @@ private enum RotorFSServiceTests {
                 return status.state == .stopped &&
                     !status.connection.mounted
             }
-            Thread.sleep(forTimeInterval: 0.1)
+            let afterFinalEOF = connectionAfterItsTimers(finalEOFTimers)
             try check(
-                try commands(at: logURL).filter {
-                    $0 == "connection|\(sharedID.uuidString.lowercased())"
-                }.count == startsBeforeEOFStop + 1,
+                afterFinalEOF.state == .stopped &&
+                    afterFinalEOF.processIdentifier == nil &&
+                    (try commands(at: logURL)).filter {
+                        $0 == "connection|\(sharedID.uuidString.lowercased())"
+                    }.count == startsBeforeEOFStop + 1,
                 "final eject EOF did not restart the connection")
         }
 
@@ -6197,6 +6519,7 @@ private enum RotorFSServiceTests {
         }
 
         setenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL", "true", 1)
+        let terminalTimers = takeConnectionTimers()
         reply = supervisor.startConnection(id: sharedID)
         try check(reply.success, "start connection before terminal session event")
         try waitUntil("terminal session requires explicit reconnect") {
@@ -6209,10 +6532,12 @@ private enum RotorFSServiceTests {
                 status.interruption?.mountOutcome == .exactAbsent &&
                 status.interruption?.previousTransport == "rdma"
         }
-        Thread.sleep(forTimeInterval: 0.1)
+        let afterTerminal = connectionAfterItsTimers(terminalTimers)
         try check(
-            try commands(at: logURL)
-                .filter { $0 == "connection|\(sharedID.uuidString.lowercased())" }.count == 3,
+            afterTerminal.state == .stopped &&
+                afterTerminal.processIdentifier == nil &&
+                (try commands(at: logURL))
+                    .filter { $0 == "connection|\(sharedID.uuidString.lowercased())" }.count == 3,
             "terminal session does not transparently restart")
         guard let firstInterruption = supervisor.status().status
             .connections[0].interruption else {
@@ -6245,6 +6570,7 @@ private enum RotorFSServiceTests {
         // mount table the Agent reads when it ends.
         mountTable.set(.absent)
         setenv("ROTORFS_TEST_SERVICE_CONNECTION_START_FAIL", "true", 1)
+        let failedStartTimers = takeConnectionTimers()
         reply = supervisor.startConnection(id: sharedID)
         try check(
             reply.success,
@@ -6271,12 +6597,14 @@ private enum RotorFSServiceTests {
                     status.detail == connectionFailureDetail,
                 "inventory refresh preserves the failed connection diagnosis")
         }
-        Thread.sleep(forTimeInterval: 0.2)
+        let afterFailedStart = connectionAfterItsTimers(failedStartTimers)
         try check(
-            try commands(at: logURL)
-                .filter {
-                    $0 == "connection|\(sharedID.uuidString.lowercased())"
-                }.count == startsBeforeConnectionFailure + 1,
+            afterFailedStart.state == .failed &&
+                afterFailedStart.processIdentifier == nil &&
+                (try commands(at: logURL))
+                    .filter {
+                        $0 == "connection|\(sharedID.uuidString.lowercased())"
+                    }.count == startsBeforeConnectionFailure + 1,
             "inventory refresh does not restart a failed explicit connection")
         unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_START_FAIL")
         mountTable.set(.present("/Volumes/Test"))
@@ -6556,7 +6884,9 @@ private enum RotorFSServiceTests {
             }
             guard readyRouteOnce.claim() else { return }
             readyRouteReached.signal()
-            _ = readyRouteRelease.wait(timeout: .now() + 10)
+            holdForTestRelease(
+                readyRouteRelease,
+                "the removed telemetry pathname's ready route hook")
         }
         performanceClock.set(5_000_000_000_000)
         reply = supervisor.startConnection(id: sharedID)
@@ -6564,7 +6894,7 @@ private enum RotorFSServiceTests {
             reply.success,
             "start the connection whose telemetry pathname is removed")
         try check(
-            mountedRouted.wait(timeout: .now() + 15) == .success,
+            mountedRouted.wait(timeout: .now() + testEventGuard) == .success,
             "the mounted event reaches the Agent before the session emits its readiness")
         try waitUntil("the session reaches the after-mount gate") {
             FileManager.default.fileExists(atPath: afterMountStarted.path)
@@ -6577,7 +6907,7 @@ private enum RotorFSServiceTests {
         try check(
             afterMountDescriptor >= 0, "release the after-mount gate")
         try check(
-            readyRouteReached.wait(timeout: .now() + 15) == .success,
+            readyRouteReached.wait(timeout: .now() + testEventGuard) == .success,
             "the acknowledged ready event reaches its supervisor-queue barrier")
         try FileManager.default.removeItem(at: retainedMapTelemetryURL)
         try check(
@@ -6619,20 +6949,36 @@ private enum RotorFSServiceTests {
             "the same map yields the final counters when that connection ends")
         unsetenv("ROTORFS_TEST_SERVICE_TELEMETRY_PATH")
 
-        // The inventory scenarios below wait out the deadline, so they run
-        // under a short one. Each overlapping reload is made from this
-        // thread as soon as the stalled call is seen, so it is admitted
-        // while the pass it overlaps still has nearly all of that deadline
-        // ahead of it, and the reload observer counts the join itself: a
-        // call queued behind an abandoned one times out in the same words,
-        // so the replies alone cannot tell a join from a pass of its own.
-        supervisor.inventoryTimeoutOverride = stalledInventoryDeadline
+        // The inventory scenarios below hold the inventory command, and the
+        // test ends the wait for it with the supervisor's expiry trigger,
+        // as the deadline would. An overlapping reload waits for admission
+        // on the supervisor queue, which the stalled pass holds until that
+        // wait ends; the stalled pass is then held as it returns, before it
+        // clears admission, until the overlapping reload has joined it. The
+        // replies come while the command is still held, so they came at the
+        // deadline and not when the command ended. The reload observer
+        // counts each join: a call queued behind an abandoned one times out
+        // in the same words, so the replies alone cannot tell a join from a
+        // pass of its own.
         let overlaps = Mutex(0)
+        let overlapJoined = DispatchSemaphore(value: 0)
+        let stalledPassReturns = RotorFSTestOneShot()
         supervisor.reloadPassTestObserver = { event in
-            if case .overlappedPassCaptured = event {
+            switch event {
+            case .overlappedPassCaptured:
                 overlaps.withLock { $0 += 1 }
+                overlapJoined.signal()
+            case .admittedPassReturned:
+                guard stalledPassReturns.claim() else { return }
+                holdForTestRelease(
+                    overlapJoined,
+                    "the stalled pass until the overlapping reload joins it")
+            case .admittedPassCleared:
+                break
             }
         }
+        let stalledInventoryExpiry = RotorFSAbandonedFlag()
+        supervisor.inventoryExpiryTestTrigger = stalledInventoryExpiry
         setenv("ROTORFS_TEST_SERVICE_HANG_COMMAND", "share list", 1)
         let hangLogURL = root.appendingPathComponent("hang.log")
         FileManager.default.createFile(
@@ -6640,7 +6986,6 @@ private enum RotorFSServiceTests {
         setenv("ROTORFS_TEST_SERVICE_HANG_LOG", hangLogURL.path, 1)
         let concurrentReloads = RotorFSServiceReplyCollector()
         let reloadsFinished = DispatchGroup()
-        let stalledInventoryStarted = Date()
         reloadsFinished.enter()
         DispatchQueue.global().async {
             concurrentReloads.append(supervisor.reload())
@@ -6649,11 +6994,17 @@ private enum RotorFSServiceTests {
         try waitUntil("the stalled inventory attempt begins") {
             (try? Data(contentsOf: hangLogURL))?.isEmpty == false
         }
-        concurrentReloads.append(supervisor.reload())
-        reloadsFinished.wait()
-        let stalledInventoryDuration = Date().timeIntervalSince(
-            stalledInventoryStarted)
+        reloadsFinished.enter()
+        DispatchQueue.global().async {
+            concurrentReloads.append(supervisor.reload())
+            reloadsFinished.leave()
+        }
+        stalledInventoryExpiry.set()
+        try check(
+            reloadsFinished.wait(timeout: .now() + testEventGuard) == .success,
+            "overlapping reloads return within \(testEventGuardSeconds) seconds of the inventory deadline while the stalled command is held")
         supervisor.reloadPassTestObserver = nil
+        supervisor.inventoryExpiryTestTrigger = nil
         unsetenv("ROTORFS_TEST_SERVICE_HANG_COMMAND")
         unsetenv("ROTORFS_TEST_SERVICE_HANG_LOG")
         try check(
@@ -6669,16 +7020,12 @@ private enum RotorFSServiceTests {
                 decoding: (try? Data(contentsOf: hangLogURL)) ?? Data(),
                 as: UTF8.self) == "share list\n",
             "overlapping reloads coalesce onto a single stalled inventory attempt")
-        try check(stalledInventoryDuration < 5,
-                  "overlapping reloads return at the inventory deadline, not when the stalled command would end")
         let timedOutStatus = supervisor.status()
         try check(
             !timedOutStatus.success &&
                 timedOutStatus.status.inventoryError?.contains(
                     "inventory command timed out") == true,
             "responsive status marks timed-out inventory unavailable")
-        // A reload that has to succeed runs under the long deadline.
-        supervisor.inventoryTimeoutOverride = heldInventoryDeadline
         reply = supervisor.reload()
         try check(reply.success,
                   "inventory reload recovers after a timed-out call")
@@ -6697,14 +7044,28 @@ private enum RotorFSServiceTests {
             hostedPeerControlLauncher: RotorFSTestHostedPeerControlLauncher(),
             inventoryProvider: RotorFSTestInventoryProvider(),
                 connectionExactMountInspector: testExactMountIsPresent)
-        overlapSupervisor.inventoryTimeoutOverride = stalledInventoryDeadline
+        overlapSupervisor.inventoryTimeoutOverride = heldInventoryDeadline
+        let activationExpiry = RotorFSAbandonedFlag()
+        overlapSupervisor.inventoryExpiryTestTrigger = activationExpiry
         let activationOverlaps = Mutex(0)
+        let activationJoined = DispatchSemaphore(value: 0)
+        let activationReturns = RotorFSTestOneShot()
         overlapSupervisor.reloadPassTestObserver = { event in
-            if case .overlappedPassCaptured = event {
+            switch event {
+            case .overlappedPassCaptured:
                 activationOverlaps.withLock { $0 += 1 }
+                activationJoined.signal()
+            case .admittedPassReturned:
+                guard activationReturns.claim() else { return }
+                holdForTestRelease(
+                    activationJoined,
+                    "the stalled activation until the reload joins it")
+            case .admittedPassCleared:
+                break
             }
         }
         let stalledActivation = RotorFSServiceReplyCollector()
+        let overlappedReloads = RotorFSServiceReplyCollector()
         let activationFinished = DispatchGroup()
         activationFinished.enter()
         DispatchQueue.global().async {
@@ -6714,15 +7075,28 @@ private enum RotorFSServiceTests {
         try waitUntil("the stalled activation inventory attempt begins") {
             (try? Data(contentsOf: hangLogURL))?.isEmpty == false
         }
-        let overlappedReload = overlapSupervisor.reload()
-        activationFinished.wait()
+        activationFinished.enter()
+        DispatchQueue.global().async {
+            overlappedReloads.append(overlapSupervisor.reload())
+            activationFinished.leave()
+        }
+        activationExpiry.set()
+        try check(
+            activationFinished.wait(timeout: .now() + testEventGuard) ==
+                .success,
+            "the stalled activation and its reload return within \(testEventGuardSeconds) seconds of the inventory deadline")
+        overlapSupervisor.reloadPassTestObserver = nil
+        overlapSupervisor.inventoryExpiryTestTrigger = nil
         unsetenv("ROTORFS_TEST_SERVICE_HANG_COMMAND")
         unsetenv("ROTORFS_TEST_SERVICE_HANG_LOG")
         try check(
             activationOverlaps.withLock { $0 } == 1 &&
-                !overlappedReload.success &&
-                overlappedReload.message?.contains(
-                    "inventory command timed out") == true &&
+                overlappedReloads.snapshot.count == 1 &&
+                overlappedReloads.snapshot.allSatisfy {
+                    !$0.success &&
+                        $0.message?.contains(
+                            "inventory command timed out") == true
+                } &&
                 stalledActivation.snapshot.count == 1 &&
                 stalledActivation.snapshot.allSatisfy {
                     !$0.success &&
@@ -6741,30 +7115,40 @@ private enum RotorFSServiceTests {
         // The seam runs a full second pass after the stalled pass clears
         // itself but before its waiter is released, so the waiter would
         // observe the newer reply if replies were held in one shared slot.
-        supervisor.inventoryTimeoutOverride = stalledInventoryDeadline
+        let sharedSlotExpiry = RotorFSAbandonedFlag()
+        supervisor.inventoryExpiryTestTrigger = sharedSlotExpiry
         setenv("ROTORFS_TEST_SERVICE_HANG_COMMAND", "share list", 1)
         try Data().write(to: hangLogURL)
         setenv("ROTORFS_TEST_SERVICE_HANG_LOG", hangLogURL.path, 1)
         let stalledPassReplies = RotorFSServiceReplyCollector()
         let interleavedReplies = RotorFSServiceReplyCollector()
+        let waiterReplies = RotorFSServiceReplyCollector()
         let overlapPassFinished = DispatchGroup()
         // Signalled once the waiter has captured the in-flight pass, which
         // is the point its result becomes bound to that pass.
         let waiterJoinedPass = DispatchSemaphore(value: 0)
-        // The interleave must run for the stalled pass only, not for the
-        // pass it starts below.
+        let waitersJoined = Mutex(0)
+        // The hold and the interleave run for the stalled pass only, not
+        // for the pass the interleave starts.
+        let stalledReturnOnce = RotorFSTestOneShot()
         let interleaveOnce = RotorFSTestOneShot()
         supervisor.reloadPassTestObserver = { event in
             switch event {
             case .overlappedPassCaptured:
+                waitersJoined.withLock { $0 += 1 }
                 waiterJoinedPass.signal()
+            case .admittedPassReturned:
+                guard stalledReturnOnce.claim() else { return }
+                holdForTestRelease(
+                    waiterJoinedPass,
+                    "the stalled shared-slot pass until its waiter joins it")
             case .admittedPassCleared:
                 guard interleaveOnce.claim() else { return }
                 // The stalled pass has recorded its timeout and released
-                // admission; let this pass succeed, under the long
-                // deadline, so the replies differ.
+                // admission; let this pass succeed, with no expiry, so the
+                // replies differ.
                 unsetenv("ROTORFS_TEST_SERVICE_HANG_COMMAND")
-                supervisor.inventoryTimeoutOverride = heldInventoryDeadline
+                supervisor.inventoryExpiryTestTrigger = nil
                 interleavedReplies.append(supervisor.reload())
             }
         }
@@ -6776,15 +7160,23 @@ private enum RotorFSServiceTests {
         try waitUntil("the shared-slot stalled inventory attempt begins") {
             (try? Data(contentsOf: hangLogURL))?.isEmpty == false
         }
-        let waiterReply = supervisor.reload()
+        overlapPassFinished.enter()
+        DispatchQueue.global().async {
+            waiterReplies.append(supervisor.reload())
+            overlapPassFinished.leave()
+        }
+        sharedSlotExpiry.set()
         try check(
-            waiterJoinedPass.wait(timeout: .now()) == .success,
-            "the overlapping reload joins the stalled pass before it ends")
-        overlapPassFinished.wait()
+            overlapPassFinished.wait(timeout: .now() + testEventGuard) ==
+                .success,
+            "the stalled pass and its waiter return within \(testEventGuardSeconds) seconds of the inventory deadline")
         supervisor.reloadPassTestObserver = nil
-        supervisor.inventoryTimeoutOverride = heldInventoryDeadline
+        supervisor.inventoryExpiryTestTrigger = nil
         unsetenv("ROTORFS_TEST_SERVICE_HANG_COMMAND")
         unsetenv("ROTORFS_TEST_SERVICE_HANG_LOG")
+        try check(
+            waitersJoined.withLock { $0 } == 1,
+            "the overlapping reload joins the stalled pass before it ends")
         try check(
             stalledPassReplies.snapshot.count == 1 &&
                 stalledPassReplies.snapshot.allSatisfy {
@@ -6794,9 +7186,12 @@ private enum RotorFSServiceTests {
                 } &&
                 interleavedReplies.snapshot.count == 1 &&
                 interleavedReplies.snapshot.allSatisfy(\.success) &&
-                !waiterReply.success &&
-                waiterReply.message?.contains(
-                    "inventory command timed out") == true,
+                waiterReplies.snapshot.count == 1 &&
+                waiterReplies.snapshot.allSatisfy {
+                    !$0.success &&
+                        $0.message?.contains(
+                            "inventory command timed out") == true
+                },
             "a waiter reads its own pass's reply after a later pass completes")
         reply = supervisor.reload()
         try check(reply.success,
@@ -6894,6 +7289,10 @@ private enum RotorFSServiceTests {
             hostedPeerControlLauncher: RotorFSTestHostedPeerControlLauncher(),
             inventoryProvider: RotorFSTestInventoryProvider(),
                 connectionExactMountInspector: testExactMountIsPresent)
+        // The held stop exits when the test releases it, so the reloads
+        // below see it stopping however long they take.
+        retiredSupervisor.shareTransitionTimeoutOverride =
+            TimeInterval(testEventGuardSeconds)
         reply = retiredSupervisor.activate()
         try check(
             reply.success,
@@ -7077,6 +7476,9 @@ private enum RotorFSServiceTests {
             hostedPeerControlLauncher: RotorFSTestHostedPeerControlLauncher(),
             inventoryProvider: RotorFSTestInventoryProvider(),
                 connectionExactMountInspector: testExactMountIsPresent)
+        // Its shares answer every control request.
+        unmanagedSupervisor.peerControlTimeoutOverride =
+            TimeInterval(testEventGuardSeconds)
         let unmanagedShare = RotorFSShareRecord(
             id: share.id, name: share.name, path: share.path,
             port: share.port, access: share.access,
@@ -7114,6 +7516,9 @@ private enum RotorFSServiceTests {
             hostedPeerControlLauncher: RotorFSTestHostedPeerControlLauncher(),
             inventoryProvider: RotorFSTestInventoryProvider(),
                 connectionExactMountInspector: testExactMountIsPresent)
+        // Its shares answer every control request.
+        fenceSupervisor.peerControlTimeoutOverride =
+            TimeInterval(testEventGuardSeconds)
         let fenceTrustID = UUID()
         let fencePeer = RotorFSTrustedPeer(
             id: fenceTrustID, displayName: "Fence Peer",
@@ -7156,6 +7561,11 @@ private enum RotorFSServiceTests {
             root: root, sharesURL: sharesURL,
             connectionsURL: connectionsURL, bundledMockURL: bundledMockURL)
 
+        let expiredHolds = RotorFSTestExpiredHolds.shared.all
+        try check(
+            expiredHolds.isEmpty,
+            "every test hold ended at its release, not at its \(testEventGuardSeconds)-second guard: \(expiredHolds.joined(separator: "; "))")
+
         print("RotorFSServiceTests passed")
     }
 
@@ -7169,9 +7579,9 @@ private enum RotorFSServiceTests {
             self.descriptor = descriptor
         }
 
-        /// The next line, within five seconds.
+        /// The next line, which the server is sure to write.
         mutating func next() throws -> RotorFSShareRuntimeEvent {
-            let deadline = Date().addingTimeInterval(5)
+            let deadline = DispatchTime.now() + testEventGuard
             while true {
                 if let end = pending.firstIndex(of: 0x0a) {
                     let line = pending[pending.startIndex...end]
@@ -7180,8 +7590,10 @@ private enum RotorFSServiceTests {
                         RotorFSShareRuntimeEvent.self, from: Data(line))
                 }
                 var ready = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
-                guard Date() < deadline, poll(&ready, 1, 100) >= 0 else {
-                    throw TestFailure(description: "no event line arrived")
+                guard DispatchTime.now() < deadline,
+                      poll(&ready, 1, 100) >= 0 else {
+                    throw TestFailure(
+                        description: "no event line arrived within \(testEventGuardSeconds) seconds")
                 }
                 var bytes = [UInt8](repeating: 0, count: 512)
                 let count = ready.revents == 0 ? 0 : Darwin.read(
@@ -7212,7 +7624,7 @@ private enum RotorFSServiceTests {
         let runtime = try RotorFSHostedShareRuntime.launch(
             configuration: configuration, lease: lease, onExit: { _, _ in })
         try check(
-            runtime.waitForExit(until: .now() + .seconds(10)),
+            runtime.waitForExit(until: .now() + testEventGuard),
             "a hosted share over a missing folder exits")
         for (end, descriptor) in [
             ("the Agent's event end", runtime.eventHandle.fileDescriptor),
@@ -7330,18 +7742,20 @@ private enum RotorFSServiceTests {
     }
 
     /// The share folder's FSEvents stream beside the Rust server, as the
-    /// watch's own lines in this process's log store show it. A server no
+    /// watch's own count of the streams it started shows it. A server no
     /// client polls starts no stream at any maintain pass, and its destroy
     /// closes the watch's descriptor all the same. Over a TLS session, a
     /// poll before any stream runs answers Reset, and the one maintain pass
     /// after it starts a stream, which journals a name created in the
-    /// folder. The pass after the folder moves starts one new stream, which
-    /// watches the folder at its new path since it reports the next move
-    /// too, and destroy stops the stream before the server and closes every
-    /// descriptor of the folder they held. When a journal stops wanting its
-    /// stream is decided in Rust over the clock its tests pass in
-    /// (CoreRust/src/server/changes_tests.rs), and the Rust owner tests poll
-    /// the journal over a session as share opcode 16.
+    /// folder. The pass after the stream reports that the folder moved
+    /// starts one new stream, which watches the folder at its new path
+    /// since it reports the next move too, and destroy stops the stream
+    /// before the server and closes every descriptor of the folder they
+    /// held. The test waits on FSEvents itself, under the guard, since the
+    /// stream's deliveries are what it checks. When a journal stops wanting
+    /// its stream is decided in Rust over the clock its tests pass in
+    /// (CoreRust/src/server/changes_tests.rs), and the Rust owner tests
+    /// poll the journal over a session as share opcode 16.
     private static func verifyHostedShareWatch(root: URL) throws {
         let folder = root.appendingPathComponent(
             "hosted-share-watch", isDirectory: true)
@@ -7359,26 +7773,6 @@ private enum RotorFSServiceTests {
             throw TestFailure(description: "socketpair failed")
         }
         defer { (control + events).filter { $0 >= 0 }.forEach { Darwin.close($0) } }
-        let store = try OSLogStore(scope: .currentProcessIdentifier)
-        let start = store.position(date: Date(timeIntervalSinceNow: -1))
-        let marker = "hosted-share-watch-\(UUID().uuidString)"
-        RotorFSLog.nativeRDMA.info("\(marker, privacy: .public)")
-        // The lines from the marker on, as far as the log store holds them
-        // yet.
-        func lines() -> ArraySlice<String> {
-            guard let messages = try? store.getEntries(
-                at: start,
-                matching: NSPredicate(
-                    format: "subsystem == %@ AND category == %@",
-                    RotorFSLog.subsystem, "native-rdma")
-            ).compactMap({ ($0 as? OSLogEntryLog)?.composedMessage }),
-                let first = messages.firstIndex(of: marker) else { return [] }
-            return messages[first...]
-        }
-        // The streams the watch started after the marker.
-        func streams() -> Int {
-            lines().filter { $0 == "changes watch started" }.count
-        }
         let shareID = UUID()
         func serve(
             _ peers: [RotorFSShareServerConfiguration.Peer] = [], port: UInt16 = 29_312
@@ -7399,7 +7793,9 @@ private enum RotorFSServiceTests {
         var shared = stat()
         try check(lstat(folder.path, &shared) == 0, "the share folder is there")
         // The descriptors this process holds on the share folder, which
-        // keeps its inode wherever it moves.
+        // keeps its inode wherever it moves. Other threads of the suite
+        // open and close descriptors of their own as these steps run, so
+        // only these are counted.
         func onFolder() -> Int {
             ((try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd")) ?? [])
                 .compactMap { Int32($0) }
@@ -7410,25 +7806,17 @@ private enum RotorFSServiceTests {
                 }.count
         }
 
-        let descriptors = try FileManager.default.contentsOfDirectory(
-            atPath: "/dev/fd").count
+        let unserved = onFolder()
         let unpolled = try serve()
         for _ in 0..<3 {
             try check(unpolled.maintain() == 0, "a maintain pass with no poll")
         }
-        // Once a line logged after the passes is in the store, so is every
-        // line they logged.
-        let passed = "hosted-share-watch-passed-\(UUID().uuidString)"
-        RotorFSLog.nativeRDMA.info("\(passed, privacy: .public)")
-        try waitUntil("the log store to hold the line after the passes") {
-            lines().contains(passed)
-        }
-        try check(streams() == 0, "no stream runs before a client polls")
+        try check(unpolled.watchStreamsStarted == 0, "no stream runs before a client polls")
+        try check(onFolder() > unserved, "the unpolled server holds the folder")
         try check(unpolled.destroy() == 0, "the server stops its watch, then its threads")
         try check(
-            FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count ==
-                descriptors,
-            "the server and its watch close every descriptor they opened")
+            onFolder() == unserved,
+            "the server and its watch close every descriptor they opened on the folder")
 
         let (serverIdentity, serverFingerprint) = try inMemoryTLSIdentity()
         let (clientIdentity, clientFingerprint) = try inMemoryTLSIdentity()
@@ -7443,12 +7831,15 @@ private enum RotorFSServiceTests {
         // A failed check stops the server before its sockets close.
         var serving = true
         defer { if serving { _ = server.destroy() } }
+        // The session's connect, accept, records and replies are sure to
+        // come; the guard only ends a hang.
+        let guardMilliseconds = Int32(testEventGuardSeconds * 1000)
         let client = try RotorFSTLSChannel.connect(
             host: "127.0.0.1", port: listener.port, identity: clientIdentity,
-            expectedPeer: serverFingerprint, timeoutMilliseconds: 5000)
+            expectedPeer: serverFingerprint, timeoutMilliseconds: guardMilliseconds)
         defer { client.cancel() }
         let channel = RotorFSTLSChannels.retainedHandle(
-            try listener.accept(timeoutMilliseconds: 5000))
+            try listener.accept(timeoutMilliseconds: guardMilliseconds))
         guard server.accept(channel) == 0 else {
             Unmanaged<RotorFSTLSChannel>.fromOpaque(channel).release()
             throw TestFailure(description: "the server refused the trusted channel")
@@ -7456,7 +7847,7 @@ private enum RotorFSServiceTests {
         func send(_ bytes: [UInt8]) throws {
             try check(
                 bytes.withUnsafeBytes {
-                    client.write($0.baseAddress!, count: $0.count, timeoutMilliseconds: 5000)
+                    client.write($0.baseAddress!, count: $0.count, timeoutMilliseconds: guardMilliseconds)
                 } == 0,
                 "the client's record is sent")
         }
@@ -7467,7 +7858,7 @@ private enum RotorFSServiceTests {
                 let got = bytes.withUnsafeMutableBytes {
                     client.read(
                         into: $0.baseAddress! + received, count: count - received,
-                        timeoutMilliseconds: 5000)
+                        timeoutMilliseconds: guardMilliseconds)
                 }
                 guard got > 0 else {
                     throw TestFailure(description: "the server's record was cut short")
@@ -7549,7 +7940,7 @@ private enum RotorFSServiceTests {
             dormant.reset && dormant.entries.isEmpty,
             "a poll before any stream runs answers Reset")
         try check(server.maintain() == 0, "the maintain pass after the poll")
-        try waitUntil("the stream the maintain pass after a poll starts") { streams() == 1 }
+        try check(server.watchStreamsStarted == 1, "the maintain pass after a poll starts a stream")
         let started = try poll(dormant.journal, dormant.cursor)
         try check(
             started.reset && started.journal == dormant.journal &&
@@ -7585,15 +7976,19 @@ private enum RotorFSServiceTests {
                 Entry(inode: directory.st_ino, flags: UInt32(TLShareChangeGone), name: "new")) == true
         }
         try FileManager.default.moveItem(at: folder, to: moved)
-        try waitUntil("a maintain pass to restart the moved folder's watch") {
-            server.maintain() == 0 && streams() >= 2
-        }
-        try check(streams() == 2, "the folder's move starts one new stream")
+        try waitUntil("the stream to report the folder's move") { server.watchMoveReported }
+        try check(
+            server.maintain() == 0 && server.watchStreamsStarted == 2,
+            "the maintain pass after the folder's move starts one new stream")
+        // That pass cleared the old stream's report once the stream had
+        // stopped, so only the new stream can report this move.
         try FileManager.default.moveItem(at: moved, to: movedAgain)
-        try waitUntil("a maintain pass to restart the watch at the new path") {
-            server.maintain() == 0 && streams() >= 3
+        try waitUntil("the new stream to report the folder's next move") {
+            server.watchMoveReported
         }
-        try check(streams() == 3, "the new stream reports the folder's next move")
+        try check(
+            server.maintain() == 0 && server.watchStreamsStarted == 3,
+            "the maintain pass after the next move starts the watch at the new path")
         try check(onFolder() > unwatched, "the server and its watch hold the folder")
         serving = false
         try check(server.destroy() == 0, "the server stops its watch, then its threads")
@@ -7683,14 +8078,17 @@ private enum RotorFSServiceTests {
         let listener = try RotorFSTLSListener(
             address: "127.0.0.1", port: 0, identity: serverIdentity)
         defer { listener.cancel() }
+        // The session's connect, accept, records, replies and Finish are
+        // sure to come; the guard only ends a hang.
+        let guardMilliseconds = Int32(testEventGuardSeconds * 1000)
         let client = try RotorFSTLSChannel.connect(
             host: "127.0.0.1", port: listener.port, identity: clientIdentity,
-            expectedPeer: serverFingerprint, timeoutMilliseconds: 5000)
+            expectedPeer: serverFingerprint, timeoutMilliseconds: guardMilliseconds)
         defer { client.cancel() }
         weak var released: RotorFSTLSChannel?
         let channel: UnsafeMutableRawPointer
         do {
-            let accepted = try listener.accept(timeoutMilliseconds: 5000)
+            let accepted = try listener.accept(timeoutMilliseconds: guardMilliseconds)
             released = accepted
             channel = RotorFSTLSChannels.retainedHandle(accepted)
         }
@@ -7701,7 +8099,7 @@ private enum RotorFSServiceTests {
                 fingerprint: clientFingerprint.rawValue, link: nil,
                 send: { bytes in
                     bytes.withUnsafeBytes {
-                        client.write($0.baseAddress!, count: $0.count, timeoutMilliseconds: 5000)
+                        client.write($0.baseAddress!, count: $0.count, timeoutMilliseconds: guardMilliseconds)
                     } == 0
                 },
                 receive: { count in
@@ -7711,7 +8109,7 @@ private enum RotorFSServiceTests {
                         let got = bytes.withUnsafeMutableBytes {
                             client.read(
                                 into: $0.baseAddress! + received, count: count - received,
-                                timeoutMilliseconds: 5000)
+                                timeoutMilliseconds: guardMilliseconds)
                         }
                         guard got > 0 else { break }
                         received += got
@@ -7719,7 +8117,7 @@ private enum RotorFSServiceTests {
                     return Array(bytes[0..<received])
                 },
                 close: {
-                    _ = client.finish(timeoutMilliseconds: 3000)
+                    _ = client.finish(timeoutMilliseconds: guardMilliseconds)
                     client.cancel()
                 },
                 released: { released == nil }))
@@ -8189,19 +8587,28 @@ private enum RotorFSServiceTests {
             }
         }
         final class Box<Value>: @unchecked Sendable {
-            private let lock = NSLock()
+            private let condition = NSCondition()
             private var values: [Value] = []
 
-            func append(_ value: Value) { lock.withLock { values.append(value) } }
-            var all: [Value] { lock.withLock { values } }
-
-            /// Replies arrive off the presenter's thread.
-            func awaiting(_ count: Int) -> [Value] {
-                let deadline = Date().addingTimeInterval(5)
-                while all.count < count, Date() < deadline {
-                    Thread.sleep(forTimeInterval: 0.01)
+            func append(_ value: Value) {
+                condition.withLock {
+                    values.append(value)
+                    condition.broadcast()
                 }
-                return all
+            }
+            var all: [Value] { condition.withLock { values } }
+
+            /// Replies arrive off the presenter's thread: each one wakes
+            /// this wait, and the guard only ends a wait for a reply that
+            /// never comes.
+            func awaiting(_ count: Int) -> [Value] {
+                let deadline = Date(
+                    timeIntervalSinceNow: TimeInterval(testEventGuardSeconds))
+                condition.lock()
+                defer { condition.unlock() }
+                while values.count < count,
+                      condition.wait(until: deadline) {}
+                return values
             }
         }
         let panels = Box<Panel>()
@@ -8413,13 +8820,18 @@ private enum RotorFSServiceTests {
 
     /// The RDMA helper's bounded modes hosted on Agent threads through the
     /// Swift helper host: a command the helper cannot run is refused before
-    /// a thread starts, a mode that fails ends with the helper's failure
-    /// text and no records, and a stop request ends a waiting mode. Where a
-    /// mode fails depends on the host's Keychain and network, so each check
-    /// accepts every place it can fail, and the waiting mode is only
-    /// reached on a host whose Keychain lets it listen.
+    /// a thread starts, a mode that fails ends on its own with the helper's
+    /// failure text and no records, and a stop request ends a run before
+    /// its deadline. Where a mode fails depends on the host's Keychain and
+    /// network, so each check accepts every place it can fail. The stop is
+    /// raised before the run first looks, so it lands before the mode can
+    /// wait for a peer, which it does only on a host whose Keychain lets it
+    /// listen.
     private static func verifyHostedHelper() throws {
         let challenge = String(repeating: "a", count: 64)
+        let identityRefusal = TLIdentityError.securityFailure(
+            TLIdentityError.missingAccessGroup.localizedDescription)
+            .localizedDescription
         func proof(
             _ mode: RotorFSPeerProofHelperMode, address: String, port: UInt16
         ) -> RotorFSHelperCommand {
@@ -8445,36 +8857,48 @@ private enum RotorFSServiceTests {
                 "challenge must contain exactly 64 hexadecimal digits",
             "a hosted helper refuses a command it cannot run before it starts: \(refusedMode)")
 
-        let started = Date()
         let refused = try RotorFSHostedHelper.run(
             proof(.client, address: "127.0.0.1", port: 1),
-            timeout: 30, stopRequested: { false })
+            timeout: TimeInterval(testEventGuardSeconds),
+            stopRequested: { false })
         // In this unsigned test process the mode fails before it connects,
         // at the Keychain identity; on a host with one it fails at the
         // closed port. Either way the failure carries the helper's text.
         try check(
             refused.status == 1 && !refused.failure.isEmpty &&
                 !refused.stopped && !refused.timedOut &&
-                refused.output.isEmpty &&
-                Date().timeIntervalSince(started) < 15,
+                refused.output.isEmpty,
             "a hosted proof client that cannot run fails with the helper's failure text: \(refused.failure)")
 
-        let stopRaised = Mutex(false)
-        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(300)) {
-            stopRaised.withLock { $0 = true }
+        // The server loads the identity first too. Where the client failed
+        // at it, the server fails there as well and ends on its own, so it
+        // runs with no stop. Where the identity loads, the server would
+        // listen and wait for a peer, so it runs only with the stop below.
+        if refused.failure == identityRefusal {
+            let unstopped = try RotorFSHostedHelper.run(
+                proof(.server, address: "127.0.0.1", port: 0),
+                timeout: TimeInterval(testEventGuardSeconds),
+                stopRequested: { false })
+            try check(
+                unstopped.status == 1 &&
+                    unstopped.failure == identityRefusal &&
+                    !unstopped.stopped && !unstopped.timedOut &&
+                    unstopped.output.isEmpty,
+                "a hosted proof server with no identity fails at it with the helper's text and no records, before its deadline: \(unstopped.failure); timed out: \(unstopped.timedOut)")
         }
-        let stopStarted = Date()
+
+        // The stop is raised before the run first looks, so the run is
+        // stopped whether the mode then fails at its identity or listens,
+        // and ends with the helper's text: the identity's failure, or the
+        // stop's.
         let server = try RotorFSHostedHelper.run(
             proof(.server, address: "127.0.0.1", port: 0),
-            timeout: 30,
-            stopRequested: {
-                stopRaised.withLock { $0 }
-            })
+            timeout: TimeInterval(testEventGuardSeconds),
+            stopRequested: { true })
         try check(
-            Date().timeIntervalSince(stopStarted) < 10 &&
-                server.status == 1 &&
-                (server.stopped || !server.failure.isEmpty),
-            "a hosted proof server that is stopped, or cannot listen, ends promptly with the helper's text: \(server.failure)")
+            server.stopped && !server.timedOut && server.status == 1 &&
+                !server.failure.isEmpty,
+            "a hosted proof server that is stopped ends before its deadline with the helper's text: \(server.failure)")
         if server.stopped, !server.output.isEmpty {
             let text = String(decoding: server.output, as: UTF8.self)
             try check(
@@ -8496,12 +8920,18 @@ private enum RotorFSServiceTests {
             "Contents/MacOS", isDirectory: true)
         let resources = application.appendingPathComponent(
             "Contents/Resources", isDirectory: true)
-        // Gates and markers stay out of the bundle: a write into an
-        // application bundle within milliseconds of an executable inside
-        // it being spawned fails with EPERM and stalls that executable.
+        // Gates, markers, the inventory the Agent reads and the telemetry
+        // page the session rewrites stay out of the bundle, which nothing
+        // writes after its first spawn: a write into an application bundle
+        // within milliseconds of an executable inside it being spawned
+        // fails with EPERM and stalls that executable.
         let control = root.appendingPathComponent("hosted-connection-control")
         try fileManager.createDirectory(
             at: control, withIntermediateDirectories: true)
+        let inventory = root.appendingPathComponent(
+            "hosted-connection-inventory")
+        try fileManager.createDirectory(
+            at: inventory, withIntermediateDirectories: true)
         setenv("ROTORFS_TEST_HOSTED_CONTROL_DIR", control.path, 1)
         defer { unsetenv("ROTORFS_TEST_HOSTED_CONTROL_DIR") }
         let mockURL = executableDirectory.appendingPathComponent("rotorfs")
@@ -8514,26 +8944,26 @@ private enum RotorFSServiceTests {
             [.posixPermissions: 0o700], ofItemAtPath: mockURL.path)
 
         try write([RotorFSShareRecord](),
-                  to: resources.appendingPathComponent("shares.json"))
+                  to: inventory.appendingPathComponent("shares.json"))
         try write([connection],
-                  to: resources.appendingPathComponent("connections.json"))
+                  to: inventory.appendingPathComponent("connections.json"))
         try write(
             RotorFSIdentityStatus(
                 status: "configured",
                 fingerprint: String(repeating: "d", count: 64), detail: nil),
-            to: resources.appendingPathComponent("identity.json"))
+            to: inventory.appendingPathComponent("identity.json"))
         try write([RotorFSTrustedPeer](),
-                  to: resources.appendingPathComponent("peers.json"))
+                  to: inventory.appendingPathComponent("peers.json"))
         try write(
             RotorFSReadiness(
                 result: "pass", bridgeAddress: "169.254.20.1",
                 rdmaDevice: "rdma0", identityStatus: "configured",
                 discoveryAvailable: true, issues: []),
-            to: resources.appendingPathComponent("check.json"))
+            to: inventory.appendingPathComponent("check.json"))
 
         let sessionID = UUID(
             uuidString: "13572468-2468-1357-2468-135724681357")!
-        let telemetryURL = resources.appendingPathComponent("telemetry")
+        let telemetryURL = control.appendingPathComponent("telemetry")
         try telemetryPage(
             sessionID: sessionID, read: 45_000, written: 91_000
         ).write(to: telemetryURL)
@@ -8591,12 +9021,17 @@ private enum RotorFSServiceTests {
                 mockURL: mockURL, fromResources: true),
             hostedConnectionLauncher: hostedLauncher,
             hostedPeerControlLauncher: RotorFSTestHostedPeerControlLauncher(),
-            inventoryProvider: RotorFSTestInventoryProvider(resources: resources),
+            inventoryProvider: RotorFSTestInventoryProvider(resources: inventory),
             connectionExactMountInspector: { _ in .absent },
                 monotonicClock: observationClock.read)
         // The handoff below holds an inventory call open while the session
         // ends.
         supervisor.inventoryTimeoutOverride = heldInventoryDeadline
+        // Each session's exit report is on the supervisor queue once its
+        // enqueue is counted here, so a supervisor call made after the
+        // count runs after the exit report.
+        let exitsEnqueued = RotorFSTestCounter()
+        supervisor.runtimeExitEnqueueTestObserver = { exitsEnqueued.add(1) }
         defer {
             releaseTestFIFO(connectionGate, timeout: .nanoseconds(0))
             releaseTestFIFO(launchHold, timeout: .nanoseconds(0))
@@ -8634,7 +9069,9 @@ private enum RotorFSServiceTests {
             errno = 0
             return Darwin.kill(earlyExitPID!, 0) == -1 && errno == ESRCH
         }
-        Thread.sleep(forTimeInterval: 0.1)
+        try waitUntil("the early exit reaches the supervisor queue") {
+            exitsEnqueued.value == 1
+        }
         try check(
             supervisor.status().status.connections[0].state == .starting,
             "an exit before admission is held until the launch is admitted")
@@ -8693,6 +9130,17 @@ private enum RotorFSServiceTests {
         try waitUntil("the hosted shortest-session process exits") {
             errno = 0
             return Darwin.kill(exitedPID!, 0) == -1 && errno == ESRCH
+        }
+        // The clock moves only once the session's history has read it:
+        // each line on the channel as its handler read it, up to the end
+        // of the stream, which clears the handler, and the exit as its
+        // report was enqueued.
+        try waitUntil("the shortest session's channel is read to its end") {
+            hostedLauncher.latestHandle?.channelHandle.readabilityHandler ==
+                nil
+        }
+        try waitUntil("the shortest session's exit reaches the supervisor queue") {
+            exitsEnqueued.value == 2
         }
         observationClock.set(delayedProcessing)
         // The supervisor queue is still held by the inventory gate, so no
@@ -8770,9 +9218,13 @@ private enum RotorFSServiceTests {
             errno = 0
             return Darwin.kill(retiredPID!, 0) == -1 && errno == ESRCH
         }
-        Thread.sleep(forTimeInterval: 0.1)
+        // The reload below runs on the supervisor queue after the exit
+        // report, which records the exit for the held launch.
+        try waitUntil("the retired session's exit reaches the supervisor queue") {
+            exitsEnqueued.value == 3
+        }
         try write([RotorFSConnectionRecord](),
-                  to: resources.appendingPathComponent("connections.json"))
+                  to: inventory.appendingPathComponent("connections.json"))
         reply = supervisor.reload()
         try check(reply.success,
                   "reload removes the connection whose launch is held: " +
@@ -8783,7 +9235,7 @@ private enum RotorFSServiceTests {
             supervisor.status().status.connections.isEmpty
         }
         try write([connection],
-                  to: resources.appendingPathComponent("connections.json"))
+                  to: inventory.appendingPathComponent("connections.json"))
         reply = supervisor.reload()
         try check(
             reply.success && reply.status.connections.count == 1 &&
@@ -8804,25 +9256,49 @@ private enum RotorFSServiceTests {
         try waitUntil("the held launch starts its session before shutdown") {
             fileManager.fileExists(atPath: launchHoldStarted.path)
         }
+        // The launcher made this handle before it ran the session and
+        // reached its hold.
+        guard let heldSession = hostedLauncher.latestHandle else {
+            throw TestFailure(
+                description: "Failed: the held launch has a session handle")
+        }
+        // Shutdown waits for the launch until the test releases it, not
+        // for its budget: the release comes once shutdown holds the
+        // launch, however long that takes.
+        supervisor.hostedConnectionShutdownBudgetOverride =
+            .seconds(testEventGuardSeconds)
+        let sessionEndedAtReturn = Mutex(false)
         let shutdownFinished = DispatchGroup()
         shutdownFinished.enter()
-        // Shutdown gives its sessions one budget, so a shutdown that
-        // collected the session it waited for returns before it is spent.
-        let shutdownDeadline = DispatchTime.now() +
-            RotorFSShareSupervisor.hostedConnectionShutdownBudget
         DispatchQueue.global().async {
             supervisor.shutdown()
+            sessionEndedAtReturn.withLock { $0 = heldSession.hasExited }
             shutdownFinished.leave()
         }
-        try check(
-            shutdownFinished.wait(timeout: .now() + .milliseconds(500)) ==
-                .timedOut,
-            "shutdown returned while a hosted launch was still in flight")
+        // Shutdown takes the launches in flight in the same step on the
+        // supervisor queue that asks their connections to stop, so the
+        // launch is released only once shutdown holds it.
+        try waitUntil("shutdown asks the connection whose launch is held to stop") {
+            supervisor.status().status.connections.first.map {
+                $0.state != .starting
+            } == true
+        }
         try check(releaseTestFIFO(launchHold),
                   "release the held launch after its reader arrives")
         try check(
-            shutdownFinished.wait(timeout: shutdownDeadline) == .success,
-            "shutdown did not stop and collect the session its launch produced within its budget")
+            shutdownFinished.wait(timeout: .now() + testEventGuard) ==
+                .success,
+            "shutdown did not return once the launch it waited for was released")
+        // While the supervisor lives, only shutdown waits for a connection
+        // session's exit, and it can reach the session only through the
+        // launch it waited for: the recorded wait and the exit seen as it
+        // returned prove it did not return while the launch was in flight.
+        try check(
+            !heldSession.lifecycleSnapshot.deadlines.isEmpty,
+            "shutdown did not wait for the session of the launch it held, or its \(testEventGuardSeconds)-second budget ran out before the launch produced the session")
+        try check(
+            sessionEndedAtReturn.withLock { $0 },
+            "shutdown returned while a hosted launch was still in flight: its session had not exited")
         try check(
             !hostedLauncher.killSession(for: connection.id),
             "the session launched during shutdown outlived shutdown")
@@ -8869,8 +9345,8 @@ private enum RotorFSServiceTests {
             peerHandle.holdsStopRequests = false
             connectionHandle.requestStop()
             peerHandle.requestStop()
-            _ = connectionHandle.waitForExit(until: .now() + .seconds(2))
-            _ = peerHandle.waitForExit(until: .now() + .seconds(2))
+            _ = connectionHandle.waitForExit(until: .now() + testEventGuard)
+            _ = peerHandle.waitForExit(until: .now() + testEventGuard)
         }
 
         // The two handles report a timed-out wait without spending the
@@ -8900,7 +9376,7 @@ private enum RotorFSServiceTests {
                     !connectionHandle.lifecycleSnapshot.finished &&
                     !peerHandle.lifecycleSnapshot.finished,
                   "a timed-out shutdown keeps both exact owners until observed exit")
-        try check(connectionHandle.stopObserved.wait(timeout: .now() + .seconds(5)) == .success,
+        try check(connectionHandle.stopObserved.wait(timeout: .now() + testEventGuard) == .success,
                   "shutdown requested the held connection stop")
 
         // The peer exits after shutdown already returned. Its exit still
@@ -8919,8 +9395,7 @@ private enum RotorFSServiceTests {
         // initial stop deadline instead of waiting for the production 35 s.
         // Semaphores observe stop requests; no polling drives the retry.
         try check(connectionHandle.stopObserved.wait(timeout:
-                    .now() + stopTimeout + 5) ==
-                    .success,
+                    .now() + testEventGuard) == .success,
                   "ownership-unconfirmed connection receives its first backed-off stop")
         let firstRetry = connectionHandle.lifecycleSnapshot.stops
         try check(firstRetry.count >= initialStopIndex + 2 &&
@@ -8942,9 +9417,9 @@ private enum RotorFSServiceTests {
             _ = supervisor.status()
             statusFinished.signal()
         }
-        try check(statusFinished.wait(timeout: .now() + .seconds(5)) == .success,
+        try check(statusFinished.wait(timeout: .now() + testEventGuard) == .success,
                   "ownership retry leaves the supervisor queue available")
-        try check(connectionHandle.stopObserved.wait(timeout: .now() + .seconds(5)) ==
+        try check(connectionHandle.stopObserved.wait(timeout: .now() + testEventGuard) ==
                     .success,
                   "the held connection receives its second backed-off stop")
         let secondRetry = connectionHandle.lifecycleSnapshot.stops
@@ -9048,6 +9523,16 @@ private enum RotorFSServiceTests {
         // The activation below holds an inventory call open while the
         // share session ends.
         supervisor.inventoryTimeoutOverride = heldInventoryDeadline
+        // The failed share's retry is taken, so the share stays failed
+        // however long the checks below take.
+        let shareRetries = RotorFSTestSupervisorTimers {
+            $0 == .shareRetry && $1 == share.id
+        }
+        supervisor.timerTestScheduler = shareRetries.scheduler
+        let shareExitsEnqueued = DispatchSemaphore(value: 0)
+        supervisor.shareExitEnqueueTestObserver = {
+            shareExitsEnqueued.signal()
+        }
         var shareReleaseDescriptor: Int32 = -1
         defer {
             if shareReleaseDescriptor >= 0 {
@@ -9096,9 +9581,15 @@ private enum RotorFSServiceTests {
             errno = 0
             return Darwin.kill(exitedPID!, 0) == -1 && errno == ESRCH
         }
-        try waitUntil("share terminal callback records observation time") {
-            observationClock.readCount >= readsBeforeShare + 1
-        }
+        // The exit callback reads the clock and then enqueues the exit
+        // behind the held activation.
+        try check(
+            shareExitsEnqueued.wait(timeout: .now() + testEventGuard) ==
+                .success,
+            "the share's exit is enqueued on the supervisor queue within \(testEventGuardSeconds) seconds")
+        try check(
+            observationClock.readCount >= readsBeforeShare + 1,
+            "share terminal callback records observation time")
         observationClock.set(delayedProcessing)
         try check(
             activateFinished.wait(timeout: .now()) == .timedOut,
@@ -9117,6 +9608,9 @@ private enum RotorFSServiceTests {
                 status.share.desiredState == .running &&
                 status.detail?.contains("exited unexpectedly") == true,
             "pre-handoff share EOF reaches cleanup and retry state")
+        try check(
+            shareRetries.delays(.shareRetry) == [1],
+            "pre-handoff share EOF schedules the share's first retry: \(shareRetries.delays(.shareRetry))")
 
         let performance = supervisor.performance()
         try check(
@@ -9124,6 +9618,8 @@ private enum RotorFSServiceTests {
                 performance.counters.isEmpty,
             "a share that exits before final authorization must not publish telemetry")
 
+        supervisor.timerTestScheduler = nil
+        supervisor.shareExitEnqueueTestObserver = nil
         supervisor.shutdown()
         unsetenv("ROTORFS_TEST_HOSTED_BLOCK_COMMAND")
         unsetenv("ROTORFS_TEST_HOSTED_BLOCK_STARTED")
@@ -9166,6 +9662,14 @@ private enum RotorFSServiceTests {
             inventoryProvider: RotorFSTestInventoryProvider(resources: resources),
                 connectionExactMountInspector: testExactMountIsPresent)
         defer { controlSupervisor.shutdown() }
+        // The share's control channel ends before the deadline does, so
+        // the reply below can tell an EOF from a timeout however slowly
+        // the EOF comes.
+        controlSupervisor.peerControlTimeoutOverride =
+            TimeInterval(testEventGuardSeconds)
+        // The share the disconnect stops on that EOF is sure to exit.
+        controlSupervisor.shareTransitionTimeoutOverride =
+            TimeInterval(testEventGuardSeconds)
         let controlActivation = controlSupervisor.activate()
         try check(controlActivation.success,
                   "control EOF supervisor activates")
@@ -9911,9 +10415,11 @@ private enum RotorFSServiceTests {
         let automatic = RotorFSTestAutomaticReconnectFixture()
         let connectionLauncher = RotorFSTestHostedConnectionLauncher(
             mockURL: mockURL)
-        // The first two rungs leave the test time to set up what the
-        // attempt will meet; the third is long enough that only an
-        // interface change can start the attempt after it.
+        // The test fires the rungs and the banner's hold itself, so each
+        // attempt meets what the test set up for it. The third rung is
+        // ten minutes away, so only an interface change starts the attempt
+        // after it; the test fires it only where it checks that nothing
+        // reconnects.
         let supervisor = RotorFSShareSupervisor(
             hostedShareLauncher: RotorFSTestHostedShareLauncher(
                 mockURL: mockURL),
@@ -9933,6 +10439,14 @@ private enum RotorFSServiceTests {
                 flapWindowSeconds: 600),
             interfaceChangeWatcherFactory: automatic.factory)
         defer { supervisor.shutdown() }
+        let timers = RotorFSTestSupervisorTimers { _, itemID in
+            itemID == connection.id
+        }
+        supervisor.timerTestScheduler = timers.scheduler
+        // The disconnect below waits for a session the test holds until it
+        // has seen the disconnect stop it, so its end is sure to come.
+        supervisor.peerConnectionStopTimeoutOverride =
+            TimeInterval(testEventGuardSeconds)
         try check(supervisor.activate().success,
                   "activate the automatic reconnect fixture")
         let itemID = connection.id.uuidString.lowercased()
@@ -9953,8 +10467,8 @@ private enum RotorFSServiceTests {
                     status.connection.mounted &&
                     status.interruption?.mountOutcome == .exactPresent
             }
-            // Before the first rung runs out: the attempt must not meet a
-            // session that interrupts itself again.
+            // Before the test fires the first rung: the attempt must not
+            // meet a session that interrupts itself again.
             unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
             guard let interruption = supervisor.status().status
                 .connections[0].interruption else {
@@ -9981,6 +10495,19 @@ private enum RotorFSServiceTests {
                     .processIdentifier == nil
             }
         }
+        // A check that nothing reconnects the volume reads the status
+        // first, behind the interface change the watcher queued, which may
+        // set a rung. Then it fires every rung and hold taken, and those
+        // they set in turn, and reads the status behind them: whatever
+        // they would start has then started.
+        func runTheTimersOut() -> RotorFSServiceConnectionStatus {
+            _ = supervisor.status()
+            for _ in 0..<3 {
+                guard timers.fireAll() > 0 else { break }
+                _ = supervisor.status()
+            }
+            return supervisor.status().status.connections[0]
+        }
 
         // Attempts that fail: the banner the interruption held goes out
         // with the first, and the ladder goes on to the next rung.
@@ -9989,6 +10516,10 @@ private enum RotorFSServiceTests {
         try check(
             interruptions.snapshot.isEmpty,
             "the interruption's banner waits for the first automatic attempt")
+        try checkDelays(timers, .heldBanner, [30],
+                        "the interruption holds its banner for its deadline")
+        try fire(timers, .reconnectRung, after: 1,
+                 "the failing ladder's first rung")
         try waitUntil("the first automatic attempt fails and posts the banner") {
             (try? launches("reconnect")) == 1 &&
                 interruptions.snapshot.count == 1
@@ -9998,6 +10529,8 @@ private enum RotorFSServiceTests {
                 interruptions.snapshot.first?.resumable == true &&
                 interruptions.snapshot.first?.reconnectsAutomatically == true,
             "the held banner is the interruption's own and says RotorFS keeps trying")
+        try fire(timers, .reconnectRung, after: 1.5,
+                 "the failing ladder's second rung")
         try waitUntil("the ladder starts its second attempt") {
             (try? launches("reconnect")) == 2 &&
                 supervisor.status().status.connections[0]
@@ -10010,12 +10543,16 @@ private enum RotorFSServiceTests {
                 between?.reconnectsAutomatically == true &&
                 interruptions.snapshot.count == 1,
             "a second failed attempt keeps the interruption, still says RotorFS keeps trying, and posts no second banner")
+        try checkDelays(timers, .reconnectRung, [1, 1.5, 600],
+                        "the ladder's rungs")
 
         // The third rung is ten minutes away. A link coming up starts the
         // ladder again after the settle wait, and this attempt takes.
         unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_RESUME_FAIL")
         try check(automatic.interfaceChanged(),
                   "the ladder started an interface watcher")
+        try fire(timers, .reconnectRung, after: 0.1,
+                 "the settle wait after the link came up")
         try waitUntil("the interface change brings the volume back") {
             let status = supervisor.status().status.connections[0]
             return status.state == .running &&
@@ -10030,6 +10567,8 @@ private enum RotorFSServiceTests {
 
         // An attempt that takes at once: no banner at all.
         _ = try interrupt("that comes back at once")
+        try fire(timers, .reconnectRung, after: 1,
+                 "the first rung of the ladder that takes at once")
         try waitUntil("the first automatic attempt brings the volume back") {
             let status = supervisor.status().status.connections[0]
             return status.state == .running &&
@@ -10048,6 +10587,8 @@ private enum RotorFSServiceTests {
         // ladder's do, from the bottom rung.
         let flapping = try interrupt("that drops again")
         setenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL", "true", 1)
+        try fire(timers, .reconnectRung, after: 1,
+                 "the first rung of the ladder that drops again")
         try waitUntil("the resumed volume drops again and its banner goes out at once") {
             let status = supervisor.status().status.connections[0]
             return status.interruption.map {
@@ -10065,6 +10606,8 @@ private enum RotorFSServiceTests {
                 interruptions.snapshot.last?.reconnectsAutomatically == true &&
                 (try launches("reconnect")) == 5,
             "the banner is the second drop's, says RotorFS keeps trying, and the first drop's was never posted")
+        try fire(timers, .reconnectRung, after: 1,
+                 "the first rung of the second drop's ladder")
         try waitUntil("the second drop's ladder starts its attempt") {
             (try? launches("reconnect")) == 6
         }
@@ -10086,6 +10629,8 @@ private enum RotorFSServiceTests {
         // table reads again and the attempt takes.
         let unreadable = try interrupt("under an unreadable mount table")
         inspection.set(.unavailable("The mount table could not be read."))
+        try fire(timers, .reconnectRung, after: 1,
+                 "the first rung under the unreadable table")
         try waitUntil("the attempt under an unreadable table is refused and posts the banner") {
             interruptions.snapshot.count == 3
         }
@@ -10094,6 +10639,8 @@ private enum RotorFSServiceTests {
                 (try launches("reconnect")) == 6,
             "the refused attempt started no session")
         inspection.set(.present("/Volumes/Test"))
+        try fire(timers, .reconnectRung, after: 1.5,
+                 "the rung after the refusal")
         try waitUntil("the next rung brings the volume back") {
             let status = supervisor.status().status.connections[0]
             return status.state == .running &&
@@ -10145,7 +10692,7 @@ private enum RotorFSServiceTests {
             FileManager.default.createFile(atPath: hold.path, contents: Data()),
             "release the held interruption report")
         try check(
-            disconnected.wait(timeout: .now() + 30) == .success &&
+            disconnected.wait(timeout: .now() + testEventGuard) == .success &&
                 disconnectReply.value?.success == true,
             "the disconnect returns once the session has ended")
         try waitUntil("the late interruption is recorded and posted") {
@@ -10156,11 +10703,16 @@ private enum RotorFSServiceTests {
                 interruptions.snapshot.count == 4
         }
         // Past the first two rungs and a link coming up.
+        let disconnectedState = supervisor.status().status.connections[0]
         try check(automatic.interfaceChanged(),
                   "report a link coming up after the disconnect")
-        usleep(3_000_000)
+        let afterDisconnect = runTheTimersOut()
         try check(
-            try launches("reconnect") == 7 &&
+            afterDisconnect.state == disconnectedState.state &&
+                afterDisconnect.processIdentifier == nil &&
+                afterDisconnect.interruption?.eventID ==
+                    disconnectedState.interruption?.eventID &&
+                (try launches("reconnect")) == 7 &&
                 (try launches("connection")) == 5,
             "nothing reconnects a volume whose Mac the person disconnected")
         inspection.set(.absent)
@@ -10176,8 +10728,7 @@ private enum RotorFSServiceTests {
         // reconnects on its own: not the ladder's first two rungs, and not
         // a link coming up. The session lingers after its report until the
         // test lets it end, and the ladder's rungs are scheduled only once
-        // it has, so the count of the switch's reads starts before any
-        // rung can come due.
+        // it has.
         automatic.setEnabled(false)
         let switchOffRelease = container
             .appendingPathComponent("switch-off-release")
@@ -10208,6 +10759,10 @@ private enum RotorFSServiceTests {
             FileManager.default.createFile(
                 atPath: switchOffRelease.path, contents: Data()),
             "let the session interrupted with the switch off end")
+        try fire(timers, .reconnectRung, after: 1,
+                 "the switch-off ladder's first rung")
+        try fire(timers, .reconnectRung, after: 1.5,
+                 "the switch-off ladder's second rung")
         try waitUntil("the ladder's first two rungs find the switch off") {
             automatic.switchReads >= readsBeforeRungs + 2
         }
@@ -10227,6 +10782,10 @@ private enum RotorFSServiceTests {
         let readsBeforeChange = automatic.switchReads
         try check(automatic.interfaceChanged(),
                   "the watcher runs with the switch off")
+        try fire(timers, .reconnectRung, after: 0.1,
+                 "the settle wait with the switch off")
+        try fire(timers, .reconnectRung, after: 1.5,
+                 "the rung after the settle wait with the switch off")
         try waitUntil("the link's settle wait and the next rung find the switch off") {
             automatic.switchReads >= readsBeforeChange + 2
         }
@@ -10253,6 +10812,8 @@ private enum RotorFSServiceTests {
                   "the switch alone starts nothing before the ladder's next rung")
         try check(automatic.interfaceChanged(),
                   "the watcher still runs with the switch back on")
+        try fire(timers, .reconnectRung, after: 0.1,
+                 "the settle wait with the switch back on")
         try waitUntil("the module refuses the attempt for good") {
             let status = supervisor.status().status.connections[0]
             return (try? launches("reconnect")) == 8 &&
@@ -10275,9 +10836,12 @@ private enum RotorFSServiceTests {
             "a press after the refusal is refused with the eject")
         try check(automatic.interfaceChanged(),
                   "report a link coming up after the refusal")
-        usleep(1_500_000)
+        let afterRefusal = runTheTimersOut()
         try check(
-            try launches("reconnect") == 8 &&
+            afterRefusal.processIdentifier == nil &&
+                afterRefusal.interruption?.eventID == manual.eventID &&
+                afterRefusal.interruption?.resumable == false &&
+                (try launches("reconnect")) == 8 &&
                 (try launches("connection")) == 6,
             "nothing resumes a volume the module refused for good")
         inspection.set(.absent)
@@ -10315,6 +10879,8 @@ private enum RotorFSServiceTests {
         try check(
             interruptions.snapshot.count == bannersBeforeUnreported,
             "the Agent's own reading holds the banner for the first attempt")
+        try fire(timers, .reconnectRung, after: 1,
+                 "the first rung after an unreported end")
         try waitUntil("the first attempt brings the unreported volume back") {
             let status = supervisor.status().status.connections[0]
             return status.state == .running &&
@@ -10435,6 +11001,9 @@ private enum RotorFSServiceTests {
             folderPorts: folderPorts,
             folderPortHandoverSeconds: 6)
         defer { supervisor.shutdown() }
+        // The wait of a port that went off for its folders ends when its
+        // links are down, or when the test ends it, and never on the clock.
+        supervisor.folderPortHandoverTestExpiry = RotorFSAbandonedFlag()
         func turnPort(on: Bool) throws {
             RotorFSPortPreference.setAllowed(
                 on, receptacle: 1, in: UserDefaults(suiteName: portSuite))
@@ -10572,13 +11141,27 @@ private enum RotorFSServiceTests {
             FileManager.default.createFile(
                 atPath: refuseHandover.path, contents: Data()),
             "have the volume refuse the port's handover")
+        let handoverRefused = DispatchSemaphore(value: 0)
+        supervisor.connectionHandoverRefusedTestObserver = {
+            handoverRefused.signal()
+        }
         try turnPort(on: false)
         try check(portRetires.value == 5, "the links wait for the folder")
+        // The wait ends only once the supervisor has applied the folder's
+        // refusal, so the checks after it see what the refusal left.
+        try check(
+            handoverRefused.wait(timeout: .now() + testEventGuard) ==
+                .success,
+            "the folder's refusal of the port's handover reaches the supervisor within \(testEventGuardSeconds) seconds")
+        supervisor.connectionHandoverRefusedTestObserver = nil
+        supervisor.folderPortHandoverTestExpiry?.set()
         try waitUntil("the wait for a folder that did not leave ends") {
             portRetires.value == 6
         }
-        try check((try launches("reconnect")) == 3,
-                  "the folder that refused was not resumed")
+        supervisor.folderPortHandoverTestExpiry = RotorFSAbandonedFlag()
+        try check((try launches("reconnect")) == 3 &&
+                    current().state == .running,
+                  "the folder that refused was not resumed and keeps its session")
         try FileManager.default.removeItem(at: refuseHandover)
         portLinksUp.set(0)
         try turnPort(on: true)
@@ -11257,6 +11840,11 @@ private enum RotorFSServiceTests {
                 notificationHoldSeconds: 3, flapWindowSeconds: 600),
             interfaceChangeWatcherFactory: automatic.factory)
         defer { supervisor.shutdown() }
+        // The test fires the banner's hold and the settle wait itself.
+        let timers = RotorFSTestSupervisorTimers { _, itemID in
+            itemID == connection.id
+        }
+        supervisor.timerTestScheduler = timers.scheduler
         try check(supervisor.activate().success,
                   "activate the closed-window fixture")
         let itemID = connection.id.uuidString.lowercased()
@@ -11277,11 +11865,16 @@ private enum RotorFSServiceTests {
         unsetenv("ROTORFS_TEST_SERVICE_CONNECTION_TERMINAL")
         // The session has ended, so the ladder has met its closed window,
         // and the banner is still held for its deadline.
+        try checkDelays(timers, .heldBanner, [3],
+                        "the closed-window interruption holds its banner")
         try check(
             interruptions.snapshot.isEmpty &&
                 supervisor.status().status.connections[0].interruption?
-                    .reconnectsAutomatically == false,
-            "past the window the row names the press while the banner waits")
+                    .reconnectsAutomatically == false &&
+                timers.delays(.reconnectRung).isEmpty,
+            "past the window the row names the press while the banner waits, and no rung is set")
+        try fire(timers, .heldBanner, after: 3,
+                 "the held banner's deadline")
         try waitUntil("the held banner goes out at its deadline") {
             interruptions.snapshot.count == 1
         }
@@ -11291,6 +11884,8 @@ private enum RotorFSServiceTests {
             "past the window the banner names the press, and nothing was tried")
         try check(automatic.interfaceChanged(),
                   "the closed ladder still watches the interfaces")
+        try fire(timers, .reconnectRung, after: 0.1,
+                 "the settle wait after the link came up")
         try waitUntil("a link coming up brings the volume back") {
             let status = supervisor.status().status.connections[0]
             return status.state == .running &&
@@ -12896,13 +13491,15 @@ private enum RotorFSServiceTests {
                 fixture.install(.success(newerHash), validated: .success(olderHash))
             }),
         ]
-        let store = try OSLogStore(scope: .currentProcessIdentifier)
-        let start = store.position(date: Date(timeIntervalSinceNow: -1))
-        let marker = "retirement-deferrals-\(UUID().uuidString)"
-        RotorFSLog.agent.notice("\(marker, privacy: .public)")
+        // Each deferral hands the monitor's test observer the status and
+        // reason its log line carries, once as it enters the deferral.
+        let reported = Mutex<[(status: Int, reason: String)]>([])
         for (name, _, install) in deferrals {
             fixture = RetirementFixture(installed: runningHash)
             monitor = fixture.monitor(running: running)
+            monitor.deferralTestObserver = { status, reason in
+                reported.withLock { $0.append((status, reason)) }
+            }
             install()
             let delays = (0..<6).map { _ in monitor.check() }
             try check(
@@ -12911,33 +13508,16 @@ private enum RotorFSServiceTests {
                     fixture.published.isEmpty,
                 "a \(name) candidate defers with a 1 s to 15 s backoff and never closes the supervisor")
         }
-        RotorFSLog.agent.notice("\(marker, privacy: .public) end")
-        // The statuses of the lines between the markers, once the store
-        // holds the last one; the reason after each reads `<private>`
-        // unless a profile on this Mac enables private data.
-        let deferredLine = "RotorFS.app changed on disk and does not validate yet; looking again shortly: status "
-        let deadline = Date(timeIntervalSinceNow: 5)
-        var statuses: [String]?
-        while statuses == nil {
-            let lines = try store.getEntries(
-                at: start,
-                matching: NSPredicate(
-                    format: "subsystem == %@ AND category == %@",
-                    RotorFSLog.subsystem, "agent")
-            ).compactMap { ($0 as? OSLogEntryLog)?.composedMessage }
-            if let first = lines.firstIndex(of: marker),
-               let last = lines.firstIndex(of: "\(marker) end") {
-                statuses = lines[first..<last]
-                    .filter { $0.hasPrefix(deferredLine) }
-                    .map { String($0.dropFirst(deferredLine.count).prefix { $0 != " " }) }
-            } else {
-                try check(Date() < deadline, "the deferrals' end marker reaches the log store")
-                usleep(10_000)
-            }
-        }
+        let statuses = reported.withLock { $0.map(\.status) }
         try check(
-            statuses == deferrals.map { String($0.1) },
-            "each deferral logs its status public: \(statuses ?? [])")
+            statuses == deferrals.map(\.1) &&
+                reported.withLock { $0.allSatisfy { !$0.reason.isEmpty } },
+            "each deferral reports its status and a reason once: \(statuses)")
+        // The line shows the status public and the reason private.
+        try check(
+            try flattenedSource("Agent/RotorFSAgentRetirement.swift").contains(
+                #""RotorFS.app changed on disk and does not validate yet; looking again shortly: status \(status, privacy: .public) \(reason, privacy: .private)")"#),
+            "each deferral logs its status public and its reason private")
 
         // The candidate completes: the next look retires; and a file
         // event starts the backoff over after the settle delay.
@@ -13436,31 +14016,51 @@ private enum RotorFSServiceTests {
         let fixture = RetirementFixture(installed: hash)
         let monitor = fixture.monitor(running: runningAgent(
             hash: hash, root: directory, watchedPaths: [watched.path]))
+        // Each step waits for a watch to report the change it made, and
+        // then for a look after that report, which arms the watches again,
+        // so the next change meets a watch. A look the steady timer starts
+        // is never taken for a reported change.
+        let changes = RotorFSTestCounter()
+        let looks = RotorFSTestCounter()
+        let looksAtChange = RotorFSTestCounter()
+        monitor.fileChangeTestObserver = {
+            looksAtChange.set(looks.value)
+            changes.add(1)
+        }
+        monitor.lookTestObserver = { looks.add(1) }
+        func change(_ label: String, _ make: () throws -> Void) throws {
+            let before = changes.value
+            try make()
+            try waitUntil("a watch reports \(label)") {
+                changes.value > before
+            }
+            try waitUntil("\(label) is looked at and the watch armed again") {
+                looks.value > looksAtChange.value
+            }
+        }
         monitor.start()
-        try waitUntil("the monitor's first look") { fixture.reads == 1 }
+        try waitUntil("the monitor's first look") { looks.value >= 1 }
 
-        let handle = try FileHandle(forWritingTo: watched)
-        try handle.seekToEnd()
-        try handle.write(contentsOf: Data(" write".utf8))
-        try handle.close()
-        try waitUntil("a write to the executable is looked at") {
-            fixture.reads == 2
+        try change("a write to the executable") {
+            let handle = try FileHandle(forWritingTo: watched)
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data(" write".utf8))
+            try handle.close()
         }
         // Replaced by a rename, as a copy that finishes does: the old
         // file goes, and the next event comes from the new one.
-        let replacement = directory.appendingPathComponent(".RotorFSAgent.new")
-        try Data("second".utf8).write(to: replacement)
-        try check(rename(replacement.path, watched.path) == 0,
-                  "the executable is replaced by a rename")
-        try waitUntil("the replaced executable is looked at") {
-            fixture.reads == 3
+        try change("the replaced executable") {
+            let replacement = directory.appendingPathComponent(
+                ".RotorFSAgent.new")
+            try Data("second".utf8).write(to: replacement)
+            try check(rename(replacement.path, watched.path) == 0,
+                      "the executable is replaced by a rename")
         }
-        let newHandle = try FileHandle(forWritingTo: watched)
-        try newHandle.seekToEnd()
-        try newHandle.write(contentsOf: Data(" again".utf8))
-        try newHandle.close()
-        try waitUntil("the watch is armed on the new executable") {
-            fixture.reads == 4
+        try change("a write to the new executable") {
+            let handle = try FileHandle(forWritingTo: watched)
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data(" again".utf8))
+            try handle.close()
         }
         try check(fixture.fences == 0 && fixture.validations == 0,
                   "file events on an unchanged build validate and retire nothing")
@@ -13878,13 +14478,20 @@ private enum RotorFSServiceTests {
                 unsetenv("ROTORFS_TEST_SERVICE_RUNTIME_SESSIONS")
             }
         }
+        let launchHold = RotorFSTestLaunchHold()
         let supervisor = RotorFSShareSupervisor(
-            hostedShareLauncher: RotorFSTestHostedShareLauncher(mockURL: bundledMockURL),
+            hostedShareLauncher: RotorFSTestHostedShareLauncher(
+                mockURL: bundledMockURL, launchHold: launchHold),
             hostedConnectionLauncher: RotorFSTestHostedConnectionLauncher(mockURL: bundledMockURL),
             hostedPeerControlLauncher: RotorFSTestHostedPeerControlLauncher(),
             inventoryProvider: RotorFSTestInventoryProvider(),
             connectionExactMountInspector: { _ in .absent })
         defer { supervisor.shutdown() }
+        defer { launchHold.release() }
+        // The reload below waits for its share to start again, which is
+        // sure to come.
+        supervisor.shareTransitionTimeoutOverride =
+            TimeInterval(testEventGuardSeconds)
         let changes = RotorFSRetirementCounter()
         supervisor.retirementInputsChanged = { changes.increment() }
 
@@ -13928,13 +14535,19 @@ private enum RotorFSServiceTests {
                 }) == .busy(Census(localVolumes: 1)),
             "another user's RotorFS volume and other file systems do not count")
 
+        // The launch is held before it starts its server, so the census
+        // reads it in flight however fast the server would be ready.
+        launchHold.arm()
         _ = supervisor.startShare(id: listening.id)
+        try check(launchHold.waitForEntry(),
+                  "the listener's launch reaches its hold")
         guard case .busy(let launching) = supervisor.closeForRetirementIfIdle(
             mountTable: { .unavailable("fixture") }) else {
             throw TestFailure(description: "Failed: a launch in flight keeps the Agent")
         }
         try check(launching.other >= 2,
                   "a launch in flight keeps the Agent")
+        launchHold.release()
         try waitUntil("the listener reports its session") {
             let status = supervisor.status().status.shares.first {
                 $0.share.id == listening.id
@@ -14004,7 +14617,7 @@ private enum RotorFSServiceTests {
                 mountTable: { .records([]) }) == .busy(Census(other: 1)),
             "a configuration verb in flight keeps the Agent")
         try check(
-            verbAnswered.wait(timeout: .now() + 10) == .success,
+            verbAnswered.wait(timeout: .now() + testEventGuard) == .success,
             "the held configuration verb answers at its deadline")
         supervisor.inventoryTimeoutOverride = nil
         try check(
@@ -14061,7 +14674,7 @@ private enum RotorFSServiceTests {
         try check(releaseTestFIFO(accessRelease),
                   "release the share access change")
         try check(
-            accessAnswered.wait(timeout: .now() + 30) == .success &&
+            accessAnswered.wait(timeout: .now() + testEventGuard) == .success &&
                 accessSaved.withLock { $0 } == .readWrite,
             "the held share access change commits and answers")
         try waitUntil("the listener only listens again") {
@@ -14084,7 +14697,7 @@ private enum RotorFSServiceTests {
         try check(admission == .closed,
                   "an Agent with nothing in use closes for retirement")
         try check(
-            racingStartFinished.wait(timeout: .now() + .seconds(10)) == .success,
+            racingStartFinished.wait(timeout: .now() + testEventGuard) == .success,
             "the racing start finishes after the fence")
         try check(
             supervisor.status().status.shares.first {
@@ -14177,7 +14790,7 @@ private enum RotorFSServiceTests {
             abandonedAnswered.signal()
         }
         try check(
-            abandonedAnswered.wait(timeout: .now() + 10) == .success,
+            abandonedAnswered.wait(timeout: .now() + testEventGuard) == .success,
             "the queued verb answers at its deadline")
         try check(
             lingering.closeForRetirementIfIdle(
@@ -14189,7 +14802,7 @@ private enum RotorFSServiceTests {
         try check(releaseTestFIFO(lingeringRelease),
                   "release the waited-for verb")
         try check(
-            waitedAnswered.wait(timeout: .now() + 10) == .success &&
+            waitedAnswered.wait(timeout: .now() + testEventGuard) == .success &&
                 waitedCode.withLock { $0 } == "not_found",
             "a configuration verb whose caller waited answers before the close")
         try waitUntil("the abandoned verb reaches its gate") {
@@ -14339,7 +14952,7 @@ private enum RotorFSServiceTests {
             return writer >= 0
         }
         try check(
-            returned.wait(timeout: .now() + 10) == .success,
+            returned.wait(timeout: .now() + testEventGuard) == .success,
             "the inventory hook returns on its writer's open while the writer stays open")
     }
 
@@ -14347,24 +14960,28 @@ private enum RotorFSServiceTests {
         let fifo = root.appendingPathComponent("late-reader-gate")
         try check(mkfifo(fifo.path, 0o600) == 0, "create late-reader gate")
         defer { try? FileManager.default.removeItem(at: fifo) }
-        let started = DispatchSemaphore(value: 0)
+        let refused = DispatchSemaphore(value: 0)
+        let refusedOnce = RotorFSTestOneShot()
         let finished = DispatchGroup()
         let released = Mutex(false)
         finished.enter()
         DispatchQueue.global().async {
-            started.signal()
-            let result = releaseTestFIFO(fifo)
+            let result = releaseTestFIFO(fifo) {
+                if refusedOnce.claim() { refused.signal() }
+            }
             released.withLock { $0 = result }
             finished.leave()
         }
-        try check(started.wait(timeout: .now() + 2) == .success,
-                  "the FIFO release begins before the reader opens")
-        try check(finished.wait(timeout: .now() + 0.05) == .timedOut,
+        // The release has tried its open and found no reader, so it can
+        // only still be waiting.
+        try check(refused.wait(timeout: .now() + testEventGuard) == .success,
+                  "the FIFO release finds no reader before the reader opens")
+        try check(finished.wait(timeout: .now()) == .timedOut,
                   "a FIFO release cannot succeed without a reader")
         let descriptor = Darwin.open(fifo.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
         try check(descriptor >= 0, "the delayed reader pairs with its release")
         defer { Darwin.close(descriptor) }
-        try check(finished.wait(timeout: .now() + 2) == .success &&
+        try check(finished.wait(timeout: .now() + testEventGuard) == .success &&
                     released.withLock { $0 },
                   "the FIFO release waits for its delayed reader")
         var byte: UInt8 = 0
@@ -14551,7 +15168,7 @@ private enum RotorFSServiceTests {
             heldReset.append(supervisor.resetUnreadableConfiguration())
             heldResetFinished.leave()
         }
-        try check(resetStarted.wait(timeout: .now() + 10) == .success,
+        try check(resetStarted.wait(timeout: .now() + testEventGuard) == .success,
                   "the held reset reaches the configuration")
         state.resetHold = nil
         let census = supervisor.closeForRetirementIfIdle(
@@ -14560,7 +15177,7 @@ private enum RotorFSServiceTests {
         try check(census == .busy(RotorFSAgentRetirementCensus(other: 1)),
                   "a reset in flight keeps a replaced Agent, counted once")
         try check(
-            heldResetFinished.wait(timeout: .now() + 10) == .success &&
+            heldResetFinished.wait(timeout: .now() + testEventGuard) == .success &&
                 heldReset.snapshot.first?.success == true &&
                 state.resets == 6,
             "the held reset finishes")
@@ -14608,19 +15225,37 @@ private enum RotorFSServiceTests {
         }
     }
 
-    /// Polls `condition` every 20 ms for up to ten seconds. A condition
-    /// that holds returns at the next poll, so the bound is only ever
-    /// spent by a failure, and it is wide enough that a loaded host, or a
-    /// retry on the supervisor's real backoff, is not one.
+    /// Cancels a held verb as a client that goes away does: from another
+    /// thread, once the verb is in `hold`, so the stop cannot arrive
+    /// before the operation it stops has started. The counter is 1 when
+    /// the verb entered the hold first, and 0 when the hold was never
+    /// reached and the guard cancelled the verb instead.
+    private static func cancelInHold(
+        _ hold: RotorFSTestVerbHold, _ cancellation: RotorFSAbandonedFlag
+    ) -> RotorFSTestCounter {
+        let enteredFirst = RotorFSTestCounter()
+        DispatchQueue.global().async {
+            if hold.waitForEntry() { enteredFirst.set(1) }
+            cancellation.set()
+        }
+        return enteredFirst
+    }
+
+    /// Polls `condition` every 20 ms until it holds. A condition that
+    /// holds returns at the next poll, so the guard is only ever spent by
+    /// a failure, and a loaded host, or a retry on the supervisor's real
+    /// backoff, does not reach it.
     private static func waitUntil(
         _ label: String, condition: () -> Bool
     ) throws {
-        for _ in 0..<500 {
+        let deadline = DispatchTime.now() + testEventGuard
+        while true {
             if condition() { return }
+            guard DispatchTime.now() < deadline else { break }
             usleep(20_000)
         }
         throw TestFailure(
-            description: "Timed out waiting for \(label)")
+            description: "Timed out after \(testEventGuardSeconds) seconds waiting for \(label)")
     }
 
     private static func check(
@@ -14629,5 +15264,32 @@ private enum RotorFSServiceTests {
         guard try condition() else {
             throw TestFailure(description: "Failed: \(label)")
         }
+    }
+
+    /// Fires the timer of `kind` the supervisor set `delay` seconds out,
+    /// once it has.
+    private static func fire(
+        _ timers: RotorFSTestSupervisorTimers,
+        _ kind: RotorFSShareSupervisor.TimerKind, after delay: TimeInterval,
+        _ label: String
+    ) throws {
+        guard timers.fire(kind, after: delay) else {
+            throw TestFailure(
+                description: "Timed out after \(testEventGuardSeconds) seconds waiting for \(label), \(delay) s out, to be scheduled; scheduled: \(timers.delays(kind))")
+        }
+    }
+
+    /// Waits until the supervisor took no less than `count` timers of
+    /// `kind`, and checks their delays.
+    private static func checkDelays(
+        _ timers: RotorFSTestSupervisorTimers,
+        _ kind: RotorFSShareSupervisor.TimerKind, _ delays: [TimeInterval],
+        _ label: String
+    ) throws {
+        guard let scheduled = timers.delays(kind, count: delays.count) else {
+            throw TestFailure(
+                description: "Timed out after \(testEventGuardSeconds) seconds waiting for \(label): \(timers.delays(kind))")
+        }
+        try check(scheduled == delays, "\(label): \(scheduled)")
     }
 }

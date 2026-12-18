@@ -1321,9 +1321,11 @@ final class EndpointOwner: @unchecked Sendable {
     /// The capacity the queue pair was created with, which it reads back.
     var capacity: (send: UInt32, receive: UInt32) = (0, 0)
     let selections = Atomic<Int>(0)
-    /// The queue pairs created on the device, and the ones destroyed.
+    /// The queue pairs created on the device, and the ones destroyed, with
+    /// a signal as each one is destroyed, after every count of it.
     let created = Atomic<Int>(0)
     let destroyed = Atomic<Int>(0)
+    let queuePairDestroyed = DispatchSemaphore(value: 0)
     var proofReceive: UnsafeMutablePointer<UInt8>?
     var proofSendPending = false
     var proofReceivePending = false
@@ -1407,6 +1409,13 @@ final class EndpointOwner: @unchecked Sendable {
     var carriesQueuePair: Bool {
         created.load(ordering: .sequentiallyConsistent)
             != destroyed.load(ordering: .sequentiallyConsistent)
+    }
+
+    /// Waits for the device to carry no queue pair: once it does, the
+    /// executable's count of destroyed queue pairs holds its last one.
+    func awaitNoQueuePair(_ what: String, file: StaticString = #fileID, line: UInt = #line) {
+        awaitSignals(
+            queuePairDestroyed, until: { !carriesQueuePair }, what, file: file, line: line)
     }
 }
 
@@ -1626,8 +1635,11 @@ func fixtureCreateQP(
 @_cdecl("ibv_destroy_qp")
 func fixtureDestroyQP(_ qp: UnsafeMutablePointer<ibv_qp>?) -> Int32 {
     let owner = EndpointOwner.from(qp!.pointee.qp_context)
-    owner.destroyed.add(1, ordering: .sequentiallyConsistent)
+    // The executable's count first: a device that carries no queue pair
+    // has its destruction counted there too.
     queuePairsDestroyed.add(1, ordering: .sequentiallyConsistent)
+    owner.destroyed.add(1, ordering: .sequentiallyConsistent)
+    owner.queuePairDestroyed.signal()
     return released(UnsafeMutableRawPointer(qp))
 }
 

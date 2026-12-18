@@ -9,8 +9,10 @@ use std::{
 };
 
 const P: usize = TLSharePayloadBytes as usize;
-/// How long the advice worker may take before the test fails.
-const STUCK: Duration = Duration::from_secs(10);
+/// How long a test waits for work on libdispatch's global queue, the
+/// advice worker's or a fill's helpers': only a guard against a hang, as
+/// every test of the process shares that queue.
+const STUCK: Duration = Duration::from_secs(60);
 /// A device no other test's lane takes.
 const DEVICE: u64 = (1 << 32) + 9;
 
@@ -48,6 +50,9 @@ fn a_read_advises_each_message_of_its_lane_local_range() {
         "rotorfs-read-advice-messages-{}",
         std::process::id()
     ));
+    // A run killed before the remove below leaves the name, and a later
+    // process may have its ID: such a file goes first.
+    let _ = std::fs::remove_file(&path);
     let mut file = std::fs::File::options()
         .read(true)
         .write(true)
@@ -84,7 +89,10 @@ fn a_read_advises_each_message_of_its_lane_local_range() {
         };
         let deadline = Instant::now() + STUCK;
         while advice.advised() < 4 {
-            assert!(Instant::now() < deadline, "the messages were never advised");
+            assert!(
+                Instant::now() < deadline,
+                "the messages were not advised within {STUCK:?}"
+            );
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(read_advice::device(device.unwrap()).held(), 4);
@@ -156,7 +164,10 @@ fn a_helper_notifies_after_it_publishes_its_part() {
         }
         let deadline = Instant::now() + STUCK;
         while (0..DEPTH).any(|part| fill.result(part).is_none()) {
-            assert!(Instant::now() < deadline, "the parts were never prepared");
+            assert!(
+                Instant::now() < deadline,
+                "the parts were not prepared within {STUCK:?}"
+            );
             thread::sleep(Duration::from_millis(1));
         }
         drop(fill);
@@ -167,7 +178,11 @@ fn a_helper_notifies_after_it_publishes_its_part() {
         };
         let deadline = Instant::now() + STUCK;
         while *words.lock().unwrap() != expected {
-            assert!(Instant::now() < deadline, "{:?}", words.lock().unwrap());
+            assert!(
+                Instant::now() < deadline,
+                "the helpers' words were {:?}, not {expected:?}, after {STUCK:?}",
+                words.lock().unwrap()
+            );
             thread::sleep(Duration::from_millis(1));
         }
     }

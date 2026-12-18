@@ -283,6 +283,9 @@ impl Fixture {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        // A run killed before the remove below leaves the name, and a later
+        // process may have its ID: such a file goes first.
+        let _ = std::fs::remove_file(&path);
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)

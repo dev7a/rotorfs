@@ -12,9 +12,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// How long a test waits for another thread: only a guard against a hang.
+const GUARD: Duration = Duration::from_secs(60);
+
 #[test]
 fn the_holder_cannot_enter_again_and_another_thread_waits_for_it() {
-    let monitor = Arc::new(Monitor::new());
+    let monitor = Arc::new(Monitor::counting());
     let held = monitor.enter();
     assert!(monitor.held());
     // A second entry by the holder is refused before it could deadlock, and
@@ -30,10 +33,22 @@ fn the_holder_cannot_enter_again_and_another_thread_waits_for_it() {
         assert!(other.held());
         entered.send(()).unwrap();
     });
-    assert!(waiting.recv_timeout(Duration::from_millis(100)).is_err());
+    // The other thread found the monitor held and waits for it: it has not
+    // entered.
+    let deadline = Instant::now() + GUARD;
+    while monitor.waiters() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the other thread did not wait for the monitor within {GUARD:?}"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(waiting.try_recv(), Err(mpsc::TryRecvError::Empty));
     drop(held);
     assert!(!monitor.held());
-    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    waiting.recv_timeout(GUARD).unwrap_or_else(|error| {
+        panic!("the other thread did not enter the released monitor within {GUARD:?}: {error:?}")
+    });
     thread.join().unwrap();
     drop(monitor.enter());
 }

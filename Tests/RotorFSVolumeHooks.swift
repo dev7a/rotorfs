@@ -74,14 +74,26 @@ private let systemDispatchAfter = systemFunction("dispatch_after_f", as: Dispatc
 /// The delayed work queued onto one queue while a case watches it, as the
 /// Rust core schedules a volume's folder-change ticks: how much was
 /// scheduled, how much of it has yet to finish, and a signal as each
-/// finishes.
+/// finishes. A watch that holds keeps each from the queue, whatever its
+/// time, until the case releases it or ends the watch.
 final class DelayedWork: @unchecked Sendable {
     let queue: UnsafeMutableRawPointer
     let finished = DispatchSemaphore(value: 0)
+    /// The queue, which the work a holding watch keeps still runs on.
+    private let target: DispatchQueue
+    private let holds: Bool
     private let scheduled = Atomic<Int>(0)
     private let ran = Atomic<Int>(0)
+    /// The runs a holding watch keeps, by address, oldest first, and
+    /// whether the watch ended, after which a run scheduled by a thread that
+    /// found the watch before it ended keeps its time.
+    private let kept = Mutex<(ended: Bool, runs: [UInt])>((false, []))
 
-    fileprivate init(queue: UnsafeMutableRawPointer) { self.queue = queue }
+    fileprivate init(queue: DispatchQueue, holds: Bool) {
+        self.queue = Unmanaged.passUnretained(queue).toOpaque()
+        target = queue
+        self.holds = holds
+    }
 
     /// The work scheduled while watched.
     var count: Int { scheduled.load(ordering: .sequentiallyConsistent) }
@@ -92,7 +104,41 @@ final class DelayedWork: @unchecked Sendable {
         return count - ran
     }
 
-    fileprivate func schedule() { scheduled.add(1, ordering: .sequentiallyConsistent) }
+    /// The work a holding watch keeps from the queue.
+    var held: Int { kept.withLock { $0.runs.count } }
+
+    /// Queues the work a holding watch kept onto its queue, oldest first, as
+    /// if each one's time had come, and returns how many it queued.
+    @discardableResult
+    func release() -> Int { release(ending: false) }
+
+    /// Ends the watch: the work it kept is queued as by `release`, and work
+    /// scheduled after keeps its time.
+    fileprivate func end() { release(ending: true) }
+
+    @discardableResult
+    private func release(ending: Bool) -> Int {
+        let runs = kept.withLock { kept in
+            kept.ended = kept.ended || ending
+            defer { kept.runs.removeAll() }
+            return kept.runs
+        }
+        for run in runs {
+            systemDispatchAsync(queue, UnsafeMutableRawPointer(bitPattern: run), runWatched)
+        }
+        return runs.count
+    }
+
+    fileprivate func schedule(_ run: UnsafeMutablePointer<WatchedRun>, when: UInt64) {
+        scheduled.add(1, ordering: .sequentiallyConsistent)
+        let keeps =
+            holds
+            && kept.withLock { kept in
+                if !kept.ended { kept.runs.append(UInt(bitPattern: run)) }
+                return !kept.ended
+            }
+        if !keeps { systemDispatchAfter(when, queue, run, runWatched) }
+    }
 
     fileprivate func finish() {
         ran.add(1, ordering: .sequentiallyConsistent)
@@ -104,14 +150,22 @@ private let delayedWatch = Mutex<DelayedWork?>(nil)
 
 /// Watches the work queued onto `queue` with dispatch_after_f, as the Rust
 /// core schedules its executor's delayed jobs, until `unwatchDelayedWork`.
-func watchDelayedWork(_ queue: DispatchQueue) -> DelayedWork {
-    let work = DelayedWork(queue: Unmanaged.passUnretained(queue).toOpaque())
+/// With `holding`, the watch keeps that work from the queue until the case
+/// releases it or ends the watch.
+func watchDelayedWork(_ queue: DispatchQueue, holding: Bool = false) -> DelayedWork {
+    let work = DelayedWork(queue: queue, holds: holding)
     delayedWatch.withLock { $0 = work }
     return work
 }
 
+/// Ends the watch: the work it kept is queued at once, and later work keeps
+/// its time.
 func unwatchDelayedWork() {
-    delayedWatch.withLock { $0 = nil }
+    let watch = delayedWatch.withLock { watch in
+        defer { watch = nil }
+        return watch
+    }
+    watch?.end()
 }
 
 private struct WatchedRun {
@@ -141,23 +195,25 @@ private let runResumePoll: DispatchFunction = { box in
     resumePollsStarted.add(1, ordering: .sequentiallyConsistent)
     work.work(work.context)
     resumePollsFinished.add(1, ordering: .sequentiallyConsistent)
+    resumePollFinished.signal()
 }
 
 /// dispatch_after_f(3). A failed session's resume poll is two seconds in
 /// production, the user's timescale; these suites watch the same loop at
-/// twenty milliseconds, and count the polls that have started and finished.
-/// Work delayed onto a watched queue keeps its time, and is counted as it is
-/// scheduled and as it finishes.
+/// twenty milliseconds, and count the polls that have started and finished,
+/// signalling as each one finishes.
+/// Work delayed onto a watched queue keeps its time, or waits for the case
+/// to release it while the watch holds, and is counted as it is scheduled
+/// and as it finishes.
 @_cdecl("dispatch_after_f")
 func rotorFSVolumeTestDispatchAfter(
     _ when: UInt64, _ queue: UnsafeMutableRawPointer, _ context: UnsafeMutableRawPointer?,
     _ work: DispatchFunction
 ) {
     if let watch = delayedWatch.withLock({ $0 }), watch.queue == queue {
-        watch.schedule()
         let run = UnsafeMutablePointer<WatchedRun>.allocate(capacity: 1)
         run.initialize(to: WatchedRun(watch: watch, context: context, work: work))
-        systemDispatchAfter(when, queue, run, runWatched)
+        watch.schedule(run, when: when)
         return
     }
     let label = Unmanaged<DispatchQueue>.fromOpaque(queue).takeUnretainedValue().label

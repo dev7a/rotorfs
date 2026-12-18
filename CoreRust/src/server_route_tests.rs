@@ -1,8 +1,8 @@
 //! The route proof's completion waits on the share server's side: a wait
 //! that finds nothing ends at its deadline, a revocation ends it at the next
-//! check, and so does a client that closed its channel, each well before the
-//! 10 s proof deadline. The queue pair's completion queues stay empty, and a
-//! poll waits at a gate while one is armed.
+//! check, and so does a client that closed its channel, each long before a
+//! deadline that only guards against a hang. The queue pair's completion
+//! queues stay empty, and a poll waits at a gate while one is armed.
 use super::*;
 use crate::{
     channel::ChannelIo,
@@ -122,13 +122,8 @@ static IO: Io = Io {
 };
 
 /// Runs the server's side of the proof over one end of a socketpair with
-/// `deadline` seconds left, admitted while `authorized` holds: its result
-/// and how long it took.
-fn prove(
-    end: std::os::fd::OwnedFd,
-    deadline: f64,
-    authorized: &AtomicBool,
-) -> (Result<(), c_int>, f64) {
+/// `deadline` seconds left, admitted while `authorized` holds: its result.
+fn prove(end: std::os::fd::OwnedFd, deadline: f64, authorized: &AtomicBool) -> Result<(), c_int> {
     let mut device = Device::new(post_send, post_receive, poll, 0x77);
     let mut slab = vec![0u8; 2 * FRAME];
     let view = device.view(slab.as_mut_ptr(), slab.len(), slab.len());
@@ -172,37 +167,39 @@ fn prove(
         deadline: queue::monotonic() + deadline,
         admission: Some(&admitted),
     };
-    let started = queue::monotonic();
     let result = route.prove(true, &mut [0; 80]);
-    let elapsed = queue::monotonic() - started;
     // SAFETY: the test's channel, which nothing uses any more.
     unsafe { release(server.channel) };
-    (result, elapsed)
+    result
 }
+
+/// A deadline that only guards against a hang: the revocation or the closed
+/// client ends the wait long before it, with an errno its expiry does not
+/// give.
+const GUARD: f64 = 60.;
 
 #[test]
 fn server_proof_waits_end_at_their_deadline_a_revocation_or_a_closed_client() {
-    // The bounds leave a loaded runner room; each wait ends well before the
-    // 10 s proof deadline would.
     let authorized = AtomicBool::new(true);
     let (ours, _theirs) = pair();
-    let (result, elapsed) = prove(ours, 0.01, &authorized);
-    assert_eq!(result, Err(libc::ETIMEDOUT));
-    assert!(elapsed < 5.);
+    assert_eq!(prove(ours, 0.01, &authorized), Err(libc::ETIMEDOUT));
 
     let gate = Arc::new(Gate::default());
     gate.state().0 = true;
     *GATE.lock().unwrap() = Some(Arc::clone(&gate));
     let (ours, _theirs) = pair();
-    let (result, elapsed) = thread::scope(|scope| {
-        let waiting = scope.spawn(|| prove(ours, 10., &authorized));
+    let result = thread::scope(|scope| {
+        let waiting = scope.spawn(|| prove(ours, GUARD, &authorized));
         gate.wait_for_arrival();
         authorized.store(false, SeqCst);
         gate.release();
         waiting.join().unwrap()
     });
-    assert_eq!(result, Err(libc::EACCES));
-    assert!(elapsed < 5.);
+    assert_eq!(
+        result,
+        Err(libc::EACCES),
+        "the revocation did not end the wait"
+    );
 
     // A client that timed out tears down its channel before it tries the
     // next GID; the server sees that while it polls rather than holding its
@@ -212,14 +209,21 @@ fn server_proof_waits_end_at_their_deadline_a_revocation_or_a_closed_client() {
     gate.state().0 = true;
     *GATE.lock().unwrap() = Some(Arc::clone(&gate));
     let (ours, theirs) = pair();
-    let (result, elapsed) = thread::scope(|scope| {
-        let waiting = scope.spawn(|| prove(ours, 10., &authorized));
+    let result = thread::scope(|scope| {
+        let waiting = scope.spawn(|| prove(ours, GUARD, &authorized));
         gate.wait_for_arrival();
+        // The client ends its socket, which a child that is mid-spawn and
+        // holds a copy of the descriptor cannot hold back, as it could a
+        // close alone.
+        rustix::net::shutdown(&theirs, rustix::net::Shutdown::Both).unwrap();
         drop(theirs);
         gate.release();
         waiting.join().unwrap()
     });
-    assert_eq!(result, Err(libc::ECONNRESET));
-    assert!(elapsed < 5.);
+    assert_eq!(
+        result,
+        Err(libc::ECONNRESET),
+        "the closed client did not end the wait"
+    );
     *GATE.lock().unwrap() = None;
 }

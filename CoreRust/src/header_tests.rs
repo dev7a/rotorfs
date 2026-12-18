@@ -3,7 +3,7 @@
 //! and checks that each constant it declares, as a `#define` or an enum case,
 //! is a Rust constant of the same name, C type and value, and that each Rust
 //! constant declared for Swift is in the header.
-use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use std::{collections::BTreeMap, fs, path::Path};
 
 /// One constant a module declares for the header: its name, its Rust type as
 /// written, such as `c_int`, and its value as `{:?}` prints it.
@@ -370,10 +370,8 @@ fn header_constants_are_the_rust_constants() {
 /// SDK's headers, read as text.
 #[test]
 fn darwin_values_are_the_sdks() {
-    let output = Command::new("/usr/bin/xcrun")
-        .arg("--show-sdk-path")
-        .output()
-        .unwrap();
+    let output =
+        crate::child_process::output(Path::new("/usr/bin/xcrun"), &["--show-sdk-path"], &[]);
     assert!(output.status.success(), "xcrun found no SDK");
     let sdk = String::from_utf8(output.stdout).unwrap();
     let include = Path::new(sdk.trim()).join("usr/include");

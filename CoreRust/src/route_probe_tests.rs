@@ -6,10 +6,16 @@
 //! side of the exchange and the proof (server_route.rs); and whole runs over
 //! those devices: the endpoints each opens, the routes it tries in turn, the
 //! stop and the budget it checks between them, and the result it writes.
+//! A test that waits reads a clock that stands still (helper::tests), on its
+//! own thread and on each route server's, so no deadline passes while one
+//! thread waits for another: a budget is spent only when the test moves the
+//! clock, and a wait that outlives the clock's hang guard fails its test.
 use super::*;
 use crate::{
     endpoint::tests::{CREATION, with_devices},
-    helper::tests::{EventFile, HostCalls, Mac, SOCKETS, Socket, linked, moves, pair, stderr_of},
+    helper::tests::{
+        EventFile, HostCalls, Mac, SOCKETS, Socket, advance, freeze, linked, moves, pair, stderr_of,
+    },
     ibv, inventory,
 };
 use std::{
@@ -21,7 +27,6 @@ use std::{
     ptr,
     sync::{Arc, Mutex, PoisonError, mpsc},
     thread::{self, JoinHandle},
-    time::Duration,
 };
 
 const TRUST: [u8; 16] = [0x11; 16];
@@ -192,7 +197,9 @@ fn answering(
     }
 }
 
-/// A server that reads the hello, sends it to `hellos`, and closes.
+/// A server that reads the hello, sends it to `hellos`, and closes. It
+/// shuts its socket down first, which a child that is mid-spawn and holds a
+/// copy of the descriptor cannot hold back, as it could a close alone.
 fn closing(hellos: &std::sync::mpsc::Sender<[u8; HELLO]>) -> Connection {
     let hellos = hellos.clone();
     Connection::Open {
@@ -201,6 +208,7 @@ fn closing(hellos: &std::sync::mpsc::Sender<[u8; HELLO]>) -> Connection {
             let mut hello = [0; HELLO];
             stream.read_exact(&mut hello).unwrap();
             hellos.send(hello).unwrap();
+            stream.shutdown(std::net::Shutdown::Both).unwrap();
         }),
     }
 }
@@ -407,9 +415,11 @@ fn incomplete_configurations_are_refused() {
 /// A channel is pinned to the configured fingerprint, which the TLS peer
 /// must present, whatever its case; a channel whose peer presents another is
 /// cancelled and released. A refused connect reports its errno, EIO for
-/// none, and a connect past the deadline is not attempted.
+/// none, and a connect past the deadline is not attempted. On a clock that
+/// stands still, each connect is given all of the time left.
 #[test]
 fn channels_are_pinned_to_the_servers_fingerprint() {
+    let _clock = freeze();
     let stop = AtomicI32::new(0);
     let quiet = || Connection::Open {
         presents: *PRESENTED,
@@ -445,7 +455,7 @@ fn channels_are_pinned_to_the_servers_fingerprint() {
     for (address, port, fingerprint, timeout) in calls {
         assert_eq!((address.as_str(), port), ("169.254.20.1", 19_820));
         assert_eq!(fingerprint.as_bytes(), FINGERPRINT.to_bytes());
-        assert!(timeout > 0 && timeout <= 2000);
+        assert_eq!(timeout, 2000);
     }
     assert_eq!(server.host.cancels.load(SeqCst), 3);
     assert_eq!(server.host.releases.load(SeqCst), 3);
@@ -459,6 +469,7 @@ fn channels_are_pinned_to_the_servers_fingerprint() {
 /// server's status is that, so each is ENOBUFS.
 #[test]
 fn the_route_list_is_asked_for_over_one_channel() {
+    let _clock = freeze();
     let stop = AtomicI32::new(0);
     let (hellos, heard) = std::sync::mpsc::channel();
     let granted = protocol::TLShareFlagReadWrite as u32;
@@ -596,6 +607,7 @@ fn each_probe_tries_only_the_server_port_on_its_own_cable() {
     const HIGH: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0xc5, 0x3b, 0, 0, 0, 0, 0, 1];
     const CLIENT_EN1: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0xd0, 0xd7, 0, 0, 0, 0, 0, 1];
     const CLIENT_EN6: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0xd1, 0xd7, 0, 0, 0, 0, 0, 1];
+    let _clock = freeze();
     let granted = protocol::TLShareFlagReadWrite as u32;
     for (server_en6, server_en7) in [(LOW, HIGH), (HIGH, LOW)] {
         let ports = [("rdma_en6", server_en6), ("rdma_en7", server_en7)];
@@ -696,6 +708,7 @@ fn each_probe_tries_only_the_server_port_on_its_own_cable() {
 /// trying any GID, and writes nothing.
 #[test]
 fn a_cable_with_no_server_port_fails_the_probe_at_once() {
+    let _clock = freeze();
     let ports = [("rdma_en6", SERVER_GID), ("rdma_en7", OTHER_GID)];
     for arrival in [Some("en9"), Some("en2"), None] {
         let list = listed(arrival, &ports);
@@ -769,6 +782,7 @@ fn reopen() -> Opened {
 /// first route proven is written, and the run ends there.
 #[test]
 fn a_run_reopens_the_exact_route_for_each_server_gid_and_writes_the_first_proven() {
+    let _clock = freeze();
     let stop = AtomicI32::new(0);
     let events = EventFile::new();
     let (_wire, [mut client, mut server_mac]) = linked(2 * FRAME as usize, [CLIENT_GID, OTHER_GID]);
@@ -832,6 +846,7 @@ fn a_run_reopens_the_exact_route_for_each_server_gid_and_writes_the_first_proven
 /// or tried, and nothing is written.
 #[test]
 fn a_stop_between_routes_ends_the_run() {
+    let _clock = freeze();
     let stop = Arc::new(AtomicI32::new(0));
     let events = EventFile::new();
     let (_wire, [mut client, _]) = linked(2 * FRAME as usize, [CLIENT_GID, SERVER_GID]);
@@ -872,6 +887,7 @@ fn a_stop_between_routes_ends_the_run() {
 /// reopened or tried: no route was proven, and nothing is written.
 #[test]
 fn a_spent_budget_between_routes_ends_the_run() {
+    let _clock = freeze();
     let stop = AtomicI32::new(0);
     let events = EventFile::new();
     let (_wire, [mut client, _]) = linked(2 * FRAME as usize, [CLIENT_GID, SERVER_GID]);
@@ -885,8 +901,8 @@ fn a_spent_budget_between_routes_ends_the_run() {
     // The first reopen takes the rest of the budget, so its attempt has no
     // time to connect.
     let spend = |count| {
-        while count == 2 && queue::monotonic() < total {
-            thread::sleep(Duration::from_millis(10));
+        if count == 2 {
+            advance(total);
         }
         Ok(())
     };
@@ -908,6 +924,7 @@ fn a_spent_budget_between_routes_ends_the_run() {
 /// route that cannot be reopened ends it with that errno, and says which.
 #[test]
 fn a_run_names_the_endpoint_it_could_not_open() {
+    let _clock = freeze();
     let stop = AtomicI32::new(0);
     let (_wire, [mut client, _]) = linked(2 * FRAME as usize, [CLIENT_GID, SERVER_GID]);
     let (hellos, _heard) = mpsc::channel();
@@ -956,6 +973,7 @@ fn a_run_names_the_endpoint_it_could_not_open() {
 /// that grants other access than the route list's ends the attempt.
 #[test]
 fn an_attempt_proves_a_route_as_the_servers_client() {
+    let _clock = freeze();
     let stop = AtomicI32::new(0);
     let (_wire, [mut client, mut server_mac]) =
         linked(2 * FRAME as usize, [CLIENT_GID, SERVER_GID]);
@@ -1010,13 +1028,16 @@ fn an_attempt_proves_a_route_as_the_servers_client() {
     assert_eq!(*proved.lock().unwrap(), Some(Ok(())));
 }
 /// The share server's side of one route: it answers the hello, then
-/// exchanges endpoints and runs the proof as the server, and accepts.
+/// exchanges endpoints and runs the proof as the server, and accepts. Its
+/// thread's clock stands still too, so its waits last until the probe
+/// answers.
 fn serve_route(
     stream: UnixStream,
     mac: &mut Mac,
     granted: u32,
     hellos: &std::sync::mpsc::Sender<[u8; HELLO]>,
 ) -> Result<(), c_int> {
+    let _clock = freeze();
     let io = ChannelIo::complete(&SOCKETS).unwrap();
     let stop = AtomicI32::new(0);
     let link = Link {

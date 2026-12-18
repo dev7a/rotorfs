@@ -54,7 +54,7 @@
 //!   failed and each folder mounted through it as lost, before the new
 //!   queue pair is created.
 use super::{
-    owner::{Identity, Role, Server, credentials_equal},
+    owner::{Identity, Role, Server, control_phase, credentials_equal},
     platform::{Channel, Transport},
 };
 use crate::{
@@ -331,7 +331,7 @@ pub(super) fn reject(server: &Server, channel: Channel, trust: [u8; 16]) {
         &[0; 16],
         &[0; 32],
     );
-    let deadline = server.clock() + crate::server::TLControlPhaseTimeoutSeconds as f64;
+    let deadline = server.clock() + control_phase();
     // SAFETY: admission worker exclusively owns channel and lends a fixed response.
     let sent = unsafe { (server.io.write)(channel.0, wire.as_ptr(), wire.len(), deadline) };
     if sent == 0 {
@@ -582,7 +582,7 @@ pub(super) fn serve(
         &id,
         &secret,
     );
-    let config_deadline = server.clock() + crate::server::TLControlPhaseTimeoutSeconds as f64;
+    let config_deadline = server.clock() + control_phase();
     // SAFETY: owned fixed response borrowed only until synchronous TLS send returns.
     let sent = unsafe { (server.io.write)(channel.0, wire.as_ptr(), wire.len(), config_deadline) };
     let Ok(grant) = admission else {
@@ -657,12 +657,7 @@ pub(super) fn serve(
     // The link a link hello made.
     let mut made = None;
     if rdma {
-        let deadline = server.clock()
-            + if query {
-                2.
-            } else {
-                crate::server::TLControlPhaseTimeoutSeconds as f64
-            };
+        let deadline = server.clock() + if query { 2. } else { control_phase() };
         let mut proof = [0; 80];
         let mut result = if attach {
             // The link was proved when it was made: its channel is open,
@@ -810,7 +805,7 @@ fn session(
         native: transport.native,
         io: transport.operations,
         read: read.as_ref().map_or(ptr::null(), ptr::from_ref),
-        timeout: crate::server::TLControlPhaseTimeoutSeconds as f64,
+        timeout: control_phase(),
         writable,
         bulk_tcp: tcp,
         auxiliary: matches!(role, Role::Lane(..)),

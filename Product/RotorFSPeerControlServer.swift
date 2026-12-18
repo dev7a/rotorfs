@@ -2151,12 +2151,22 @@ final class RotorFSPeerTrustOperationCoordinator: @unchecked Sendable {
     private let condition = NSCondition()
     private var activeTrustIDs = Set<UUID>()
     private var activeRemoteTrustIDs = Set<UUID>()
+    /// Told, under the coordinator's lock, each time a caller finds its
+    /// trust busy and waits for it. Only tests pass one.
+    private let onWait: (@Sendable () -> Void)?
+
+    init(onWait: (@Sendable () -> Void)? = nil) {
+        self.onWait = onWait
+    }
 
     func withOperation<Result>(
         trustID: UUID, _ operation: () throws -> Result
     ) rethrows -> Result {
         condition.lock()
-        while activeTrustIDs.contains(trustID) { condition.wait() }
+        while activeTrustIDs.contains(trustID) {
+            onWait?()
+            condition.wait()
+        }
         activeTrustIDs.insert(trustID)
         condition.unlock()
         defer {
@@ -2172,7 +2182,10 @@ final class RotorFSPeerTrustOperationCoordinator: @unchecked Sendable {
         trustID: UUID, _ operation: () throws -> Result
     ) rethrows -> Result {
         condition.lock()
-        while activeRemoteTrustIDs.contains(trustID) { condition.wait() }
+        while activeRemoteTrustIDs.contains(trustID) {
+            onWait?()
+            condition.wait()
+        }
         activeRemoteTrustIDs.insert(trustID)
         condition.unlock()
         defer {

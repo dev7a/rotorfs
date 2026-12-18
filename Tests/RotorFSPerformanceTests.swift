@@ -2493,65 +2493,73 @@ private enum RotorFSPerformanceTests {
                     observerCount: 0, state: .disconnected) == .seconds(5),
             "one-second sampling follows the observer, not the link")
 
-        let frozen = RotorFSPerformanceModel()
+        // The model's clock reads 62 seconds, so a sample stamped at its
+        // first second is past the minute the model keeps.
+        let frozen = RotorFSPerformanceModel(now: { 62_000_000_000 })
         frozen.consume(RotorFSServicePerformanceSnapshot(
             sampledAtNanoseconds: 1_000_000_000,
             state: .disconnected, counters: [], transports: [], detail: nil))
         check(
             frozen.minute.link.points.count == 1,
             "a disconnected sample leaves one zero point in the history")
-        // The model prunes against CLOCK_MONOTONIC_RAW, which counts from
-        // boot, so a sample stamped at its first second is past the minute
-        // the model keeps only on a Mac awake for more than 62 seconds.
-        let awake = monotonicNanoseconds()
         frozen.beginObserving()
         check(frozen.observerCount == 1, "the first observer is counted")
-        if awake >= 62_000_000_000 {
-            check(
-                frozen.minute.link.points.isEmpty,
-                "the first observer expires the history the idle poller left behind")
-        } else {
-            print("Skipped the first observer's expiry: this Mac has been awake for under 62 seconds, so no sample can be older than the model's minute yet")
-        }
+        check(
+            frozen.minute.link.points.isEmpty,
+            "the first observer expires the history the idle poller left behind")
 
-        let gated = RotorFSPerformanceModel()
+        // The gate holds each of the poller's pauses until the test releases
+        // it or the pause is cancelled, so the test, not the clock, decides
+        // when a check interval has passed.
+        let pauses = PauseGate()
+        let gated = RotorFSPerformanceModel(pause: { await pauses.hold($0) })
         let disconnectedSample = RotorFSServicePerformanceSnapshot(
             sampledAtNanoseconds: 1_000_000_000,
             state: .disconnected, counters: [], transports: [], detail: nil)
-        let gatedFetches = AsyncStream<Void>.makeStream(
-            bufferingPolicy: .unbounded)
         let fetches = CancellationObservation()
         let gatedTask = Task { @MainActor in
             await gated.monitor { _ in
                 fetches.record(Task.isCancelled)
-                gatedFetches.continuation.yield(())
                 return disconnectedSample
             }
         }
-        var gatedEvents = gatedFetches.stream.makeAsyncIterator()
-        _ = await gatedEvents.next()
-        await settle { gated.state == .disconnected }
+        let unobservedPause = Duration.seconds(
+            RotorFSPerformanceModel.unobservedCheckSeconds)
+        // The poller pauses only once it has consumed its poll.
+        await pauses.waitForEntries(1, "the poller pauses after its first poll")
         check(
-            fetches.values.count == 1 && gated.state == .disconnected,
+            fetches.values.count == 1 && gated.state == .disconnected &&
+                pauses.durations == [unobservedPause],
             "the first poll runs unobserved so the model learns whether anything is live")
-        try? await Task.sleep(for: .seconds(
-            Double(RotorFSPerformanceModel.unobservedCheckSeconds) + 0.5))
+        // Releasing the first pause stands for its check interval running
+        // out. The second pause shows the poller went round without a fetch.
+        pauses.release(1)
+        await pauses.waitForEntries(
+            2, "the poller pauses again once its check interval has passed")
         check(
-            fetches.values.count == 1,
+            fetches.values.count == 1 &&
+                pauses.durations == [unobservedPause, unobservedPause],
             "an unobserved model that saw a disconnected snapshot stops fetching, even past its check interval")
-        let clock = ContinuousClock()
-        let wakeStarted = clock.now
+        // The test never releases the second pause, so only the observer
+        // can end it.
         gated.beginObserving()
-        _ = await gatedEvents.next()
+        await pauses.waitForEntries(3, "the poller pauses after the observer's poll")
         check(
             fetches.values.count == 2 && gated.observerCount == 1 &&
-                clock.now - wakeStarted < .seconds(1),
-            "the first observer wakes the poller within a second")
+                pauses.durations == [
+                    unobservedPause, unobservedPause,
+                    .seconds(RotorFSPerformanceModel.pollingSeconds),
+                ],
+            "the first observer ends the unobserved pause, so the poller samples at once and then every second")
         gated.endObserving()
         gated.endObserving()
         check(gated.observerCount == 0, "the observer count never goes negative")
+        // The test never releases the third pause, so only the monitor's
+        // cancellation can end it.
         gatedTask.cancel()
-        await gatedTask.value
+        await withHangGuard("the canceled monitor ends its gated pause") {
+            await gatedTask.value
+        }
 
         let canceledMonitor = RotorFSPerformanceModel()
         let lateSample = sample(at: 1_000_000_000, counters: [])
@@ -2735,13 +2743,63 @@ private enum RotorFSPerformanceTests {
         let transport: String
     }
 
-    /// Waits, briefly, for a main-actor consequence of a worker's fetch.
-    private static func settle(
-        _ condition: @MainActor () -> Bool
-    ) async {
-        for _ in 0..<200 where !condition() {
-            try? await Task.sleep(for: .milliseconds(10))
+    /// The poller's pause in the gated monitor test. It counts its entries
+    /// and holds each one until the test releases it or the pause's task is
+    /// cancelled.
+    private final class PauseGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [(duration: Duration, release: AsyncStream<Void>.Continuation)] = []
+        private var waiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+        var durations: [Duration] { lock.withLock { entries.map(\.duration) } }
+
+        func hold(_ duration: Duration) async {
+            let (released, release) = AsyncStream<Void>.makeStream()
+            let reached = lock.withLock {
+                entries.append((duration, release))
+                let count = entries.count
+                let reached = waiters.filter { $0.count <= count }
+                waiters.removeAll { $0.count <= count }
+                return reached
+            }
+            reached.forEach { $0.continuation.resume() }
+            // The stream ends when the test finishes it or this task is
+            // cancelled.
+            for await _ in released {}
         }
+
+        /// Ends the pause the gate took as its `entry`th, counting from one.
+        func release(_ entry: Int) {
+            lock.withLock { entries[entry - 1].release }.finish()
+        }
+
+        /// Waits until the gate has taken `count` pauses.
+        func waitForEntries(_ count: Int, _ what: String) async {
+            await withHangGuard(what) {
+                await withCheckedContinuation { continuation in
+                    let reached = lock.withLock {
+                        guard entries.count < count else { return true }
+                        waiters.append((count, continuation))
+                        return false
+                    }
+                    if reached { continuation.resume() }
+                }
+            }
+        }
+    }
+
+    /// Runs `body`, and fails the test with `what` if `body` has not returned
+    /// within 60 seconds. The 60 seconds only guard a hang.
+    private nonisolated static func withHangGuard(
+        _ what: String, _ body: @Sendable () async -> Void
+    ) async {
+        let hangGuard = Task.detached {
+            try? await Task.sleep(for: .seconds(60))
+            guard !Task.isCancelled else { return }
+            fatalError("Failed: \(what) (not within 60 seconds)")
+        }
+        await body()
+        hangGuard.cancel()
     }
 
     private final class CancellationObservation: @unchecked Sendable {
@@ -2776,13 +2834,6 @@ private enum RotorFSPerformanceTests {
                 completedAtNanoseconds: completedAtNanoseconds,
                 isFinal: isFinal, trustID: trustID),
             transport: transport)
-    }
-
-    /// The clock the performance model prunes against.
-    private static func monotonicNanoseconds() -> UInt64 {
-        var value = timespec()
-        guard clock_gettime(CLOCK_MONOTONIC_RAW, &value) == 0 else { return 0 }
-        return UInt64(value.tv_sec) * 1_000_000_000 + UInt64(value.tv_nsec)
     }
 
     private static func check(

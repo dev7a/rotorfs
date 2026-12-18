@@ -142,13 +142,15 @@ impl Scan {
     /// clusters, then stays active while callbacks of the same file advance
     /// within the active window. If the Agent stopped (e.g. transient pause or
     /// pressure) and 64 contiguous serial clusters arrive again, re-issues a
-    /// fresh start hint.
+    /// fresh start hint. `now` is when the callback finished, which the idle
+    /// limits measure gaps against.
     pub(crate) fn observe(
         &mut self,
         owner: (u64, u64),
         offset: u64,
         size: u64,
         serial: bool,
+        now: Instant,
     ) -> Action {
         let Some(end) = offset.checked_add(MIB).filter(|&end| end <= size) else {
             return self.reset(None);
@@ -156,7 +158,6 @@ impl Scan {
         if !offset.is_multiple_of(PAGE_ALIGN) {
             return self.reset(None);
         }
-        let now = Instant::now();
         if self.active {
             if self
                 .last
@@ -1026,8 +1027,42 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    fn trigger_scan(size: u64) -> Scan {
-        let mut s = Scan::default();
+    /// A scan on a clock of its own: each callback finishes 1 ms after the
+    /// one before, well inside TRACK_IDLE, and only `idle` adds a longer gap.
+    struct Timed {
+        scan: Scan,
+        now: Instant,
+    }
+    impl Timed {
+        fn new() -> Self {
+            Self {
+                scan: Scan::default(),
+                now: Instant::now(),
+            }
+        }
+        fn observe(&mut self, owner: (u64, u64), offset: u64, size: u64, serial: bool) -> Action {
+            self.now += Duration::from_millis(1);
+            self.scan.observe(owner, offset, size, serial, self.now)
+        }
+        /// Lets `gap` pass on top of the next callback's 1 ms.
+        fn idle(&mut self, gap: Duration) {
+            self.now += gap;
+        }
+    }
+    impl std::ops::Deref for Timed {
+        type Target = Scan;
+        fn deref(&self) -> &Scan {
+            &self.scan
+        }
+    }
+    impl std::ops::DerefMut for Timed {
+        fn deref_mut(&mut self) -> &mut Scan {
+            &mut self.scan
+        }
+    }
+
+    fn trigger_scan(size: u64) -> Timed {
+        let mut s = Timed::new();
         assert!(!s.engaged());
         for i in 0..64 {
             assert_eq!(
@@ -1160,12 +1195,33 @@ mod tests {
         }
         // Idle expiry during active scan withdraws and starts tracking fresh.
         let mut s = trigger_scan(512 * MIB);
-        s.last = Some(Instant::now() - 2 * ACTIVE_IDLE);
+        s.idle(2 * ACTIVE_IDLE);
         assert_eq!(
             s.observe((2, 7), 64 * MIB, 512 * MIB, true),
             Action::Withdraw
         );
         assert!(!s.active);
+        // During the ramp-up a gap of exactly TRACK_IDLE before the 33rd
+        // cluster keeps the count, so the hint comes on the 64th. A longer gap
+        // starts the count over there, so the hint waits for 64 more clusters.
+        let ms = Duration::from_millis(1);
+        for (gap, issue_at) in [(TRACK_IDLE, 63), (TRACK_IDLE + ms, 95)] {
+            let mut s = Timed::new();
+            for i in 0..=issue_at {
+                if i == 32 {
+                    s.idle(gap - ms);
+                }
+                assert_eq!(
+                    s.observe((2, 7), i * MIB, 512 * MIB, true),
+                    if i == issue_at {
+                        Action::Issue
+                    } else {
+                        Action::None
+                    },
+                    "a {gap:?} gap, cluster {i}"
+                );
+            }
+        }
         // Reset scopes to the matching file ID only.
         let mut s = trigger_scan(512 * MIB);
         assert_eq!(s.reset(Some(3)), Action::None);
@@ -1174,7 +1230,7 @@ mod tests {
         assert!(!s.engaged());
         assert_eq!(s.reset(None), Action::None);
         // Concurrent or strided reads never trigger a fresh scan.
-        let mut s = Scan::default();
+        let mut s = Timed::new();
         for i in 0..256 {
             assert_eq!(s.observe((2, 7), i * MIB, 512 * MIB, false), Action::None);
             assert_eq!(
@@ -1937,6 +1993,9 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         ));
+        // A run killed before the remove below leaves the name, and a later
+        // process may have its ID: such a file goes first.
+        let _ = std::fs::remove_file(&path);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1952,6 +2011,40 @@ mod tests {
         file.write_all_at(&data, 260 * MIB).unwrap();
         file.sync_all().unwrap();
         let mut win = Window::new(&file, file_size).unwrap();
+        // The pages the window queries are clean, so memory pressure could
+        // evict them before it looks: wire each through a mapping of its own.
+        struct Wired(*mut c_void, usize);
+        impl Drop for Wired {
+            fn drop(&mut self) {
+                // SAFETY: a page this test mapped and wired, unwired and
+                // unmapped once.
+                unsafe {
+                    libc::munlock(self.0, self.1);
+                    libc::munmap(self.0, self.1);
+                }
+            }
+        }
+        let page = win.page as usize;
+        let _wired = [0, 260 * MIB].map(|offset| {
+            // SAFETY: an open descriptor and a page-aligned offset inside the
+            // file; no reference into the mapping is formed.
+            let mapped = unsafe {
+                libc::mmap(
+                    ptr::null_mut(),
+                    page,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    offset as libc::off_t,
+                )
+            };
+            assert_ne!(mapped, libc::MAP_FAILED, "{}", io::Error::last_os_error());
+            let wired = Wired(mapped, page);
+            // SAFETY: the page mapped above.
+            let locked = unsafe { libc::mlock(mapped, page) };
+            assert_eq!(locked, 0, "{}", io::Error::last_os_error());
+            wired
+        });
         let first = win.query_page(0).unwrap();
         assert_eq!(win.base, 0);
         assert_ne!(first & VM_PAGE_QUERY_PAGE_PRESENT, 0);

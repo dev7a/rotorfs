@@ -18,7 +18,9 @@ use crate::{
     big_endian::{put_u32, put_u64, u32_at},
     broker::{Server, Spy},
     core::{Options, Reader},
-    hooks::{Queue, RESUME_QUEUE, STREAM_QUEUE, Signal},
+    hooks::{
+        HORIZON, POLL_PACE, Queue, RESUME_QUEUE, STREAM_QUEUE, Signal, advance_raw_clock, polls,
+    },
     tcp::pattern,
     verbs::{self, Endpoint},
 };
@@ -30,7 +32,7 @@ use std::{
     io::{Read, Write},
     net::Shutdown,
     os::{
-        fd::{AsRawFd, IntoRawFd, RawFd},
+        fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
         unix::{ffi::OsStrExt, net::UnixStream},
     },
     path::{Path, PathBuf},
@@ -180,31 +182,79 @@ fn peek(peer: RawFd, bytes: &mut [u8]) -> isize {
         )
     }
 }
-/// Waits up to two seconds for the reader to close its end, consuming the
-/// doorbells it rang before.
+/// Reads what `peer` holds into `bytes`, without waiting.
+fn take(peer: RawFd, bytes: &mut [u8]) -> isize {
+    // SAFETY: an exclusive buffer; a read that never waits.
+    unsafe {
+        libc::recv(
+            peer,
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            libc::MSG_DONTWAIT,
+        )
+    }
+}
+/// Waits in kevent(2), until `deadline`, for `peer` to hold `length` bytes
+/// or its other end to close: false when neither came.
+fn await_bytes(peer: RawFd, length: usize, deadline: Instant) -> bool {
+    // SAFETY: a new kqueue, which the owned descriptor closes.
+    let queue = unsafe { libc::kqueue() };
+    assert!(queue >= 0, "a kqueue: {}", errno());
+    // SAFETY: the descriptor kqueue just returned, owned from here.
+    let queue = unsafe { OwnedFd::from_raw_fd(queue) };
+    let change = libc::kevent {
+        ident: peer as usize,
+        filter: libc::EVFILT_READ,
+        flags: libc::EV_ADD,
+        fflags: libc::NOTE_LOWAT,
+        data: length as isize,
+        udata: ptr::null_mut(),
+    };
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let timeout = libc::timespec {
+            tv_sec: left.as_secs() as libc::time_t,
+            tv_nsec: left.subsec_nanos() as libc::c_long,
+        };
+        // SAFETY: an all-zero record is a kevent to fill.
+        let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+        // SAFETY: one change and room for one event, which live through
+        // the call.
+        let count = unsafe { libc::kevent(queue.as_raw_fd(), &change, 1, &mut event, 1, &timeout) };
+        match count {
+            0 => return false,
+            1 => return true,
+            _ if errno().0 == libc::EINTR => {}
+            _ => panic!("kevent: {}", errno()),
+        }
+    }
+}
+/// Waits, up to HORIZON in all, for the reader to close its end, taking the
+/// doorbells it rang before. Each wait ends when a whole request or the end
+/// is there. A server thread that reads the same channel may take what
+/// ended a wait first; the reader rings with one send, and each side reads
+/// a whole request at a time, so neither takes part of a doorbell.
 pub(crate) fn assert_peer_closed(peer: &UnixStream) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + HORIZON;
     let mut request = vec![0u8; size_of::<protocol::TLShareRequestWire>()];
     loop {
-        let count = peek(peer.as_raw_fd(), &mut request);
+        assert!(
+            await_bytes(peer.as_raw_fd(), request.len(), deadline),
+            "the reader's end of the channel closed within {HORIZON:?}"
+        );
+        let count = take(peer.as_raw_fd(), &mut request);
         if count == 0 {
             return;
         }
-        if count == request.len() as isize
-            && u32_at(&request, 8) == protocol::TLShareOperationDoorbell
-        {
-            (&*peer).read_exact(&mut request).unwrap();
+        if count < 0 && errno().0 == libc::EAGAIN {
+            // A server thread took it.
             continue;
         }
         assert!(
-            count < 0 && errno().0 == libc::EAGAIN || count > 0 && (count as usize) < request.len(),
+            count == request.len() as isize
+                && u32_at(&request, 8) == protocol::TLShareOperationDoorbell,
             "nothing but doorbells and the end follow"
         );
-        assert!(
-            Instant::now() < deadline,
-            "the reader's end of the channel closed"
-        );
-        thread::sleep(Duration::from_millis(20));
     }
 }
 /// The reader's end is open and sent nothing.
@@ -215,9 +265,9 @@ pub(crate) fn assert_peer_open(peer: RawFd) {
         "the channel is open"
     );
 }
-/// Waits up to `seconds` for `condition`.
-pub(crate) fn eventually(seconds: f64, condition: impl Fn() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs_f64(seconds);
+/// Waits, up to HORIZON, for `condition`; false when it never held.
+pub(crate) fn eventually(condition: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + HORIZON;
     while !condition() {
         if Instant::now() >= deadline {
             return false;
@@ -225,6 +275,14 @@ pub(crate) fn eventually(seconds: f64, condition: impl Fn() -> bool) -> bool {
         thread::sleep(Duration::from_millis(2));
     }
     true
+}
+/// What `receiver` gets next, which must come within HORIZON.
+#[track_caller]
+pub(crate) fn received<T>(receiver: &mpsc::Receiver<T>) -> T {
+    match receiver.recv_timeout(HORIZON) {
+        Ok(value) => value,
+        Err(error) => panic!("nothing was received within {HORIZON:?}: {error}"),
+    }
 }
 
 /// A reader on a live TCP session, and the server's end of its control
@@ -275,10 +333,10 @@ pub(crate) fn hold_queue(queue: &Queue) -> Arc<Signal> {
         let (held, release) = (Arc::clone(&held), Arc::clone(&release));
         queue.submit(move || {
             held.signal();
-            assert!(release.wait(5.0), "the case released the queue");
+            assert!(release.wait(), "the case released the queue");
         });
     }
-    assert!(held.wait(2.0), "the queue is held");
+    assert!(held.wait(), "the queue is held");
     release
 }
 /// Fails `reader`'s idle session terminally: a byte the server never owed
@@ -289,16 +347,42 @@ pub(crate) fn fail_terminally(reader: &Reader, peer: &mut UnixStream, spy: &Spy)
     let reports = spy.terminal();
     let resume = hold_queue(&reader.queue(RESUME_QUEUE));
     peer.write_all(&[0x7f]).unwrap();
-    assert!(eventually(2.0, || spy.terminal() > reports));
+    assert!(eventually(|| spy.terminal() > reports));
     assert!(reader.failed());
     resume.signal();
 }
-/// Three of the fast poll's beats, then a fence of the resume queue: a poll
-/// that was already scheduled has fired and finished, and a loop still
-/// running has asked again.
+/// Waits until every resume poll `queue` has scheduled has run to its end,
+/// and checks that none of them scheduled another: the poll has stopped. A
+/// poll that asks again schedules its next before it ends, so the counts
+/// agree only once no poll is left.
 pub(crate) fn await_resume_beats(queue: &Queue) {
-    thread::sleep(Duration::from_millis(60));
     queue.fence();
+    let (scheduled, _) = polls(queue);
+    assert!(
+        eventually(|| {
+            let (now, finished) = polls(queue);
+            now != scheduled || finished == now
+        }),
+        "every resume poll scheduled ran to its end"
+    );
+    assert_eq!(
+        polls(queue).0,
+        scheduled,
+        "no resume poll was scheduled again"
+    );
+}
+/// A millisecond past how long a failed session over more than one link
+/// waits to learn whether one of its links went down, in nanoseconds.
+pub(crate) const PAST_LANE_LOSS_SETTLE: u64 =
+    (rotorfs_core::RotorFSLaneLossSettleMilliseconds as u64 + 1) * 1_000_000;
+/// Moves the held raw clock on by `nanoseconds` while no resume poll of
+/// `queue` runs, and clears the poll's pace: the next pace a poll records
+/// is that of one that read the clock after the move.
+pub(crate) fn advance_between_polls(queue: &Queue, nanoseconds: u64) {
+    let resume = hold_queue(queue);
+    advance_raw_clock(nanoseconds);
+    POLL_PACE.store(0, Ordering::SeqCst);
+    resume.signal();
 }
 
 // MARK: RDMA
@@ -739,12 +823,9 @@ impl Control {
     pub(crate) fn reached_end(&self) -> bool {
         self.closed.pending() > 0
     }
-    /// Waits up to two seconds for the reader to close its end.
+    /// Waits for the reader to close its end.
     pub(crate) fn assert_closed(&self) {
-        assert!(
-            self.closed.wait(2.0),
-            "the reader's end of the channel closed"
-        );
+        assert!(self.closed.wait(), "the reader's end of the channel closed");
     }
 }
 
@@ -882,7 +963,7 @@ pub(crate) fn settle(readers: &[&Reader], endpoints: &[&Endpoint]) {
             reader.queue(STREAM_QUEUE).fence();
         }
         assert!(
-            eventually(2.0, || endpoints.iter().all(|e| !e.awaiting_ack())),
+            eventually(|| endpoints.iter().all(|e| !e.awaiting_ack())),
             "every READ's closing ACK arrived"
         );
         let now = snapshot();
@@ -903,7 +984,7 @@ pub(crate) fn released(folder: &Folder) {
     folder.assert_released();
     if let Some(endpoint) = folder.endpoint() {
         assert!(
-            eventually(2.0, || endpoint.opens() == (1, 1)),
+            eventually(|| endpoint.opens() == (1, 1)),
             "the link's queue pair is destroyed and its device closed"
         );
         let trace = endpoint.trace();

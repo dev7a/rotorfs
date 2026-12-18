@@ -599,6 +599,7 @@ private func emptyWriteAdmissionTests() {
     reader.hostFile("a")
     let v = reader.volume()
     let a = lookup(v, root(v), "a")!
+    let condition = VolumeCondition.of(v)
     let nonemptyDone = DispatchSemaphore(value: 0)
     execute(v) {
         // Keep the executor occupied so its scheduled flush cannot drain the fixture.
@@ -609,23 +610,18 @@ private func emptyWriteAdmissionTests() {
         check(
             v.attributes(forFile: a.file, parent: nil).size == 4096,
             "all admitted bytes are visible while the executor is occupied")
-        let emptyDone = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .userInitiated).async {
+        let empty = condition.call {
             check(write(v, a, 0, Data()) == nil, "empty write succeeds without queue capacity")
-            emptyDone.signal()
         }
-        check(signalled(emptyDone, within: 1000), "empty write does not wait for request capacity")
+        empty.awaitReturn("empty write does not wait for request capacity", withoutWaiting: true)
         check(
             v.attributes(forFile: a.file, parent: nil).size == 4096,
             "empty write does not change pending file size")
-        let started = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .userInitiated).async {
-            started.signal()
+        let nonempty = condition.call {
             check(write(v, a, 4096, "x") == nil, "nonempty write admits after capacity is released")
             nonemptyDone.signal()
         }
-        awaitSignal(started)
-        check(!signalled(nonemptyDone, within: 100), "nonempty write still waits at request capacity")
+        nonempty.awaitWait("nonempty write still waits at request capacity")
     }
     awaitSignal(nonemptyDone)
     check(synchronize(v) == nil, "full queue drains after executor release")
@@ -661,8 +657,8 @@ private func fillAdmission(_ v: FSVolume, _ item: FSItem) -> (
 }
 
 // A full volume whose admission deadline has passed refuses at once; one
-// whose deadline has not is watched (RotorFSVolumeStateHooks.swift) until
-// its waiters wait on its condition, which a stop then wakes.
+// whose deadline has not is called on threads whose waits on its condition
+// the case sees (RotorFSVolumeStateHooks.swift), which a stop then wakes.
 private func coordinatorAdmissionTests() {
     do {
         let reader = LocalReader()
@@ -697,30 +693,24 @@ private func coordinatorAdmissionTests() {
     let a = lookup(v, root(v), "a")!
     let condition = VolumeCondition.of(v)
     let (gate, completed) = fillAdmission(v, a)
-    condition.drainEntered()
-    condition.watch()
-    let rejected = DispatchSemaphore(value: 0)
-    DispatchQueue.global(qos: .userInitiated).async {
+    let operation = condition.call {
         v.submit(
             { fail("stop rejects waiting operation") }, items: [], global: false,
             rejected: { error in check(code(error) == Int(ENXIO), "stop wakes operation admission") })
-        rejected.signal()
     }
-    DispatchQueue.global(qos: .userInitiated).async {
+    let emptyWrite = condition.call {
         check(write(v, a, 0, Data())?.code == Int(ENXIO), "stop wakes fenced empty writer")
-        rejected.signal()
     }
-    awaitSignal(condition.entered, "the operation waits for admission")
-    awaitSignal(condition.entered, "the empty write waits behind the fences")
+    operation.awaitWait("the operation waits for admission")
+    emptyWrite.awaitWait("the empty write waits behind the fences")
     let stopped = DispatchSemaphore(value: 0)
     handler(v).deactivateVolume(options: []) { error in
         check(error == nil, "saturated volume stops after draining accepted work")
         stopped.signal()
     }
-    awaitSignal(rejected)
-    awaitSignal(rejected)
+    operation.awaitReturn("the stop wakes the operation's admission")
+    emptyWrite.awaitReturn("the stop wakes the empty write")
     check(!signalled(stopped, within: 0), "stop waits for already admitted operations")
-    condition.unwatch()
     gate.signal()
     for _ in 0..<128 { awaitSignal(completed) }
     awaitSignal(stopped)
@@ -796,13 +786,13 @@ private func readAdmissionTests() {
     let v = reader.volume()
     let a = lookup(v, root(v), "a")!
     let b = lookup(v, root(v), "b")!
+    let condition = VolumeCondition.of(v)
     let entered = DispatchSemaphore(value: 0)
     let releaseGate = DispatchSemaphore(value: 0)
     reader.readEntered = entered
     reader.readRelease = releaseGate
     let buffer = readBuffer(3)
     let readDone = DispatchSemaphore(value: 0)
-    let writeStarted = DispatchSemaphore(value: 0)
     let writeDone = DispatchSemaphore(value: 0)
     startRead(v, a, 0, 3, into: buffer) { result, error in
         check(
@@ -814,13 +804,11 @@ private func readAdmissionTests() {
     }
     awaitSignal(entered)
     check(write(v, b, 0, "b") == nil, "read does not fence unrelated object")
-    DispatchQueue.global(qos: .userInitiated).async {
-        writeStarted.signal()
+    let sameObject = condition.call {
         check(write(v, a, 0, "new") == nil, "same-object write eventually admits")
         writeDone.signal()
     }
-    awaitSignal(writeStarted)
-    check(!signalled(writeDone, within: 100), "read holds same-object write admission through remote I/O")
+    sameObject.awaitWait("read holds same-object write admission through remote I/O")
     releaseGate.signal()
     awaitSignal(readDone)
     awaitSignal(writeDone)
@@ -838,6 +826,7 @@ private func readRangeAdmissionTests() {
     reader.hostFile("a", Data(repeating: 46, count: 16384))
     let v = reader.volume()
     let a = lookup(v, root(v), "a")!
+    let condition = VolumeCondition.of(v)
     let entered = DispatchSemaphore(value: 0)
     let releaseGate = DispatchSemaphore(value: 0)
     reader.readEntered = entered
@@ -854,16 +843,16 @@ private func readRangeAdmissionTests() {
     check(write(v, a, 8192, "ww") == nil, "a write beside the read is admitted while it is held")
     let overlapDone = DispatchSemaphore(value: 0)
     let growDone = DispatchSemaphore(value: 0)
-    DispatchQueue.global(qos: .userInitiated).async {
+    let overlap = condition.call {
         check(write(v, a, 4095, "oo") == nil, "the overlapping write is admitted after the read")
         overlapDone.signal()
     }
-    DispatchQueue.global(qos: .userInitiated).async {
+    let grow = condition.call {
         check(write(v, a, 16384, "gg") == nil, "the growing write is admitted after the read")
         growDone.signal()
     }
-    check(!signalled(overlapDone, within: 100), "the read holds back a write over it")
-    check(!signalled(growDone, within: 100), "the read holds back a write that grows its file")
+    overlap.awaitWait("the read holds back a write over it")
+    grow.awaitWait("the read holds back a write that grows its file")
     releaseGate.signal()
     awaitSignal(readDone)
     awaitSignal(overlapDone)
@@ -886,15 +875,17 @@ private func awaitQueued(_ queued: QueuedWork, _ what: String, _ done: ([UInt]) 
 
 /// Reads that reach a busy executor wait in its intake for drains: a read
 /// queues one only when it begins a batch, so eight reads queue no job of
-/// their own (one drain when they all arrive within the batch's
-/// millisecond, more on a machine slow enough to split it). A stop requested
-/// next queues behind those drains, which start every read admitted before
-/// the stop, so each answers with its bytes from the live session.
+/// their own, and one drain when they all arrive within the batch's
+/// millisecond, which the case holds them to by pinning the time the
+/// intake reads. A stop requested next queues behind that drain, which
+/// starts every read admitted before the stop, so each answers with its
+/// bytes from the live session.
 private func readIntakeTests() {
     let reader = LocalReader()
     reader.hostFile("a", "abcdefgh")
     let v = reader.volume()
     let a = lookup(v, root(v), "a")!
+    RotorFSVolumePinIntakeClock(volumeCore(v))
     // A job of the test's own holds the executor, so each job queued from
     // here waits behind it in the order it was queued.
     let queued = watchQueuedWork(executor(v))
@@ -923,8 +914,8 @@ private func readIntakeTests() {
     awaitQueued(queued, "the first read queues a drain") { $0.count >= 2 }
     let drains = Array(queued.functions.dropFirst())
     check(
-        drains.allSatisfy { $0 == drains[0] && $0 != job } && drains.count < bytes.count,
-        "eight reads behind a busy executor queue drains, no job of their own: \(drains.count)")
+        drains.count == 1 && drains[0] != job,
+        "eight reads behind a busy executor queue one drain, no job of their own: \(drains.count)")
     let stopped = DispatchSemaphore(value: 0)
     let stopFailure = Box<NSError?>(nil)
     handler(v).deactivateVolume(options: []) { error in
@@ -950,13 +941,14 @@ private func readIntakeTests() {
 
 /// A volume job queued between reads closes their batch: the reads queued
 /// before it start, and answer, before it runs, and the reads queued after it
-/// start behind it, from drains of their own (one each side unless a slow
-/// machine splits a batch at its millisecond).
+/// start behind it, from a drain of their own: one each side, with the time
+/// the intake reads pinned, so no batch grows too old for a read.
 private func readIntakeOrderTests() {
     let reader = LocalReader()
     reader.hostFile("a", "abcdefgh")
     let v = reader.volume()
     let a = lookup(v, root(v), "a")!
+    RotorFSVolumePinIntakeClock(volumeCore(v))
     let queued = watchQueuedWork(executor(v))
     let holding = DispatchSemaphore(value: 0), held = DispatchSemaphore(value: 0)
     v.submit(
@@ -979,6 +971,9 @@ private func readIntakeOrderTests() {
             answered.signal()
         }
     }
+    // A drain counts each read it starts, on the executor, so the job sees
+    // every start of the drains that ran before it.
+    let started = RotorFSReadProfileReadSnapshot().queuedReads
     for index in 0..<4 { read(index, early) }
     awaitQueued(queued, "the first read queues a drain") { $0.count >= 2 }
     let before = queued.functions.count
@@ -986,7 +981,10 @@ private func readIntakeOrderTests() {
     v.submit(
         {
             for _ in 0..<4 { awaitSignal(early, "the reads queued before the job answer before it runs") }
-            check(!signalled(late, within: 100), "no read queued after the job starts before it")
+            check(
+                RotorFSReadProfileReadSnapshot().queuedReads == started + 4,
+                "the drains before the job start only the reads queued before it")
+            check(!signalled(late, within: 0), "no read queued after the job starts before it")
             ran.signal()
             return nil
         }, items: [], global: false, rejected: { _ in fail("the job is accepted") })
@@ -996,12 +994,9 @@ private func readIntakeOrderTests() {
         $0.count > before + 1
     }
     let functions = queued.functions
-    let drain = functions[1]
     check(
-        drain != job && functions[before] == job
-            && functions[1..<before].allSatisfy { $0 == drain }
-            && functions[(before + 1)...].allSatisfy { $0 == drain },
-        "the held job, drains, the job, then drains behind it: \(functions.count - 2) drains")
+        functions.count == 4 && functions[1] != job && functions == [job, functions[1], job, functions[1]],
+        "the held job, a drain, the job, then a drain behind it: \(functions.count - 2) drains")
     unwatchQueuedWork()
     held.signal()
     awaitSignal(ran, "the job runs")
@@ -1375,13 +1370,6 @@ private enum OutageUse {
 /// level, and the read timeline records the read's rejection after its
 /// submission.
 private func closeDuringOutage(_ use: OutageUse) {
-    let store: OSLogStore
-    do {
-        store = try OSLogStore(scope: .currentProcessIdentifier)
-    } catch {
-        fail("this process's log store opens: \(error)")
-    }
-    let start = store.position(date: Date())
     _ = drainTimeline()
     let reader = LocalReader()
     reader.hostFile("a", "abc")
@@ -1431,12 +1419,7 @@ private func closeDuringOutage(_ use: OutageUse) {
     }
     reader.sessionFailed = false
     check(open(v, a) == nil && a.file.handle != 0, "the file opens after the resume")
-    let logged = {
-        loggedDetails(
-            store, from: start, "read_stored_failure", marker: "close-outage-\(UUID().uuidString)",
-            level: .error)
-    }
-    let earlier = logged()
+    let log = CaseLog()
     let first = readBuffer(3)
     read(v, a, 0, 3, into: first, reporting: 3) { result, error in
         if keeps {
@@ -1471,7 +1454,7 @@ private func closeDuringOutage(_ use: OutageUse) {
         }
         check(synchronize(v) == nil, "the volume's synchronize finds no failure left")
     }
-    let taken = Array(logged().dropFirst(earlier.count))
+    let taken = log.details("read_stored_failure", level: .error)
     check(
         taken == (keeps ? ["file=\(a.file.identifier) errno=\(EIO)"] : []),
         "only the read that takes a failure logs it, at the error level: \(taken)")
@@ -1547,6 +1530,7 @@ private func handoverTests() {
     reader.hostFile("a", "abc")
     let v = reader.volume()
     let a = lookup(v, root(v), "a")!
+    let condition = VolumeCondition.of(v)
     let first = readBuffer(3)
     read(v, a, 0, 3, into: first, reporting: 3) { result, error in
         check(result != nil && error == nil && contents(first) == Array("abc".utf8), "the first session reads")
@@ -1563,15 +1547,14 @@ private func handoverTests() {
     let held = readBuffer(3)
     let answered = DispatchSemaphore(value: 0)
     let outcome = Mutex<(read: Int, error: Int)?>(nil)
-    DispatchQueue.global().async {
+    let holding = condition.call {
         handler(v).read(from: a, at: 0, length: 3, into: held) { result, error in
             outcome.withLock { $0 = (result?.actuallyRead ?? -1, code(error)) }
             answered.signal()
         }
     }
-    check(
-        answered.wait(timeout: .now() + 0.3) == .timedOut,
-        "a read during the handover waits rather than failing")
+    holding.awaitWait("a read during the handover waits at admission")
+    check(!signalled(answered, within: 0), "a read during the handover waits rather than failing")
     reader.resumeThroughBroker()
     awaitSignal(answered, "the held read is answered once the resume took the volume")
     check(
@@ -1581,10 +1564,13 @@ private func handoverTests() {
         fail("the resumed volume asks to hear of a handover again")
     }
     // An Agent that stops waiting closes the notice: the volume keeps its
-    // session, and asks to hear of the next handover.
-    var word = wire32(TLConnectionBrokerHandoverNotice)
-    check(sendAll(again, &word, MemoryLayout<UInt32>.size), "the notice is sent")
-    _ = Darwin.close(again)
+    // session, and asks to hear of the next handover. The executor runs the
+    // handover behind the operation that sends the notice and closes it.
+    execute(v) {
+        var word = wire32(TLConnectionBrokerHandoverNotice)
+        check(sendAll(again, &word, MemoryLayout<UInt32>.size), "the notice is sent")
+        _ = Darwin.close(again)
+    }
     guard let next = takeHandoverNotice() else {
         fail("a volume that kept its session asks to hear of a handover again")
     }
@@ -1960,6 +1946,9 @@ private func writeReplyAheadOfStopTests() {
     reader.hostFile("a")
     let v = reader.volume()
     let a = lookup(v, root(v), "a")!
+    let condition = VolumeCondition.of(v)
+    condition.watch()
+    defer { condition.unwatch() }
     let order = Guarded(wrappedValue: [String]())
     let replying = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
     let written = DispatchSemaphore(value: 0), stopped = DispatchSemaphore(value: 0)
@@ -1972,12 +1961,16 @@ private func writeReplyAheadOfStopTests() {
     }
     awaitSignal(replying, "the write's reply runs after its copy")
     let stopFailure = Box<NSError?>(nil)
+    condition.drainEntered()
     handler(v).deactivateVolume(options: []) { error in
         stopFailure.value = error as NSError?
         order.wrappedValue.append("stop")
         stopped.signal()
     }
-    check(!signalled(stopped, within: 200), "the stop waits for the write's reply")
+    // The write's copy is done, so the executor's first wait from here is
+    // the stop's, for the write's reply.
+    awaitSignal(condition.executorEntered, "the stop waits for the write's reply")
+    check(!signalled(stopped, within: 0), "the stop waits for the write's reply")
     release.signal()
     awaitSignal(written, "the write answers")
     awaitSignal(stopped, "the stop answers")
@@ -1997,52 +1990,152 @@ private let removedDirectory = UInt32(kFSEventStreamEventFlagItemRemoved | kFSEv
 /// FSEvents.h's event flags for a file that went away.
 private let removedFile = UInt32(kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemIsFile)
 
-/// Waits up to twenty seconds for `signal`, which a tick of the volume's
-/// gives: ticks come fifteen seconds apart once every miss is ten seconds
-/// old.
-private func awaitTick(
-    _ signal: DispatchSemaphore, _ what: String, file: StaticString = #fileID, line: UInt = #line
-) {
-    check(signal.wait(timeout: .now() + 20) == .success, what, file: file, line: line)
-}
+/// The folder-change times the cases move a test clock by, in nanoseconds
+/// (CoreRust/src/volume_changes.rs): ticks come a second apart while a miss
+/// is recent, and a share that keeps no journal has a directory purged ten
+/// seconds after its latest miss.
+private let changesSecond: UInt64 = 1_000_000_000
+private let changesQuiet = 10 * changesSecond
 
-/// Waits until the share has answered `count` Changes polls.
-private func awaitPolls(
-    _ reader: LocalReader, _ count: Int, file: StaticString = #fileID, line: UInt = #line
-) {
-    while reader.changesPolls < count {
-        awaitTick(reader.peer.changesPolled, "the volume polls the share's changes", file: file, line: line)
+/// One volume's folder changes on a clock the case moves. The volume reads
+/// the time the case holds (RotorFSVolumeHoldChangesClock), and each tick it
+/// schedules is kept from its executor until the case runs it at its time.
+/// The clock starts on a whole second no earlier than now, and ticks come
+/// whole seconds apart, so a tick a second after the last read of a switch
+/// reads it again, as one does at the volume's real pace.
+private final class ChangesClock {
+    private let volume: FSVolume
+    private let ticks: DelayedWork
+    /// The time the volume reads.
+    private(set) var now: UInt64
+
+    init(_ volume: FSVolume) {
+        self.volume = volume
+        now = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / changesSecond + 1) * changesSecond
+        RotorFSVolumeHoldChangesClock(volumeCore(volume), now)
+        ticks = watchDelayedWork(executor(volume), holding: true)
     }
+
+    /// Moves the clock on by `nanoseconds`.
+    func advance(by nanoseconds: UInt64) {
+        now += nanoseconds
+        RotorFSVolumeHoldChangesClock(volumeCore(volume), now)
+    }
+
+    /// When the scheduled tick is due, read on the executor once each job
+    /// queued on it so far has run, as an operation's last step that starts
+    /// the ticks does after its reply: nil while no tick is scheduled.
+    var due: UInt64? {
+        let due = executor(volume).sync { RotorFSVolumeChangesTickDue(volumeCore(volume)) }
+        return due == 0 ? nil : due
+    }
+
+    /// The work kept from the executor: the ticks scheduled and not run.
+    var kept: Int { ticks.held }
+
+    /// Runs the scheduled tick at its time: moves the clock to it, queues the
+    /// work kept from the executor, and waits for each to finish. A tick of
+    /// an earlier schedule does nothing.
+    func fire(_ what: String, file: StaticString = #fileID, line: UInt = #line) {
+        guard let due else { fail("\(what): no tick is scheduled", file: file, line: line) }
+        if due > now { advance(by: due - now) }
+        let released = ticks.release()
+        check(released > 0, "\(what): the scheduled tick waits for its time", file: file, line: line)
+        for _ in 0..<released { awaitSignal(ticks.finished, what, file: file, line: line) }
+    }
+
+    /// Waits until the folder changes have nothing under way until the next
+    /// tick: each purge a tick started has been made, one at a time, and
+    /// each check of a name it queued has run. It reads that on the
+    /// executor, between its jobs: inside a job, the pump takes the last
+    /// purge or check off its queue and asks the share about it before it
+    /// marks a purge under way or queues its next turn. Only a purge's call
+    /// into the kernel runs off the executor, and the purge stays marked
+    /// under way until its completion's job.
+    func settle(_ what: String, file: StaticString = #fileID, line: UInt = #line) {
+        let deadline = DispatchTime.now() + .seconds(hangGuardSeconds)
+        while !executor(volume).sync(execute: { RotorFSVolumeChangesSettled(volumeCore(volume)) }) {
+            check(
+                DispatchTime.now() < deadline, "\(what) (not settled in \(hangGuardSeconds) seconds)",
+                file: file, line: line)
+            usleep(1_000)
+        }
+    }
+
+    /// Runs the scheduled tick at its time, and waits for what it started.
+    func tick(_ what: String, file: StaticString = #fileID, line: UInt = #line) {
+        fire(what, file: file, line: line)
+        settle(what, file: file, line: line)
+    }
+
+    /// Ends the watch once the volume stopped: the work still kept runs, and
+    /// finds the volume stopping or gone.
+    func end() { unwatchDelayedWork() }
 }
 
-/// The details of this process's `event` lines logged after `start`, at
-/// `level` when one is named, in order, once the line `marker` logs is in
-/// the store.
-private func loggedDetails(
-    _ store: OSLogStore, from start: OSLogPosition, _ event: String, marker: String,
-    level: OSLogEntryLog.Level? = nil
-) -> [String] {
-    RotorFSTelemetry.shared.recordEvent("folder_change_case", detail: marker)
-    let last = "event=folder_change_case detail=\(marker)"
-    let prefix = "event=\(event) detail="
-    let deadline = DispatchTime.now() + .seconds(5)
-    while true {
-        let entries: [OSLogEntryLog]
+/// This process's fskit lines from a point in a case on, read back from its
+/// own unified log store. The case logs a marker of its own there and reads
+/// only the lines after it, once a second marker, logged as it reads, is in
+/// the store. It counts on the store taking this process's lines in the
+/// order they were logged, from any thread, so the second marker in the
+/// store means every line logged before it is there too.
+private struct CaseLog {
+    let store: OSLogStore
+    private let position: OSLogPosition
+    private let begin: String
+
+    init() {
         do {
-            entries = try store.getEntries(
-                at: start,
-                matching: NSPredicate(
-                    format: "subsystem == %@ AND category == %@", RotorFSLog.subsystem, "fskit")
-            ).compactMap { $0 as? OSLogEntryLog }
+            store = try OSLogStore(scope: .currentProcessIdentifier)
         } catch {
-            fail("this process's log entries read: \(error)")
+            fail("this process's log store opens: \(error)")
         }
-        if entries.contains(where: { $0.composedMessage == last }) {
-            return entries.filter { $0.composedMessage.hasPrefix(prefix) && (level == nil || $0.level == level) }
-                .map { String($0.composedMessage.dropFirst(prefix.count)) }
+        position = store.position(date: Date(timeIntervalSinceNow: -1))
+        let marker = "begin-\(UUID().uuidString)"
+        begin = "event=case_log detail=\(marker)"
+        RotorFSTelemetry.shared.recordEvent("case_log", detail: marker)
+    }
+
+    /// The fskit lines logged since the case's marker, in order.
+    func entries(file: StaticString = #fileID, line: UInt = #line) -> [OSLogEntryLog] {
+        let marker = "end-\(UUID().uuidString)"
+        RotorFSTelemetry.shared.recordEvent("case_log", detail: marker)
+        let end = "event=case_log detail=\(marker)"
+        let deadline = DispatchTime.now() + .seconds(hangGuardSeconds)
+        while true {
+            let entries: [OSLogEntryLog]
+            do {
+                entries = try store.getEntries(
+                    at: position,
+                    matching: NSPredicate(
+                        format: "subsystem == %@ AND category == %@", RotorFSLog.subsystem, "fskit")
+                ).compactMap { $0 as? OSLogEntryLog }
+            } catch {
+                fail("this process's log entries read: \(error)", file: file, line: line)
+            }
+            if let first = entries.firstIndex(where: { $0.composedMessage == begin }),
+                let last = entries.firstIndex(where: { $0.composedMessage == end })
+            {
+                check(first < last, "the case's markers are logged in order", file: file, line: line)
+                return Array(entries[(first + 1)..<last])
+            }
+            check(
+                DispatchTime.now() < deadline,
+                "the case's markers reach the log store (not in \(hangGuardSeconds) seconds)",
+                file: file, line: line)
+            usleep(10_000)
         }
-        check(DispatchTime.now() < deadline, "the case's marker reaches the log store")
-        usleep(10_000)
+    }
+
+    /// The details of the `event` lines logged since the case's marker, at
+    /// `level` when one is named, in order.
+    func details(
+        _ event: String, level: OSLogEntryLog.Level? = nil, file: StaticString = #fileID, line: UInt = #line
+    ) -> [String] {
+        let prefix = "event=\(event) detail="
+        return entries(file: file, line: line)
+            .filter { $0.composedMessage.hasPrefix(prefix) && (level == nil || $0.level == level) }
+            .map { String($0.composedMessage.dropFirst(prefix.count)) }
     }
 }
 
@@ -2055,19 +2148,14 @@ private func loggedDetails(
 /// other. The root is
 /// never armed or purged, and each purge is logged with its cause.
 private func folderChangeTests() {
-    let store: OSLogStore
-    do {
-        store = try OSLogStore(scope: .currentProcessIdentifier)
-    } catch {
-        fail("this process's log store opens: \(error)")
-    }
-    let start = store.position(date: Date(timeIntervalSinceNow: -1))
+    let log = CaseLog()
     let reader = LocalReader()
     reader.peer.noteChanges()
     for directory in ["a", "a/sub", "a/other"] {
         check(mkdirat(reader.rootFD, directory, 0o700) == 0, "host creates \(directory)")
     }
     let v = reader.volume()
+    let clock = ChangesClock(v)
     let purges = purgeProbe(v)
     let top = root(v)
     let a = lookup(v, top, "a")!
@@ -2076,50 +2164,50 @@ private func folderChangeTests() {
     lookup(v, top, "missing", ENOENT)
     lookup(v, sub, "later", ENOENT)
     lookup(v, other, "never", ENOENT)
-    awaitPolls(reader, 1)
-    awaitTick(purges.purged, "the reset purges an armed directory")
-    awaitTick(purges.purged, "the reset purges the other armed directory")
+    clock.tick("the first tick polls and purges")
     check(
-        Set(purges.items.map(ObjectIdentifier.init)) == [ObjectIdentifier(sub), ObjectIdentifier(other)],
-        "a reset purges every armed directory, and neither the root nor an unarmed one")
+        reader.changesPolls == 1
+            && Set(purges.items.map(ObjectIdentifier.init)) == [ObjectIdentifier(sub), ObjectIdentifier(other)],
+        "a reset purges every armed directory, and neither the root nor an unarmed one: "
+            + "\(reader.changesPolls) polls, \(purges.items.count) purges")
     // Both miss again, and later a name appears in sub. The poll after the
     // misses finds nothing, and the polls that name the directories come
     // after it, well after the misses, so one purge is enough.
     lookup(v, sub, "later", ENOENT)
     lookup(v, other, "never", ENOENT)
-    awaitPolls(reader, reader.changesPolls + 1)
+    clock.tick("the tick after the misses polls")
     // The journal names both for names that never missed there, as the
     // share's stream does for this Mac's own writes. The names that missed
-    // are still not on the share, so neither is purged. The tick whose poll
-    // answered the changes looks them up, in its pump and the turn it
-    // submits, before the next tick polls, which the second poll awaited is.
+    // are still not on the share, so neither is purged: the tick whose poll
+    // answered the changes looks them up, in its pump and the turns it
+    // submits, which the tick settling waits for.
     reader.hostFile("a/sub/unrelated")
     reader.hostFile("a/other/unrelated")
     reader.peer.noteChanges([("a/sub/unrelated", createdFile), ("a/other/unrelated", createdFile)])
-    awaitPolls(reader, reader.changesPolls + 2)
+    clock.tick("the tick that polls the changes checks the names")
     check(
         purges.items.count == 2,
         "no purge while the names that missed are not there: \(purges.items.count) purges")
     reader.hostFile("a/sub/later")
     reader.peer.noteChanges([("a/sub/later", createdFile)])
-    awaitTick(purges.purged, "the journal names sub")
-    check(lookup(v, sub, "later") != nil, "the name that appeared resolves")
-    awaitPolls(reader, reader.changesPolls + 1)
+    clock.tick("the journal names sub")
     check(
         purges.items.count == 3 && purges.items[2] === sub,
         "only the directory the journal names is purged: \(purges.items.count) purges")
+    check(lookup(v, sub, "later") != nil, "the name that appeared resolves")
     // That purge disarmed sub. The stream restarts, so the journal resets,
     // and the reset purges every directory still armed, one at a time by
     // item identifier: a sub still armed would come before other.
     check(sub.file.identifier < other.file.identifier, "sub's purge would come first")
     reader.peer.noteChanges()
-    awaitTick(purges.purged, "the journal's reset purges the other directory")
+    clock.tick("the journal's reset purges the other directory")
     check(
         purges.items.count == 4 && purges.items[3] === other,
         "a purge disarms its directory: \(purges.items.count) purges")
     stop(v)
+    clock.end()
     check(
-        loggedDetails(store, from: start, "directory_invalidate", marker: UUID().uuidString)
+        log.details("directory_invalidate")
             == ["cause=reset code=0", "cause=reset code=0", "cause=changed code=0", "cause=reset code=0"],
         "each purge is logged with its cause")
 }
@@ -2136,21 +2224,14 @@ private func folderChangeTests() {
 /// matches what the volume holds on a share that reports names insensitive
 /// to case, and does not on one that reports them sensitive.
 private func folderChangeSubtreeTests() {
-    let store: OSLogStore
-    do {
-        store = try OSLogStore(scope: .currentProcessIdentifier)
-    } catch {
-        fail("this process's log store opens: \(error)")
-    }
-    let start = store.position(date: Date(timeIntervalSinceNow: -1))
-    // The purges logged since `start` by the case before this one.
-    let earlier = loggedDetails(store, from: start, "directory_invalidate", marker: UUID().uuidString).count
+    let log = CaseLog()
     let reader = LocalReader()
     reader.peer.noteChanges()
     for directory in ["a", "a/sub", "a/sub/gone", "a/sub/gone/deep", "a/other", "b"] {
         check(mkdirat(reader.rootFD, directory, 0o700) == 0, "host creates \(directory)")
     }
     let v = reader.volume()
+    let clock = ChangesClock(v)
     let purges = purgeProbe(v)
     let top = root(v)
     let a = lookup(v, top, "a")!
@@ -2167,44 +2248,44 @@ private func folderChangeSubtreeTests() {
         Set(items.map(ObjectIdentifier.init))
     }
     miss()
-    awaitPolls(reader, 1)
-    for _ in armed { awaitTick(purges.purged, "the first poll's reset purges an armed directory") }
+    clock.tick("the first poll's reset purges each armed directory")
+    check(
+        identities(purges.items) == identities(armed) && purges.items.count == armed.count,
+        "the first poll's reset purges each armed directory once: \(purges.items.count) purges")
     // Each misses again, and gone goes away on the share, well after the
     // misses, as in folderChangeTests.
     miss()
-    awaitPolls(reader, reader.changesPolls + 1)
+    clock.tick("the tick after the misses polls")
     for directory in ["a/sub/gone/deep", "a/sub/gone"] {
         check(unlinkat(reader.rootFD, directory, AT_REMOVEDIR) == 0, "host removes \(directory)")
     }
     reader.peer.noteChanges([("a/sub/gone", removedDirectory)])
-    for _ in 0..<3 { awaitTick(purges.purged, "the subtree purges sub, gone or deep") }
+    clock.tick("the subtree purges sub, gone and deep")
     check(
-        identities(purges.items.dropFirst(6)) == identities([sub, gone, deep]),
-        "a subtree purges the directory held at its name, the one below it and its parent")
-    awaitPolls(reader, reader.changesPolls + 1)
-    check(purges.items.count == 9, "nothing else is purged: \(purges.items.count) purges")
+        purges.items.count == 9 && identities(purges.items.dropFirst(6)) == identities([sub, gone, deep]),
+        "a subtree purges the directory held at its name, the one below it and its parent, and "
+            + "nothing else: \(purges.items.count) purges")
     // A directory the volume never held comes and goes in a: a is purged,
     // and other, below it, stays armed.
     check(
         mkdirat(reader.rootFD, "a/never", 0o700) == 0 && unlinkat(reader.rootFD, "a/never", AT_REMOVEDIR) == 0,
         "a directory comes and goes in a")
     reader.peer.noteChanges([("a/never", removedDirectory)])
-    awaitTick(purges.purged, "a subtree in a purges a")
-    awaitPolls(reader, reader.changesPolls + 1)
+    clock.tick("a subtree in a purges a")
     check(
         purges.items.count == 10 && purges.items.last === a,
         "a directory never held purges its parent alone: \(purges.items.count) purges")
     reader.peer.noteChanges()
-    for _ in 0..<2 { awaitTick(purges.purged, "the journal's reset purges a directory that stayed armed") }
+    clock.tick("the journal's reset purges the directories that stayed armed")
     check(
-        identities(purges.items.dropFirst(10)) == identities([other, b]),
-        "the directories outside the subtrees stayed armed")
+        purges.items.count == 12 && identities(purges.items.dropFirst(10)) == identities([other, b]),
+        "the directories outside the subtrees stayed armed: \(purges.items.count) purges")
     stop(v)
+    clock.end()
     let causes: [String] = Array(repeating: "reset", count: 6) + Array(repeating: "subtree", count: 4)
         + Array(repeating: "reset", count: 2)
     check(
-        Array(loggedDetails(store, from: start, "directory_invalidate", marker: UUID().uuidString).dropFirst(earlier))
-            == causes.map { "cause=\($0) code=0" },
+        log.details("directory_invalidate") == causes.map { "cause=\($0) code=0" },
         "each purge is logged with its cause")
     // The name matches by the case rule the share reports.
     for format in [TLShareCaseInsensitivePreserving, TLShareCaseSensitive] {
@@ -2216,24 +2297,22 @@ private func folderChangeSubtreeTests() {
             check(mkdirat(reader.rootFD, directory, 0o700) == 0, "host creates \(directory)")
         }
         let v = reader.volume()
+        let clock = ChangesClock(v)
         let purges = purgeProbe(v)
         let gone = lookup(v, lookup(v, root(v), "a")!, "gone")!
         lookup(v, gone, "missing", ENOENT)
-        awaitPolls(reader, 1)
-        awaitTick(purges.purged, "the first poll's reset purges gone")
+        clock.tick("the first poll's reset purges gone")
+        check(purges.items.count == 1, "the first poll's reset purges gone: \(purges.items.count) purges")
         lookup(v, gone, "missing", ENOENT)
-        awaitPolls(reader, reader.changesPolls + 1)
+        clock.tick("the tick after the miss polls")
         reader.peer.noteChanges([("a/GONE", removedDirectory)])
-        if insensitive {
-            awaitTick(purges.purged, "a subtree in another case purges gone")
-        } else {
-            awaitPolls(reader, reader.changesPolls + 2)
-        }
+        clock.tick("the tick that polls the subtree in another case")
         check(
             purges.items.count == (insensitive ? 2 : 1) && purges.items.last === gone,
             "a subtree in another case \(insensitive ? "matches" : "does not match") gone: "
                 + "\(purges.items.count) purges")
         stop(v)
+        clock.end()
     }
 }
 
@@ -2251,6 +2330,7 @@ private func folderChangeOwnCreateTests() {
     }
     reader.hostFile("a/source")
     let v = reader.volume()
+    let clock = ChangesClock(v)
     let purges = purgeProbe(v)
     let a = lookup(v, root(v), "a")!
     let sub = lookup(v, a, "sub")!
@@ -2260,8 +2340,8 @@ private func folderChangeOwnCreateTests() {
     // first.
     check(sub.file.identifier < taken.file.identifier, "sub's purge would come first")
     lookup(v, taken, "claimed", ENOENT)
-    awaitPolls(reader, 1)
-    awaitTick(purges.purged, "the first poll's reset purges taken")
+    clock.tick("the first poll's reset purges taken")
+    check(purges.items.count == 1, "the first poll's reset purges taken: \(purges.items.count) purges")
     // taken misses again and stays armed, since the share gains the name
     // before the volume's create of it, which fails. sub misses two names,
     // and the volume makes both.
@@ -2293,11 +2373,11 @@ private func folderChangeOwnCreateTests() {
     // The poll after the misses finds nothing, and the poll that names both
     // directories comes a tick after it, well after the misses, as in
     // folderChangeTests.
-    awaitPolls(reader, reader.changesPolls + 1)
+    clock.tick("the tick after the misses polls")
     reader.peer.noteChanges([
         ("a/sub/made", createdFile), ("a/sub/moved", renamedFile), ("a/taken/claimed", createdFile),
     ])
-    awaitTick(purges.purged, "the journal names taken")
+    clock.tick("the journal names taken and sub")
     check(
         purges.items.count == 2 && purges.items[1] === taken,
         "the journal purges taken and not sub, whose missed names the volume made: "
@@ -2306,6 +2386,7 @@ private func folderChangeOwnCreateTests() {
         lookup(v, sub, "made") != nil && lookup(v, sub, "moved") != nil,
         "the names the volume made resolve")
     stop(v)
+    clock.end()
     check(purges.items.count == 2, "nothing else is purged: \(purges.items.count) purges")
 }
 
@@ -2314,34 +2395,36 @@ private func folderChangeOwnCreateTests() {
 /// each armed directory ten seconds after its latest miss, a purge it logs
 /// as due, not as a reset's.
 private func folderChangeUnsupportedTests() {
-    let store: OSLogStore
-    do {
-        store = try OSLogStore(scope: .currentProcessIdentifier)
-    } catch {
-        fail("this process's log store opens: \(error)")
-    }
-    let start = store.position(date: Date(timeIntervalSinceNow: -1))
-    // The purges logged since `start` by the case before this one.
-    let earlier = loggedDetails(store, from: start, "directory_invalidate", marker: UUID().uuidString).count
+    let log = CaseLog()
     let reader = LocalReader()
     reader.peer.noteStreamFailed()
     for directory in ["a", "a/sub"] {
         check(mkdirat(reader.rootFD, directory, 0o700) == 0, "host creates \(directory)")
     }
     let v = reader.volume()
+    let clock = ChangesClock(v)
     let purges = purgeProbe(v)
     let a = lookup(v, root(v), "a")!
     let sub = lookup(v, a, "sub")!
+    let missed = clock.now
     lookup(v, sub, "missing", ENOENT)
-    awaitPolls(reader, 1)
-    check(purges.purged.wait(timeout: .now() + 30) == .success, "the purge comes ten seconds after the miss")
+    clock.tick("the first tick polls")
     check(
-        reader.changesPolls == 1 && purges.items.count == 1 && purges.items[0] === sub,
-        "one poll, then the armed directory's purge: \(reader.changesPolls) polls")
+        reader.changesPolls == 1 && purges.items.isEmpty,
+        "the first tick polls once and purges nothing: \(purges.items.count) purges")
+    while purges.items.isEmpty {
+        check(clock.now - missed < changesQuiet, "the purge comes by ten seconds after the miss")
+        clock.tick("a tick before the purge by time")
+    }
+    check(
+        clock.now - missed == changesQuiet && reader.changesPolls == 1 && purges.items.count == 1
+            && purges.items[0] === sub,
+        "one poll, then the armed directory's purge ten seconds after the miss: "
+            + "\(reader.changesPolls) polls, \(purges.items.count) purges")
     stop(v)
+    clock.end()
     check(
-        loggedDetails(store, from: start, "directory_invalidate", marker: UUID().uuidString).dropFirst(earlier)
-            == ["cause=due code=0"],
+        log.details("directory_invalidate") == ["cause=due code=0"],
         "the purge is due after the refusal, not a reset's")
 }
 
@@ -2354,6 +2437,7 @@ private func folderChangeTopLevelTests() {
     reader.peer.noteChanges()
     check(mkdirat(reader.rootFD, "top", 0o700) == 0, "host creates top")
     let v = reader.volume()
+    let clock = ChangesClock(v)
     let purges = purgeProbe(v)
     let descriptor = reader.rootFD
     purges.observer = { _ in
@@ -2365,12 +2449,15 @@ private func folderChangeTopLevelTests() {
     lookup(v, top, "missing", ENOENT)
     check(renameat(descriptor, "top", descriptor, "moved") == 0, "host moves top away")
     // The first poll's reset, then two more ticks that find the name gone.
-    awaitPolls(reader, 3)
-    check(purges.items.isEmpty, "no purge while the name is gone")
+    for _ in 0..<3 { clock.tick("a tick while the name is gone") }
+    check(
+        reader.changesPolls == 3 && purges.items.isEmpty,
+        "no purge while the name is gone: \(reader.changesPolls) polls, \(purges.items.count) purges")
     check(renameat(descriptor, "moved", descriptor, "top") == 0, "host moves top back")
-    awaitTick(purges.purged, "the purge comes once the name resolves")
+    clock.tick("the tick once the name resolves")
     check(purges.items.count == 1 && purges.items[0] === top, "the top-level directory is purged")
     stop(v)
+    clock.end()
 }
 
 /// kIOReturnBadArgument, with which FSKit refuses an item it never
@@ -2388,20 +2475,24 @@ private func folderChangeFailureTests() {
         check(mkdirat(reader.rootFD, directory, 0o700) == 0, "host creates \(directory)")
     }
     let v = reader.volume()
+    let clock = ChangesClock(v)
     let purges = purgeProbe(v)
     purges.holding = true
     let a = lookup(v, root(v), "a")!
     let sub = lookup(v, a, "sub")!
     let other = lookup(v, a, "other")!
     lookup(v, sub, "missing", ENOENT)
-    // Each refusal is set while the kernel holds its purge.
+    // Each refusal is set while the kernel holds its purge, and the next
+    // tick runs once the refused purge's completion did.
     for failure in [
         NSError(domain: NSCocoaErrorDomain, code: 0), NSError(domain: NSMachErrorDomain, code: badArgument),
     ] {
-        awaitTick(purges.entered, "the kernel holds sub's purge")
+        clock.fire("the tick that purges sub")
+        awaitSignal(purges.entered, "the kernel holds sub's purge")
         purges.failure = failure
         purges.releaseGate.signal()
         awaitSignal(purges.purged)
+        clock.settle("the refused purge completes")
     }
     purges.holding = false
     purges.failure = nil
@@ -2409,12 +2500,13 @@ private func folderChangeFailureTests() {
     check(sub.file.identifier < other.file.identifier, "sub's purge would come first")
     lookup(v, other, "missing", ENOENT)
     reader.peer.noteChanges()
-    awaitTick(purges.purged, "the journal's reset purges the other directory")
+    clock.tick("the journal's reset purges the other directory")
     check(
         purges.items.count == 3 && purges.items[0] === sub && purges.items[1] === sub
             && purges.items[2] === other,
         "a refused purge is made again, and one refused outright disarms: \(purges.items.count) purges")
     stop(v)
+    clock.end()
 }
 
 /// A resume ends an episode in which the share kept no journal. The share,
@@ -2430,6 +2522,7 @@ private func folderChangeResumeTests() {
         check(mkdirat(reader.rootFD, directory, 0o700) == 0, "host creates \(directory)")
     }
     let v = reader.volume()
+    let clock = ChangesClock(v)
     let purges = purgeProbe(v)
     let peer = reader.peer
     let polls = Guarded(wrappedValue: [Int]())
@@ -2437,39 +2530,17 @@ private func folderChangeResumeTests() {
     let a = lookup(v, root(v), "a")!
     let sub = lookup(v, a, "sub")!
     lookup(v, sub, "missing", ENOENT)
-    awaitPolls(reader, 1)
-    // The tick that polled has taken the answer once the executor is free.
-    executor(v).sync {}
+    clock.tick("the first tick polls")
+    check(reader.changesPolls == 1 && purges.items.isEmpty, "the first poll purges nothing")
     reader.sessionFailed = true
     reader.peer.noteChanges()
     reader.sessionFailed = false
-    awaitTick(purges.purged, "the resumed volume's poll purges sub")
+    clock.tick("the resumed volume's next tick polls")
     check(
         purges.items.count == 1 && purges.items[0] === sub && polls.wrappedValue == [2],
         "the purge follows the resumed volume's poll, not the miss: \(polls.wrappedValue) polls")
     stop(v)
-}
-
-/// The suite of the App Group the volumes of this run read the user's
-/// folder-updates switch from (Extension/RotorFSRemoteVolume.swift), the
-/// run's own: the main bundle names it as its RotorFSIPCApplicationGroup,
-/// which this executable has no Info.plist to name, and the run removes it
-/// at its end. Unless a case turns it off, the switch reads on.
-private let folderUpdatesSuite = "com.dev7a.RotorFS.tests.folder-updates." + UUID().uuidString
-
-private typealias InfoValueFunction = @convention(c) (Bundle, Selector, NSString) -> AnyObject?
-nonisolated(unsafe) private var systemInfoValue: IMP?
-
-/// -[NSBundle objectForInfoDictionaryKey:], which names the run's suite as
-/// the main bundle's App Group and answers every other key as the system
-/// does.
-nonisolated(unsafe) private let infoValue: @convention(block) (Bundle, NSString) -> AnyObject? = {
-    bundle, key in
-    if bundle == Bundle.main, key as String == "RotorFSIPCApplicationGroup" {
-        return folderUpdatesSuite as NSString
-    }
-    return unsafeBitCast(systemInfoValue!, to: InfoValueFunction.self)(
-        bundle, NSSelectorFromString("objectForInfoDictionaryKey:"), key)
+    clock.end()
 }
 
 /// Sets the run's folder-updates switch as the App writes it.
@@ -2525,37 +2596,34 @@ private func folderUpdatesSwitchTests() {
         check(mkdirat(reader.rootFD, directory, 0o700) == 0, "host creates \(directory)")
     }
     let v = reader.volume()
+    let clock = ChangesClock(v)
     let purges = purgeProbe(v)
     let a = lookup(v, root(v), "a")!
     let sub = lookup(v, a, "sub")!
-    let ticks = watchDelayedWork(executor(v))
     lookup(v, sub, "missing", ENOENT)
-    awaitPolls(reader, 1)
-    awaitTick(purges.purged, "the first poll's reset purges sub")
-    // sub misses again, and the polls after that find nothing, so it stays
+    clock.tick("the first poll's reset purges sub")
+    check(purges.items.count == 1, "the first poll's reset purges sub: \(purges.items.count) purges")
+    // sub misses again, and the poll after that finds nothing, so it stays
     // armed and the volume keeps polling.
     lookup(v, sub, "missing", ENOENT)
-    awaitPolls(reader, reader.changesPolls + 1)
-    // A tick comes a second or more after the one before it, so each reads
-    // the switch again, and one that reads it on schedules the next before it
-    // finishes. Every tick that starts once the switch is off reads it off:
-    // at most the one running as it turns off schedules another.
-    let scheduled = ticks.count
+    clock.tick("the tick after the miss polls")
+    check(clock.due != nil, "sub stays armed, and the next tick is scheduled")
+    // The next tick comes a second after this one's read of the switch, so
+    // it reads the switch again, and finds it off.
     setFolderUpdates(false)
-    repeat {
-        awaitTick(ticks.finished, "the volume's next tick runs")
-    } while ticks.pending > 0 && ticks.count <= scheduled + 1
-    check(ticks.pending == 0, "the first tick that reads the switch off schedules no other")
+    clock.tick("the tick that reads the switch off")
+    check(
+        clock.due == nil && clock.kept == 0,
+        "the first tick that reads the switch off schedules no other")
     let polls = reader.changesPolls
-    let stopped = ticks.count
     lookup(v, sub, "missing", ENOENT)
     check(
-        ticks.count == stopped && ticks.pending == 0 && reader.changesPolls == polls,
+        clock.due == nil && clock.kept == 0 && reader.changesPolls == polls,
         "a miss with the switch off arms nothing and brings no tick")
-    unwatchDelayedWork()
     setFolderUpdates(true)
     // The stop answers once no purge is being made.
     stop(v)
+    clock.end()
     check(purges.items.count == 1, "the switch drops sub with no purge: \(purges.items.count) purges")
 }
 
@@ -2576,7 +2644,8 @@ private func removalsTests() {
     for name in ["gone", "replaced", "source", "kept", "open"] { reader.hostFile(name, name) }
     check(mkdirat(reader.rootFD, "folder", 0o700) == 0, "host creates folder")
     let v = reader.volume()
-    let ticks = watchDelayedWork(executor(v))
+    let clock = ChangesClock(v)
+    check(clock.due == nil, "no tick before the volume's first operation")
     let cache = probe(v)
     let top = root(v)
     let gone = lookup(v, top, "gone")!
@@ -2587,7 +2656,8 @@ private func removalsTests() {
     check(open(v, held) == nil, "this Mac opens a file")
     // The first poll, a second after the first operation, finds the journal
     // reset; the host's changes come after it.
-    awaitPolls(reader, 1)
+    clock.tick("the first operation starts the ticks")
+    check(reader.changesPolls == 1, "the first tick polls: \(reader.changesPolls) polls")
     check(
         unlinkat(reader.rootFD, "gone", 0) == 0
             && renameat(reader.rootFD, "source", reader.rootFD, "replaced") == 0
@@ -2599,7 +2669,8 @@ private func removalsTests() {
         ("kept", removedFile), ("open", removedFile), ("folder", removedDirectory),
     ])
     for _ in 0..<3 { cache.releaseGate.signal() }
-    for _ in 0..<3 { awaitTick(cache.entered, "a later poll revokes an item the share lost") }
+    clock.tick("the next poll checks the names the host changed")
+    for _ in 0..<3 { awaitSignal(cache.entered, "the poll revokes an item the share lost") }
     // An attribute read of a revoked item, or one whose revocation is still
     // being made, answers ENOENT and revokes nothing more.
     for item in [gone, replaced, folder] {
@@ -2616,24 +2687,23 @@ private func removalsTests() {
     lookup(v, top, "folder", ENOENT)
     check(lookup(v, top, "replaced") !== replaced, "the replaced name finds the item renamed onto it")
     close(v, held)
-    // Off, the volume polls no more. A tick comes seconds after the one
-    // before it, so each reads the switch again: at most the one running as
-    // it turns off schedules another.
-    let scheduled = ticks.count
+    // Off, the volume polls no more: the next tick comes seconds after the
+    // last read of the switch, reads it again, and schedules no other.
     setRemovals(false)
-    repeat {
-        awaitTick(ticks.finished, "the volume's next tick runs")
-    } while ticks.pending > 0 && ticks.count <= scheduled + 1
-    check(ticks.pending == 0, "the first tick that reads the switch off schedules no other")
+    clock.tick("the tick that reads the switch off")
+    check(
+        clock.due == nil && clock.kept == 0,
+        "the first tick that reads the switch off schedules no other")
     // On again, the next operation once the volume's read of the switch is
     // a second old starts the ticks.
     setRemovals(true)
-    usleep(1_100_000)
+    clock.advance(by: changesSecond)
     let polls = reader.changesPolls
     check(lookup(v, top, "kept") === kept, "an operation")
-    awaitPolls(reader, polls + 1)
-    unwatchDelayedWork()
+    clock.tick("the operation starts the ticks again")
+    check(reader.changesPolls == polls + 1, "the ticks poll again: \(reader.changesPolls) polls")
     stop(v)
+    clock.end()
     setRemovals(false)
 }
 
@@ -2706,13 +2776,15 @@ private func purgeAheadOfStopTests() {
             check(mkdirat(reader.rootFD, directory, 0o700) == 0, "host creates \(directory)")
         }
         let v = reader.volume()
+        let clock = ChangesClock(v)
         let top = root(v)
         let purges = purgeProbe(v)
         purges.holding = true
         let a = lookup(v, top, "a")!
         let sub = lookup(v, a, "sub")!
         lookup(v, sub, "missing", ENOENT)
-        awaitTick(purges.entered, "the kernel holds the reset's purge")
+        clock.fire("the tick that polls and purges")
+        awaitSignal(purges.entered, "the kernel holds the reset's purge")
         let stopped = DispatchSemaphore(value: 0)
         guard holdsTheExecutor else {
             let reclaimed = DispatchSemaphore(value: 0)
@@ -2731,6 +2803,7 @@ private func purgeAheadOfStopTests() {
             check(!signalled(stopped, within: 0), "the stop waits for the purge the kernel holds")
             purges.releaseGate.signal()
             awaitSignal(stopped, "the stop answers once the purge returned")
+            clock.end()
             continue
         }
         // A job of the test's own holds the executor, so each job queued from
@@ -2780,6 +2853,7 @@ private func purgeAheadOfStopTests() {
         check(stopFailure.value == nil, "stop status")
         check(order.wrappedValue == ["create", "stop"], "the stop answers after the create")
         check(purges.items.count == 1 && purges.items[0] === sub, "the held purge completed")
+        clock.end()
     }
 }
 
@@ -3224,7 +3298,11 @@ private func resumeCredentialCustodyTests() {
             stopVolume()
         }
         awaitSignal(stopped)
-        check(reader.peerStops(within: 5), "the reader lets the granted credential's channel go")
+        // The stop ended the session, so a poll that starts from here asks
+        // the broker nothing; one already asking finishes before the next
+        // scenario's spy is installed.
+        awaitStartedResumePolls("the polls in flight at the stop finish")
+        check(reader.peerStops(), "the reader lets the granted credential's channel go")
         let failures = scenario == 2 ? 1 : 0
         check(
             totalResumeReports() == failures
@@ -3620,13 +3698,7 @@ private func isFixed(_ text: String?, digits: Int) -> Bool {
 /// public, with the fixed keys and formats a script parsing the log relies
 /// on (Extension/RotorFSTelemetry.swift).
 private func telemetryTests() {
-    let store: OSLogStore
-    do {
-        store = try OSLogStore(scope: .currentProcessIdentifier)
-    } catch {
-        fail("this process's log store opens: \(error)")
-    }
-    let start = store.position(date: Date(timeIntervalSinceNow: -1))
+    let log = CaseLog()
     let reader = LocalReader()
     reader.hostFile("logged", Data(count: 9000))
     reader.hostFile("written")
@@ -3686,22 +3758,7 @@ private func telemetryTests() {
     stop(v)
 
     // The lines this case logged, in the order the store keeps them.
-    var lines: [LoggedLine] = []
-    let deadline = DispatchTime.now() + .seconds(5)
-    while true {
-        do {
-            lines = try store.getEntries(
-                at: start,
-                matching: NSPredicate(
-                    format: "subsystem == %@ AND category == %@", RotorFSLog.subsystem, "fskit")
-            ).compactMap { ($0 as? OSLogEntryLog).flatMap(LoggedLine.init) }
-        } catch {
-            fail("this process's log entries read: \(error)")
-        }
-        if lines.contains(where: { $0.kind == "event=telemetry_case" }) { break }
-        check(DispatchTime.now() < deadline, "the case's event reaches the log store")
-        usleep(10_000)
-    }
+    let lines = log.entries().compactMap(LoggedLine.init)
     let reports = lines.filter { $0.kind == "read_report" }
     guard let first = reports.firstIndex(where: { $0["label"] == before }),
         let last = reports.firstIndex(where: { $0["label"] == after }), first < last
@@ -4246,13 +4303,7 @@ private func unmountTests() {
         awaitSignal(done)
         lookup(v, root(v), "d", ENXIO)
     }
-    let store: OSLogStore
-    do {
-        store = try OSLogStore(scope: .currentProcessIdentifier)
-    } catch {
-        fail("this process's log store opens: \(error)")
-    }
-    let start = store.position(date: Date(timeIntervalSinceNow: -1))
+    let log = CaseLog()
     let marker = "unmount-\(UUID().uuidString)"
     // A private value this Mac's log store reads back as `<private>`,
     // unless a profile installed on it enables private data.
@@ -4279,23 +4330,8 @@ private func unmountTests() {
             "unmount_case", detail: "\(marker)-\(failing ? "failing" : "clean")")
     }
     // The case's lines, in the order the store keeps them.
-    var messages: [String] = []
-    let deadline = DispatchTime.now() + .seconds(5)
+    let messages = log.entries().map(\.composedMessage)
     let last = "event=unmount_case detail=\(marker)-failing"
-    while true {
-        do {
-            messages = try store.getEntries(
-                at: start,
-                matching: NSPredicate(
-                    format: "subsystem == %@ AND category == %@", RotorFSLog.subsystem, "fskit")
-            ).compactMap { ($0 as? OSLogEntryLog)?.composedMessage }
-        } catch {
-            fail("this process's log entries read: \(error)")
-        }
-        if messages.contains(last) { break }
-        check(DispatchTime.now() < deadline, "the case's last marker reaches the log store")
-        usleep(10_000)
-    }
     guard let clean = messages.firstIndex(of: "event=unmount_case detail=\(marker)-clean"),
         let failed = messages.firstIndex(of: last), clean < failed
     else { fail("the case's markers are logged in order") }
@@ -4483,6 +4519,7 @@ private func refusedConstructionTests() {
 private enum RotorFSVolumeTests {
     static func main() {
         checkReplyGetters()
+        keepReadWarmthOff()
         startBroker()
         guard
             let revokeMethod = class_getInstanceMethod(
@@ -4495,12 +4532,7 @@ private enum RotorFSVolumeTests {
         let reclaimIMP = imp_implementationWithBlock(reclaim)
         let systemRevoke = method_setImplementation(revokeMethod, revokeIMP)
         let systemReclaim = method_setImplementation(reclaimMethod, reclaimIMP)
-        guard
-            let infoValueMethod = class_getInstanceMethod(
-                Bundle.self, NSSelectorFromString("objectForInfoDictionaryKey:"))
-        else { fail("NSBundle's Info.plist values are there to replace") }
-        systemInfoValue = method_getImplementation(infoValueMethod)
-        method_setImplementation(infoValueMethod, imp_implementationWithBlock(infoValue))
+        nameRunAppGroup()
         // The removals switch reads off but in removalsTests: its ticks
         // would poll beside the polls the folder-change cases count.
         setRemovals(false)
@@ -4582,8 +4614,8 @@ private enum RotorFSVolumeTests {
         }
         method_setImplementation(revokeMethod, systemRevoke)
         method_setImplementation(reclaimMethod, systemReclaim)
-        method_setImplementation(infoValueMethod, systemInfoValue!)
-        UserDefaults(suiteName: folderUpdatesSuite)!.removePersistentDomain(forName: folderUpdatesSuite)
+        forgetRunAppGroup()
+        checkReadWarmthStayedOff()
         removeTemporaryPaths()
         if selected.isEmpty {
             print(

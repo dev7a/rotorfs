@@ -12,10 +12,15 @@
 //! callbacks move, or until the operation sleeps on its seat. No step waits
 //! on a clock, and no outcome hangs on a thread's timing.
 //!
+//! The operation runs on a clock that stands still (`lend`), so no wait of
+//! the port passes its deadline unless the Agent's script lets it (`lapse`),
+//! and the port's doorbell rings by the clock the test sets alone.
+//!
 //! Every wait of a test is bounded: the Agent's by LONG, and the
-//! operation's by the port's deadline and by the rig's `live`, which also
-//! ends a wait LONG after the rig was made. Every region's name is unlinked
-//! when its rig is made, however the test ends.
+//! operation's by the rig's `live`, which ends a wait once the operation
+//! has run for LIFETIME. That is a hang guard: the wait ends with OUTLIVED,
+//! which nothing else returns, and the rig then fails the test. Every
+//! region's name is unlinked when its rig is made, however the test ends.
 use super::{pool::Pool, port::Port, port_io::Io};
 use crate::{
     cell, clock_hooks,
@@ -53,9 +58,22 @@ pub(crate) const ATTACHED: u32 = region::TLRegionStateAttached;
 pub(crate) const LOST: u32 = region::TLRegionStateLost;
 /// Longer than any test waits for what must happen at once: a wait that
 /// lasts this long failed.
-pub(crate) const LONG: Duration = Duration::from_secs(20);
+pub(crate) const LONG: Duration = Duration::from_secs(60);
+/// How long an operation may run before the rig's `live` ends its wait:
+/// longer than LONG, so a wait of the Agent's script that failed reports
+/// first.
+const LIFETIME: Duration = Duration::from_secs(120);
+/// The errno with which the rig's `live` ends a wait that outlived
+/// LIFETIME: no path of the port returns it.
+const OUTLIVED: c_int = libc::ETIME;
+/// Where the clock of a rig's operation stands at first: past the
+/// doorbell interval, so the port's first OPEN rings.
+const START: f64 = 100.;
 /// The first request ID the rig's doorbells draw, apart from any request's.
 pub(crate) const DOORBELLS: u64 = 9000;
+/// How long the Agent's script sleeps between two looks at what the
+/// extension does not wake it for.
+const NAP: Duration = Duration::from_micros(100);
 
 thread_local! {
     /// The operation and the request ID of each request this thread sent
@@ -66,17 +84,13 @@ thread_local! {
     static DEAF: Cell<c_int> = const { Cell::new(0) };
     static NOW: Cell<f64> = const { Cell::new(0.) };
 }
-/// This thread's fake monotonic clock, in seconds.
+/// This thread's fake monotonic clock, in seconds, which the operations a
+/// rig lends this thread read: the port's doorbell interval and its waits'
+/// deadlines.
 pub(crate) fn clock() -> f64 {
     NOW.get()
 }
-/// Arms this thread's fake monotonic clock at `now`, where it stays until
-/// `set_clock` moves it. The port's doorbell interval and its waits'
-/// deadlines read it.
-pub(crate) fn freeze(now: f64) -> clock_hooks::Armed {
-    NOW.set(now);
-    clock_hooks::arm(clock, None)
-}
+/// Moves this thread's fake monotonic clock to `now`, where it stays.
 pub(crate) fn set_clock(now: f64) {
     NOW.set(now);
 }
@@ -181,19 +195,33 @@ pub(crate) struct Rig {
     pub(crate) dead: AtomicI32,
     /// Set by the Agent's script for a wait of the operation to pass its
     /// deadline: the rig's `live`, the next time a wait asks it, moves the
-    /// extension's fake clock, which the test froze, on by a wait's
-    /// deadline, once. The wait that asked passes its deadline at its next
-    /// slice, and the wait for the Agent's answer to the CANCEL, which
-    /// starts behind it, lasts until the script answers.
+    /// extension's fake clock, which stands still, on by a wait's deadline,
+    /// once. The wait that asked passes its deadline at its next slice, and
+    /// the wait for the Agent's answer to the CANCEL, which starts behind
+    /// it, lasts until the script answers.
     pub(crate) lapse: AtomicBool,
-    made: Instant,
+    /// The rig's `live` ended a wait that outlived LIFETIME.
+    outlived: AtomicBool,
+}
+/// A region name no other region of this process has, with no object under
+/// it. The rig's regions and the folders' regions of
+/// server/link_entry_tests.rs take their names from this one count, so no
+/// two tests that run at once share one. A run that was killed leaves its
+/// names, and a later process may have its ID: such a name goes before a
+/// test uses it.
+pub(crate) fn fresh() -> CString {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = CString::new(format!("/rfs-e{}-{next}", std::process::id())).unwrap();
+    let _ = region::unlink(&name);
+    name
 }
 impl Rig {
-    /// A region of `slots` slots that the Agent serves.
+    /// A region of `slots` slots that the Agent serves. This thread's fake
+    /// clock stands at START.
     pub(crate) fn new(slots: u16) -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let next = NEXT.fetch_add(1, Ordering::Relaxed);
-        let name = CString::new(format!("/rfs-e{}-{next}", std::process::id())).unwrap();
+        NOW.set(START);
+        let name = fresh();
         let agent = Region::create(&name, slots, SLOT);
         let port = agent
             .as_ref()
@@ -227,28 +255,41 @@ impl Rig {
             drawn: AtomicU64::new(DOORBELLS),
             dead: AtomicI32::new(0),
             lapse: AtomicBool::new(false),
-            made: Instant::now(),
+            outlived: AtomicBool::new(false),
         }
     }
-    /// Lends `call` what an operation borrows of the lane.
+    /// Lends `call` what an operation borrows of the lane, on this thread's
+    /// fake clock, which stands still for the call. A wait of the call that
+    /// outlived LIFETIME fails the test.
     pub(crate) fn lend<R>(&self, call: impl FnOnce(&Io) -> R) -> R {
+        let _clock = clock_hooks::arm(clock, None);
+        let started = Instant::now();
         let doorbell = || self.drawn.fetch_add(1, Ordering::Relaxed) + 1;
         let live = || {
             if self.lapse.swap(false, Ordering::Relaxed) {
                 set_clock(clock() + verbs::TIMEOUT);
             }
             match self.dead.load(Ordering::Relaxed) {
-                0 if self.made.elapsed() > LONG => libc::ETIMEDOUT,
+                0 if started.elapsed() > LIFETIME => {
+                    eprintln!("a wait of the operation outlived {LIFETIME:?}");
+                    self.outlived.store(true, Ordering::Relaxed);
+                    OUTLIVED
+                }
                 code => code,
             }
         };
-        call(&Io {
+        let result = call(&Io {
             port: &self.port,
             pool: &self.pool,
             control: &self.control,
             doorbell: &doorbell,
             live: &live,
-        })
+        });
+        assert!(
+            !self.outlived.load(Ordering::Relaxed),
+            "a wait of the operation outlived {LIFETIME:?}"
+        );
+        result
     }
     /// The slots that are not free.
     pub(crate) fn out(&self) -> usize {
@@ -259,12 +300,13 @@ impl Rig {
     /// pushed one.
     pub(crate) fn pop(&self) -> Descriptor {
         let start = Instant::now();
+        // A push wakes no one here: a look every nap.
         loop {
             if let Some(descriptor) = self.agent.pop().unwrap() {
                 return descriptor;
             }
             assert!(start.elapsed() < LONG, "no descriptor was pushed");
-            thread::yield_now();
+            thread::sleep(NAP);
         }
     }
     /// The Agent's: lets the operation's wait pass its deadline (`lapse`),
@@ -382,9 +424,10 @@ impl Rig {
         // before the slab, in a mapping that lives as long as the region.
         let sleeping = unsafe { &*self.agent.slab().sub(head).add(at).cast::<AtomicU32>() };
         let start = Instant::now();
+        // The port wakes no one when it sleeps: a look every nap.
         while sleeping.load(Ordering::SeqCst) == 0 {
             assert!(start.elapsed() < LONG, "no thread slept on seat {seat}");
-            thread::yield_now();
+            thread::sleep(NAP);
         }
     }
     /// The bytes of the cell handed over under `slot`, as the extension
