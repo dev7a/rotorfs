@@ -1,11 +1,11 @@
 //! The libdispatch and libSystem calls this binary defines. Each forwards to
-//! the system's definition through dlsym(RTLD_NEXT) and observes, delays or
-//! fails only what a case arms; nothing here takes a lock a forwarded call
-//! could need.
+//! the system's definition through dlsym(RTLD_NEXT) and observes, delays,
+//! holds or fails only what a case arms; nothing here takes a lock a
+//! forwarded call could need.
 use crate::broker::BROKER;
 use errno::{Errno, errno, set_errno};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ffi::{CStr, c_char, c_int, c_void},
     os::unix::ffi::OsStrExt,
     ptr,
@@ -16,10 +16,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// How long any wait in this binary waits for what must come: a guard
+/// against a hang, never a measure of speed.
+pub(crate) const HORIZON: Duration = Duration::from_secs(60);
+
 pub(crate) type Function = unsafe extern "C" fn(*mut c_void);
 unsafe extern "C" {
     fn dispatch_queue_get_label(queue: *mut c_void) -> *const c_char;
-    fn dispatch_time(when: u64, delta: i64) -> u64;
     fn dispatch_retain(object: *mut c_void);
     fn dispatch_release(object: *mut c_void);
     fn dispatch_get_context(object: *mut c_void) -> *mut c_void;
@@ -71,9 +74,9 @@ impl Signal {
         *self.count.lock().unwrap() += 1;
         self.changed.notify_all();
     }
-    /// Whether a signal arrived within `seconds`, taking it.
-    pub(crate) fn wait(&self, seconds: f64) -> bool {
-        let deadline = Instant::now() + Duration::from_secs_f64(seconds);
+    /// Waits for a signal, up to HORIZON, and takes it; false when none came.
+    pub(crate) fn wait(&self) -> bool {
+        let deadline = Instant::now() + HORIZON;
         let mut count = self.count.lock().unwrap();
         while *count == 0 {
             let now = Instant::now();
@@ -198,7 +201,7 @@ unsafe extern "C" fn dispatch_queue_create(
         POLLS
             .lock()
             .unwrap()
-            .retain(|(polled, _)| *polled != queue.addr());
+            .retain(|polls| polls.queue != queue.addr());
     }
     if text.starts_with("com.dev7a.RotorFS.") {
         // SAFETY: a new reference for the record.
@@ -209,9 +212,14 @@ unsafe extern "C" fn dispatch_queue_create(
 }
 /// How long a failed session's resume poll waits, in milliseconds.
 pub(crate) static POLL_MILLISECONDS: AtomicU64 = AtomicU64::new(20);
-/// The resume polls scheduled on each resume queue since it was created,
-/// by the queue's address.
-static POLLS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// The resume polls a resume queue has scheduled since it was created, and
+/// how many of them have run to their end.
+struct Polls {
+    queue: usize,
+    scheduled: usize,
+    finished: usize,
+}
+static POLLS: Mutex<Vec<Polls>> = Mutex::new(Vec::new());
 /// How long the latest resume poll scheduled asked to wait, in
 /// milliseconds: the reader's own pace, which the hook replaces. A case
 /// clears it to see the next poll's.
@@ -220,17 +228,115 @@ pub(crate) static POLL_PACE: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn poll_pace() -> u64 {
     POLL_PACE.load(Ordering::SeqCst)
 }
-/// How many resume polls have been scheduled on `queue`.
-pub(crate) fn polls_scheduled(queue: &Queue) -> usize {
+/// How many resume polls `queue` has scheduled, and how many of those have
+/// run to their end, read together.
+pub(crate) fn polls(queue: &Queue) -> (usize, usize) {
     POLLS
         .lock()
         .unwrap()
         .iter()
-        .find(|(polled, _)| *polled == queue.0.addr())
-        .map_or(0, |(_, count)| *count)
+        .find(|polls| polls.queue == queue.0.addr())
+        .map_or((0, 0), |polls| (polls.scheduled, polls.finished))
 }
-/// libdispatch's dispatch_after_f, counting each resume poll and running it
-/// after POLL_MILLISECONDS instead of two seconds.
+/// How many resume polls have been scheduled on `queue`.
+pub(crate) fn polls_scheduled(queue: &Queue) -> usize {
+    polls(queue).0
+}
+/// DISPATCH_TIME_NOW.
+const NOW: u64 = 0;
+thread_local! {
+    /// The delay from now this thread's latest dispatch_time asked for, in
+    /// nanoseconds.
+    static DELAY: Cell<Option<i64>> = const { Cell::new(None) };
+}
+/// libdispatch's own dispatch_time.
+fn system_time(when: u64, delta: i64) -> u64 {
+    static REAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+    // SAFETY: libdispatch's dispatch_time has this signature.
+    let real: unsafe extern "C" fn(u64, i64) -> u64 =
+        unsafe { std::mem::transmute(system(&REAL, c"dispatch_time")) };
+    // SAFETY: a time and a delta, which the call only reads.
+    unsafe { real(when, delta) }
+}
+/// libdispatch's dispatch_time, noting the delay a time from now asks for:
+/// the reader takes its resume poll's time this way on the thread that
+/// schedules the poll, just before it does.
+///
+/// # Safety
+/// dispatch_time's contract.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dispatch_time(when: u64, delta: i64) -> u64 {
+    if when == NOW {
+        DELAY.set(Some(delta));
+    }
+    system_time(when, delta)
+}
+/// A resume poll the hook scheduled: the reader's work and context, and the
+/// queue it runs on.
+struct Poll {
+    work: Function,
+    context: *mut c_void,
+    queue: usize,
+}
+// SAFETY: the context is the reader's own poll, which libdispatch hands to
+// whichever thread runs it.
+unsafe impl Send for Poll {}
+/// A resume poll kept while a case holds the polls, and its queue, retained.
+type Kept = (Queue, Box<Poll>);
+/// The resume polls scheduled while a case holds them: libdispatch has none
+/// of them until the hold ends. None while polls run after POLL_MILLISECONDS.
+static HELD: Mutex<Option<Vec<Kept>>> = Mutex::new(None);
+/// A case's hold on every resume poll scheduled from its start until it
+/// drops: each poll is counted scheduled and kept, and none runs, so a check
+/// that no poll asked the broker holds however long the case takes. The drop
+/// hands each kept poll to its queue and waits until it has run; a case
+/// drops the hold once its readers are invalidated or gone, so a poll then
+/// finds nothing to resume, and one that schedules another fails the case.
+#[must_use = "the hold ends when it drops"]
+pub(crate) struct PollHold(());
+/// Holds every resume poll scheduled from now until the hold drops.
+pub(crate) fn hold_polls() -> PollHold {
+    let mut held = HELD.lock().unwrap();
+    assert!(held.is_none(), "another hold keeps the resume polls");
+    *held = Some(Vec::new());
+    PollHold(())
+}
+impl Drop for PollHold {
+    fn drop(&mut self) {
+        let kept = HELD.lock().unwrap().take().expect("the hold's polls");
+        for (queue, poll) in kept {
+            let scheduled = polls_scheduled(&queue);
+            // SAFETY: a queue the record retains; run_poll consumes the box
+            // once and runs the reader's work with its context.
+            unsafe { dispatch_async_f(queue.0, Box::into_raw(poll).cast(), run_poll) };
+            queue.fence();
+            assert_eq!(
+                polls_scheduled(&queue),
+                scheduled,
+                "a released poll found a session to resume"
+            );
+        }
+    }
+}
+/// Runs a resume poll's work, then counts the poll finished.
+unsafe extern "C" fn run_poll(context: *mut c_void) {
+    // SAFETY: dispatch_after_f, or the hold's drop, leaked exactly this box
+    // for one call.
+    let poll = unsafe { Box::from_raw(context.cast::<Poll>()) };
+    // SAFETY: the reader's own work, given its own context once.
+    unsafe { (poll.work)(poll.context) };
+    if let Some(polls) = POLLS
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|polls| polls.queue == poll.queue)
+    {
+        polls.finished += 1;
+    }
+}
+/// libdispatch's dispatch_after_f, counting each resume poll scheduled and
+/// finished, and running it after POLL_MILLISECONDS instead of two seconds,
+/// or keeping it while a case holds the polls.
 ///
 /// # Safety
 /// dispatch_after_f's contract.
@@ -245,29 +351,49 @@ unsafe extern "C" fn dispatch_after_f(
     // SAFETY: libdispatch's dispatch_after_f has this signature.
     let real: unsafe extern "C" fn(u64, *mut c_void, *mut c_void, Function) =
         unsafe { std::mem::transmute(system(&REAL, c"dispatch_after_f")) };
-    let when = if label(queue) == RESUME_QUEUE {
-        // SAFETY: relative times from now, in the clock's own units, which
-        // a millisecond's gives the measure of.
-        let (now, millisecond) = unsafe { (dispatch_time(0, 0), dispatch_time(0, 1_000_000)) };
-        let unit = millisecond.saturating_sub(now).max(1);
-        POLL_PACE.store(
-            (when.saturating_sub(now) + unit / 2) / unit,
-            Ordering::SeqCst,
-        );
+    if label(queue) != RESUME_QUEUE {
+        // A delay this call took is no poll's.
+        DELAY.take();
+        // SAFETY: the caller's arguments, forwarded unchanged.
+        return unsafe { real(when, queue, context, work) };
+    }
+    let asked = DELAY
+        .take()
+        .expect("the reader takes its poll's time from now");
+    POLL_PACE.store(asked as u64 / 1_000_000, Ordering::SeqCst);
+    {
         let mut polls = POLLS.lock().unwrap();
-        match polls.iter_mut().find(|(polled, _)| *polled == queue.addr()) {
-            Some((_, count)) => *count += 1,
-            None => polls.push((queue.addr(), 1)),
+        match polls.iter_mut().find(|polls| polls.queue == queue.addr()) {
+            Some(polls) => polls.scheduled += 1,
+            None => polls.push(Polls {
+                queue: queue.addr(),
+                scheduled: 1,
+                finished: 0,
+            }),
         }
-        drop(polls);
-        let delay = POLL_MILLISECONDS.load(Ordering::Relaxed) as i64 * 1_000_000;
-        // SAFETY: a relative time from now.
-        unsafe { dispatch_time(0, delay) }
-    } else {
-        when
-    };
-    // SAFETY: the caller's arguments, with the poll's time.
-    unsafe { real(when, queue, context, work) }
+    }
+    let poll = Box::new(Poll {
+        work,
+        context,
+        queue: queue.addr(),
+    });
+    if let Some(held) = HELD.lock().unwrap().as_mut() {
+        // SAFETY: the caller's live queue, retained for the record.
+        unsafe { dispatch_retain(queue) };
+        held.push((Queue(queue), poll));
+        return;
+    }
+    let delay = POLL_MILLISECONDS.load(Ordering::Relaxed) as i64 * 1_000_000;
+    // SAFETY: the caller's queue, at the poll's time; run_poll consumes the
+    // box once and runs the caller's work with its context.
+    unsafe {
+        real(
+            system_time(NOW, delay),
+            queue,
+            Box::into_raw(poll).cast(),
+            run_poll,
+        )
+    }
 }
 /// The queue whose next synchronous call a case watches for: a reader's
 /// join of its executor. It signals JOINED once.
@@ -561,7 +687,7 @@ unsafe extern "C" fn send(fd: c_int, bytes: *const c_void, count: usize, flags: 
     }
     if fd >= 0 && result == count as isize && EXCHANGE_CLIENT.load(Ordering::SeqCst) == fd {
         let saved = errno();
-        assert!(HANDLED.wait(10.0), "the broker handled the request");
+        assert!(HANDLED.wait(), "the broker handled the request");
         EXCHANGE_CLIENT.store(-1, Ordering::SeqCst);
         EXCHANGE.give();
         set_errno(saved);
@@ -610,8 +736,9 @@ pub(crate) fn this_thread() -> usize {
     // SAFETY: a query of the calling thread.
     unsafe { libc::pthread_self() as usize }
 }
-/// Darwin's clock_gettime. Every clock read in this binary comes through
-/// here, Rust's own included, so nothing here may wait.
+/// Darwin's clock_gettime. Every clock_gettime call in this binary comes
+/// through here, Rust's own included, so nothing here may wait; the core's
+/// clock_gettime_nsec_np reads come through the definition below.
 ///
 /// # Safety
 /// clock_gettime's contract.
@@ -630,4 +757,78 @@ unsafe extern "C" fn clock_gettime(clock: libc::clockid_t, value: *mut libc::tim
         JUMPS.fetch_add(1, Ordering::Relaxed);
     }
     result
+}
+/// The waits on shared memory the jumped thread began: a region's waits.
+pub(crate) static JUMPED_WAITS: AtomicUsize = AtomicUsize::new(0);
+/// Darwin's os_sync_wait_on_address_with_timeout, counting the jumped
+/// thread's waits on shared memory: a wait there past the jump is one the
+/// jumped deadline did not end.
+///
+/// # Safety
+/// os_sync_wait_on_address_with_timeout's contract.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn os_sync_wait_on_address_with_timeout(
+    address: *mut c_void,
+    value: u64,
+    size: usize,
+    flags: libc::os_sync_wait_on_address_flags_t,
+    clock: libc::os_clockid_t,
+    timeout: u64,
+) -> c_int {
+    let jumped = JUMPED.load(Ordering::Relaxed);
+    if flags & libc::OS_SYNC_WAIT_ON_ADDRESS_SHARED != 0 && jumped != 0 && jumped == this_thread() {
+        JUMPED_WAITS.fetch_add(1, Ordering::Relaxed);
+    }
+    static REAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+    // SAFETY: libSystem's os_sync_wait_on_address_with_timeout has this
+    // signature.
+    let real: unsafe extern "C" fn(*mut c_void, u64, usize, u32, u32, u64) -> c_int =
+        unsafe { std::mem::transmute(system(&REAL, c"os_sync_wait_on_address_with_timeout")) };
+    // SAFETY: the caller's arguments, forwarded unchanged.
+    unsafe { real(address, value, size, flags, clock, timeout) }
+}
+/// The moment, in nanoseconds, the core's raw clock is held at, or zero
+/// while it runs.
+static RAW_HELD: AtomicU64 = AtomicU64::new(0);
+/// libSystem's clock_gettime_nsec_np.
+fn system_nanoseconds(clock: libc::clockid_t) -> u64 {
+    static REAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+    // SAFETY: libSystem's clock_gettime_nsec_np has this signature.
+    let real: unsafe extern "C" fn(libc::clockid_t) -> u64 =
+        unsafe { std::mem::transmute(system(&REAL, c"clock_gettime_nsec_np")) };
+    // SAFETY: a clock read with no memory argument.
+    unsafe { real(clock) }
+}
+/// Darwin's clock_gettime_nsec_np, which the core's clock module reads
+/// (CoreRust/src/clock.rs): CLOCK_MONOTONIC_RAW reads the moment a case
+/// holds, while it holds one, so how long a failed session has waited is
+/// the case's to say.
+///
+/// # Safety
+/// clock_gettime_nsec_np's contract.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64 {
+    let held = RAW_HELD.load(Ordering::SeqCst);
+    if clock == libc::CLOCK_MONOTONIC_RAW && held != 0 {
+        return held;
+    }
+    system_nanoseconds(clock)
+}
+/// Holds the core's raw clock at this moment, until `release_raw_clock`.
+pub(crate) fn hold_raw_clock() {
+    let now = system_nanoseconds(libc::CLOCK_MONOTONIC_RAW);
+    assert_eq!(
+        RAW_HELD.swap(now, Ordering::SeqCst),
+        0,
+        "the raw clock was running"
+    );
+}
+/// Moves the held raw clock on by `nanoseconds`.
+pub(crate) fn advance_raw_clock(nanoseconds: u64) {
+    let held = RAW_HELD.fetch_add(nanoseconds, Ordering::SeqCst);
+    assert_ne!(held, 0, "the raw clock is held");
+}
+/// Lets the core's raw clock run again.
+pub(crate) fn release_raw_clock() {
+    RAW_HELD.store(0, Ordering::SeqCst);
 }

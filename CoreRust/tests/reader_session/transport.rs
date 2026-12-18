@@ -10,14 +10,15 @@ use crate::{
     broker::{Credential, Server, Spy, broker, install},
     core::{EVENTS, Options, Reader, events, failure},
     hooks::{
-        CLOSE_WATCH, CLOSED, HeldSource, JOIN_QUEUE, JOINED, POLL_MILLISECONDS, RESUME_QUEUE,
-        STREAM_QUEUE, Signal, WATCH_QUEUE, WATCHES, deliver, polls_scheduled, watch_on,
+        CLOSE_WATCH, CLOSED, HORIZON, HeldSource, JOIN_QUEUE, JOINED, POLL_MILLISECONDS,
+        RESUME_QUEUE, STREAM_QUEUE, Signal, WATCH_QUEUE, WATCHES, deliver, hold_polls, polls,
+        polls_scheduled, watch_on,
     },
     peer::{
         Attach, EPOCH_STEP, FIRST, File, Lane, Session, TCP_WRITE, admit, assert_peer_closed,
         assert_peer_open, attach, config, device, eventually, fail_terminally, hold_queue,
-        next_request, page, rdma_session, rdma_session_with, released, remove_scratch, response,
-        resumed_server, scratch, serve_attach, serve_metadata, settle, tcp_session,
+        next_request, page, rdma_session, rdma_session_with, received, released, remove_scratch,
+        response, resumed_server, scratch, serve_attach, serve_metadata, settle, tcp_session,
     },
     verbs::{Damage, Endpoint},
 };
@@ -65,7 +66,7 @@ pub(crate) fn prime(reader: &Reader, endpoint: &Endpoint, handle: u64) {
     }
     // The stream fills the range on its executor, after the last read
     // returned.
-    assert!(eventually(2.0, || endpoint.controls() - controls == 2 * 65));
+    assert!(eventually(|| endpoint.controls() - controls == 2 * 65));
     settle(&[reader], &[endpoint]);
     assert_eq!(endpoint.controls() - controls, 2 * 65);
 }
@@ -110,7 +111,7 @@ pub(crate) fn retirement_after_quiescence() {
         let reader = Arc::clone(&reader);
         thread::spawn(move || reader.invalidate())
     };
-    assert!(JOINED.wait(2.0), "cleanup reached the executor's join");
+    assert!(JOINED.wait(), "cleanup reached the executor's join");
     assert!(!finished.is_finished());
     // Nothing retires before the join.
     watch_on(&watch, |watch| assert_eq!(watch.cancels, 0));
@@ -137,9 +138,9 @@ pub(crate) fn retirement_after_quiescence() {
 /// the report is visible while cleanup still waits for the stream's
 /// executor, which a held job occupies, and the relay is open when the
 /// broker hears it. A session that only failed asks the broker for nothing
-/// until its poll.
+/// until its poll, which the case holds.
 pub(crate) fn terminal_report_precedes_blocked_cleanup() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     let options = Options::rdma(true);
     let Session {
         reader,
@@ -160,8 +161,8 @@ pub(crate) fn terminal_report_precedes_blocked_cleanup() {
     let held = hold_queue(&stream);
     JOIN_QUEUE.store(stream.0, Ordering::SeqCst);
     control.unsolicited();
-    assert!(eventually(2.0, || spy.terminal() == 1));
-    assert!(JOINED.wait(2.0), "cleanup reached the executor's join");
+    assert!(eventually(|| spy.terminal() == 1));
+    assert!(JOINED.wait(), "cleanup reached the executor's join");
     assert!(reader.failed());
     assert_eq!(spy.credentials(), 0);
     // The report is visible while cleanup is blocked and the relay open, so
@@ -172,7 +173,12 @@ pub(crate) fn terminal_report_precedes_blocked_cleanup() {
     reader.quiesce();
     assert_eq!(spy.terminal(), 1);
     assert_eq!(spy.credentials(), 0);
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    assert_eq!(
+        polls(&reader.queue(RESUME_QUEUE)),
+        (1, 0),
+        "the failure's resume poll is held"
+    );
+    drop(resume_polls);
 }
 
 /// The stream's READ leaves through the lane's port, and the stream waits
@@ -199,10 +205,17 @@ pub(crate) fn control_watch_respects_read_ahead() {
     let hold = endpoint.hold_read(None);
     let controls = endpoint.controls();
     start_read_ahead(&reader, handle);
-    assert!(hold.entered.wait(2.0), "the stream waits for its data");
+    assert!(hold.entered.wait(), "the stream waits for its data");
     // The READ left in its REQUEST cell; nothing reached the control channel.
     assert!(endpoint.controls() == controls + 1 && endpoint.awaiting_ack());
-    thread::sleep(Duration::from_millis(20));
+    // The watch is live on a channel that holds nothing for it, so its
+    // source has nothing to deliver, and what it delivered before has run.
+    let mut watched = -1;
+    watch_on(&watch_queue, |watch| {
+        assert_eq!(watch.cancels, 0, "the watch is live");
+        watched = watch.descriptor;
+    });
+    assert_peer_open(watched);
     watch_queue.fence();
     assert!(!reader.failed() && spy.terminal() == 0);
     watch_on(&watch_queue, |watch| {
@@ -210,7 +223,7 @@ pub(crate) fn control_watch_respects_read_ahead() {
     });
     control.shutdown();
     // The end marks the session failed while the stream's answer is held.
-    assert!(eventually(2.0, || reader.failed()));
+    assert!(eventually(|| reader.failed()));
     assert_eq!(spy.terminal(), 0);
     hold.release.signal();
     reader.queue(STREAM_QUEUE).fence();
@@ -265,19 +278,19 @@ pub(crate) fn stale_watch_event_after_rebind() {
     endpoint.refuse_next(libc::EIO as u32, Damage::None);
     let hold = endpoint.hold_read(None);
     start_read_ahead(&reader, handle);
-    assert!(hold.entered.wait(2.0));
+    assert!(hold.entered.wait(), "the stream asked its next READ");
     let stale = Arc::new((Signal::new(), Signal::new()));
     let finished = Arc::new(Signal::new());
     {
         let (stale, finished) = (Arc::clone(&stale), Arc::clone(&finished));
         watch_queue.submit(move || {
             stale.0.signal();
-            assert!(stale.1.wait(5.0), "the case released the stale event");
+            assert!(stale.1.wait(), "the case released the stale event");
             deliver(handler, context);
             finished.signal();
         });
     }
-    assert!(stale.0.wait(2.0));
+    assert!(stale.0.wait(), "the stale event holds the watch queue");
     // The resume queue is held until the case has seen the failure, so the
     // poll the failure schedules cannot rebind the session first.
     let resume = hold_queue(&reader.queue(RESUME_QUEUE));
@@ -290,10 +303,10 @@ pub(crate) fn stale_watch_event_after_rebind() {
     assert!(reader.failed() && spy.terminal() == 1);
     resume.signal();
     // The poll's credential rebinds the reader onto authenticated TCP.
-    assert!(eventually(2.0, || !reader.failed()));
-    let resumed = resumed.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(eventually(|| !reader.failed()));
+    let resumed = received(&resumed);
     let outcome = rotorfs_core::broker::TLConnectionBrokerResumeOutcomeResumed as u64;
-    assert!(eventually(2.0, || spy.outcome(outcome) == 1));
+    assert!(eventually(|| spy.outcome(outcome) == 1));
     watch_on(&watch_queue, |watch| {
         assert!(watch.source != source && watch.descriptor != descriptor);
     });
@@ -302,15 +315,12 @@ pub(crate) fn stale_watch_event_after_rebind() {
     assert!(open_descriptor(descriptor));
     CLOSE_WATCH.store(descriptor, Ordering::SeqCst);
     stale.1.signal();
-    assert!(finished.wait(2.0));
+    assert!(finished.wait(), "the stale event's handler returned");
     drop(held);
-    assert!(
-        CLOSED.wait(2.0),
-        "the old duplicate closes after its handler"
-    );
+    assert!(CLOSED.wait(), "the old duplicate closes after its handler");
     assert!(!reader.failed() && spy.terminal() == 1);
     resumed.shutdown(std::net::Shutdown::Both).unwrap();
-    assert!(eventually(2.0, || reader.failed()));
+    assert!(eventually(|| reader.failed()));
     watch_queue.fence();
     assert_eq!(spy.terminal(), 1);
     reader.quiesce();
@@ -338,7 +348,7 @@ pub(crate) fn control_watch_outlives_a_failed_stream() {
     assert!(endpoint.reads().0 == reads + 1 && !endpoint.awaiting_ack());
     assert!(!reader.failed());
     control.shutdown();
-    assert!(eventually(2.0, || reader.failed()));
+    assert!(eventually(|| reader.failed()));
     reader.quiesce();
     assert!(reader.failed() && spy.terminal() == 0);
 }
@@ -402,7 +412,7 @@ pub(crate) fn resume_rebuilds_read_lane_family() {
                                 // answer go.
                                 serve_attach(&mut peer, trust, share, lane, answer, || {
                                     gate.0.signal();
-                                    assert!(gate.1.wait(5.0), "the case released the lane");
+                                    assert!(gate.1.wait(), "the case released the lane");
                                     device(&folder).attach(FIRST);
                                 });
                                 let _ = sent.send(peer.try_clone().unwrap());
@@ -446,13 +456,13 @@ pub(crate) fn resume_rebuilds_read_lane_family() {
                 });
             }
             fail_terminally(&reader, &mut first, &spy);
-            assert!(gate.0.wait(2.0), "the lane's hello arrived");
+            assert!(gate.0.wait(), "the lane's hello arrived");
             // A primary handshake alone cannot acknowledge a resumed mount.
             assert!(reader.failed() && spy.outcomes() == 0);
             gate.1.signal();
-            assert!(eventually(2.0, || spy.outcomes() == 1));
-            let primary_peer = primary_peer.recv_timeout(Duration::from_secs(2)).unwrap();
-            let child_peer = child_peer.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(eventually(|| spy.outcomes() == 1));
+            let primary_peer = received(&primary_peer);
+            let child_peer = received(&child_peer);
             POLL_MILLISECONDS.store(500, Ordering::SeqCst);
             if reject != 0 {
                 assert!(reader.failed() && reader.generation() == generation);
@@ -519,7 +529,7 @@ pub(crate) fn resume_rebuilds_read_lane_family() {
                     // The server's lane group closes the primary on a lane
                     // loss; the primary's watch finds it.
                     primary_peer.shutdown(Shutdown::Both).unwrap();
-                    assert!(eventually(2.0, || reader.failed()));
+                    assert!(eventually(|| reader.failed()));
                     assert_eq!(spy.terminal(), 1);
                 }
             }
@@ -544,17 +554,15 @@ pub(crate) fn resume_rebuilds_read_lane_family() {
                 })
             });
             POLL_MILLISECONDS.store(20, Ordering::SeqCst);
-            assert!(eventually(3.0, || !reader.failed()));
+            assert!(eventually(|| !reader.failed()));
             assert_eq!(reader.writable(), writable);
             assert_eq!(reader.device_name(), b"authenticated_tcp");
-            let _tcp_peer = tcp_peer.recv_timeout(Duration::from_secs(2)).unwrap();
+            let _tcp_peer = received(&tcp_peer);
             reader.quiesce();
             assert_peer_closed(&child_peer);
-            match metadata_peer.recv_timeout(Duration::from_millis(if reject == 1 {
-                0
-            } else {
-                2000
-            })) {
+            // A refused lane ends the resume before its sibling is asked
+            // for: none is waited for.
+            match metadata_peer.recv_timeout(if reject == 1 { Duration::ZERO } else { HORIZON }) {
                 Ok(peer) => {
                     assert_ne!(
                         reject, 1,
@@ -572,7 +580,9 @@ pub(crate) fn resume_rebuilds_read_lane_family() {
 /// the session already holds, the broker's own or an admitted lane's, is
 /// refused before the broker is asked for it: asking would replace that
 /// relay. The resume fails as a transport failure, logged with the alias's
-/// refusal, and the relay is never asked for a second credential.
+/// refusal, and the relay is never asked for a second credential. The poll
+/// the refusal schedules is held from the resume's start, so it cannot ask
+/// the broker before the case's end.
 pub(crate) fn metadata_relay_alias_is_refused_before_the_broker() {
     let lane_socket = broker().socket("LANE01");
     for (relay, lanes) in [("BROKER", 0u8), ("LANE01", 1)] {
@@ -593,6 +603,7 @@ pub(crate) fn metadata_relay_alias_is_refused_before_the_broker() {
         let lane = move |index| Lane::of(index, count, true);
         let peer = Peer::new();
         let mut asked = std::collections::HashSet::new();
+        let (hold_sent, hold) = mpsc::channel();
         spy.respond(move |ask| {
             // A relay asked twice was asked through its alias.
             assert!(
@@ -600,8 +611,11 @@ pub(crate) fn metadata_relay_alias_is_refused_before_the_broker() {
                 "{} asked again",
                 ask.socket
             );
-            // The refusal's poll comes after the case.
-            POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+            if ask.socket == "BROKER" {
+                // The resume's poll is under way: the refusal's comes after
+                // the case.
+                hold_sent.send(hold_polls()).unwrap();
+            }
             let (sent, mut credential, lane) = match ask.socket.as_str() {
                 "BROKER" => (primary_sent.clone(), primary.clone(), lane(0)),
                 "LANE01" => (
@@ -623,11 +637,11 @@ pub(crate) fn metadata_relay_alias_is_refused_before_the_broker() {
         EVENTS.lock().unwrap().clear();
         fail_terminally(&reader, &mut first, &spy);
         let failed = rotorfs_core::broker::TLConnectionBrokerResumeOutcomeTransportFailure as u64;
-        assert!(eventually(2.0, || spy.outcome(failed) == 1));
+        assert!(eventually(|| spy.outcome(failed) == 1));
         assert_eq!(spy.outcomes(), 1);
         assert_eq!(spy.credentials(), usize::from(lanes) + 1);
         let logged = || events("share_session_resume_failed");
-        assert!(eventually(2.0, || !logged().is_empty()));
+        assert!(eventually(|| !logged().is_empty()));
         assert_eq!(
             logged(),
             [failure(
@@ -636,14 +650,20 @@ pub(crate) fn metadata_relay_alias_is_refused_before_the_broker() {
             )]
         );
         assert!(reader.failed() && spy.terminal() == 1);
-        let primary_peer = primary_peer.recv_timeout(Duration::from_secs(2)).unwrap();
+        let primary_peer = received(&primary_peer);
         assert_peer_closed(&primary_peer);
         if lanes != 0 {
-            let lane_peer = lane_peer.recv_timeout(Duration::from_secs(2)).unwrap();
+            let lane_peer = received(&lane_peer);
             assert_peer_closed(&lane_peer);
         }
+        // The resume's poll runs its attempt on the resume queue, so the
+        // fence waits until the refusal has scheduled its poll, which the
+        // hold keeps from that queue.
+        let resume = reader.queue(RESUME_QUEUE);
+        resume.fence();
+        assert_eq!(polls(&resume), (2, 1), "the refusal's poll is held");
         reader.quiesce();
-        POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+        drop(received(&hold));
         assert_eq!(spy.credentials(), usize::from(lanes) + 1);
     }
 }
@@ -704,11 +724,11 @@ pub(crate) fn rebind_replaces_rdma_route_with_tcp() {
         })
     });
     control.unsolicited();
-    assert!(eventually(2.0, || spy.terminal() == 1));
+    assert!(eventually(|| spy.terminal() == 1));
     // The kept directory still holds the interrupted session's page.
     let interrupted_page = fs::metadata(&path).unwrap();
-    assert!(eventually(2.0, || !reader.failed()));
-    let _resumed = resumed.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(eventually(|| !reader.failed()));
+    let _resumed = received(&resumed);
     assert_eq!(reader.device_name(), b"authenticated_tcp");
     assert_eq!(reader.generation(), EPOCH_STEP + 1);
     control.assert_closed();

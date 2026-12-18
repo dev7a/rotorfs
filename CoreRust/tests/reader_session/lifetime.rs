@@ -6,10 +6,11 @@ use crate::{
     agent::{Folder, Peer, Route},
     broker::{Credential, Server, Spy, broker, install},
     core::{DEALLOCATED, Options, Reader},
-    hooks::{JOIN_QUEUE, JOINED, POLL_MILLISECONDS, STREAM_QUEUE, Signal},
+    hooks::{JOIN_QUEUE, JOINED, RESUME_QUEUE, STREAM_QUEUE, Signal, hold_polls, polls},
     peer::{
         Control, FIRST, File, Lane, Session, admit, admit_writer, assert_peer_closed, attach,
-        device, eventually, hold_queue, rdma_session, rdma_session_with, released, settle,
+        device, eventually, hold_queue, rdma_session, rdma_session_with, received, released,
+        settle,
     },
     verbs::{Damage, Endpoint},
 };
@@ -19,7 +20,6 @@ use std::{
     os::unix::net::UnixStream,
     sync::{Arc, atomic::Ordering, mpsc},
     thread,
-    time::Duration,
 };
 
 const MIB: u64 = 1 << 20;
@@ -96,9 +96,8 @@ impl Family {
             .reader
             .admit(&sockets)
             .expect("the lanes are admitted");
-        let mut admitted: Vec<(u8, Control, Folder)> = (1..count)
-            .map(|_| served.recv_timeout(Duration::from_secs(2)).unwrap())
-            .collect();
+        let mut admitted: Vec<(u8, Control, Folder)> =
+            (1..count).map(|_| received(&served)).collect();
         admitted.sort_by_key(|(index, ..)| *index);
         let mut family = Self::of(primary);
         family.lanes = Reader::admitted(count as usize - 1);
@@ -162,9 +161,8 @@ impl Family {
         self.primary
             .admit_writers(&sockets)
             .expect("the write lanes are admitted");
-        let mut admitted: Vec<(u8, UnixStream, Folder)> = (0..count)
-            .map(|_| served.recv_timeout(Duration::from_secs(2)).unwrap())
-            .collect();
+        let mut admitted: Vec<(u8, UnixStream, Folder)> =
+            (0..count).map(|_| received(&served)).collect();
         admitted.sort_by_key(|(index, ..)| *index);
         spy.respond(|_| None);
         self.writers = Reader::admitted(count as usize);
@@ -236,7 +234,7 @@ impl Family {
 /// The producer's failure is its next READ, which the server refuses once
 /// the case lets its answer through.
 pub(crate) fn background_failure_during_drain() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     for mode in 0..3 {
         let parallel = mode == 1;
         let options = Options::rdma(true);
@@ -260,7 +258,7 @@ pub(crate) fn background_failure_during_drain() {
         endpoint.refuse_next(libc::EIO as u32, Damage::None);
         let hold = endpoint.hold_read(None);
         family.read_forward(next + MIB, next + 2 * MIB);
-        assert!(hold.entered.wait(2.0), "the producer asked its next READ");
+        assert!(hold.entered.wait(), "the producer asked its next READ");
         let spy = install(Spy::new(options.connection));
         let failure = if mode == 2 {
             // The failure comes first: admission under the condition must
@@ -284,10 +282,7 @@ pub(crate) fn background_failure_during_drain() {
                         reader.stat(b"/file").failure
                     }
                 });
-                assert!(
-                    JOINED.wait(2.0),
-                    "the operation reached the producer's join"
-                );
+                assert!(JOINED.wait(), "the operation reached the producer's join");
                 assert!(
                     !operation.is_finished(),
                     "the operation waits for the producer"
@@ -310,8 +305,9 @@ pub(crate) fn background_failure_during_drain() {
         }
         family.assert_released();
         reader.invalidate();
+        assert_eq!(polls(&reader.queue(RESUME_QUEUE)), (1, 0), "mode {mode}");
     }
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 
 /// A stream job holds the native owner from its submission through its
@@ -322,7 +318,7 @@ pub(crate) fn background_failure_during_drain() {
 /// submitted to one reader's stream queue waits for the other's stream,
 /// whose failure then ends it before its request is sent.
 pub(crate) fn worker_owner_lifetime_and_cross_lane_join() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     // A session whose stream has asked its next READ, which the server
     // refuses once the case lets its answer through.
     let held_session = |options: Options| {
@@ -333,7 +329,7 @@ pub(crate) fn worker_owner_lifetime_and_cross_lane_join() {
         session.endpoint.refuse_next(libc::EIO as u32, Damage::None);
         let hold = session.endpoint.hold_read(None);
         crate::transport::start_read_ahead(reader, 123);
-        assert!(hold.entered.wait(2.0), "the stream asked its next READ");
+        assert!(hold.entered.wait(), "the stream asked its next READ");
         (session, hold)
     };
     let (session, hold) = held_session(Options::rdma(false));
@@ -350,9 +346,10 @@ pub(crate) fn worker_owner_lifetime_and_cross_lane_join() {
     assert!(weak.alive());
     assert_eq!(DEALLOCATED.load(Ordering::SeqCst), deallocated);
     hold.release.signal();
-    assert!(eventually(2.0, || !weak.alive()));
-    assert!(eventually(2.0, || DEALLOCATED.load(Ordering::SeqCst)
-        == deallocated + 1));
+    assert!(eventually(|| !weak.alive()));
+    assert!(eventually(
+        || DEALLOCATED.load(Ordering::SeqCst) == deallocated + 1
+    ));
     control.assert_closed();
     released(&folder);
 
@@ -364,7 +361,7 @@ pub(crate) fn worker_owner_lifetime_and_cross_lane_join() {
     let (session, hold) = held_session(options);
     let spy = install(Spy::new(options.connection));
     let reader = Arc::new(session.reader);
-    let (sent, received) = mpsc::channel();
+    let (sent, answers) = mpsc::channel();
     JOIN_QUEUE.store(reader.queue(STREAM_QUEUE).0, Ordering::SeqCst);
     {
         let reader = Arc::clone(&reader);
@@ -372,10 +369,16 @@ pub(crate) fn worker_owner_lifetime_and_cross_lane_join() {
             sent.send(reader.stat(b"").failure).unwrap();
         });
     }
-    assert!(JOINED.wait(2.0), "the operation joins the other executor");
-    assert!(received.recv_timeout(Duration::from_millis(50)).is_err());
+    assert!(JOINED.wait(), "the operation joins the other executor");
+    // The join waits behind the held READ on that executor, so nothing is
+    // answered until the case releases it.
+    assert_eq!(
+        answers.try_recv().err(),
+        Some(mpsc::TryRecvError::Empty),
+        "the operation waits at the join"
+    );
     hold.release.signal();
-    let failure = received.recv_timeout(Duration::from_secs(2)).unwrap();
+    let failure = received(&answers);
     // The joined producer's failure ends the lookup before it is sent.
     assert_eq!(failure.map(|(code, _)| code), Some(libc::EIO));
     assert!(reader.failed());
@@ -383,8 +386,13 @@ pub(crate) fn worker_owner_lifetime_and_cross_lane_join() {
     session.control.assert_closed();
     released(&session.folder);
     reader.invalidate();
+    assert_eq!(
+        polls(&reader.queue(RESUME_QUEUE)),
+        (1, 0),
+        "the failure's resume poll is held"
+    );
     other.finish();
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 
 /// The primary owns its lanes: invalidating it stops every lane's worker
@@ -408,7 +416,7 @@ pub(crate) fn reader_owns_lane_membership() {
     let endpoints = family.endpoints();
     let hold = endpoints[2].hold_read(Some(21 * MIB));
     family.read_forward(17 * STRIPE, 17 * STRIPE + MIB);
-    assert!(hold.entered.wait(2.0), "the second lane reads ahead");
+    assert!(hold.entered.wait(), "the second lane reads ahead");
     let reads = endpoints[2].reads().0;
     let weak: Vec<_> = family.lanes.iter().map(Reader::weak).collect();
     let first_queue = family.lanes[0].queue(STREAM_QUEUE);
@@ -429,13 +437,13 @@ pub(crate) fn reader_owns_lane_membership() {
         let primary = Arc::clone(&primary);
         thread::spawn(move || primary.invalidate())
     };
-    assert!(JOINED.wait(2.0), "cleanup joins the first lane's executor");
+    assert!(JOINED.wait(), "cleanup joins the first lane's executor");
     // Every lane's channel ended before the first join: each lane's server
     // reads its end, past the doorbells the lane rang before, while the
     // held job keeps the cleanup.
     for control in &lane_controls {
         assert!(
-            eventually(2.0, || control.reached_end()),
+            eventually(|| control.reached_end()),
             "every lane's channel was cancelled"
         );
     }
@@ -446,7 +454,7 @@ pub(crate) fn reader_owns_lane_membership() {
         let returned = Arc::clone(&returned);
         second_queue.submit(move || returned.signal());
     }
-    assert!(returned.wait(2.0), "the second lane's stream returned");
+    assert!(returned.wait(), "the second lane's stream returned");
     assert!(!invalidating.is_finished());
     // The answer it no longer waits for is published nowhere, and the lane
     // asks for nothing after it.
@@ -467,7 +475,7 @@ pub(crate) fn reader_owns_lane_membership() {
     );
     // The family released its lanes.
     for lane in &weak {
-        assert!(eventually(2.0, || !lane.alive()));
+        assert!(eventually(|| !lane.alive()));
     }
 }
 
@@ -525,7 +533,7 @@ pub(crate) fn striped_bank_scheduler() {
                         done.signal();
                     });
                 }
-                assert!(done.wait(2.0), "the backward miss finishes");
+                assert!(done.wait(), "the backward miss finishes");
             });
             if scenario != 2 {
                 assert_eq!(since(before), (2, 2), "{count} lanes, scenario {scenario}");

@@ -5,7 +5,7 @@ use crate::{
     big_endian::{put_u32, put_u64, u32_at, u64_at},
     broker::{Spy, install},
     core::{Options, Reader},
-    hooks::POLL_MILLISECONDS,
+    hooks::{RESUME_QUEUE, hold_polls, polls},
     peer::{
         File, Session, assert_peer_closed, expect_request, page, rdma_session, rdma_session_with,
         released, remove_scratch, response, scratch, tcp_session,
@@ -30,8 +30,8 @@ use std::{
 /// the broker for nothing and answered for no resume, and its channel is
 /// closed. An operation after the failure finds the session gone (EIO) and
 /// asks nothing more, and invalidation adds nothing. The only path that asks
-/// the broker again is the resume poll, which these cases hold off for a
-/// minute.
+/// the broker again is the resume poll, which these cases hold: the failure
+/// scheduled it, and it has not run.
 fn assert_terminal(reader: &Reader, peer: &UnixStream, spy: &Spy) {
     assert!(reader.failed());
     assert_eq!(
@@ -44,6 +44,11 @@ fn assert_terminal(reader: &Reader, peer: &UnixStream, spy: &Spy) {
     assert_eq!((spy.terminal(), spy.credentials()), (1, 0));
     reader.invalidate();
     assert_eq!((spy.terminal(), spy.credentials()), (1, 0));
+    assert_eq!(
+        polls(&reader.queue(RESUME_QUEUE)),
+        (1, 0),
+        "the failure's resume poll is held"
+    );
 }
 /// A TCP session whose server plays `serve` once the case's spy is in place,
 /// failed by `trigger`, then checked as terminally failed.
@@ -51,7 +56,7 @@ pub(crate) fn terminal_failure(
     serve: impl FnOnce(&mut UnixStream) + Send + 'static,
     trigger: impl FnOnce(&Reader),
 ) {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     let options = Options::tcp(true);
     let (reader, mut peer) = tcp_session(options);
     let spy = install(Spy::new(options.connection));
@@ -60,7 +65,7 @@ pub(crate) fn terminal_failure(
     trigger(&reader);
     assert_terminal(&reader, &observed, &spy);
     server.join().unwrap();
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 fn code(failure: Option<(i32, String)>) -> Option<i32> {
     failure.map(|(code, _)| code)
@@ -231,7 +236,7 @@ pub(crate) fn rdma_ambiguous_write_ends_the_session() {
         Link,
         Control,
     }
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     for end in [End::Answer, End::Link, End::Control] {
         let options = Options::rdma(true);
         let files = vec![File {
@@ -271,15 +276,15 @@ pub(crate) fn rdma_ambiguous_write_ends_the_session() {
             thread::spawn(move || reader.write(29, 0, &[b"x"], 0))
         };
         // The WRITE's REQUEST cell reaches the server ahead of its data.
-        assert!(endpoint.written.wait(2.0), "the server took the WRITE");
+        assert!(endpoint.written.wait(), "the server took the WRITE");
         let written = match (end, hold) {
             (End::Link, Some(hold)) => {
-                assert!(hold.entered.wait(2.0), "the Agent posts the table");
+                assert!(hold.entered.wait(), "the Agent posts the table");
                 hold.release.signal();
                 writing.join().unwrap()
             }
             (End::Control, Some(hold)) => {
-                assert!(hold.entered.wait(2.0), "the Agent posts the table");
+                assert!(hold.entered.wait(), "the Agent posts the table");
                 control.shutdown();
                 let written = writing.join().unwrap();
                 hold.release.signal();
@@ -309,9 +314,10 @@ pub(crate) fn rdma_ambiguous_write_ends_the_session() {
             (reports, 0, 0),
             "{end:?}"
         );
+        assert_eq!(polls(&reader.queue(RESUME_QUEUE)), (1, 0), "{end:?}");
         released(&folder);
     }
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 
 /// A response that is not one fails the session with EPROTO; the next
@@ -341,7 +347,7 @@ pub(crate) fn malformed_response_fails_terminally() {
 /// took whose answer is lost is in doubt (EPROTO). The next operation finds
 /// the session gone (EIO).
 pub(crate) fn tcp_data_loss_does_not_report_server_termination() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     for phase in 0..4 {
         let options = Options::tcp(true);
         let (reader, mut peer) = tcp_session(options);
@@ -408,8 +414,9 @@ pub(crate) fn tcp_data_loss_does_not_report_server_termination() {
         reader.invalidate();
         drop(peer);
         assert_eq!(spy.terminal(), 0);
+        assert_eq!(polls(&reader.queue(RESUME_QUEUE)), (1, 0), "phase {phase}");
     }
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 
 /// A READ the server refuses: its refusal, one FINAL in place of the READ's
@@ -423,7 +430,7 @@ pub(crate) fn tcp_data_loss_does_not_report_server_termination() {
 /// check: the Agent retires the link, which is the loss of the lane's
 /// transport and reports no terminal end. The handle goes with the session.
 pub(crate) fn refused_read_fails_terminally() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     for damage in [Damage::None, Damage::Request, Damage::Checksum] {
         let options = Options::rdma(false);
         let files = vec![File {
@@ -471,9 +478,10 @@ pub(crate) fn refused_read_fails_terminally() {
         assert!(output.iter().all(|byte| *byte == 0xa5));
         control.assert_closed();
         reader.invalidate();
+        assert_eq!(polls(&reader.queue(RESUME_QUEUE)), (1, 0), "{damage:?}");
         released(&folder);
     }
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 
 /// A READ whose first cell lands damaged in every pass: the Agent, which
@@ -484,7 +492,7 @@ pub(crate) fn refused_read_fails_terminally() {
 /// report. It is not the loss of the lane's transport, which would report
 /// nothing.
 pub(crate) fn rdma_read_past_the_retry_limit_fails_terminally() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     let options = Options::rdma(false);
     let files = vec![File {
         path: b"/file",
@@ -517,8 +525,9 @@ pub(crate) fn rdma_read_past_the_retry_limit_fails_terminally() {
     control.assert_closed();
     reader.invalidate();
     assert_eq!((spy.terminal(), spy.credentials()), (1, 0));
+    assert_eq!(polls(&reader.queue(RESUME_QUEUE)), (1, 0));
     released(&folder);
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }
 
 /// A write the server refuses once all of its cells are in fails with the
@@ -605,9 +614,9 @@ pub(crate) fn rdma_write_refusal_keeps_the_session() {
 /// way through, fails the read that asked for it (EBADMSG, EPROTO) without
 /// copying any of it, and ends the session: the next read is refused before
 /// any request is sent, its handle gone with the session (EBADF). The failed
-/// sessions' resume poll is held off, so none reaches the next case's broker.
+/// sessions' resume poll is held, so none reaches the next case's broker.
 pub(crate) fn tcp_read_ahead_rejects_partial_refills() {
-    POLL_MILLISECONDS.store(60_000, Ordering::SeqCst);
+    let resume_polls = hold_polls();
     const MIB: u64 = 1 << 20;
     let payload = protocol::TLSharePayloadBytes as usize;
     for refill in [Refill::Corrupt, Refill::Cut] {
@@ -633,7 +642,9 @@ pub(crate) fn tcp_read_ahead_rejects_partial_refills() {
             Some((libc::EBADF, Some("unknown remote handle".to_owned())))
         );
         assert_eq!(files.reads(), reads, "nothing more was asked");
+        let resume = files.reader.queue(RESUME_QUEUE);
         files.stop();
+        assert_eq!(polls(&resume), (1, 0), "errno {expected}");
     }
-    POLL_MILLISECONDS.store(20, Ordering::SeqCst);
+    drop(resume_polls);
 }

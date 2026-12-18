@@ -9,11 +9,11 @@
 use errno::{Errno, errno, set_errno};
 use std::{
     cell::Cell,
-    ffi::{CStr, CString},
+    ffi::{CStr, CString, OsStr},
     fs::{self, File},
     os::{
         fd::{AsRawFd, RawFd},
-        unix::fs::MetadataExt,
+        unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::PathBuf,
 };
@@ -310,12 +310,14 @@ struct Directory {
     root: File,
 }
 impl Directory {
+    /// A directory mkdtemp makes under /private/tmp, with a name no earlier
+    /// run that was killed holds, and the files the cases look up in it.
     fn new() -> Self {
-        let path = PathBuf::from(format!(
-            "/private/tmp/rotorfs-fs-faults-{}",
-            std::process::id()
-        ));
-        fs::create_dir(&path).unwrap();
+        let mut template = b"/private/tmp/rotorfs-fs-faults.XXXXXX\0".to_vec();
+        // SAFETY: a writable terminated template.
+        assert!(!unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null());
+        template.pop();
+        let path = PathBuf::from(OsStr::from_bytes(&template));
         let root = File::open(&path).unwrap();
         let inode = root.metadata().unwrap().ino();
         INJECTION.with(|i| i.root_inode.set(inode));

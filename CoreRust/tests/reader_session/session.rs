@@ -6,11 +6,11 @@ use crate::{
     big_endian::{put_u32, put_u64, u32_at, u64_at},
     broker::{Credential, SPY, Server, Spy, broker, install},
     core::{EVENTS, Options, Reader, events, failure, identity},
-    hooks::{DUP_ERROR, DUP_FAULT, RESUME_QUEUE, Signal, WATCH_QUEUE},
+    hooks::{DUP_ERROR, DUP_FAULT, RESUME_QUEUE, Signal, WATCH_QUEUE, watch_on},
     peer::{
         EPOCH_STEP, FIRST, TCP_WRITE, assert_peer_closed, assert_peer_open, attach,
         await_resume_beats, config, eventually, expect_hello, expect_request, fail_terminally,
-        response, resumed_server, tcp_session,
+        received, response, resumed_server, tcp_session,
     },
 };
 use rotorfs_core::protocol;
@@ -26,7 +26,6 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
 };
 
 /// A failed duplicate of the control channel during the real primary
@@ -88,17 +87,15 @@ pub(crate) fn resume_poll_is_refused_until_armed() {
     }
     fail_terminally(&reader, &mut peer, &spy);
     // Asking is all an unarmed broker allows, and it changes nothing.
-    assert!(eventually(2.0, || spy.credentials() >= 3));
+    assert!(eventually(|| spy.credentials() >= 3));
     assert!(reader.failed());
     assert_eq!(reader.generation(), 1);
     // Nothing was handed over, so there is nothing to answer for.
     assert_eq!(spy.outcomes(), 0);
 
     armed.store(true, Ordering::SeqCst);
-    assert!(eventually(2.0, || !reader.failed()));
-    let resumed_peer = resumed
-        .recv_timeout(Duration::from_secs(2))
-        .expect("the credential's server was served");
+    assert!(eventually(|| !reader.failed()));
+    let resumed_peer = received(&resumed);
     // A new session: a new epoch over the server's restarted counter, on the
     // transport the credential named.
     assert_eq!(reader.generation(), EPOCH_STEP + 1);
@@ -107,7 +104,7 @@ pub(crate) fn resume_poll_is_refused_until_armed() {
     assert!(reader.writable());
     // The resuming session is told, once, that the rebind took.
     let resumed_outcome = rotorfs_core::broker::TLConnectionBrokerResumeOutcomeResumed as u64;
-    assert!(eventually(2.0, || spy.outcome(resumed_outcome) == 1));
+    assert!(eventually(|| spy.outcome(resumed_outcome) == 1));
     assert_eq!(spy.outcomes(), 1);
     // The resumed session ended the poll: nothing asks again.
     let resume = reader.queue(RESUME_QUEUE);
@@ -125,8 +122,8 @@ pub(crate) fn resume_poll_is_refused_until_armed() {
     let before_second_loss = spy.credentials();
     resumed_peer.shutdown(std::net::Shutdown::Both).unwrap();
     drop(resumed_peer);
-    assert!(eventually(2.0, || reader.failed()));
-    assert!(eventually(2.0, || spy.credentials() > before_second_loss));
+    assert!(eventually(|| reader.failed()));
+    assert!(eventually(|| spy.credentials() > before_second_loss));
     assert_eq!(spy.outcomes(), 1);
 
     // Invalidating the reader, which is what an unmount does, ends the poll.
@@ -178,8 +175,8 @@ pub(crate) fn resume_poll_reports_every_refusal() {
         })
     });
     fail_terminally(&reader, &mut peer, &spy);
-    assert!(eventually(5.0, || !reader.failed()));
-    assert!(eventually(2.0, || spy.outcomes() >= 3));
+    assert!(eventually(|| !reader.failed()));
+    assert!(eventually(|| spy.outcomes() >= 3));
     assert_eq!(
         spy.outcome(rotorfs_core::broker::TLConnectionBrokerResumeOutcomeIdentityMismatch as u64),
         1
@@ -202,9 +199,9 @@ pub(crate) fn resume_poll_reports_every_refusal() {
     assert_eq!(reader.share_name(), b"Test");
     assert!(reader.writable());
     assert_eq!(reader.device_name(), b"authenticated_tcp");
-    let read_only = resumed.recv_timeout(Duration::from_secs(2)).unwrap();
+    let read_only = received(&resumed);
     assert_peer_closed(&read_only);
-    let _writable = resumed.recv_timeout(Duration::from_secs(2)).unwrap();
+    let _writable = received(&resumed);
     reader.quiesce();
 }
 
@@ -227,14 +224,14 @@ pub(crate) fn broker_poll_holds_no_monitor() {
         );
         spy.respond(move |_| {
             entered.signal();
-            assert!(proceed.wait(3.0));
+            assert!(proceed.wait(), "the case released the request");
             // The poll holds the owner after the case released it.
             assert!(weak.alive());
             Some((Credential::tcp(options.trust, options.share, b"Test"), None))
         });
     }
     fail_terminally(&reader, &mut peer, &spy);
-    assert!(entered.wait(2.0));
+    assert!(entered.wait(), "the poll asked the broker");
     let stopped = Arc::new(Signal::new());
     let reader = Arc::new(reader);
     let invalidating = {
@@ -245,7 +242,7 @@ pub(crate) fn broker_poll_holds_no_monitor() {
         })
     };
     // Invalidation finishes before the pending broker request is released.
-    assert!(stopped.wait(2.0));
+    assert!(stopped.wait(), "invalidation finished");
     invalidating.join().unwrap();
     drop(Arc::into_inner(reader).expect("the case holds the last reference"));
     proceed.signal();
@@ -269,14 +266,19 @@ pub(crate) fn idle_relay_end_fails_the_session() {
     let spy = install(Spy::new(options.connection));
     assert!(!reader.failed());
     drop(peer);
-    assert!(eventually(2.0, || reader.failed()));
+    assert!(eventually(|| reader.failed()));
     assert_eq!(spy.terminal(), 0);
     assert_eq!(spy.outcomes(), 0);
     // And it is polling: a Reconnect finds a module already asking.
-    assert!(eventually(2.0, || spy.credentials() >= 2));
-    // The watch went with the session: no delayed handler relabels the same
-    // hang-up as a terminal report.
-    thread::sleep(Duration::from_millis(100));
+    assert!(eventually(|| spy.credentials() >= 2));
+    // The watch went with the session: the failure cancelled its source, and
+    // the handler that found the hang-up has returned, so no handler is left
+    // to relabel it as a terminal report.
+    let watch = reader.queue(WATCH_QUEUE);
+    watch.fence();
+    watch_on(&watch, |watch| {
+        assert_eq!(watch.cancels, 1, "the failure cancelled the watch");
+    });
     assert_eq!(spy.terminal(), 0);
     let resume = reader.queue(RESUME_QUEUE);
     reader.invalidate();
@@ -324,7 +326,7 @@ pub(crate) fn unsolicited_idle_bytes_fail_the_session() {
     let spy = install(spy);
     peer.write_all(&[0x7f]).unwrap();
     // The report, not the flag, is what the wait watches.
-    assert!(eventually(2.0, || spy.terminal() == 1));
+    assert!(eventually(|| spy.terminal() == 1));
     assert!(reader.failed());
     assert_eq!(spy.outcomes(), 0);
     // The session ends by its own cleanup, so its peer reads the end.
@@ -370,11 +372,11 @@ pub(crate) fn rebind_refuses_foreign_identity() {
         EVENTS.lock().unwrap().clear();
         fail_terminally(&reader, &mut peer, &spy);
         let mismatch = rotorfs_core::broker::TLConnectionBrokerResumeOutcomeIdentityMismatch as u64;
-        assert!(eventually(2.0, || spy.outcome(mismatch) == 1));
+        assert!(eventually(|| spy.outcome(mismatch) == 1));
         assert_eq!(spy.outcomes(), 1);
         // The attempt logs its failure after it answered the broker.
         let failed = || events("share_session_resume_failed");
-        assert!(eventually(2.0, || !failed().is_empty()));
+        assert!(eventually(|| !failed().is_empty()));
         assert_eq!(
             failed(),
             [failure(
@@ -452,10 +454,10 @@ pub(crate) fn rebind_refuses_read_only_downgrade() {
         fail_terminally(&reader, &mut peer, &spy);
         let downgrade =
             rotorfs_core::broker::TLConnectionBrokerResumeOutcomeReadOnlyDowngrade as u64;
-        assert!(eventually(2.0, || spy.outcome(downgrade) == 1));
+        assert!(eventually(|| spy.outcome(downgrade) == 1));
         assert_eq!(spy.outcomes(), 1);
         let failed = || events("share_session_resume_failed");
-        assert!(eventually(2.0, || !failed().is_empty()));
+        assert!(eventually(|| !failed().is_empty()));
         assert_eq!(
             failed(),
             [failure(libc::EROFS, "share did not grant write access")]
@@ -465,7 +467,7 @@ pub(crate) fn rebind_refuses_read_only_downgrade() {
         // the verifiers the kernel holds stay current.
         assert!(reader.writable());
         assert_eq!(reader.generation(), 1);
-        let credential_peer = resumed.recv_timeout(Duration::from_secs(2)).unwrap();
+        let credential_peer = received(&resumed);
         assert_peer_closed(&credential_peer);
         reader.quiesce();
     }
@@ -497,8 +499,8 @@ pub(crate) fn resumed_generation_makes_old_verifiers_stale() {
         })
     });
     fail_terminally(&reader, &mut peer, &spy);
-    assert!(eventually(2.0, || !reader.failed()));
-    let mut server = resumed.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(eventually(|| !reader.failed()));
+    let mut server = received(&resumed);
     assert_eq!(reader.generation(), EPOCH_STEP + 1);
     let listed = thread::spawn(move || {
         let request = expect_request(&mut server, protocol::TLShareOperationList as u64);
@@ -560,8 +562,8 @@ pub(crate) fn reopen_after_resume_reports_the_servers_item_id() {
         })
     });
     fail_terminally(&reader, &mut peer, &spy);
-    assert!(eventually(2.0, || !reader.failed()));
-    let mut server = resumed.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(eventually(|| !reader.failed()));
+    let mut server = received(&resumed);
     let replacement = thread::scope(|scope| {
         scope.spawn(|| open(&mut server, 12, 9797));
         reader.open(b"/file", true)
@@ -633,7 +635,7 @@ pub(crate) fn resume_checks_mounted_case_format() {
         } else {
             rotorfs_core::broker::TLConnectionBrokerResumeOutcomeTransportFailure
         };
-        assert!(eventually(2.0, || spy.outcome(outcome as u64) == 1));
+        assert!(eventually(|| spy.outcome(outcome as u64) == 1));
         assert_eq!(spy.outcomes(), 1);
         assert_eq!(reader.failed(), !took);
         assert_eq!(reader.case_format(), protocol::TLShareCaseSensitive as u32);
@@ -642,10 +644,10 @@ pub(crate) fn resume_checks_mounted_case_format() {
         } else {
             assert_eq!(reader.generation(), generation);
         }
-        let _server = resumed.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _server = received(&resumed);
         if format == refused {
             let failed = || events("share_session_resume_failed");
-            assert!(eventually(2.0, || !failed().is_empty()));
+            assert!(eventually(|| !failed().is_empty()));
             assert_eq!(
                 failed(),
                 [failure(

@@ -105,6 +105,10 @@ enum Fault {
     ReadTimeout,
     /// lstat of `owner` reports another user.
     Owner,
+    /// A peer in another process serves the broker socket, and each poll of
+    /// it waits without a timeout: only the peer's answer or its end ends
+    /// the wait, however long the peer takes.
+    Untimed,
 }
 /// The fault a case selects and what the overrides observed. Each field has a
 /// constant initializer, so an override can read it from any call, and no
@@ -494,14 +498,16 @@ unsafe extern "C" fn recv(fd: c_int, bytes: *mut c_void, length: usize, flags: c
 /// Darwin's poll. While a case serves a response the broker socket is
 /// always readable, since recv serves it, and always has room, since send
 /// takes what it is offered, except under the ReadTimeout and WriteTimeout
-/// faults, whose wait runs out at once. The wait's timeout is noted.
+/// faults, whose wait runs out at once. The wait's timeout is noted. Under
+/// the Untimed fault the broker socket's real poll waits without one.
 ///
 /// # Safety
 /// poll's contract.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn poll(fds: *mut libc::pollfd, count: libc::nfds_t, timeout: c_int) -> c_int {
     // SAFETY: the caller's live records, `count` of them.
-    if count == 1 && serving(unsafe { (*fds).fd }) {
+    let fd = if count == 1 { unsafe { (*fds).fd } } else { -1 };
+    if serving(fd) {
         INJECTION.with(|i| i.waited.set(Some(timeout)));
         // SAFETY: the caller's one live record.
         let record = unsafe { &mut *fds };
@@ -516,10 +522,15 @@ unsafe extern "C" fn poll(fds: *mut libc::pollfd, count: libc::nfds_t, timeout: 
         record.revents = ready;
         return 1;
     }
+    let timeout = if fault() == Fault::Untimed && broker_socket(fd) {
+        -1
+    } else {
+        timeout
+    };
     // SAFETY: libSystem's poll has this signature.
     let real: unsafe extern "C" fn(*mut libc::pollfd, libc::nfds_t, c_int) -> c_int =
         unsafe { std::mem::transmute(system(c"poll")) };
-    // SAFETY: the caller's arguments, forwarded unchanged.
+    // SAFETY: the caller's arguments, with the Untimed fault's timeout.
     unsafe { real(fds, count, timeout) }
 }
 /// Darwin's lstat, with the Owner fault.
@@ -1083,9 +1094,11 @@ fn descriptor_limit(f: &Fixture) {
 }
 
 /// A broker in a forked child: the peer is that process, so a request that
-/// names it succeeds and one that names this process is refused.
+/// names it succeeds and one that names this process is refused. The
+/// exchanges wait for the child without the socket timeout, so a slow child
+/// is waited for, and one that ends early ends the wait.
 fn forked_peer(f: &Fixture) {
-    reset(Fault::None);
+    reset(Fault::Untimed);
     let socket = f.path.join("c/b/FORKED/s");
     let mut ready = [0; 2];
     // SAFETY: a writable pair of descriptors.
@@ -1095,8 +1108,10 @@ fn forked_peer(f: &Fixture) {
     let child = unsafe { libc::fork() };
     assert!(child >= 0);
     if child == 0 {
-        // SAFETY: a plain timer for this child; its default action ends it.
-        unsafe { libc::alarm(10) };
+        // SAFETY: a plain timer for this child; its default action ends a
+        // child that is stuck, and with it the parent's wait for its answer.
+        // The parent's two exchanges end it long before.
+        unsafe { libc::alarm(120) };
         let listener = UnixListener::bind(&socket).unwrap();
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
         // SAFETY: the pipe's write end, one initialized byte.
@@ -1113,10 +1128,14 @@ fn forked_peer(f: &Fixture) {
         // SAFETY: leave the child without running the parent's destructors.
         unsafe { libc::_exit(if rest.is_empty() { 0 } else { 1 }) };
     }
+    // The parent keeps only the read end, so a child that ends before it
+    // listens ends the read rather than leave it waiting.
+    // SAFETY: the pipe's write end, which only the child writes.
+    unsafe { libc::close(ready[1]) };
     let mut byte = [0u8];
     // SAFETY: the pipe's read end and one writable byte.
     let count = unsafe { libc::read(ready[0], byte.as_mut_ptr().cast(), 1) };
-    assert_eq!(count, 1);
+    assert_eq!(count, 1, "the forked broker ended before it listened");
     let path = socket.as_os_str().as_bytes();
     let (outcome, credential) = f.exchange_with(path, child, 0, 0);
     assert!(outcome.success && credential.is_some());
@@ -1135,11 +1154,8 @@ fn forked_peer(f: &Fixture) {
     // SAFETY: our own child and a writable status.
     assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
     assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
-    // SAFETY: the pipe this case opened.
-    unsafe {
-        libc::close(ready[0]);
-        libc::close(ready[1]);
-    }
+    // SAFETY: the pipe's read end, which this case opened.
+    unsafe { libc::close(ready[0]) };
     fs::remove_file(socket).unwrap();
 }
 

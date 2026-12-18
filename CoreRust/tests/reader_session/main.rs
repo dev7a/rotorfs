@@ -37,28 +37,34 @@
 //! the share server: the link's route proof, then READ, WRITE and their
 //! refusals in fixed-length cells (verbs.rs). No link outlives its case.
 //!
-//! The binary defines dispatch_queue_create, dispatch_after_f,
+//! The binary defines dispatch_queue_create, dispatch_time, dispatch_after_f,
 //! dispatch_sync_f, dispatch_source_create,
 //! dispatch_source_set_event_handler_f, dispatch_source_cancel, dup, connect,
-//! send, close, clock_gettime and librdma's device and resource calls, so
-//! the static linker binds the core's calls to these definitions (hooks.rs,
+//! send, close, clock_gettime, os_sync_wait_on_address_with_timeout,
+//! clock_gettime_nsec_np and librdma's device and resource calls, so the
+//! static linker binds the core's calls to these definitions (hooks.rs,
 //! verbs.rs). Each libSystem and libdispatch definition forwards to the
 //! system's through dlsym(RTLD_NEXT). The queues and watch sources a reader
 //! creates are kept for its case to fence, count and hold. A failed session's
 //! resume poll runs every twenty milliseconds instead of every two seconds,
-//! and the polls scheduled on each resume queue are counted. A case that
-//! must see a failed session before its poll rebinds it holds the reader's
-//! resume queue until it has. A case can fail one dup, watch for a join or a
-//! close, and move one thread's raw clock a minute ahead. A broker exchange
-//! runs alone, and the reader's request send returns only once the broker
-//! has handled the request, so a report is counted, and its observer has
-//! run, before the reader goes on, as the broker's own answer would be.
-//! Cases run one after another; any panic, on any thread, aborts the process
-//! once it has removed the broker's container and the case directories still
-//! there, so a failing case leaves nothing under /private/tmp. Names given as
-//! arguments choose the cases whose names contain one of them; arguments
-//! that start with '-' are libtest's flags, which cargo passes on, and choose
-//! nothing.
+//! the pace it asked for is kept, and the polls scheduled on each resume
+//! queue, and those that ran to their end, are counted. A case that must see
+//! a failed session before its poll rebinds it holds the reader's resume
+//! queue until it has, and a case that checks no poll asked the broker holds
+//! every resume poll scheduled from its start until each of its readers is
+//! invalidated or gone. A case can fail one dup, watch for a join or a close,
+//! move one thread's raw clock a minute ahead and count that thread's waits
+//! on shared memory, and hold the core's raw clock and move it on. Each wait
+//! for what must come is guarded by one long horizon, never a measure of
+//! speed. A broker exchange runs alone, and the reader's request send returns
+//! only once the broker has handled the request, so a report is counted, and
+//! its observer has run, before the reader goes on, as the broker's own
+//! answer would be. Cases run one after another; any panic, on any thread,
+//! aborts the process once it has removed the broker's container and the case
+//! directories still there, so a failing case leaves nothing under
+//! /private/tmp. Names given as arguments choose the cases whose names
+//! contain one of them; arguments that start with '-' are libtest's flags,
+//! which cargo passes on, and choose nothing.
 use std::fs;
 
 mod agent;
@@ -402,7 +408,7 @@ fn main() {
         // Nothing of the Agent's outlives a case: each link went with its
         // last folder, its queue pair destroyed and its device closed.
         assert!(
-            peer::eventually(2.0, || verbs::open_devices() == 0),
+            peer::eventually(|| verbs::open_devices() == 0),
             "{name} left a link up"
         );
         println!("reader session {name} ... ok");

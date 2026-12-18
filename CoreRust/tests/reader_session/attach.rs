@@ -19,11 +19,15 @@ use crate::{
     big_endian::{put_u32, put_u64, u64_at},
     broker::{Credential, Server, Spy, broker, install},
     core::{Options, Reader, Region},
-    hooks::{JUMP_AFTER_SEND, JUMPED, JUMPS, POLL_PACE, RESUME_QUEUE, poll_pace},
+    hooks::{
+        JUMP_AFTER_SEND, JUMPED, JUMPED_WAITS, JUMPS, POLL_PACE, RESUME_QUEUE, hold_raw_clock,
+        poll_pace, release_raw_clock,
+    },
     peer::{
-        Attach, Control, FIRST, File, Lane, admit, admit_writer, assert_peer_closed, attach,
-        config, device, eventually, hold_queue, rdma_session as session, read_pattern as read,
-        released, serve_attach, serve_metadata, settle,
+        Attach, Control, FIRST, File, Lane, PAST_LANE_LOSS_SETTLE, admit, admit_writer,
+        advance_between_polls, assert_peer_closed, attach, config, device, eventually, hold_queue,
+        rdma_session as session, read_pattern as read, received, released, serve_attach,
+        serve_metadata, settle,
     },
     tcp::pattern,
     verbs::Final,
@@ -41,7 +45,6 @@ use std::{
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
 };
 
 const MIB: u64 = 1 << 20;
@@ -196,7 +199,8 @@ pub(crate) fn attached_lane_writes_through_its_port() {
 /// fails the session as transport loss: nothing is reported as terminal,
 /// and the session asks for its resume at the pace of a lost lane while the
 /// loss may still be told apart, then at the ordinary pace, since no
-/// device's peer interface ended: the link watcher noted nothing.
+/// device's peer interface ended: the link watcher noted nothing. The case
+/// holds the raw clock from before the loss, and moves it past the settle.
 pub(crate) fn attached_stripe_uses_a_link_for_each_lane() {
     let mut options = Options::rdma(false);
     options.lanes = 2;
@@ -225,7 +229,7 @@ pub(crate) fn attached_stripe_uses_a_link_for_each_lane() {
     reader
         .admit(&[broker().socket("LANE01")])
         .expect("the lane is admitted");
-    let (lane_control, lane_folder) = served.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (lane_control, lane_folder) = received(&served);
     spy.respond(|_| None);
     let lanes = Reader::admitted(1);
     assert_eq!(lanes[0].device_name(), b"rdma_en8");
@@ -245,9 +249,10 @@ pub(crate) fn attached_stripe_uses_a_link_for_each_lane() {
     assert!(!reader.failed() && !lanes[0].failed());
     // The second lane's link is lost: its queue pair's polls fail, the
     // Agent retires the link, and the lane's region reads lost.
+    hold_raw_clock();
     endpoints[1].fail_polls();
     assert!(
-        eventually(3.0, || !peer.linked(&Route::lane(1))),
+        eventually(|| !peer.linked(&Route::lane(1))),
         "the Agent retired the lane's link"
     );
     assert!(peer.linked(&Route::lane(0)), "the primary's link is up");
@@ -259,10 +264,12 @@ pub(crate) fn attached_stripe_uses_a_link_for_each_lane() {
     assert!(reader.failed());
     assert_eq!(spy.terminal(), 0, "a lost lane is no terminal end");
     assert!(
-        eventually(2.0, || poll_pace() == 100),
+        eventually(|| poll_pace() == 100),
         "the pace of a lane that may be lost"
     );
-    assert!(eventually(3.0, || poll_pace() == 2000), "the ordinary pace");
+    advance_between_polls(&reader.queue(RESUME_QUEUE), PAST_LANE_LOSS_SETTLE);
+    assert!(eventually(|| poll_pace() == 2000), "the ordinary pace");
+    release_raw_clock();
     assert_eq!(spy.terminal(), 0);
     reader.quiesce();
     primary.control.assert_closed();
@@ -356,7 +363,7 @@ pub(crate) fn attached_lane_loss_resumes_on_a_new_link() {
     POLL_PACE.store(0, Ordering::SeqCst);
     first.endpoint.fail_polls();
     assert!(
-        eventually(3.0, || !peer.linked(&route)),
+        eventually(|| !peer.linked(&route)),
         "the Agent retired the link"
     );
     assert!(!reader.failed(), "an idle lane learns nothing");
@@ -366,22 +373,20 @@ pub(crate) fn attached_lane_loss_resumes_on_a_new_link() {
     assert!(reader.failed());
     assert_eq!(spy.terminal(), 0, "a lost link is no terminal end");
     assert_eq!(first.endpoint.requests(), requests, "nothing was posted");
-    // The failing read scheduled the one poll the held queue lets it. The
-    // hook reads the pace against its own clock, a moment after the reader
-    // read its own: two seconds, less that moment, and far from a lost
-    // lane's tenth of one.
-    assert!(
-        (1900..=2000).contains(&poll_pace()),
-        "a session over one link asks for its resume at the ordinary pace, not {}",
-        poll_pace()
+    // The failing read scheduled the one poll the held queue lets it, at
+    // the ordinary pace of two seconds, not a lost lane's tenth of one.
+    assert_eq!(
+        poll_pace(),
+        2000,
+        "a session over one link asks for its resume at the ordinary pace"
     );
     first.control.assert_closed();
     released(&first.folder);
     resume.signal();
-    assert!(eventually(3.0, || !reader.failed()), "the session resumed");
-    let (second, second_control) = served.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(eventually(|| !reader.failed()), "the session resumed");
+    let (second, second_control) = received(&served);
     // The resume's outcome is reported once the rebind returned.
-    assert!(eventually(2.0, || spy.outcome(RESUMED) == 1));
+    assert!(eventually(|| spy.outcome(RESUMED) == 1));
     assert_ne!(second.region().link, first.folder.region().link);
     assert!(!std::ptr::eq(device(&second), first.endpoint));
     assert!(peer.linked(&route) && !second.named());
@@ -394,7 +399,7 @@ pub(crate) fn attached_lane_loss_resumes_on_a_new_link() {
     let resume = hold_queue(&reader.queue(RESUME_QUEUE));
     assert!(second.detach());
     assert!(
-        eventually(3.0, || !peer.linked(&route)),
+        eventually(|| !peer.linked(&route)),
         "the link went with its last folder"
     );
     let failed = reader.read(123, 7 * PAYLOAD, PAYLOAD as usize).err();
@@ -408,9 +413,9 @@ pub(crate) fn attached_lane_loss_resumes_on_a_new_link() {
     second_control.assert_closed();
     released(&second);
     resume.signal();
-    assert!(eventually(3.0, || !reader.failed()), "the session resumed");
-    let (third, third_control) = served.recv_timeout(Duration::from_secs(2)).unwrap();
-    assert!(eventually(2.0, || spy.outcome(RESUMED) == 2));
+    assert!(eventually(|| !reader.failed()), "the session resumed");
+    let (third, third_control) = received(&served);
+    assert!(eventually(|| spy.outcome(RESUMED) == 2));
     assert_ne!(third.region().link, second.region().link);
     assert_eq!(reader.open(b"/file", false).handle, 123);
     read(reader, 123, 7 * PAYLOAD, PAYLOAD);
@@ -493,7 +498,7 @@ pub(crate) fn resumed_session_admits_its_write_lane_again() {
     reader
         .admit_writers(&[writer])
         .expect("the write lane is admitted");
-    let (first_writer, first_lane) = lanes.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (first_writer, first_lane) = received(&lanes);
     assert_eq!(first_writer.region().link, first.folder.region().link);
     assert_eq!(reader.open(b"/file", false).handle, 123);
     read(reader, 123, 0, PAYLOAD);
@@ -507,7 +512,7 @@ pub(crate) fn resumed_session_admits_its_write_lane_again() {
     let resume = hold_queue(&reader.queue(RESUME_QUEUE));
     first.endpoint.fail_polls();
     assert!(
-        eventually(3.0, || !peer.linked(&route)),
+        eventually(|| !peer.linked(&route)),
         "the Agent retired the link"
     );
     let failed = reader.read(123, 32 * PAYLOAD, PAYLOAD as usize).err();
@@ -519,10 +524,10 @@ pub(crate) fn resumed_session_admits_its_write_lane_again() {
     first_writer.assert_released();
     released(&first.folder);
     resume.signal();
-    assert!(eventually(3.0, || !reader.failed()), "the session resumed");
-    let (second, second_control) = served.recv_timeout(Duration::from_secs(2)).unwrap();
-    let (second_writer, second_lane) = lanes.recv_timeout(Duration::from_secs(2)).unwrap();
-    assert!(eventually(2.0, || spy.outcome(RESUMED) == 1));
+    assert!(eventually(|| !reader.failed()), "the session resumed");
+    let (second, second_control) = received(&served);
+    let (second_writer, second_lane) = received(&lanes);
+    assert!(eventually(|| spy.outcome(RESUMED) == 1));
     assert_ne!(second.region().link, first.folder.region().link);
     assert_eq!(second_writer.region().link, second.region().link);
     assert!(second_writer.endpoint().is_none() && !second_writer.named());
@@ -579,7 +584,7 @@ pub(crate) fn stale_link_refuses_the_attach() {
     );
     server.join().unwrap();
     assert!(
-        eventually(2.0, || !peer.linked(&route)),
+        eventually(|| !peer.linked(&route)),
         "the Agent retired the link"
     );
     released(&folder);
@@ -746,8 +751,8 @@ pub(crate) fn attach_that_is_not_bound_fails_the_handshake() {
         let mut pending = options;
         pending.route.region = region;
         JUMPS.store(0, Ordering::SeqCst);
+        JUMPED_WAITS.store(0, Ordering::SeqCst);
         JUMP_AFTER_SEND.store(client.as_raw_fd(), Ordering::SeqCst);
-        let started = Instant::now();
         let failure = Reader::connect(pending, client.into_raw_fd()).err();
         JUMPED.store(0, Ordering::SeqCst);
         assert_eq!(failure, Some(unattached(libc::ETIMEDOUT)));
@@ -755,7 +760,13 @@ pub(crate) fn attach_that_is_not_bound_fails_the_handshake() {
             JUMPS.load(Ordering::SeqCst) > 0,
             "the deadline passed by the jump"
         );
-        assert!(started.elapsed() < Duration::from_secs(5));
+        // The handshake's first look at the region found its deadline
+        // passed: it never waited on the region for the Agent.
+        assert_eq!(
+            JUMPED_WAITS.load(Ordering::SeqCst),
+            0,
+            "the jump, not a wait, ended the handshake"
+        );
         // The hello it sent, and nothing after.
         let mut hello = [0u8; size_of::<protocol::TLShareHelloWire>()];
         stream.read_exact(&mut hello).unwrap();
@@ -798,7 +809,7 @@ pub(crate) fn attach_that_is_not_bound_fails_the_handshake() {
     assert_eq!((endpoint.controls(), endpoint.traffic()), (0, (0, 0)));
     retire_link(peer, &route, trust, share);
     assert!(
-        eventually(2.0, || endpoint.opens() == (1, 1)),
+        eventually(|| endpoint.opens() == (1, 1)),
         "the link's queue pair is destroyed"
     );
 }

@@ -170,7 +170,7 @@ impl TcpFiles {
     /// Invalidates the reader and waits for the server to see the end.
     pub(crate) fn stop(self) {
         self.reader.invalidate();
-        assert!(self.finished.wait(5.0), "the server saw the end");
+        assert!(self.finished.wait(), "the server saw the end");
     }
 }
 /// The server's side, until the reader ends the channel or a cut ends it.

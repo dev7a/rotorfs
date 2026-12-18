@@ -57,13 +57,15 @@ harness = false
 name = "control_faults"
 harness = false
 
-# Defines dispatch_queue_create, dispatch_after_f, dispatch_sync_f, the read
-# source calls, dup, connect, send, close, clock_gettime and librdma's device
-# and resource calls to keep each reader's queues and watch sources, speed up
-# its resume poll, observe a join, fail a dup, run broker exchanges one at a
-# time, move one thread's raw clock and make up the verbs of the links it
-# makes as the Agent of its readers' RDMA lanes, and registers an Objective-C
-# class, so it runs alone in its own process.
+# Defines dispatch_queue_create, dispatch_time, dispatch_after_f,
+# dispatch_sync_f, the read source calls, dup, connect, send, close,
+# clock_gettime, os_sync_wait_on_address_with_timeout, clock_gettime_nsec_np
+# and librdma's device and resource calls to keep each reader's queues and
+# watch sources, speed up and count its resume polls, observe a join, fail a
+# dup, run broker exchanges one at a time, move one thread's raw clock and
+# count its shared waits, hold the core's raw clock and make up the verbs of
+# the links it makes as the Agent of its readers' RDMA lanes, and registers
+# an Objective-C class, so it runs alone in its own process.
 [[test]]
 name = "reader_session"
 harness = false
