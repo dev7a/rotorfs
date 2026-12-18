@@ -42,8 +42,8 @@ private func systemFunction<Function>(_ name: String, as type: Function.Type) ->
 }
 
 /// accept(2) for every caller in this executable, so a listening socket on
-/// `injectedPort` can be given injected failures and its calls timed. Other
-/// sockets reach the system's accept.
+/// `injectedPort` can be given injected failures and its calls timed and
+/// marked. Other sockets reach the system's accept.
 private let injectedPort = Atomic<UInt16>(0)
 private let injectedError = Atomic<Int32>(0)
 private let repeatInjectedError = Atomic<Bool>(false)
@@ -51,6 +51,18 @@ private let acceptCallTimes = Mutex<[UInt64]>([])
 /// Each timed call's outcome: the errno it failed with, or 0 for a
 /// descriptor. It is recorded once the call returns.
 private let acceptCallErrors = Mutex<[Int32]>([])
+
+/// A mark for the timed call numbered `call`, counted from 1. The call
+/// queues `run` on `queue`, the listener's serial accept queue, so it runs
+/// once the accept handler that made the call has returned, and before any
+/// event that handler armed.
+private struct AcceptMark: Sendable {
+    let call: Int
+    let queue: DispatchQueue
+    let run: @Sendable () -> Void
+}
+
+private let acceptMark = Mutex<AcceptMark?>(nil)
 
 private typealias AcceptFunction = @convention(c) (
     Int32, UnsafeMutablePointer<sockaddr>?, UnsafeMutablePointer<socklen_t>?
@@ -66,7 +78,16 @@ func rotorFSTLSTestAccept(
     let port = injectedPort.load(ordering: .sequentiallyConsistent)
     if port != 0, let local = RotorFSTLS.localAddress(of: socket),
        RotorFSTLS.port(of: local) == port {
-        acceptCallTimes.withLock { $0.append(DispatchTime.now().uptimeNanoseconds) }
+        let call = acceptCallTimes.withLock {
+            $0.append(DispatchTime.now().uptimeNanoseconds)
+            return $0.count
+        }
+        let marked = acceptMark.withLock { armed -> AcceptMark? in
+            guard let mark = armed, mark.call == call else { return nil }
+            armed = nil
+            return mark
+        }
+        if let marked { marked.queue.async(execute: marked.run) }
         let error = repeatInjectedError.load(ordering: .sequentiallyConsistent)
             ? injectedError.load(ordering: .sequentiallyConsistent)
             : injectedError.exchange(0, ordering: .sequentiallyConsistent)
@@ -84,9 +105,12 @@ func rotorFSTLSTestAccept(
     return systemAccept(socket, address, length)
 }
 
-private func injectAccept(port: UInt16, error: Int32, repeating: Bool = false) {
+private func injectAccept(
+    port: UInt16, error: Int32, repeating: Bool = false, mark: AcceptMark? = nil
+) {
     acceptCallTimes.withLock { $0.removeAll() }
     acceptCallErrors.withLock { $0.removeAll() }
+    acceptMark.withLock { $0 = mark }
     repeatInjectedError.store(repeating, ordering: .sequentiallyConsistent)
     injectedError.store(error, ordering: .sequentiallyConsistent)
     injectedPort.store(port, ordering: .sequentiallyConsistent)
@@ -96,6 +120,19 @@ private func stopInjecting() {
     injectedPort.store(0, ordering: .sequentiallyConsistent)
     injectedError.store(0, ordering: .sequentiallyConsistent)
     repeatInjectedError.store(false, ordering: .sequentiallyConsistent)
+    acceptMark.withLock { $0 = nil }
+}
+
+/// Waits until the listener on the injected port drained its pending
+/// connections: after a connection it took, its accept loop calls accept
+/// once more and meets EAGAIN. Until then that call may still come, and
+/// would take the next injected failure.
+private func waitForAcceptDrain(
+    _ message: String, file: StaticString = #fileID, line: UInt = #line
+) {
+    waitUntil(message, file: file, line: line) {
+        acceptCallErrors.withLock { $0.last == EAGAIN }
+    }
 }
 
 /// getifaddrs(3) for every caller in this executable, the link classifier
@@ -152,6 +189,14 @@ func rotorFSTLSTestNameToIndex(_ name: UnsafePointer<CChar>?) -> UInt32 {
 
 // MARK: - Fixtures
 
+/// How long a test waits for an event that is sure to come: a hang guard,
+/// never a budget. A wait that runs out fails the test and names the event.
+private let hangGuardSeconds = 60
+private let hangGuardMilliseconds = Int32(hangGuardSeconds * 1000)
+/// A timeout past the hang guard: a call given it that ends within the
+/// guard was ended by the event under test, not by its own timeout.
+private let pastHangGuardMilliseconds = 2 * hangGuardMilliseconds
+
 private func check(
     _ condition: @autoclosure () -> Bool, _ message: String,
     file: StaticString = #fileID, line: UInt = #line
@@ -159,6 +204,23 @@ private func check(
     if !condition() {
         FileHandle.standardError.write(Data("\(file):\(line): \(message)\n".utf8))
         exit(1)
+    }
+}
+
+/// Polls `condition` every millisecond until it holds, and fails with
+/// `message` when it still does not after the hang guard.
+private func waitUntil(
+    _ message: String, file: StaticString = #fileID, line: UInt = #line,
+    _ condition: () -> Bool
+) {
+    let deadline = DispatchTime.now() + .seconds(hangGuardSeconds)
+    while !condition() {
+        if DispatchTime.now() >= deadline {
+            check(condition(), "\(message): not within \(hangGuardSeconds) s",
+                  file: file, line: line)
+            return
+        }
+        usleep(1000)
     }
 }
 
@@ -229,14 +291,18 @@ private func same(_ bytes: [UInt8], _ expected: [UInt8]) -> Bool {
     }
 }
 
-private func write(_ channel: RotorFSTLSChannel, _ bytes: [UInt8], timeout: Int32 = 10_000) -> Int32 {
+private func write(
+    _ channel: RotorFSTLSChannel, _ bytes: [UInt8], timeout: Int32 = hangGuardMilliseconds
+) -> Int32 {
     bytes.withUnsafeBytes {
         channel.write($0.baseAddress!, count: $0.count, timeoutMilliseconds: timeout)
     }
 }
 
 /// Reads exactly `count` bytes, or fewer when the channel ends or fails.
-private func read(_ channel: RotorFSTLSChannel, _ count: Int, timeout: Int32 = 10_000) -> [UInt8] {
+private func read(
+    _ channel: RotorFSTLSChannel, _ count: Int, timeout: Int32 = hangGuardMilliseconds
+) -> [UInt8] {
     var bytes = [UInt8](repeating: 0, count: count)
     var done = 0
     while done < count {
@@ -260,8 +326,82 @@ private func background(_ body: @escaping @Sendable () -> Void) -> DispatchSemap
     return done
 }
 
-private func waitFor(_ signal: DispatchSemaphore, _ message: String, seconds: Int = 10) {
-    check(signal.wait(timeout: .now() + .seconds(seconds)) == .success, message)
+private func waitFor(
+    _ signal: DispatchSemaphore, _ message: String,
+    file: StaticString = #fileID, line: UInt = #line
+) {
+    check(signal.wait(timeout: .now() + .seconds(hangGuardSeconds)) == .success,
+          "\(message): not within \(hangGuardSeconds) s", file: file, line: line)
+}
+
+/// A body `background` runs, and the Mach thread that runs it.
+private struct BackgroundCall {
+    let done: DispatchSemaphore
+    let thread: thread_act_t
+}
+
+/// Runs `body` as `background` does, and returns once it began.
+private func backgroundCall(_ body: @escaping @Sendable () -> Void) -> BackgroundCall {
+    let thread = OSAllocatedUnfairLock<thread_act_t>(initialState: 0)
+    let started = DispatchSemaphore(value: 0)
+    let done = background {
+        thread.withLock { $0 = pthread_mach_thread_np(pthread_self()) }
+        started.signal()
+        body()
+    }
+    waitFor(started, "a background call began")
+    return BackgroundCall(done: done, thread: thread.withLock { $0 })
+}
+
+/// The trap a timed DispatchSemaphore wait blocks in, where a channel call
+/// waits for its receive, send or final message to complete. Nothing else
+/// in a channel call, or in the bodies these tests run beside one, waits
+/// there.
+private let semaphoreWaitTrap = "semaphore_timedwait_trap"
+
+/// The function `thread` is blocked in, a system call's trap, or nil while
+/// the thread runs.
+private func blockingFunction(of thread: thread_act_t) -> String? {
+    var info = thread_basic_info()
+    var infoCount = mach_msg_type_number_t(
+        MemoryLayout<thread_basic_info>.size / MemoryLayout<natural_t>.size)
+    let described = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(infoCount)) {
+            thread_info(thread, thread_flavor_t(THREAD_BASIC_INFO), $0, &infoCount)
+        }
+    }
+    guard described == KERN_SUCCESS, info.run_state == TH_STATE_WAITING else { return nil }
+    var registers = arm_thread_state64_t()
+    var registerCount = mach_msg_type_number_t(
+        MemoryLayout<arm_thread_state64_t>.size / MemoryLayout<natural_t>.size)
+    let read = withUnsafeMutablePointer(to: &registers) {
+        $0.withMemoryRebound(to: natural_t.self, capacity: Int(registerCount)) {
+            thread_get_state(thread, ARM_THREAD_STATE64, $0, &registerCount)
+        }
+    }
+    var symbol = Dl_info()
+    guard read == KERN_SUCCESS,
+          dladdr(UnsafeRawPointer(bitPattern: UInt(registers.__pc)), &symbol) != 0,
+          let name = symbol.dli_sname else { return "an unnamed function" }
+    return String(cString: name)
+}
+
+/// Waits until `call` is blocked in the kernel, in `function` when one is
+/// named, and fails with `message` if the call returned first.
+private func waitUntilBlocked(
+    _ call: BackgroundCall, in function: String? = nil, _ message: String,
+    file: StaticString = #fileID, line: UInt = #line
+) {
+    var returned = false
+    waitUntil(message, file: file, line: line) {
+        // The thread is looked at before `done`: once the body returned,
+        // the thread may block elsewhere, idle or in other work.
+        let blocked = blockingFunction(of: call.thread)
+        returned = call.done.wait(timeout: .now()) == .success
+        return returned || blocked != nil && (function == nil || blocked == function)
+    }
+    if returned { call.done.signal() }
+    check(!returned, "\(message): the call returned first", file: file, line: line)
 }
 
 /// Waits until a Finish on `channel` began: only a running Finish refuses a
@@ -271,27 +411,21 @@ private func waitUntilFinishing(
     _ channel: RotorFSTLSChannel, file: StaticString = #fileID, line: UInt = #line
 ) {
     var byte: UInt8 = 0
-    var refused: Int32 = 0
-    for _ in 0..<5000 where refused != EPIPE {
-        refused = channel.write(&byte, count: 1, timeoutMilliseconds: 1)
-        if refused != EPIPE { usleep(1000) }
+    waitUntil("Finish began", file: file, line: line) {
+        channel.write(&byte, count: 1, timeoutMilliseconds: 1) == EPIPE
     }
-    check(refused == EPIPE, "Finish began", file: file, line: line)
 }
 
 private func milliseconds(since start: DispatchTime) -> Double {
     Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
 }
 
-/// A plain TCP connection to a local port, with a 5 s receive timeout.
+/// A plain TCP connection to a local port.
 private func tcpClient(port: UInt16, family: Int32 = AF_INET) -> Int32 {
     let descriptor = socket(family, SOCK_STREAM, 0)
     check(descriptor >= 0, "socket failed")
     var one: Int32 = 1
     setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-    var timeout = timeval(tv_sec: 5, tv_usec: 0)
-    setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout,
-               socklen_t(MemoryLayout<timeval>.size))
     let connected = connectLoopback(descriptor, port: port, family: family)
     check(connected == 0, "loopback connect to \(port) failed: \(errno)")
     return descriptor
@@ -350,10 +484,11 @@ private func unusedPort() -> UInt16 {
     return UInt16(bigEndian: address.sin6_port)
 }
 
-/// Whether the peer of `descriptor` closed or reset it within `seconds`.
-private func closedByPeer(_ descriptor: Int32, seconds: Int32 = 5) -> Bool {
+/// Whether the peer of `descriptor` closed or reset it within the hang
+/// guard.
+private func closedByPeer(_ descriptor: Int32) -> Bool {
     var polled = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
-    guard poll(&polled, 1, seconds * 1000) == 1 else { return false }
+    guard poll(&polled, 1, hangGuardMilliseconds) == 1 else { return false }
     var byte: UInt8 = 0
     return recv(descriptor, &byte, 1, 0) <= 0
 }
@@ -362,6 +497,20 @@ private func closedByPeer(_ descriptor: Int32, seconds: Int32 = 5) -> Bool {
 private func stillOpen(_ descriptor: Int32) -> Bool {
     var polled = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
     return poll(&polled, 1, 0) == 0
+}
+
+/// What `peerClosed` reports once it reports anything: the peer's end or a
+/// failure crosses loopback and Network framework on other threads.
+private func waitForPeerClosed(
+    _ message: String, file: StaticString = #fileID, line: UInt = #line,
+    _ peerClosed: () -> Int32
+) -> Int32 {
+    var closed: Int32 = 0
+    waitUntil(message, file: file, line: line) {
+        closed = peerClosed()
+        return closed != 0
+    }
+    return closed
 }
 
 private struct Pair {
@@ -383,48 +532,119 @@ private func connectPair(
     do {
         clientChannel = try RotorFSTLSChannel.connect(
             host: "127.0.0.1", port: listener.port, identity: client.identity,
-            expectedPeer: server.fingerprint, timeoutMilliseconds: 5000)
+            expectedPeer: server.fingerprint, timeoutMilliseconds: hangGuardMilliseconds)
     } catch {
         check(false, "client connect failed: \(error)")
         fatalError()
     }
     do {
-        return Pair(client: clientChannel, server: try listener.accept(timeoutMilliseconds: 5000))
+        return Pair(
+            client: clientChannel,
+            server: try listener.accept(timeoutMilliseconds: hangGuardMilliseconds))
     } catch {
         check(false, "accept failed: \(error)")
         fatalError()
     }
 }
 
-private func makeListener(_ server: TestIdentity, address: String = "127.0.0.1") -> RotorFSTLSListener {
+/// A listener whose admissions each have longer than the hang guard: a
+/// slow handshake is never cut short by the product's deadline, and only
+/// Cancel ends a stalled admission within a wait.
+private func makeListener(
+    _ server: TestIdentity, address: String = "127.0.0.1"
+) -> RotorFSTLSListener {
     do {
-        return try RotorFSTLSListener(address: address, port: 0, identity: server.identity)
+        return try RotorFSTLSListener(
+            address: address, port: 0, identity: server.identity,
+            admissionMilliseconds: Int(pastHangGuardMilliseconds))
     } catch {
         check(false, "listener failed: \(error)")
         fatalError()
     }
 }
 
-/// The descriptors this process has open. Descriptors are allocated lowest
-/// first, so while fewer than 4096 are open the first 4096 numbers hold
-/// them all.
-private func openDescriptorCount() -> Int {
-    (0..<min(getdtablesize(), 4096)).reduce(0) { $0 + (fcntl($1, F_GETFD) == -1 ? 0 : 1) }
+/// A TCP socket this process holds: its descriptor, its ports in host order
+/// (0 for none), and the generation count of its protocol control block,
+/// which the kernel gives no other socket. The ports and the generation stay
+/// readable after the connection ended, as long as the descriptor is open.
+private struct OpenSocket: CustomStringConvertible {
+    let descriptor: Int32
+    let localPort: UInt16
+    let peerPort: UInt16
+    let generation: UInt64
+
+    /// The TCP socket `descriptor` holds, or nil for a closed descriptor or
+    /// one that holds anything else.
+    init?(descriptor: Int32) {
+        var info = socket_fdinfo()
+        let size = Int32(MemoryLayout<socket_fdinfo>.size)
+        guard proc_pidfdinfo(getpid(), descriptor, PROC_PIDFDSOCKETINFO, &info, size) == size,
+              info.psi.soi_kind == SOCKINFO_TCP else { return nil }
+        let pcb = info.psi.soi_proto.pri_tcp.tcpsi_ini
+        self.descriptor = descriptor
+        localPort = UInt16(bigEndian: UInt16(truncatingIfNeeded: pcb.insi_lport))
+        peerPort = UInt16(bigEndian: UInt16(truncatingIfNeeded: pcb.insi_fport))
+        generation = pcb.insi_gencnt
+    }
+
+    /// Every TCP socket this process holds. Descriptors are allocated lowest
+    /// first, so while fewer than 4096 are open the first 4096 numbers hold
+    /// them all.
+    static func all() -> [OpenSocket] {
+        (0..<min(getdtablesize(), 4096)).compactMap { OpenSocket(descriptor: $0) }
+    }
+
+    /// Whether the descriptor still holds this socket: once it is closed it
+    /// holds nothing, or another socket with another generation.
+    var isOpen: Bool { OpenSocket(descriptor: descriptor)?.generation == generation }
+
+    var description: String { "\(descriptor) (\(localPort) to \(peerPort))" }
 }
 
-/// The open descriptor count once it stopped changing and is at most
-/// `bound`, or after 3 s: Network framework closes its own sockets on its
-/// queues after a Cancel.
-private func settledDescriptorCount(atMost bound: Int = .max) -> Int {
-    var count = openDescriptorCount()
-    let waited = DispatchTime.now()
-    while milliseconds(since: waited) < 3000 {
-        usleep(50_000)
-        let next = openDescriptorCount()
-        if next == count && count <= bound { break }
-        count = next
+/// The TCP sockets of `pair`, from a listener on `listenerPort`, found by
+/// their ports, which the channels name: the client's local port and the
+/// private connection's two. The relay holds two of them; Network framework
+/// holds the client's, the private connection's accepted end and, until it
+/// closes, the private listener.
+private func pairSockets(
+    of pair: Pair, listenerPort: UInt16
+) -> (relay: [OpenSocket], framework: [OpenSocket]) {
+    func port(_ endpoint: NWEndpoint?) -> UInt16 {
+        guard case .hostPort(_, let port)? = endpoint else { return 0 }
+        return port.rawValue
     }
-    return count
+    let clientPort = port(pair.client.connection.currentPath?.localEndpoint)
+    // An accepted connection's endpoint is its peer, the relay's loopback
+    // socket.
+    let loopbackPort = port(pair.server.connection.endpoint)
+    let privatePort = port(pair.server.connection.currentPath?.localEndpoint)
+    check(clientPort != 0 && loopbackPort != 0 && privatePort != 0,
+          "the pair names its ports: \(clientPort), \(loopbackPort), \(privatePort)")
+    // The relay's physical and loopback sockets.
+    let relayPorts = [(listenerPort, clientPort), (loopbackPort, privatePort)]
+    // The client's connection and the private connection's accepted end,
+    // which are open while the pair is, and the private listener, which may
+    // have closed already.
+    let readyPorts = [(clientPort, listenerPort), (privatePort, loopbackPort)]
+    let frameworkPorts = readyPorts + [(privatePort, 0)]
+    var relay: [OpenSocket] = []
+    var framework: [OpenSocket] = []
+    for socket in OpenSocket.all() {
+        let ports = (socket.localPort, socket.peerPort)
+        if relayPorts.contains(where: { $0 == ports }) {
+            relay.append(socket)
+        } else if frameworkPorts.contains(where: { $0 == ports }) {
+            framework.append(socket)
+        }
+    }
+    check(relay.count == 2,
+          "the relay holds its physical and loopback sockets: \(relay), others \(framework)")
+    let frameworkReady = readyPorts.allSatisfy { ports in
+        framework.contains { ($0.localPort, $0.peerPort) == ports }
+    }
+    check(frameworkReady,
+          "Network framework holds the client's socket and the private accepted end: \(framework)")
+    return (relay, framework)
 }
 
 /// A loopback TCP forwarder between a client and a listener: `near` is the
@@ -460,7 +680,7 @@ private final class Forwarder: Sendable {
         defer { Darwin.close(front.descriptor) }
         let dialed = background { dial(front.port) }
         var polled = pollfd(fd: front.descriptor, events: Int16(POLLIN), revents: 0)
-        check(poll(&polled, 1, 5000) == 1, "the client reached the forwarder")
+        check(poll(&polled, 1, hangGuardMilliseconds) == 1, "the client reached the forwarder")
         let near = Darwin.accept(front.descriptor, nil, nil)
         let far = socket(AF_INET, SOCK_STREAM, 0)
         check(near >= 0 && far >= 0, "the forwarder's sockets")
@@ -519,7 +739,7 @@ private func dialClient(
 ) -> RotorFSTLSChannel? {
     try? RotorFSTLSChannel.connect(
         host: "127.0.0.1", port: port, identity: client.identity,
-        expectedPeer: server.fingerprint, timeoutMilliseconds: 5000)
+        expectedPeer: server.fingerprint, timeoutMilliseconds: hangGuardMilliseconds)
 }
 
 /// A pair like `connectPair`'s, with a started forwarder between them.
@@ -534,7 +754,7 @@ private func forwardedPair(
     forwarder.start()
     let serverChannel: RotorFSTLSChannel
     do {
-        serverChannel = try listener.accept(timeoutMilliseconds: 5000)
+        serverChannel = try listener.accept(timeoutMilliseconds: hangGuardMilliseconds)
     } catch {
         check(false, "accept through the forwarder failed: \(error)")
         fatalError()
@@ -706,7 +926,8 @@ private enum RotorFSTLSTests {
                       "\(address) accepts family \(family): \(expected)")
                 if connected == 0 {
                     var polled = pollfd(fd: listening.descriptor, events: Int16(POLLIN), revents: 0)
-                    check(poll(&polled, 1, 5000) == 1, "\(address) has a pending connection")
+                    check(poll(&polled, 1, hangGuardMilliseconds) == 1,
+                          "\(address) has a pending connection")
                     let accepted = Darwin.accept(listening.descriptor, nil, nil)
                     check(accepted >= 0, "\(address) accepted")
                     let local = RotorFSTLS.localAddress(of: accepted)!
@@ -793,8 +1014,8 @@ private enum RotorFSTLSTests {
         do {
             channel = try RotorFSTLSChannel.connect(
                 host: "fe80::1%lo0", port: listener.port, identity: client.identity,
-                expectedPeer: server.fingerprint, timeoutMilliseconds: 5000)
-            accepted = try listener.accept(timeoutMilliseconds: 5000)
+                expectedPeer: server.fingerprint, timeoutMilliseconds: hangGuardMilliseconds)
+            accepted = try listener.accept(timeoutMilliseconds: hangGuardMilliseconds)
         } catch {
             check(false, "a scoped link-local connect failed: \(error)")
             fatalError()
@@ -839,8 +1060,11 @@ private enum RotorFSTLSTests {
         check(RotorFSTLS.interfaceName(ofLocalAddress: storage) == "lo0",
               "127.0.0.1 is held by lo0")
         TLRDMADeviceEnumeration.install { ["rdma_lo0"] }
-        check(TLRDMADeviceEnumeration.activeThunderboltDevices() == ["rdma_lo0"],
-              "lo0 stands in for an active RDMA port")
+        // The enumeration runs on a thread of its own; the hang guard, not
+        // the product's probe budget, bounds the wait for it.
+        let devices = TLRDMADeviceEnumeration.boundedActiveThunderboltDevices(
+            shouldStop: { false }, deadlineSeconds: TimeInterval(hangGuardSeconds))?.devices
+        check(devices == ["rdma_lo0"], "lo0 stands in for an active RDMA port")
         check(RotorFSLocalLinkClassifier.classify(interfaceName: "lo0") == .thunderbolt,
               "an RDMA port's interface names Thunderbolt")
         let listener = makeListener(server)
@@ -916,14 +1140,14 @@ private enum RotorFSTLSTests {
                 try listener.accept(timeoutMilliseconds: 100)
             }
         }
-        waitFor(answered, "Accept answered while a classification was held", seconds: 2)
+        waitFor(answered, "Accept answered while a classification was held")
         let second = connectPair(listener, server: server, client: client)
         check(second.server.peerFingerprint == client.fingerprint,
               "another connection was admitted while a classification was held")
         release.signal()
         let firstServer: RotorFSTLSChannel
         do {
-            firstServer = try listener.accept(timeoutMilliseconds: 5000)
+            firstServer = try listener.accept(timeoutMilliseconds: hangGuardMilliseconds)
         } catch {
             check(false, "the held admission ended: \(error)")
             return
@@ -959,10 +1183,10 @@ private enum RotorFSTLSTests {
         _ = expectFailure(EACCES, "a client pinned to another fingerprint") {
             try RotorFSTLSChannel.connect(
                 host: "127.0.0.1", port: listener.port, identity: client.identity,
-                expectedPeer: wrong.fingerprint, timeoutMilliseconds: 5000)
+                expectedPeer: wrong.fingerprint, timeoutMilliseconds: hangGuardMilliseconds)
         }
         let refusedServer = expectFailure(EACCES, "the server side of a refused pin") {
-            try listener.accept(timeoutMilliseconds: 5000)
+            try listener.accept(timeoutMilliseconds: hangGuardMilliseconds)
         }
         check(!refusedServer.message.isEmpty, "a refused admission keeps its text")
 
@@ -970,37 +1194,37 @@ private enum RotorFSTLSTests {
         do {
             let refused = try RotorFSTLSChannel.connect(
                 host: "127.0.0.1", port: listener.port, identity: expired.identity,
-                expectedPeer: server.fingerprint, timeoutMilliseconds: 5000)
+                expectedPeer: server.fingerprint, timeoutMilliseconds: hangGuardMilliseconds)
             // TLS 1.3 completes the client's side before the server has
             // verified it; the server's refusal then ends the channel.
-            check(refused.waitReadable(timeoutMilliseconds: 5000) < 0,
+            check(refused.waitReadable(timeoutMilliseconds: hangGuardMilliseconds) < 0,
                   "the server ended a client it refused")
             refused.cancel()
         } catch {
             check(error.code != 0, "a refused client fails")
         }
         _ = expectFailure(EACCES, "the server refuses an expired client leaf") {
-            try listener.accept(timeoutMilliseconds: 5000)
+            try listener.accept(timeoutMilliseconds: hangGuardMilliseconds)
         }
 
         let deferred: RotorFSTLSChannel
         do {
             deferred = try RotorFSTLSChannel.connect(
                 host: "127.0.0.1", port: listener.port, identity: client.identity,
-                expectedPeer: nil, timeoutMilliseconds: 5000)
+                expectedPeer: nil, timeoutMilliseconds: hangGuardMilliseconds)
         } catch {
             check(false, "a deferred client failed: \(error)")
             return
         }
         check(deferred.peerFingerprint == server.fingerprint,
               "a deferred client exposes the server's pin")
-        let admitted = try? listener.accept(timeoutMilliseconds: 5000)
+        let admitted = try? listener.accept(timeoutMilliseconds: hangGuardMilliseconds)
         check(admitted?.peerFingerprint == client.fingerprint,
               "the listener still serves after refusals")
         deferred.cancel()
         admitted?.cancel()
         _ = expectFailure(ETIMEDOUT, "nothing else is pending") {
-            try listener.accept(timeoutMilliseconds: 50)
+            try listener.accept(timeoutMilliseconds: 0)
         }
     }
 
@@ -1060,15 +1284,16 @@ private enum RotorFSTLSTests {
 
             let payload = pattern(100_000)
             let sent = payload.withUnsafeBytes {
-                write(clientHandle, $0.baseAddress, $0.count, 5000)
+                write(clientHandle, $0.baseAddress, $0.count, hangGuardMilliseconds)
             }
             check(sent == 0, "a write through the table")
-            check(waitReadable(serverHandle, 3000) == 1, "the bytes arrived")
+            check(waitReadable(serverHandle, hangGuardMilliseconds) == 1, "the bytes arrived")
             var received = [UInt8](repeating: 0, count: payload.count)
             var done = 0
             while done < payload.count {
                 let count = received.withUnsafeMutableBytes {
-                    read(serverHandle, $0.baseAddress! + done, payload.count - done, 3000)
+                    read(serverHandle, $0.baseAddress! + done, payload.count - done,
+                         hangGuardMilliseconds)
                 }
                 check(count > 0, "a read through the table: \(count)")
                 done += count
@@ -1112,12 +1337,11 @@ private enum RotorFSTLSTests {
                     peerCertificate(nil, &certificate, &size) == EINVAL,
                   "a certificate copy needs its size and a channel")
 
-            check(finish(serverHandle, 3000) == 0, "the server finishes through the table")
+            check(finish(serverHandle, hangGuardMilliseconds) == 0,
+                  "the server finishes through the table")
             check(write(serverHandle, &byte, 1, 1000) == EPIPE, "a finished channel refuses writes")
-            var closed: Int32 = 0
-            for _ in 0..<300 where closed == 0 {
-                closed = peerClosed(clientHandle)
-                if closed == 0 { usleep(10_000) }
+            let closed = waitForPeerClosed("the client sees the server's end") {
+                peerClosed(clientHandle)
             }
             check(closed == ECONNRESET, "the client sees the server's end: \(closed)")
             check(read(clientHandle, &byte, 1, 0) == -Int(ECONNRESET), "a read after the end fails")
@@ -1151,16 +1375,18 @@ private enum RotorFSTLSTests {
             let consumed = background {
                 received.withLock { $0 = read(pair.client, length) }
                 if clientFinishes {
-                    check(pair.client.finish(timeoutMilliseconds: 3000) == 0,
+                    check(pair.client.finish(timeoutMilliseconds: hangGuardMilliseconds) == 0,
                           "the client ended with close_notify")
                 }
             }
             check(write(pair.server, payload) == 0, "the server wrote 8 MiB")
-            check(pair.server.finish(timeoutMilliseconds: 10_000) == 0, "the server finished")
+            check(pair.server.finish(timeoutMilliseconds: hangGuardMilliseconds) == 0,
+                  "the server finished")
             pair.server.cancel()
             waitFor(consumed, "the client read the reply")
             check(same(received.withLock { $0 }, payload), "the client read 8 MiB intact")
-            check(pair.client.waitReadable(timeoutMilliseconds: 3000) == -ECONNRESET,
+            check(pair.client.waitReadable(timeoutMilliseconds: hangGuardMilliseconds) ==
+                    -ECONNRESET,
                   "the client sees the server's end")
             pair.client.cancel()
         }
@@ -1182,13 +1408,13 @@ private enum RotorFSTLSTests {
         // Every byte the peer sent has crossed: its TCP now half-closes,
         // with no TLS final message before it.
         check(shutdown(forwarder.far, SHUT_WR) == 0, "the peer's half-close")
-        check(pair.server.waitReadable(timeoutMilliseconds: 3000) == -ECONNRESET,
+        check(pair.server.waitReadable(timeoutMilliseconds: hangGuardMilliseconds) == -ECONNRESET,
               "the channel saw the peer's end")
         let reply = pattern(64 * 1024 + 3, seed: 19)
         check(write(pair.server, reply) == 0, "the channel writes after the peer's end")
-        check(pair.server.finish(timeoutMilliseconds: 3000) == 0, "and finishes")
+        check(pair.server.finish(timeoutMilliseconds: hangGuardMilliseconds) == 0, "and finishes")
         check(same(read(pair.client, reply.count), reply), "the peer read the reply whole")
-        check(pair.client.waitReadable(timeoutMilliseconds: 3000) == -ECONNRESET,
+        check(pair.client.waitReadable(timeoutMilliseconds: hangGuardMilliseconds) == -ECONNRESET,
               "and then its end")
         pair.cancel()
         forwarder.stop()
@@ -1201,14 +1427,14 @@ private enum RotorFSTLSTests {
         defer { listener.cancel() }
         let pair = connectPair(listener, server: server, client: client)
         check(write(pair.server, [0x5a]) == 0, "one byte")
-        check(pair.client.waitReadable(timeoutMilliseconds: 3000) == 1, "the byte arrived")
+        check(pair.client.waitReadable(timeoutMilliseconds: hangGuardMilliseconds) == 1,
+              "the byte arrived")
         check(pair.client.peerClosed() == 0, "the peer has not closed")
-        check(pair.server.finish(timeoutMilliseconds: 3000) == 0, "the server finished")
+        check(pair.server.finish(timeoutMilliseconds: hangGuardMilliseconds) == 0,
+              "the server finished")
         pair.server.cancel()
-        var closed: Int32 = 0
-        for _ in 0..<300 where closed == 0 {
-            closed = pair.client.peerClosed()
-            if closed == 0 { usleep(10_000) }
+        let closed = waitForPeerClosed("PeerClosed saw the end behind the byte") {
+            pair.client.peerClosed()
         }
         check(closed == ECONNRESET, "PeerClosed saw the end behind the byte: \(closed)")
         check(pair.client.waitReadable(timeoutMilliseconds: 0) == 1, "the byte is still there")
@@ -1227,14 +1453,12 @@ private enum RotorFSTLSTests {
         // An aborted peer: buffered bytes still read first, then the error.
         let aborted = connectPair(listener, server: server, client: client)
         check(write(aborted.server, [1, 2]) == 0, "two bytes")
-        check(aborted.client.waitReadable(timeoutMilliseconds: 3000) == 1, "they arrived")
+        check(aborted.client.waitReadable(timeoutMilliseconds: hangGuardMilliseconds) == 1,
+              "they arrived")
         aborted.server.cancel()
-        var failed: Int32 = 0
-        for _ in 0..<300 where failed == 0 {
-            failed = aborted.client.peerClosed()
-            if failed == 0 { usleep(10_000) }
+        let failed = waitForPeerClosed("an aborted peer is seen behind its bytes") {
+            aborted.client.peerClosed()
         }
-        check(failed != 0, "an aborted peer is seen behind its bytes")
         check(read(aborted.client, 2, timeout: 0) == [1, 2], "the bytes read first")
         check(aborted.client.waitReadable(timeoutMilliseconds: 0) == -failed, "then the failure")
         aborted.client.cancel()
@@ -1252,7 +1476,7 @@ private enum RotorFSTLSTests {
             let (sender, receiver) = accepted
                 ? (pair.client, pair.server) : (pair.server, pair.client)
             check(write(sender, [1, 2]) == 0 &&
-                    receiver.waitReadable(timeoutMilliseconds: 3000) == 1,
+                    receiver.waitReadable(timeoutMilliseconds: hangGuardMilliseconds) == 1,
                   "two bytes arrived")
             // An application-data record that fails authentication: Network
             // framework reports the TLS failure and the input's end in one
@@ -1262,10 +1486,8 @@ private enum RotorFSTLSTests {
             check(send(accepted ? forwarder.far : forwarder.near, &record, record.count, 0) ==
                     record.count,
                   "the forged record was sent")
-            var failed: Int32 = 0
-            for _ in 0..<300 where failed == 0 {
-                failed = receiver.peerClosed()
-                if failed == 0 { usleep(10_000) }
+            let failed = waitForPeerClosed("the forged record failed the input") {
+                receiver.peerClosed()
             }
             check(failed == EPROTO,
                   "the failure, not the end, closes the input (accepted: \(accepted)): \(failed)")
@@ -1298,7 +1520,7 @@ private enum RotorFSTLSTests {
         caller.deallocate()
         let later = write(pair.server, [0x77], timeout: 1)
         check(later == 0 || later == ETIMEDOUT, "a later write queues behind it: \(later)")
-        let received = read(pair.client, length + 1, timeout: 10_000)
+        let received = read(pair.client, length + 1)
         check(received.count == length + 1, "every byte arrived: \(received.count)")
         check(same(Array(received[0..<length]), expected), "the timed-out write sent its copy")
         check(received[length] == 0x77, "the later write followed it")
@@ -1313,21 +1535,23 @@ private enum RotorFSTLSTests {
     }
 
     /// Cancel from another thread interrupts a blocked read, waitReadable
-    /// or write, on an accepted channel and on a client's, long before the
-    /// call's own timeout: a read or wait fails, and a write the peer does
-    /// not drain returns its failure.
+    /// or write, on an accepted channel and on a client's, before the call's
+    /// own timeout: a read or wait fails, and a write the peer does not
+    /// drain returns its failure. Each call's timeout is past the hang
+    /// guard, so only Cancel ends it in time.
     static func testCancelInterruptsBlockedCalls() {
         let listener = makeListener(server)
         defer { listener.cancel() }
         // More than every buffer between two channels holds.
         let held = [UInt8](repeating: 0x5a, count: 64 * 1024 * 1024)
+        let timeout = pastHangGuardMilliseconds
         let calls: [(name: String, call: @Sendable (RotorFSTLSChannel) -> Int)] = [
             ("read", { channel in
                 var byte: UInt8 = 0
-                return channel.read(into: &byte, count: 1, timeoutMilliseconds: 10_000)
+                return channel.read(into: &byte, count: 1, timeoutMilliseconds: timeout)
             }),
-            ("waitReadable", { Int($0.waitReadable(timeoutMilliseconds: 10_000)) }),
-            ("write", { Int(write($0, held, timeout: 30_000)) }),
+            ("waitReadable", { Int($0.waitReadable(timeoutMilliseconds: timeout)) }),
+            ("write", { Int(write($0, held, timeout: timeout)) }),
         ]
         for accepted in [true, false] {
             for (name, call) in calls {
@@ -1335,17 +1559,20 @@ private enum RotorFSTLSTests {
                 let channel = accepted ? pair.server : pair.client
                 let side = accepted ? "an accepted" : "a client"
                 let result = OSAllocatedUnfairLock<Int>(initialState: 0)
-                let returned = background {
+                let blocked = backgroundCall {
                     let code = call(channel)
                     result.withLock { $0 = code }
                 }
-                check(returned.wait(timeout: .now() + .milliseconds(300)) == .timedOut,
-                      "\(side) channel's \(name) blocks")
+                // A read or wait waits there once it issued its receive, a
+                // write once it sent its bytes, which the peer does not
+                // drain: Cancel meets the call blocked.
+                waitUntilBlocked(blocked, in: semaphoreWaitTrap,
+                                 "\(side) channel's \(name) blocks")
                 let cancelled = background { channel.cancel() }
-                waitFor(returned, "Cancel interrupted \(side) channel's \(name)", seconds: 2)
-                waitFor(cancelled, "Cancel returned", seconds: 2)
+                waitFor(blocked.done, "Cancel interrupted \(side) channel's \(name)")
+                waitFor(cancelled, "Cancel returned")
                 let code = result.withLock { $0 }
-                check(name == "write" ? code > 0 : code < 0,
+                check(name == "write" ? code > 0 && code != ETIMEDOUT : code < 0,
                       "\(side) channel's interrupted \(name) failed: \(code)")
                 pair.cancel()
             }
@@ -1362,17 +1589,19 @@ private enum RotorFSTLSTests {
         // cannot leave while the peer reads nothing.
         let length = 32 * 1024 * 1024 + 17
         let payload = pattern(length, seed: 11)
-        let finished = background {
-            check(write(pair.server, payload, timeout: 30_000) == 0, "the reply was written")
-            check(pair.server.finish(timeoutMilliseconds: 30_000) == 0, "Finish drained it")
+        let finished = backgroundCall {
+            check(write(pair.server, payload) == 0, "the reply was written")
+            check(pair.server.finish(timeoutMilliseconds: hangGuardMilliseconds) == 0,
+                  "Finish drained it")
             pair.server.cancel()
         }
-        check(finished.wait(timeout: .now() + .milliseconds(500)) == .timedOut,
-              "Finish waits while the peer reads nothing")
-        check(same(read(pair.client, length, timeout: 10_000), payload),
-              "the reply arrived whole")
-        waitFor(finished, "Finish returned once the peer had every byte")
-        check(pair.client.waitReadable(timeoutMilliseconds: 3000) == -ECONNRESET,
+        // The write, and Finish after it, wait there while the reply cannot
+        // leave.
+        waitUntilBlocked(finished, in: semaphoreWaitTrap,
+                         "the reply and Finish wait while the peer reads nothing")
+        check(same(read(pair.client, length), payload), "the reply arrived whole")
+        waitFor(finished.done, "Finish returned once the peer had every byte")
+        check(pair.client.waitReadable(timeoutMilliseconds: hangGuardMilliseconds) == -ECONNRESET,
               "the reply ended in order")
         pair.client.cancel()
     }
@@ -1403,16 +1632,18 @@ private enum RotorFSTLSTests {
         check(write(pair.server, payload, timeout: 1) == ETIMEDOUT, "the reply is held")
         let firstResult = OSAllocatedUnfairLock<Int32>(initialState: -1)
         let finishing = pair.server
+        // Finish reports ECANCELED once Cancel came, even after its own
+        // timeout, which is therefore past the hang guard.
         let first = background {
-            let code = finishing.finish(timeoutMilliseconds: 30_000)
+            let code = finishing.finish(timeoutMilliseconds: pastHangGuardMilliseconds)
             firstResult.withLock { $0 = code }
         }
         waitUntilFinishing(finishing)
         check(finishing.finish(timeoutMilliseconds: 1000) == EALREADY,
               "a second Finish while one runs")
         let cancelled = background { finishing.cancel() }
-        waitFor(cancelled, "Cancel interrupted Finish promptly", seconds: 5)
-        waitFor(first, "Finish returned to Cancel", seconds: 5)
+        waitFor(cancelled, "Cancel interrupted Finish")
+        waitFor(first, "Finish returned to Cancel")
         check(firstResult.withLock { $0 } == ECANCELED, "a concurrent Cancel wins")
         check(finishing.finish(timeoutMilliseconds: 1000) == ECANCELED, "and stays cancelled")
         pair.client.cancel()
@@ -1426,13 +1657,13 @@ private enum RotorFSTLSTests {
             initialState: (-1, -1))
         let flightServer = pair.server
         let flight = background {
-            let written = write(flightServer, payload, timeout: 30_000)
-            let finished = flightServer.finish(timeoutMilliseconds: 30_000)
+            let written = write(flightServer, payload)
+            let finished = flightServer.finish(timeoutMilliseconds: hangGuardMilliseconds)
             flightResults.withLock { $0 = (written, finished) }
         }
         check(read(pair.client, 1) == [payload[0]], "the reply is in flight")
         pair.client.cancel()
-        waitFor(flight, "the write and Finish ended when the peer went", seconds: 20)
+        waitFor(flight, "the write and Finish ended when the peer went")
         let (written, finished) = flightResults.withLock { $0 }
         check(written != 0 && written != ETIMEDOUT,
               "a reset peer fails the write in flight at once: \(written)")
@@ -1446,12 +1677,12 @@ private enum RotorFSTLSTests {
         let drainResult = OSAllocatedUnfairLock<Int32>(initialState: -1)
         let drainServer = pair.server
         let draining = background {
-            let code = drainServer.finish(timeoutMilliseconds: 30_000)
+            let code = drainServer.finish(timeoutMilliseconds: hangGuardMilliseconds)
             drainResult.withLock { $0 = code }
         }
         waitUntilFinishing(drainServer)
         pair.client.cancel()
-        waitFor(draining, "Finish ended when the peer went", seconds: 20)
+        waitFor(draining, "Finish ended when the peer went")
         let code = drainResult.withLock { $0 }
         check(code != 0 && code != ETIMEDOUT, "a reset peer fails Finish at once: \(code)")
         drainServer.cancel()
@@ -1459,8 +1690,10 @@ private enum RotorFSTLSTests {
         // A finished channel answers again with its result.
         pair = connectPair(listener, server: server, client: client)
         check(write(pair.server, [9]) == 0, "one byte")
-        check(pair.server.finish(timeoutMilliseconds: 3000) == 0, "Finish succeeded")
-        check(pair.server.finish(timeoutMilliseconds: 3000) == 0, "and answers again")
+        check(pair.server.finish(timeoutMilliseconds: hangGuardMilliseconds) == 0,
+              "Finish succeeded")
+        check(pair.server.finish(timeoutMilliseconds: hangGuardMilliseconds) == 0,
+              "and answers again")
         check(pair.server.write(&byte, count: 1, timeoutMilliseconds: 1000) == EPIPE,
               "a finished channel refuses writes")
         check(read(pair.client, 1) == [9], "the byte arrived")
@@ -1481,8 +1714,10 @@ private enum RotorFSTLSTests {
         let payload = pattern(length, seed: 13)
         let extra = [UInt8](repeating: 0x73, count: 32 * 1024)
         if bufferedBeforeFinish {
-            check(write(pair.client, extra) == 0, "input buffered before Finish")
-            usleep(100_000)
+            check(write(pair.client, extra) == 0, "input sent before Finish")
+            // The accepted channel holds the input before Finish begins.
+            check(pair.server.waitReadable(timeoutMilliseconds: hangGuardMilliseconds) == 1,
+                  "input buffered before Finish")
         }
         let result = OSAllocatedUnfairLock<Int32>(initialState: -1)
         let replying = pair.server
@@ -1493,7 +1728,7 @@ private enum RotorFSTLSTests {
             // them.
             check(write(replying, payload, timeout: 1) == ETIMEDOUT, "the reply is held")
             queued.signal()
-            let code = replying.finish(timeoutMilliseconds: 30_000)
+            let code = replying.finish(timeoutMilliseconds: hangGuardMilliseconds)
             result.withLock { $0 = code }
             replying.cancel()
         }
@@ -1505,40 +1740,45 @@ private enum RotorFSTLSTests {
         for _ in 0..<4 {
             check(write(pair.client, extra) == 0, "late input while Finish drains the reply")
         }
-        check(same(read(pair.client, length, timeout: 10_000), payload),
+        check(same(read(pair.client, length), payload),
               "the reply arrived whole after late input (buffered: \(bufferedBeforeFinish))")
-        waitFor(finished, "Finish returned", seconds: 20)
+        waitFor(finished, "Finish returned")
         let code = result.withLock { $0 }
         check(code == 0, "Finish succeeded despite late input (buffered: \(bufferedBeforeFinish)): \(code)")
         pair.client.cancel()
     }
 
     /// Each accepted channel's relay closes both of its sockets: twenty
-    /// channels, half of them finished, all cancelled, leave as many
-    /// descriptors open as there were before them.
+    /// channels, half of them finished, all cancelled. Cancel joins the
+    /// relay, so its sockets are closed when Cancel returns; Network
+    /// framework closes the pair's other sockets on its own queues after
+    /// it. Only the pair's own sockets are checked, found by their ports,
+    /// so a descriptor a framework opens or keeps for itself meanwhile
+    /// counts for nothing; each is told apart by its kernel generation, so
+    /// a reused descriptor number is not the socket it replaced.
     static func testRelayDescriptors() {
         let listener = makeListener(server)
         defer { listener.cancel() }
-        // A first pair leaves open whatever the frameworks keep.
-        connectPair(listener, server: server, client: client).cancel()
-        let before = settledDescriptorCount()
         for index in 0..<20 {
             let pair = connectPair(listener, server: server, client: client)
+            let sockets = pairSockets(of: pair, listenerPort: listener.port)
             let byte = UInt8(index)
             check(write(pair.client, [byte]) == 0 && read(pair.server, 1) == [byte],
                   "channel \(index) carries a byte")
             if index.isMultiple(of: 2) {
                 check(write(pair.server, [byte]) == 0 &&
-                        pair.server.finish(timeoutMilliseconds: 3000) == 0 &&
+                        pair.server.finish(timeoutMilliseconds: hangGuardMilliseconds) == 0 &&
                         read(pair.client, 1) == [byte],
                       "channel \(index) replies and finishes")
             }
             pair.cancel()
+            for socket in sockets.relay {
+                check(!socket.isOpen, "channel \(index)'s relay closed its socket \(socket)")
+            }
+            waitUntil("channel \(index)'s other sockets closed") {
+                sockets.framework.allSatisfy { !$0.isOpen }
+            }
         }
-        // A leak of the relay's two sockets would be 40 descriptors.
-        let after = settledDescriptorCount(atMost: before + 4)
-        check(after <= before + 4,
-              "twenty accepted channels closed their descriptors: \(before) before, \(after) after")
     }
 
     /// The private listener admits only its relay's own loopback tuple: a
@@ -1557,15 +1797,31 @@ private enum RotorFSTLSTests {
         let connected = background {
             let channel = try? RotorFSTLSChannel.connect(
                 host: "127.0.0.1", port: listening.port, identity: client.identity,
-                expectedPeer: server.fingerprint, timeoutMilliseconds: 5000)
+                expectedPeer: server.fingerprint, timeoutMilliseconds: hangGuardMilliseconds)
             clientChannel.withLock { $0 = channel }
         }
         var polled = pollfd(fd: listening.descriptor, events: Int16(POLLIN), revents: 0)
-        check(poll(&polled, 1, 5000) == 1, "the client reached the physical listener")
-        let physical = Darwin.accept(listening.descriptor, nil, nil)
-        check(physical >= 0, "the physical accept")
+        check(poll(&polled, 1, hangGuardMilliseconds) == 1,
+              "the client reached the physical listener")
+        let accepted = Darwin.accept(listening.descriptor, nil, nil)
+        check(accepted >= 0, "the physical accept")
+        // The physical socket moves to a high number: the last one below the
+        // descriptor limit, at most 4095, which keeps the process's
+        // descriptor table small. The kernel gives a new descriptor the
+        // lowest free number, so another thread's descriptor takes this one
+        // only while every lower number is in use.
+        let last = min(getdtablesize(), 4096) - 1
+        let physical = fcntl(accepted, F_DUPFD_CLOEXEC, last)
+        check(physical == last, "the physical socket took descriptor \(last): \(physical)")
+        close(accepted)
+        guard let physicalSocket = OpenSocket(descriptor: physical) else {
+            check(false, "the physical socket is a TCP socket")
+            return
+        }
         let relay = RotorFSTLSRelay(socket: physical)
-        let deadline = DispatchTime.now() + .seconds(3)
+        // One deadline covers every step below, as an admission's does; it
+        // is the hang guard, so only a step that hangs reaches it.
+        let deadline = DispatchTime.now() + .seconds(hangGuardSeconds)
         let channel: RotorFSTLSChannel
         do {
             let parameters = try RotorFSTLS.parameters(
@@ -1602,17 +1858,22 @@ private enum RotorFSTLSTests {
             return
         }
         check(channel.peerFingerprint == client.fingerprint, "the relayed peer is the client")
-        check(write(channel, [7]) == 0 && channel.finish(timeoutMilliseconds: 3000) == 0,
+        check(write(channel, [7]) == 0 &&
+                channel.finish(timeoutMilliseconds: hangGuardMilliseconds) == 0,
               "the relayed channel replies and finishes")
         channel.cancel()
         check(read(peer, 1) == [7], "the reply crossed the relay")
-        check(peer.waitReadable(timeoutMilliseconds: 3000) == -ECONNRESET, "in order")
+        check(peer.waitReadable(timeoutMilliseconds: hangGuardMilliseconds) == -ECONNRESET,
+              "in order")
         peer.cancel()
 
-        // The physical socket was closed when Cancel returned, and a later
-        // Cancel leaves alone a socket that took its number.
-        check(fcntl(physical, F_GETFD) == -1 && errno == EBADF,
-              "the relay closed the physical socket")
+        // The physical socket was closed when Cancel returned: its number
+        // holds nothing, or another socket with another generation.
+        check(!physicalSocket.isOpen, "the relay closed the physical socket")
+        // A later Cancel leaves alone a socket that took its number. The
+        // replacement claims the number with F_DUPFD, which takes the lowest
+        // free number from `physical` up and closes nothing, so it never
+        // replaces a descriptor another thread holds there.
         var replacement: [Int32] = [-1, -1]
         check(socketpair(AF_UNIX, SOCK_STREAM, 0, &replacement) == 0, "a replacement pair")
         for descriptor in replacement {
@@ -1620,16 +1881,11 @@ private enum RotorFSTLSTests {
             setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &one,
                        socklen_t(MemoryLayout<Int32>.size))
         }
-        // The lowest free numbers are taken first, so either end may hold
-        // the old number already.
-        var partner = replacement[1]
-        if replacement[1] == physical {
-            partner = replacement[0]
-        } else if replacement[0] != physical {
-            check(dup2(replacement[0], physical) == physical,
-                  "the replacement took the old number")
-            close(replacement[0])
-        }
+        let claimed = fcntl(replacement[0], F_DUPFD_CLOEXEC, physical)
+        check(claimed == physical,
+              "no other descriptor took number \(physical) before the replacement: \(claimed)")
+        close(replacement[0])
+        let partner = replacement[1]
         channel.cancel()
         relay.cancel()
         relay.join()
@@ -1661,7 +1917,8 @@ private enum RotorFSTLSTests {
         defer { close(listening.descriptor) }
         func acceptRelay() -> RotorFSTLSRelay {
             var polled = pollfd(fd: listening.descriptor, events: Int16(POLLIN), revents: 0)
-            check(poll(&polled, 1, 5000) == 1, "a client reached the physical listener")
+            check(poll(&polled, 1, hangGuardMilliseconds) == 1,
+                  "a client reached the physical listener")
             let physical = Darwin.accept(listening.descriptor, nil, nil)
             check(physical >= 0, "the physical accept")
             return RotorFSTLSRelay(socket: physical)
@@ -1680,7 +1937,7 @@ private enum RotorFSTLSTests {
             clientB.withLock { $0 = channel }
         }
         let relayB = acceptRelay()
-        let deadline = DispatchTime.now() + .seconds(10)
+        let deadline = DispatchTime.now() + .seconds(hangGuardSeconds)
         let connectionB: NWConnection
         do {
             // Both private listeners are open at once, so their ports differ.
@@ -1724,24 +1981,24 @@ private enum RotorFSTLSTests {
 
     /// Eight stalled handshakes fill the admissions, the ninth physical
     /// connection is closed as it is accepted, and Cancel wakes all eight
-    /// at once rather than waiting out their deadlines.
+    /// rather than waiting out their deadlines, which lie past the hang
+    /// guard. A production listener's admission ends at the handshake
+    /// timeout.
     static func testAdmissionLimit() {
         let listener = makeListener(server)
         var peers: [Int32] = []
-        let started = DispatchTime.now()
         for _ in 0..<RotorFSTLS.maximumPendingAdmissions {
             peers.append(tcpClient(port: listener.port))
         }
+        // The ninth is accepted after the eight, which nothing but Cancel
+        // ends.
         let ninth = tcpClient(port: listener.port)
-        check(closedByPeer(ninth, seconds: 2), "the ninth connection was refused")
+        check(closedByPeer(ninth), "the ninth connection was refused")
         for peer in peers { check(stillOpen(peer), "the eight stay admitted") }
-        // Each admission's deadline is 3 s from its accept, after `started`:
-        // a Cancel that returns sooner woke them.
-        listener.cancel()
-        check(milliseconds(since: started) < 2900,
-              "Cancel woke the stalled admissions before their deadlines")
+        let cancelled = background { listener.cancel() }
+        waitFor(cancelled, "Cancel woke the stalled admissions before their deadlines")
         for peer in peers {
-            check(closedByPeer(peer, seconds: 1), "a cancelled admission closed its peer")
+            check(closedByPeer(peer), "a cancelled admission closed its peer")
             close(peer)
         }
         close(ninth)
@@ -1749,16 +2006,25 @@ private enum RotorFSTLSTests {
             try listener.accept(timeoutMilliseconds: 100)
         }
 
-        // An admission that never sends a ClientHello ends at its deadline.
-        let deadlined = makeListener(server)
-        let stalled = tcpClient(port: deadlined.port)
+        // An admission that never sends a ClientHello ends at its deadline,
+        // the one every production listener gets, and not before it.
+        let deadlined: RotorFSTLSListener
+        do {
+            deadlined = try RotorFSTLSListener(
+                address: "127.0.0.1", port: 0, identity: server.identity)
+        } catch {
+            check(false, "listener failed: \(error)")
+            return
+        }
         let waited = DispatchTime.now()
+        let stalled = tcpClient(port: deadlined.port)
         let failure = expectFailure(ETIMEDOUT, "a stalled handshake") {
-            try deadlined.accept(timeoutMilliseconds: 6000)
+            try deadlined.accept(timeoutMilliseconds: hangGuardMilliseconds)
         }
         check(failure.message == "TLS handshake timed out", "the deadline names itself")
-        check(milliseconds(since: waited) < 4500, "within the admission's 3 s")
-        check(closedByPeer(stalled, seconds: 1), "and its peer is closed")
+        check(milliseconds(since: waited) >= Double(RotorFSTLS.handshakeTimeoutMilliseconds),
+              "the admission waited out its 3 s")
+        check(closedByPeer(stalled), "and its peer is closed")
         close(stalled)
         deadlined.cancel()
     }
@@ -1773,12 +2039,8 @@ private enum RotorFSTLSTests {
         // accept(2), so Cancel meets its admission in progress.
         injectAccept(port: port, error: 0)
         let stalled = tcpClient(port: port)
-        let waited = DispatchTime.now()
-        while acceptCallTimes.withLock({ $0.isEmpty }) && milliseconds(since: waited) < 5000 {
-            usleep(10_000)
-        }
+        waitUntil("the stalled peer was accepted") { !acceptCallTimes.withLock { $0.isEmpty } }
         stopInjecting()
-        check(!acceptCallTimes.withLock { $0.isEmpty }, "the stalled peer was accepted")
         let busy = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
         listener.queue.async {
@@ -1786,18 +2048,19 @@ private enum RotorFSTLSTests {
             release.wait()
         }
         waitFor(busy, "the listener's queue is busy")
-        let cancelled = background { listener.cancel() }
-        check(cancelled.wait(timeout: .now() + .milliseconds(300)) == .timedOut,
-              "Cancel waits for the listener's queue")
+        let cancelled = backgroundCall { listener.cancel() }
+        // Cancel aborts the stalled admission, whose peer it closes, then
+        // blocks until the sources' cancellation handlers ran on the queue.
+        check(closedByPeer(stalled), "the stalled admission's peer was closed")
+        waitUntilBlocked(cancelled, "Cancel waits for the listener's queue")
         release.signal()
-        waitFor(cancelled, "Cancel returned once the queue was free")
+        waitFor(cancelled.done, "Cancel returned once the queue was free")
         let late = socket(AF_INET, SOCK_STREAM, 0)
         let connected = connectLoopback(late, port: port, family: AF_INET)
         let refusal = errno
         check(connected == -1 && refusal == ECONNREFUSED,
               "the accept socket was closed when Cancel returned: \(connected) \(refusal)")
         close(late)
-        check(closedByPeer(stalled, seconds: 1), "the stalled admission's peer was closed")
         close(stalled)
     }
 
@@ -1844,25 +2107,40 @@ private enum RotorFSTLSTests {
         return classes
     }
 
-    /// Each transient accept failure leaves the listener serving, pressure
-    /// failures after the backoff; any other failure retires it with EIO and
-    /// its text, and channels it handed out go on.
+    /// Each transient accept failure leaves the listener serving: a retry
+    /// failure accepts again before its accept handler returns, and a
+    /// pressure failure ends that handler and accepts again after the
+    /// backoff. Any other failure retires the listener with EIO and its
+    /// text, and channels it handed out go on.
     static func testInjectedAcceptFailures() {
         let listener = makeListener(server)
         var pairs: [Pair] = []
         for error in [0, EINTR, ECONNABORTED, EMFILE, ENFILE, ENOBUFS, ENOMEM] {
-            injectAccept(port: listener.port, error: error)
+            // Each call's outcome until the accept handler that met the
+            // failure returned.
+            let handled = OSAllocatedUnfairLock<[Int32]>(initialState: [])
+            let returned = DispatchSemaphore(value: 0)
+            injectAccept(
+                port: listener.port, error: error,
+                mark: error == 0 ? nil : AcceptMark(call: 1, queue: listener.queue, run: {
+                    handled.withLock { $0 = acceptCallErrors.withLock { $0 } }
+                    returned.signal()
+                }))
             pairs.append(connectPair(listener, server: server, client: client))
+            waitForAcceptDrain("the accepts after errno \(error) drained")
             stopInjecting()
             let times = acceptCallTimes.withLock { $0 }
             if error != 0 {
                 check(times.count >= 2, "accept ran again after errno \(error)")
+                waitFor(returned, "the accept handler that met errno \(error) returned")
             }
+            let calls = handled.withLock { $0 }
             if RotorFSTLS.acceptFailure(error) == .backOff {
+                check(calls == [error], "errno \(error) ended its accept handler: \(calls)")
                 check(times[1] - times[0] >= 99 * NSEC_PER_MSEC,
                       "errno \(error) paused accepting: \((times[1] - times[0]) / NSEC_PER_MSEC) ms")
             } else if error != 0 {
-                check(times[1] - times[0] < 90 * NSEC_PER_MSEC, "errno \(error) retried at once")
+                check(calls == [error, 0, EAGAIN], "errno \(error) retried at once: \(calls)")
             }
             let sent = UInt8(pairs.count)
             check(write(pairs[0].server, [sent]) == 0 && read(pairs[0].client, 1) == [sent],
@@ -1871,10 +2149,22 @@ private enum RotorFSTLSTests {
                   "the new channel works")
         }
 
+        // The listener's queue is held until the peer's connect returned:
+        // the failure retires the listener, which closes its socket and
+        // resets the connections queued on it.
         injectAccept(port: listener.port, error: EACCES)
+        let busy = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        listener.queue.async {
+            busy.signal()
+            release.wait()
+        }
+        waitFor(busy, "the listener's queue is held")
         let peer = tcpClient(port: listener.port)
+        check(acceptCallTimes.withLock { $0.isEmpty }, "nothing accepted while the queue was held")
+        release.signal()
         let retired = expectFailure(EIO, "a broken accept socket retires the listener") {
-            try listener.accept(timeoutMilliseconds: 3000)
+            try listener.accept(timeoutMilliseconds: hangGuardMilliseconds)
         }
         check(retired.message.contains(String(cString: strerror(EACCES))),
               "the retirement keeps the accept failure's text: \(retired.message)")
@@ -1897,25 +2187,40 @@ private enum RotorFSTLSTests {
     /// backoff, without help from the retry timer.
     static func testCancelDuringBackoff() {
         let listener = makeListener(server)
-        injectAccept(port: listener.port, error: EMFILE, repeating: true)
+        // The third failure holds the listener's queue once its handler
+        // suspended accepting and returned, so the retry timer's handler
+        // cannot run until the hold ends.
+        let held = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        injectAccept(
+            port: listener.port, error: EMFILE, repeating: true,
+            mark: AcceptMark(call: 3, queue: listener.queue, run: {
+                held.signal()
+                release.wait()
+            }))
         let peer = tcpClient(port: listener.port)
-        let waited = DispatchTime.now()
-        while acceptCallTimes.withLock({ $0.count }) < 3 && milliseconds(since: waited) < 5000 {
-            usleep(10_000)
-        }
+        waitFor(held, "accepting backed off three times")
         let times = acceptCallTimes.withLock { $0 }
-        check(times.count >= 3, "accepting kept backing off")
+        check(times.count == 3, "accepting kept backing off: \(times.count) calls")
         for index in 1..<times.count {
             check(times[index] - times[index - 1] >= 99 * NSEC_PER_MSEC,
                   "each retry waited for the backoff")
         }
-        let cancelling = DispatchTime.now()
         let cancelled = background { listener.cancel() }
-        waitFor(cancelled, "Cancel retired a backing-off listener", seconds: 5)
-        check(milliseconds(since: cancelling) < 2000, "promptly")
-        let calls = acceptCallTimes.withLock { $0.count }
-        usleep(250_000)
-        check(acceptCallTimes.withLock { $0.count } == calls, "no accept runs after Cancel")
+        // The hold ends once Cancel took the listener's state under its
+        // lock: Cancel then resumes the suspended source itself, and a retry
+        // timer that runs meanwhile leaves the source alone.
+        waitUntil("Cancel began") {
+            do throws(RotorFSTLSError) {
+                _ = try listener.accept(timeoutMilliseconds: 0)
+                return false
+            } catch {
+                return error.code == ECANCELED
+            }
+        }
+        release.signal()
+        waitFor(cancelled, "Cancel retired a backing-off listener")
+        check(acceptCallTimes.withLock { $0.count } == times.count, "no accept runs after Cancel")
         stopInjecting()
         close(peer)
     }
@@ -1945,11 +2250,7 @@ private enum RotorFSTLSTests {
         for peer in peers {
             connected.append(connectLoopback(peer, port: listener.port, family: AF_INET))
         }
-        let waited = DispatchTime.now()
-        while acceptCallErrors.withLock({ $0.count }) < peers.count &&
-            milliseconds(since: waited) < 5000 {
-            usleep(10_000)
-        }
+        waitUntil("accept met each peer") { acceptCallErrors.withLock { $0.count } >= peers.count }
         let errors = acceptCallErrors.withLock { $0 }
         let times = acceptCallTimes.withLock { $0 }
         check(setrlimit(RLIMIT_NOFILE, &limits) == 0, "the limit is restored")

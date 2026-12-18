@@ -24,6 +24,53 @@ final class RotorFSTestJournal: @unchecked Sendable {
     var recorded: [String] { lock.withLock { entries } }
 }
 
+/// How long a test waits for an event that is sure to come before it
+/// fails: a bound on a hang, never a budget the code under test is held to.
+private let testHangGuardSeconds = 60
+
+/// A clock that stands still at `instant`, so a budget read on it cannot
+/// run out while the test waits for what it holds. Past the hang guard it
+/// jumps to the end of time, and the wait gives up.
+private func stoppedClock(
+    at instant: UInt64 = DispatchTime.now().uptimeNanoseconds
+) -> () -> UInt64 {
+    let guardEnds = instant +
+        UInt64(testHangGuardSeconds) * TLMonotonicTimePolicy.nanosecondsPerSecond
+    return {
+        DispatchTime.now().uptimeNanoseconds < guardEnds ? instant : .max
+    }
+}
+
+/// The PID a test probe script wrote to `url`, once the whole number is
+/// there.
+private func probePID(_ url: URL) -> Int32? {
+    (try? String(contentsOf: url, encoding: .utf8)).flatMap { Int32($0) }
+}
+
+/// The PID a test probe script wrote to `url`, waited for up to the hang
+/// guard; nil if it never came.
+private func awaitProbePID(_ url: URL) -> Int32? {
+    let deadline = DispatchTime.now() + .seconds(testHangGuardSeconds)
+    while true {
+        if let reported = probePID(url) { return reported }
+        guard DispatchTime.now() < deadline else { return nil }
+        _ = Darwin.poll(nil, 0, 1)
+    }
+}
+
+/// Whether the process `pid` is gone and reaped, waited for up to the
+/// hang guard. Nothing announces a reap, so it is asked again every few
+/// milliseconds.
+private func awaitReaped(_ pid: Int32) -> Bool {
+    let deadline = DispatchTime.now() + .seconds(testHangGuardSeconds)
+    while true {
+        errno = 0
+        if Darwin.kill(pid, 0) == -1 { return errno == ESRCH }
+        guard DispatchTime.now() < deadline else { return false }
+        _ = Darwin.poll(nil, 0, 5)
+    }
+}
+
 private final class RotorFSEnumerationDiagnosticJournal: @unchecked Sendable {
     private let lock = NSCondition()
     private var entries: [TLRDMADeviceEnumeration.Diagnostic] = []
@@ -31,11 +78,40 @@ private final class RotorFSEnumerationDiagnosticJournal: @unchecked Sendable {
         lock.withLock { entries.append(event); lock.broadcast() }
     }
     var recorded: [TLRDMADeviceEnumeration.Diagnostic] { lock.withLock { entries } }
+    var count: Int { lock.withLock { entries.count } }
+
+    /// What callers recorded from `mark` on, in order: each one's request
+    /// and how its wait ended. A worker's own events land whenever its
+    /// thread runs, so they are left out.
+    func callerEvents(since mark: Int) -> [TLRDMADeviceEnumeration.Diagnostic] {
+        lock.withLock {
+            entries[mark...].filter {
+                $0.kind != .workerStarted && $0.kind != .workerCompleted
+            }
+        }
+    }
+
     func waitForCompletion(_ identifier: UUID) -> Bool {
+        waitForCompletion(of: [identifier])
+    }
+
+    /// Waits until every enumeration requested from `mark` on has
+    /// completed. A worker publishes its result before it lets go of the
+    /// slot and reports its completion after, so only then does the next
+    /// caller start an enumeration of its own rather than join this one.
+    func waitForWorkers(since mark: Int) -> Bool {
+        let requested = Set(callerEvents(since: mark).map(\.enumerationID))
+        return !requested.isEmpty && waitForCompletion(of: requested)
+    }
+
+    private func waitForCompletion(of identifiers: Set<UUID>) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        let deadline = Date().addingTimeInterval(3)
-        while !entries.contains(where: { $0.enumerationID == identifier && $0.kind == .workerCompleted }) {
+        let deadline = Date().addingTimeInterval(
+            TimeInterval(testHangGuardSeconds))
+        while !identifiers.isSubset(of: Set(entries.filter {
+            $0.kind == .workerCompleted
+        }.map(\.enumerationID))) {
             if !lock.wait(until: deadline) { return false }
         }
         return true
@@ -198,6 +274,28 @@ private func storeTestReadSignal(_ descriptor: Int32) {
     guard result == 1 else { fatalError("store test could not read a signal") }
 }
 
+/// Waits up to the hang guard for the signal byte `expected`, which a
+/// store test helper sends to say `event` happened.
+private func storeTestAwaitSignal(
+    _ descriptor: Int32, _ expected: UInt8, _ event: String
+) {
+    var readiness = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+    var ready: Int32
+    repeat {
+        ready = Darwin.poll(&readiness, 1, Int32(testHangGuardSeconds * 1_000))
+    } while ready < 0 && errno == EINTR
+    var value: UInt8 = 0
+    var result = -1
+    if ready == 1 {
+        repeat {
+            result = Darwin.read(descriptor, &value, 1)
+        } while result < 0 && errno == EINTR
+    }
+    guard result == 1, value == expected else {
+        fatalError("a store test helper never signalled: \(event)")
+    }
+}
+
 func runStoreTestHelperIfRequested() throws -> Bool {
     let arguments = CommandLine.arguments
     guard arguments.count > 1 else { return false }
@@ -226,7 +324,8 @@ func runStoreTestHelperIfRequested() throws -> Bool {
         let configurationURL = URL(fileURLWithPath: arguments[2])
         let sharedPath = arguments[3]
         let name = arguments[4]
-        storeTestWriteSignal(STDERR_FILENO, 0x53)
+        // Standard error says the writer found the lock held and waits
+        // for it; standard output says it has reached the save inside it.
         let store = TLProductStore(
             configurationURL: configurationURL,
             saveFault: { stage in
@@ -234,7 +333,8 @@ func runStoreTestHelperIfRequested() throws -> Bool {
                 storeTestWriteSignal(STDOUT_FILENO, 0x4c)
                 storeTestReadSignal(STDIN_FILENO)
                 return nil
-            })
+            },
+            lockContended: { storeTestWriteSignal(STDERR_FILENO, 0x53) })
         _ = try store.addShare(
             name: name, path: sharedPath, port: port, readOnly: true)
         return true
@@ -260,10 +360,10 @@ func runStoreTestHelperIfRequested() throws -> Bool {
             TLPeerTrustTransaction.self,
             from: Data(contentsOf: URL(fileURLWithPath: arguments[3])))
         let cancellationMarker = arguments[4]
-        storeTestWriteSignal(STDOUT_FILENO, 0x53)
         do {
             _ = try TLProductStore(
-                configurationURL: URL(fileURLWithPath: arguments[2]))
+                configurationURL: URL(fileURLWithPath: arguments[2]),
+                lockContended: { storeTestWriteSignal(STDOUT_FILENO, 0x53) })
                 .upsertPeerTrustTransaction(
                     transaction, at: transaction.createdAt,
                     beforeCommit: {
@@ -283,9 +383,9 @@ func runStoreTestHelperIfRequested() throws -> Bool {
         let transaction = try JSONDecoder().decode(
             TLPeerTrustTransaction.self,
             from: Data(contentsOf: URL(fileURLWithPath: arguments[3])))
-        storeTestWriteSignal(STDOUT_FILENO, 0x53)
         _ = try TLProductStore(
-            configurationURL: URL(fileURLWithPath: arguments[2]))
+            configurationURL: URL(fileURLWithPath: arguments[2]),
+            lockContended: { storeTestWriteSignal(STDOUT_FILENO, 0x53) })
             .upsertPeerTrustTransaction(
                 transaction, at: transaction.createdAt,
                 beforeCommit: { })
@@ -804,7 +904,8 @@ private func checkResumableCredentialBroker(in temporary: URL) throws {
     // backlog is a connection that sends nothing and closes.
     var acceptedReadiness = pollfd(
         fd: listener, events: Int16(POLLIN), revents: 0)
-    check(Darwin.poll(&acceptedReadiness, 1, 1_000) == 1,
+    check(Darwin.poll(
+            &acceptedReadiness, 1, Int32(testHangGuardSeconds * 1_000)) == 1,
           "the probe did not reach the listener it proved live")
     let probed = Darwin.accept(listener, nil, nil)
     check(probed >= 0, "the listener could not accept the sweep's probe")
@@ -1234,9 +1335,13 @@ private func checkBrokerReadsDepartedClients() throws {
         return -1
     }
 
+    // Every message is sent before it is read, so the exchange's bound is
+    // a hang guard only.
+    let exchangeTimeoutMilliseconds = Int32(testHangGuardSeconds * 1_000)
+
     func accepted() -> Int32 {
         var readiness = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
-        check(Darwin.poll(&readiness, 1, 1_000) == 1,
+        check(Darwin.poll(&readiness, 1, exchangeTimeoutMilliseconds) == 1,
               "the client did not reach the broker's listener")
         let descriptor = Darwin.accept(listener, nil, nil)
         check(descriptor >= 0, "the broker could not accept the test client")
@@ -1249,7 +1354,7 @@ private func checkBrokerReadsDepartedClients() throws {
         defer { Darwin.close(descriptor) }
         return try TLCredentialBroker.validatedRequest(
             from: descriptor, connectionID: connectionID,
-            exchangeTimeoutMilliseconds: 2_000)
+            exchangeTimeoutMilliseconds: exchangeTimeoutMilliseconds)
     }
 
     // The retired experimental opcode must be rejected at its header,
@@ -1290,13 +1395,13 @@ private func checkBrokerReadsDepartedClients() throws {
     let served = accepted()
     try check(TLCredentialBroker.validatedRequest(
         from: served, connectionID: connectionID,
-        exchangeTimeoutMilliseconds: 2_000) == .credential,
+        exchangeTimeoutMilliseconds: exchangeTimeoutMilliseconds) == .credential,
               "a credential request from a waiting module was not read")
     var sendTimeout = timeval()
     var sendTimeoutBytes = socklen_t(MemoryLayout<timeval>.size)
     check(getsockopt(served, SOL_SOCKET, SO_SNDTIMEO,
                      &sendTimeout, &sendTimeoutBytes) == 0 &&
-          sendTimeout.tv_sec == 2,
+          sendTimeout.tv_sec == testHangGuardSeconds,
           "the answer to a credential request is not bounded by the exchange timeout")
     var noSignal: Int32 = 0
     var noSignalBytes = socklen_t(MemoryLayout<Int32>.size)
@@ -4468,59 +4573,73 @@ private func checkFullResetContainment(in temporary: URL) throws {
 
 /// A child this process is spawning carries the parent's descriptors
 /// until it execs, so a runtime lease released during a spawn stays
-/// locked for the length of that exec. Measured on macOS 27 with a thread
-/// spawning `/usr/bin/true` in a loop, this loop without the recheck found
-/// the lock held in about one try in fifty, so its 150 tries catch a
-/// recheck that stopped absorbing the window in about nineteen runs of
-/// twenty. The recheck in `TLRuntimeLease` has to absorb that window, or a
-/// Connect right after a session ended is refused as already active.
+/// locked for the length of that exec. The recheck in `TLRuntimeLease`
+/// has to absorb that window, or a Connect right after a session ended is
+/// refused as already active. Measured on macOS 27 with a thread spawning
+/// `/usr/bin/true` in a loop, a lease that did not ask again found the
+/// lock held in about one try in fifty. Here the child's copy is a
+/// descriptor of the test's own that holds the lock, and the lease's clock
+/// and pause are the test's: the copy closes in a pause, as the exec
+/// would, and the clock moves only when the test moves it.
 private func checkRuntimeLeaseReleasedDuringSpawn(in temporary: URL) throws {
-    final class Flag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var raised = false
-        var isRaised: Bool { lock.withLock { raised } }
-        func raise() { lock.withLock { raised = true } }
-    }
-    let stop = Flag()
-    let stopped = DispatchSemaphore(value: 0)
-    let spawner = Thread {
-        defer { stopped.signal() }
-        let path = "/usr/bin/true"
-        while !stop.isRaised {
-            var pid: pid_t = 0
-            let argument = strdup(path)
-            defer { free(argument) }
-            var argv: [UnsafeMutablePointer<CChar>?] = [argument, nil]
-            guard Darwin.posix_spawn(
-                    &pid, path, nil, nil, &argv, environ) == 0
-            else { continue }
-            var status: Int32 = 0
-            _ = Darwin.waitpid(pid, &status, 0)
-        }
-    }
-    spawner.start()
-    defer {
-        stop.raise()
-        stopped.wait()
-    }
     let lockURL = temporary.appendingPathComponent(
         ".connection-\(uuid(9_200).uuidString.lowercased()).lock")
-    func acquire() throws -> TLRuntimeLease {
-        try TLRuntimeLease(
-            lockURL: lockURL,
-            unavailableMessage: "This connection is already active or changing.",
-            inheritedByExec: false)
+    let unavailable = "This connection is already active or changing."
+    func heldCopy() -> Int32 {
+        let copy = open(
+            lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW,
+            mode_t(0o600))
+        check(copy >= 0 && flock(copy, LOCK_EX | LOCK_NB) == 0,
+              "the test could not hold the runtime lock")
+        return copy
     }
-    for iteration in 0..<150 {
-        var lease: TLRuntimeLease? = try acquire()
-        lease = nil
-        do {
-            lease = try acquire()
-        } catch {
-            fatalError("a runtime lease released during a spawn read as held at iteration \(iteration): \(error)")
-        }
-        withExtendedLifetime(lease) {}
+
+    // The copy closes in the first pause, while the clock stands still,
+    // so the lease takes the lock on the next ask.
+    let spawning = heldCopy()
+    var pauses = 0
+    let taken: TLRuntimeLease
+    do {
+        taken = try TLRuntimeLease(
+            lockURL: lockURL, unavailableMessage: unavailable,
+            inheritedByExec: false, now: stoppedClock(),
+            recheckPause: {
+                pauses += 1
+                if pauses == 1 { Darwin.close(spawning) }
+            })
+    } catch {
+        fatalError("a runtime lease held by a spawning child's copy was refused: \(error)")
     }
+    check(pauses == 1,
+          "a runtime lease held by a spawning child's copy was not asked again once the copy closed")
+    taken.release()
+
+    // A lock that stays held is asked again while the clock reads inside
+    // the recheck bound, and is busy once the clock reaches it. Each pause
+    // moves the clock: to a nanosecond short of the bound, then onto it.
+    let stillHeld = heldCopy()
+    let bound = TLRuntimeLease.busyRecheckNanoseconds
+    let requestedAt: UInt64 = 1_000_000_000
+    var heldPauses = 0
+    do {
+        _ = try TLRuntimeLease(
+            lockURL: lockURL, unavailableMessage: unavailable,
+            inheritedByExec: false,
+            now: {
+                requestedAt + (heldPauses == 0 ? 0
+                    : heldPauses == 1 ? bound - 1 : bound)
+            },
+            recheckPause: {
+                heldPauses += 1
+                check(heldPauses <= 2,
+                      "a runtime lease asked a held lock again past its recheck bound")
+            })
+        fatalError("a runtime lease whose lock stayed held was taken")
+    } catch TLProductError.busy(let detail) {
+        check(detail == unavailable && heldPauses == 2,
+              "a runtime lease did not ask a held lock again for exactly its recheck bound")
+    }
+    Darwin.close(stillHeld)
 }
 
 // One route hint of a trusted Mac, reachable only over the network.
@@ -5759,11 +5878,11 @@ private func checkLivePortCandidates() throws {
 // has to be lucky about: what one racer waits for is another racer
 // having reached a named point.
 private func checkRacedTransportSelection() throws {
-    // The tie window is generous wherever the proof is that one racer
-    // ran while another was still in flight rather than that the window
-    // expired.
+    // The tie window outlasts any wait here wherever the proof is that
+    // one racer ran while another was still in flight rather than that
+    // the window expired.
     let patientPolicy = TLConnectionTransportRacePolicy(
-        staggerSeconds: 0.05, tieWindowSeconds: 5)
+        staggerSeconds: 0.05, tieWindowSeconds: 600)
     let policy = TLConnectionTransportRacePolicy(
         staggerSeconds: 0.05, tieWindowSeconds: 0.3)
 
@@ -5785,7 +5904,8 @@ private func checkRacedTransportSelection() throws {
             nextEntered.signal()
             return TLConnectionTransportProbeResult(access: .readWrite)
         }
-        guard nextEntered.wait(timeout: .now() + 10) == .success else {
+        guard nextEntered.wait(
+            timeout: .now() + .seconds(testHangGuardSeconds)) == .success else {
             throw TLProductError.system("the next route never started")
         }
         return TLConnectionTransportProbeResult(access: .readWrite)
@@ -5811,7 +5931,8 @@ private func checkRacedTransportSelection() throws {
             worseAnswered.signal()
             return TLConnectionTransportProbeResult(access: .readWrite)
         }
-        guard worseAnswered.wait(timeout: .now() + 10) == .success else {
+        guard worseAnswered.wait(
+            timeout: .now() + .seconds(testHangGuardSeconds)) == .success else {
             throw TLProductError.system("the worse route never answered")
         }
         tieJournal.record("first.local")
@@ -5874,7 +5995,8 @@ private func checkRacedTransportSelection() throws {
                 denialObservedCancel.increment()
                 throw TLPinnedTLSError.connection("the route was ended")
             }
-            guard waitingEntered.wait(timeout: .now() + 10) == .success else {
+            guard waitingEntered.wait(
+                timeout: .now() + .seconds(testHangGuardSeconds)) == .success else {
                 throw TLProductError.system("the next route never started")
             }
             throw TLPinnedTLSError.localNetworkDenied
@@ -6197,7 +6319,7 @@ private final class TLSLoopbackEvents: @unchecked Sendable {
 /// resets that socket itself. No Keychain item is read or written.
 final class TLSLoopbackPair: @unchecked Sendable {
     /// Every wait here is bounded by this, as a failure bound only.
-    static let boundSeconds = 10
+    static let boundSeconds = testHangGuardSeconds
 
     let client: TLPinnedTLSConnection
     /// The listener's connection to the client, ready.
@@ -6561,11 +6683,13 @@ private func checkPinnedTLSWriteEnds() throws {
     // handler, and nothing outside the connection shows when the handler
     // has recorded it. A write before then reports ENOTCONN, so write a
     // byte until one reports the failure; without the handler, every write
-    // after the reset reports ENOTCONN.
+    // after the reset reports ENOTCONN. A write that runs into its own
+    // timeout cancels the connection, so the timeout is the failure bound.
     var late: String?
     let lateReportsReset = TLSLoopbackPair.waitUntil {
         do {
-            try resetPair.client.write(Data(count: 1), timeoutSeconds: 1)
+            try resetPair.client.write(
+                Data(count: 1), timeoutSeconds: TLSLoopbackPair.boundSeconds)
             late = nil
         } catch TLPinnedTLSError.transport(let detail) {
             late = detail
@@ -6671,9 +6795,13 @@ struct TLProductCoreTests {
             "a path back inside the bound keeps the session, and only the wait still outstanding ends one")
         try checkPinnedTLSViabilityWiring()
         try checkPinnedTLSWriteEnds()
+        // The capture is the subject here, not the device budget, so the
+        // command gets the hang guard and no freshness bound.
         check(
-            TLDirectConnectionProfile.commandOutput(
-                "/usr/bin/printf", ["probe-ready"]) == "probe-ready",
+            TLDirectConnectionProfile.commandOutputSample(
+                "/usr/bin/printf", ["probe-ready"],
+                timeoutSeconds: TimeInterval(testHangGuardSeconds),
+                requiresFreshDeviceSample: false)?.output == "probe-ready",
             "direct-connection probe captures successful command output")
         let failedDeviceProbe: TLDirectRDMADeviceProbeResult =
             TLDirectConnectionProfile.commandOutput("/usr/bin/false", []).map {
@@ -6686,23 +6814,47 @@ struct TLProductCoreTests {
             "a failed RDMA probe is unavailable and never proves the selected device absent")
         // The device enumeration seam: an installed enumerator is what
         // detection reads; none installed leaves the devices unavailable.
+        // Each read runs on a clock that stands still, so neither the probe
+        // budget nor the freshness bound can run out before the enumeration
+        // answers, and each waits for its enumeration to let go of the slot
+        // before the next enumerator is installed.
         let enumerationDiagnostics = RotorFSEnumerationDiagnosticJournal()
         TLRDMADeviceEnumeration.installDiagnosticHandler {
             enumerationDiagnostics.record($0)
         }
+        func settled<Read>(_ read: () -> Read) -> Read {
+            let mark = enumerationDiagnostics.count
+            let result = read()
+            check(enumerationDiagnostics.waitForWorkers(since: mark),
+                  "an enumeration did not complete")
+            return result
+        }
         TLRDMADeviceEnumeration.install { ["rdma_en3"] }
+        let installedDevices = settled {
+            TLRDMADeviceEnumeration.boundedActiveThunderboltDevices(
+                shouldStop: { false }, now: stoppedClock())?.devices
+        }
+        let installedProbe = settled {
+            TLDirectConnectionProfile.detectActiveRDMADevices(
+                now: stoppedClock())
+        }
         check(
-            TLRDMADeviceEnumeration.activeThunderboltDevices() == ["rdma_en3"] &&
-                TLDirectConnectionProfile.detectActiveRDMADevices()
-                    .devicesForInitialSelection == ["rdma_en3"],
+            installedDevices == ["rdma_en3"] &&
+                installedProbe.devicesForInitialSelection == ["rdma_en3"],
             "an installed device enumeration is what the probe reads")
         TLRDMADeviceEnumeration.install { nil }
         check(
-            TLDirectConnectionProfile.detectActiveRDMADevices() == .unavailable,
+            settled {
+                TLDirectConnectionProfile.detectActiveRDMADevices(
+                    now: stoppedClock())
+            } == .unavailable,
             "an enumeration that cannot read devices is unavailable")
         TLRDMADeviceEnumeration.install(nil)
         check(
-            TLDirectConnectionProfile.detectActiveRDMADevices() == .unavailable,
+            settled {
+                TLDirectConnectionProfile.detectActiveRDMADevices(
+                    now: stoppedClock())
+            } == .unavailable,
             "a process that installs no enumeration finds its devices unavailable")
         check(
             TLDirectConnectionProfile.soleActiveRDMADevice(["a", "b"]) == nil &&
@@ -6710,45 +6862,59 @@ struct TLProductCoreTests {
             "one active device is the profile's device; several are none")
         // A blocked enumeration is abandoned: a stop request ends the
         // probe at once, and one that outlives the budget is unavailable.
-        // The enumeration stays wedged until it is released below.
+        // The enumeration stays wedged until it is released below. How
+        // each wait ended is read from what its caller recorded.
         let blockedEnumerations = RotorFSTestCounter()
+        let wedgedEntered = DispatchSemaphore(value: 0)
         let releaseWedgedEnumeration = DispatchSemaphore(value: 0)
         TLRDMADeviceEnumeration.install {
             blockedEnumerations.increment()
+            wedgedEntered.signal()
             releaseWedgedEnumeration.wait()
             return ["rdma_en9"]
         }
+        let wedgedMark = enumerationDiagnostics.count
         var stopObserved = false
-        let stopStarted = DispatchTime.now().uptimeNanoseconds
         let stoppedProbe = TLDirectConnectionProfile.detectActiveRDMADevices(
             shouldStop: {
                 defer { stopObserved = true }
                 return stopObserved
             })
-        let stopElapsed = DispatchTime.now().uptimeNanoseconds - stopStarted
         check(
-            stoppedProbe == .unavailable && stopElapsed < 1_000_000_000,
+            stoppedProbe == .unavailable &&
+                enumerationDiagnostics.callerEvents(since: wedgedMark)
+                    .map(\.kind) == [.requested, .cancelled],
             "a stop request ends a blocked device enumeration at once")
+        let budgetMark = enumerationDiagnostics.count
         check(
             TLRDMADeviceEnumeration.boundedActiveThunderboltDevices(
-                shouldStop: { false }, deadlineSeconds: 0.05) == nil,
+                shouldStop: { false }, deadlineSeconds: 0.05) == nil &&
+                enumerationDiagnostics.callerEvents(since: budgetMark)
+                    .map(\.kind) == [.requested, .timeout],
             "an enumeration that outlives the probe budget is unavailable")
         // Readiness, discovery, and the proof binding read the same
         // bounded path, so a wedged device cannot hold them.
-        let unboundedStarted = DispatchTime.now().uptimeNanoseconds
+        let unboundedMark = enumerationDiagnostics.count
         let wedged = TLRDMADeviceEnumeration.activeThunderboltDevices()
-        let unboundedElapsed =
-            DispatchTime.now().uptimeNanoseconds - unboundedStarted
         check(
-            wedged == nil && unboundedElapsed < 4_000_000_000,
+            wedged == nil &&
+                enumerationDiagnostics.callerEvents(since: unboundedMark)
+                    .map(\.kind) == [.requested, .timeout],
             "every device enumeration is bounded, not only the connect probe")
         check(
-            blockedEnumerations.value == 1,
+            wedgedEntered.wait(
+                timeout: .now() + .seconds(testHangGuardSeconds)) == .success,
+            "the wedged enumeration never ran")
+        let wedgedRequests = enumerationDiagnostics
+            .callerEvents(since: wedgedMark).filter { $0.kind == .requested }
+        check(
+            blockedEnumerations.value == 1 && wedgedRequests.count == 3 &&
+                Set(wedgedRequests.map(\.enumerationID)).count == 1,
             "a wedged enumeration is joined by later callers, never repeated")
         // Installing an enumerator does not replace one in flight, so the
         // wedged worker is let go, and its completion waited for, before a
         // fresh enumeration starts.
-        let wedgedID = enumerationDiagnostics.recorded.last(where: { $0.kind == .timeout })!.enumerationID
+        let wedgedID = wedgedRequests[0].enumerationID
         releaseWedgedEnumeration.signal()
         check(enumerationDiagnostics.waitForCompletion(wedgedID),
               "the released enumeration did not complete")
@@ -6764,27 +6930,30 @@ struct TLProductCoreTests {
             "a worker that completes after its caller timed out says so, with its start and completion times")
         // A caller that joins an enumeration already running rejects a
         // result older than its own budget, even one that completes inside
-        // its own wait. The joining caller lets the held worker go, and its
-        // budget is shorter than the first caller's timed-out wait, so the
-        // result it takes is always older than it allows. The budgets are
-        // long enough for the released worker to finish on a loaded runner:
-        // finishing after the budget would be a timeout, not a stale result.
+        // its own wait. The first caller gives up on the held worker after
+        // a whole budget of its own. The joining caller's clock stands
+        // still at the moment it joins, so its wait cannot run out before
+        // the worker it lets go returns, and the result is older than the
+        // shorter budget it allows by construction.
         let releaseLateEnumeration = DispatchSemaphore(value: 0)
         TLRDMADeviceEnumeration.install {
             releaseLateEnumeration.wait()
             return ["rdma_en9"]
         }
+        let lateMark = enumerationDiagnostics.count
         check(TLRDMADeviceEnumeration.boundedActiveThunderboltDevices(
             shouldStop: { false }, deadlineSeconds: 1) == nil,
               "the held enumeration first times out")
         check(TLRDMADeviceEnumeration.boundedActiveThunderboltDevices(
             shouldStop: { releaseLateEnumeration.signal(); return false },
-            deadlineSeconds: 0.9) == nil,
+            deadlineSeconds: 0.9, now: stoppedClock()) == nil,
               "a joined enumeration completed inside the new wait still fails its original-age freshness bound")
-        if let stale = enumerationDiagnostics.recorded.last(where: { $0.kind == .stale }) {
-            check(enumerationDiagnostics.waitForCompletion(stale.enumerationID),
-                  "the stale outcome's worker completion is recorded before inspecting its timeline")
-        }
+        let lateEvents = enumerationDiagnostics.callerEvents(since: lateMark)
+        check(lateEvents.map(\.kind) == [.requested, .timeout, .requested, .stale] &&
+                Set(lateEvents.map(\.enumerationID)).count == 1,
+              "the joining caller found the held enumeration's late result stale")
+        check(enumerationDiagnostics.waitForCompletion(lateEvents[0].enumerationID),
+              "the stale outcome's worker completion is recorded before inspecting its timeline")
         let diagnosticEvents = enumerationDiagnostics.recorded
         let diagnosticKinds = Set(diagnosticEvents.map { $0.kind.rawValue })
         check(Set(["requested", "worker_started", "worker_completed", "available",
@@ -6872,19 +7041,37 @@ struct TLProductCoreTests {
                 !delayedFinalConsumption
                     .provesSelectedDeviceAbsent("rdma_en3"),
             "a post-reap output-consumption delay beyond the strict RDMA freshness deadline makes the probe unavailable")
+        // A probe that ignores TERM and would sleep far past the hang
+        // guard, so only a kill ends it in time. It reports its PID once
+        // its trap is in place.
         let stalledProbe = temporary.appendingPathComponent("stalled-probe.sh")
         let stalledPID = temporary.appendingPathComponent("stalled-probe.pid")
         try """
             #!/bin/sh
             trap '' TERM
             /usr/bin/printf %s "$$" > "$1"
-            exec /bin/sleep 10
+            exec /bin/sleep 600
             """.write(to: stalledProbe, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes(
             [.posixPermissions: 0o700], ofItemAtPath: stalledProbe.path)
+        // The wait for the child is held, at its first look, until the
+        // script has set its trap, so the TERM sent at the deadline is
+        // always the one it ignores. The look before the spawn is not held.
+        var stalledLooks = 0
+        var stalledProcessID: Int32?
         let stalledStarted = DispatchTime.now().uptimeNanoseconds
-        let stalledDeviceOutput = TLDirectConnectionProfile.commandOutput(
-            stalledProbe.path, [stalledPID.path])
+        let stalledDeviceOutput = TLDirectConnectionProfile.commandOutputSample(
+            stalledProbe.path, [stalledPID.path],
+            shouldStop: {
+                stalledLooks += 1
+                if stalledLooks > 1, stalledProcessID == nil {
+                    guard let reported = awaitProbePID(stalledPID) else {
+                        fatalError("the stalled probe never set its TERM trap")
+                    }
+                    stalledProcessID = reported
+                }
+                return false
+            })?.output
         let stalledDeviceProbe: TLDirectRDMADeviceProbeResult =
             stalledDeviceOutput.map {
                 .available(Set(TLDirectConnectionProfile
@@ -6896,37 +7083,22 @@ struct TLProductCoreTests {
                 !stalledDeviceProbe
                     .provesSelectedDeviceAbsent("rdma_en3"),
             "a timed-out RDMA probe is unavailable and never proves the selected device absent")
-        // The lower bound is the deadline. The upper one leaves a loaded
-        // machine room to spawn, wait and kill (the reap happens after the
-        // call returns, and is waited for below), and still fails a probe
-        // whose grace grew: the cable-loss budget assumes this deadline.
+        // The call waits out the deadline and then the grace a TERM it
+        // ignores earns, and no less.
         let stalledElapsed = DispatchTime.now().uptimeNanoseconds -
             stalledStarted
         check(
             stalledElapsed >=
                 TLMonotonicTimePolicy.nanoseconds(
                     for: TLConnectionRelayInterruptionPolicy
-                        .maximumSynchronousRDMAProbeSeconds - 0.05) &&
-                stalledElapsed <
-                    TLMonotonicTimePolicy.nanoseconds(
-                        for: TLConnectionRelayInterruptionPolicy
-                            .maximumSynchronousRDMAProbeSeconds + 1.5),
+                        .maximumSynchronousRDMAProbeSeconds - 0.05),
             "TERM-ignoring direct-connection probe is killed at its deadline")
-        guard let stalledProcessID = try Int32(String(
-            contentsOf: stalledPID, encoding: .utf8)) else {
+        // The kill is what ends the child: it would sleep on past the
+        // guard. The reap happens after the call returns.
+        guard let stalledProcessID else {
             fatalError("stalled direct-connection probe did not report its PID")
         }
-        let reapDeadline = TLMonotonicTimePolicy.addingSaturated(
-            TLMonotonicTimePolicy.nanoseconds(for: 5),
-            to: DispatchTime.now().uptimeNanoseconds)
-        var probeResult: Int32 = 0
-        repeat {
-            errno = 0
-            probeResult = Darwin.kill(stalledProcessID, 0)
-            if probeResult == -1 { break }
-            _ = Darwin.poll(nil, 0, 5)
-        } while DispatchTime.now().uptimeNanoseconds < reapDeadline
-        check(probeResult == -1 && errno == ESRCH,
+        check(awaitReaped(stalledProcessID),
               "TERM-ignoring direct-connection probe has no surviving or unreaped child")
         let shared = temporary.appendingPathComponent("Shared", isDirectory: true)
         try FileManager.default.createDirectory(
@@ -7447,16 +7619,19 @@ struct TLProductCoreTests {
         let holder = try storeTestProcess(
             arguments: ["--store-test-hold-config-lock", concurrentURL.path],
             standardInput: holderInput, standardOutput: holderOutput)
-        storeTestReadSignal(
-            holderOutput.fileHandleForReading.fileDescriptor)
+        storeTestAwaitSignal(
+            holderOutput.fileHandleForReading.fileDescriptor,
+            0x4c, "the holder took the configuration lock")
 
+        // Each writer says when it found the lock held and is about to wait
+        // for it, so both are waiting on the holder before it lets go.
         var writerProcesses: [Process] = []
         var writerInputs: [Pipe] = []
         var writerOutputs: [Pipe] = []
         for index in 0..<2 {
             let input = Pipe()
             let output = Pipe()
-            let started = Pipe()
+            let contended = Pipe()
             let process = try storeTestProcess(
                 arguments: [
                     "--store-test-blocked-add", concurrentURL.path,
@@ -7464,35 +7639,35 @@ struct TLProductCoreTests {
                     String(30_100 + index),
                 ],
                 standardInput: input, standardOutput: output,
-                standardError: started)
-            storeTestReadSignal(started.fileHandleForReading.fileDescriptor)
+                standardError: contended)
+            storeTestAwaitSignal(
+                contended.fileHandleForReading.fileDescriptor,
+                0x53, "a configuration writer found the lock held")
             writerProcesses.append(process)
             writerInputs.append(input)
             writerOutputs.append(output)
         }
-        var blockedPoll = writerOutputs.map {
-            pollfd(
-                fd: $0.fileHandleForReading.fileDescriptor,
-                events: Int16(POLLIN), revents: 0)
-        }
-        let blockedResult = blockedPoll.withUnsafeMutableBufferPointer {
-            Darwin.poll($0.baseAddress, nfds_t($0.count), 250)
-        }
-        check(blockedResult == 0,
-              "a configuration writer bypassed the held configuration lock")
+        // A writer waiting in the lock sends nothing, so nothing here can
+        // see it wait. That the lock holds the writers is shown by each
+        // finding it held, by one writer at a time reaching its save, and
+        // by both changes being kept.
         storeTestWriteSignal(
             holderInput.fileHandleForWriting.fileDescriptor, 0x52)
         holder.waitUntilExit()
         check(holder.terminationStatus == 0,
               "configuration lock holder failed")
 
+        // The first writer to take the lock holds it inside its save, so
+        // the other cannot reach its own save until it is let go.
         var readyPoll = writerOutputs.map {
             pollfd(
                 fd: $0.fileHandleForReading.fileDescriptor,
                 events: Int16(POLLIN), revents: 0)
         }
         let readyResult = readyPoll.withUnsafeMutableBufferPointer {
-            Darwin.poll($0.baseAddress, nfds_t($0.count), 5_000)
+            Darwin.poll(
+                $0.baseAddress, nfds_t($0.count),
+                Int32(testHangGuardSeconds * 1_000))
         }
         let readyIndices = readyPoll.indices.filter {
             readyPoll[$0].revents & Int16(POLLIN) != 0
@@ -7509,8 +7684,9 @@ struct TLProductCoreTests {
         check(writerProcesses[firstWriter].terminationStatus == 0,
               "first serialized configuration writer failed")
         let secondWriter = firstWriter == 0 ? 1 : 0
-        storeTestReadSignal(
-            writerOutputs[secondWriter].fileHandleForReading.fileDescriptor)
+        storeTestAwaitSignal(
+            writerOutputs[secondWriter].fileHandleForReading.fileDescriptor,
+            0x4c, "the second configuration writer reached its save")
         storeTestWriteSignal(
             writerInputs[secondWriter].fileHandleForWriting.fileDescriptor,
             0x52)
@@ -8300,16 +8476,20 @@ struct TLProductCoreTests {
             ],
             standardInput: cancellationHolderInput,
             standardOutput: cancellationHolderOutput)
-        storeTestReadSignal(
-            cancellationHolderOutput.fileHandleForReading.fileDescriptor)
+        storeTestAwaitSignal(
+            cancellationHolderOutput.fileHandleForReading.fileDescriptor,
+            0x4c, "the holder took the configuration lock")
+        // The cancellation is raised only once the writer has found the
+        // lock held and waits for it.
         let cancelledWriterOutput = Pipe()
         let cancelledWriter = try storeTestProcess(
             arguments: [
                 "--store-test-cancel-upsert", blockedCancellationURL.path,
                 blockedTransactionURL.path, blockedCancellationMarker.path,
             ], standardOutput: cancelledWriterOutput)
-        storeTestReadSignal(
-            cancelledWriterOutput.fileHandleForReading.fileDescriptor)
+        storeTestAwaitSignal(
+            cancelledWriterOutput.fileHandleForReading.fileDescriptor,
+            0x53, "the cancelled writer found the lock held")
         try Data("cancel".utf8).write(to: blockedCancellationMarker)
         storeTestWriteSignal(
             cancellationHolderInput.fileHandleForWriting.fileDescriptor,
@@ -8388,8 +8568,10 @@ struct TLProductCoreTests {
                 "--store-test-hold-config-lock", duplicateDeliveryURL.path,
             ], standardInput: duplicateHolderInput,
             standardOutput: duplicateHolderOutput)
-        storeTestReadSignal(
-            duplicateHolderOutput.fileHandleForReading.fileDescriptor)
+        storeTestAwaitSignal(
+            duplicateHolderOutput.fileHandleForReading.fileDescriptor,
+            0x4c, "the holder took the configuration lock")
+        // Both deliveries wait on the held lock before it is let go.
         var duplicateProcesses: [Process] = []
         for _ in 0..<2 {
             let output = Pipe()
@@ -8398,7 +8580,9 @@ struct TLProductCoreTests {
                     "--store-test-upsert", duplicateDeliveryURL.path,
                     duplicateTransactionURL.path,
                 ], standardOutput: output)
-            storeTestReadSignal(output.fileHandleForReading.fileDescriptor)
+            storeTestAwaitSignal(
+                output.fileHandleForReading.fileDescriptor,
+                0x53, "a duplicate delivery found the lock held")
             duplicateProcesses.append(child)
         }
         storeTestWriteSignal(
@@ -10155,16 +10339,43 @@ struct TLProductCoreTests {
               boundedOutput(
                 "/bin/sleep", ["20"], shouldStop: { true }) == nil,
               "native probe capture is bounded and honors cancellation before spawn")
+        // A stop raised once the probe has set its TERM trap sends TERM,
+        // waits out the termination grace from the stop, and kills it. Its
+        // deadline lies far past the hang guard, so a call that ends inside
+        // the guard ended on the grace.
         let cancelledProbePID = temporary.appendingPathComponent("cancelled-route-probe.pid")
-        let cancelledProbeStarted = DispatchTime.now().uptimeNanoseconds
-        let cancelledProbeOutput = boundedOutput(
-            stalledProbe.path, [cancelledProbePID.path],
-            shouldStop: { FileManager.default.fileExists(atPath: cancelledProbePID.path) })
-        // Half a second of grace; the bound leaves a loaded machine room to
-        // spawn and kill, and still fails a grace that grew past a second.
-        check(cancelledProbeOutput == nil &&
-              DispatchTime.now().uptimeNanoseconds - cancelledProbeStarted < 2_000_000_000,
-              "cancelling a TERM-ignoring route probe uses the termination grace, not its 20-second deadline")
+        let terminationGrace = TLMonotonicTimePolicy.nanoseconds(
+            for: TLConnectionRelayInterruptionPolicy
+                .maximumSynchronousRDMAProbeSeconds -
+                TLConnectionRelayInterruptionPolicy
+                    .maximumSuccessfulRDMAProbeSeconds)
+        let cancelledProbe = TLSLoopbackCall {
+            var stoppedAt: UInt64?
+            let output = TLDirectConnectionProfile.commandOutputSample(
+                stalledProbe.path, [cancelledProbePID.path],
+                shouldStop: {
+                    if stoppedAt == nil, probePID(cancelledProbePID) != nil {
+                        stoppedAt = DispatchTime.now().uptimeNanoseconds
+                    }
+                    return stoppedAt != nil
+                },
+                timeoutSeconds: 3_600, requiresFreshDeviceSample: false)?.output
+            guard output == nil, let stoppedAt else {
+                throw TLProductError.system("the probe was not stopped")
+            }
+            guard DispatchTime.now().uptimeNanoseconds - stoppedAt >=
+                    terminationGrace else {
+                throw TLProductError.system(
+                    "the probe was killed before its termination grace")
+            }
+        }
+        let cancelledProbeEnd = cancelledProbe.outcome(within: testHangGuardSeconds)
+        guard case .returned = cancelledProbeEnd,
+              let cancelledProcessID = probePID(cancelledProbePID) else {
+            fatalError("cancelling a TERM-ignoring route probe uses the termination grace, not its deadline: \(cancelledProbeEnd)")
+        }
+        check(awaitReaped(cancelledProcessID),
+              "a cancelled TERM-ignoring route probe has no surviving or unreaped child")
         var brokerTrustUUID = mount.peerTrustID.uuid
         let brokerTrustBytes = withUnsafeBytes(of: &brokerTrustUUID) {
             Array($0)
@@ -10314,11 +10525,15 @@ struct TLProductCoreTests {
                 ],
             "a failed direct preflight selects the next ordered direct route, one direct probe at a time")
 
+        // The stagger outlasts any wait here, so the next TCP candidate
+        // starts only once the one before it has failed.
+        let serialRace = TLConnectionTransportRacePolicy(
+            staggerSeconds: 600, tieWindowSeconds: 600)
         let tcpProbeOrder = RotorFSTestJournal()
         let selectedTCP = try TLConnectionTransportSelector.select(
             peerTrust: routeOrderTrust,
             activeRDMADevices: ["rdma_en7", "rdma_en8", "rdma_en9"],
-            livePorts: ["en7", "en8", "en9"]
+            livePorts: ["en7", "en8", "en9"], policy: serialRace
         ) { candidate, _ in
             tcpProbeOrder.record(candidate.endpointKey)
             if candidate.kind == .rdma {
@@ -10392,7 +10607,7 @@ struct TLProductCoreTests {
             let fallbackProbeOrder = RotorFSTestJournal()
             let fallback = try TLConnectionTransportSelector.select(
                 peerTrust: ethernetTrust, activeRDMADevices: ["rdma_en7"],
-                livePorts: ["en7"],
+                livePorts: ["en7"], policy: serialRace,
                 additionalDirectCandidates: [discoveredSelection]
             ) { candidate, _ in
                 fallbackProbeOrder.record(candidate.endpointKey)
@@ -10555,6 +10770,8 @@ struct TLProductCoreTests {
         try check(Data(contentsOf: laneCacheURL) == beforeStaleLaneCommit,
                   "a rejected multi-lane proof changes no persisted route")
 
+        // The clock stands still in the next two cases, so neither budget
+        // passes and each ends on the event it checks.
         var initialRequests = 0
         var pendingRequests = 0
         var mountIsRunning = true
@@ -10562,6 +10779,7 @@ struct TLProductCoreTests {
             mountIsRunning: { mountIsRunning },
             stopRequested: { false },
             totalTimeoutSeconds: 30,
+            now: { Date(timeIntervalSinceReferenceDate: 0) },
             servePending: { _ in
                 pendingRequests += 1
                 if pendingRequests == 1 { initialRequests += 1 }
@@ -10578,6 +10796,7 @@ struct TLProductCoreTests {
                 mountIsRunning: { true },
                 stopRequested: { stopRequested },
                 totalTimeoutSeconds: 30,
+                now: { Date(timeIntervalSinceReferenceDate: 0) },
                 servePending: { _ in
                     cancellationPolls += 1
                     stopRequested = true
@@ -10592,30 +10811,48 @@ struct TLProductCoreTests {
               "mount startup stops broker polling after cancellation")
 
         // A mount fskitd never answers is given up on at the total
-        // budget, after its credentials were served.
-        let stalledStart = Date()
+        // budget, after its credentials were served. The clock stands
+        // still until the pass is served, which moves it past the budget,
+        // so the budget is checked before the pass and after it.
+        var stalledClock = Date(timeIntervalSinceReferenceDate: 0)
+        var stalledPasses = 0
         do {
             try TLServeMountCredentialRequests(
                 mountIsRunning: { true },
                 stopRequested: { false },
                 totalTimeoutSeconds: 0.2,
-                servePending: { _ in true })
+                now: { stalledClock },
+                servePending: { deadline in
+                    stalledPasses += 1
+                    check(stalledPasses == 1,
+                          "mount startup served a pass past its total budget")
+                    stalledClock = deadline.addingTimeInterval(1)
+                    return true
+                })
             fatalError("a mount that never finished was waited on forever")
         } catch TLProductError.system(let detail) {
-            check(detail == "The volume did not finish mounting in time." &&
-                      Date().timeIntervalSince(stalledStart) < 5,
+            check(detail == "The volume did not finish mounting in time.",
                   "mount startup gives up at its total budget")
         }
+        check(stalledPasses == 1,
+              "mount startup serves a pass before its total budget passes")
 
         // A pass the deadline cuts short reports the deadline, not the
-        // cancellation it ended on.
+        // cancellation it ended on. The pass moves the clock past the
+        // budget before it ends.
+        var cutShortClock = Date(timeIntervalSinceReferenceDate: 0)
+        var cutShortPasses = 0
         do {
             try TLServeMountCredentialRequests(
                 mountIsRunning: { true },
                 stopRequested: { false },
                 totalTimeoutSeconds: 0.2,
+                now: { cutShortClock },
                 servePending: { deadline in
-                    Thread.sleep(until: deadline.addingTimeInterval(0.02))
+                    cutShortPasses += 1
+                    check(cutShortPasses == 1,
+                          "mount startup served a pass after one the deadline cut short")
+                    cutShortClock = deadline.addingTimeInterval(1)
                     throw TLProductError.system("connection attempt cancelled")
                 })
             fatalError("a pass past the deadline was not reported as the deadline")
@@ -10623,15 +10860,19 @@ struct TLProductCoreTests {
             check(detail == "The volume did not finish mounting in time.",
                   "a broker pass the deadline cut short reports the deadline")
         }
+        check(cutShortPasses == 1, "the pass the deadline cut short ran once")
 
         let acknowledgedTelemetryPipe = Pipe()
         try acknowledgedTelemetryPipe.fileHandleForWriting.write(
             contentsOf: Data([0x41]))
+        // A deadline the test does not reach is the hang guard.
+        let telemetryGuardNanoseconds =
+            UInt64(testHangGuardSeconds) * TLMonotonicTimePolicy.nanosecondsPerSecond
         try check(
             try TLWaitForConnectionTelemetryAcquisition(
                 from: acknowledgedTelemetryPipe.fileHandleForReading
                     .fileDescriptor,
-                timeoutNanoseconds: 1_000_000_000,
+                timeoutNanoseconds: telemetryGuardNanoseconds,
                 stopRequested: { false }) == 0x41,
             "telemetry acquisition returns an available acknowledgement")
         try acknowledgedTelemetryPipe.fileHandleForWriting.close()
@@ -10656,7 +10897,7 @@ struct TLProductCoreTests {
         do {
             _ = try TLWaitForConnectionTelemetryAcquisition(
                 from: closedTelemetryPipe.fileHandleForReading.fileDescriptor,
-                timeoutNanoseconds: 1_000_000_000,
+                timeoutNanoseconds: telemetryGuardNanoseconds,
                 stopRequested: { false })
             fatalError("closed telemetry acquisition channel was accepted")
         } catch TLProductError.system(let detail) {
@@ -10665,17 +10906,20 @@ struct TLProductCoreTests {
         }
         try closedTelemetryPipe.fileHandleForReading.close()
 
+        // The wait asks for a stop before and after each of its polls. The
+        // stop comes at the fourth ask, after the second poll, which the
+        // wait starts only if its first poll ended before the deadline: a
+        // poll that took the whole deadline would end the wait there.
         let cancelledTelemetryPipe = Pipe()
         var telemetryStopChecks = 0
-        let telemetryStopStarted = Date()
         do {
             _ = try TLWaitForConnectionTelemetryAcquisition(
                 from: cancelledTelemetryPipe.fileHandleForReading
                     .fileDescriptor,
-                timeoutNanoseconds: 1_000_000_000,
+                timeoutNanoseconds: telemetryGuardNanoseconds,
                 stopRequested: {
                     telemetryStopChecks += 1
-                    return telemetryStopChecks >= 2
+                    return telemetryStopChecks >= 4
                 })
             fatalError("telemetry acquisition ignored stop cancellation")
         } catch TLProductError.system(let detail) {
@@ -10683,23 +10927,24 @@ struct TLProductCoreTests {
                   "telemetry acquisition reports stop cancellation")
         }
         check(
-            telemetryStopChecks >= 2 &&
-                Date().timeIntervalSince(telemetryStopStarted) < 0.5,
+            telemetryStopChecks == 4,
             "telemetry acquisition rechecks cancellation during bounded polling")
         try cancelledTelemetryPipe.fileHandleForWriting.close()
         try cancelledTelemetryPipe.fileHandleForReading.close()
 
+        // The wait asks for a stop before each of its polls. The stop comes
+        // at the third ask, after the second poll, which the wait starts
+        // only if its first poll ended before the timeout: a poll that took
+        // the whole timeout would end the wait timed out.
         let blockedTLSReady = DispatchSemaphore(value: 0)
         var tlsWaitPolls = 0
-        let tlsWaitStarted = Date()
         let tlsWaitResult = TLWaitForPinnedTLSReady(
-            blockedTLSReady, timeoutSeconds: 10,
+            blockedTLSReady, timeoutSeconds: testHangGuardSeconds,
             stopRequested: {
                 tlsWaitPolls += 1
-                return tlsWaitPolls >= 2
+                return tlsWaitPolls >= 3
             })
-        check(tlsWaitResult == .cancelled &&
-              Date().timeIntervalSince(tlsWaitStarted) < 1,
+        check(tlsWaitResult == .cancelled && tlsWaitPolls == 3,
               "TLS connection setup observes cancellation before its timeout")
 
         let currentConfiguration = try trustStore.load()

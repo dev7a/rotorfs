@@ -463,12 +463,14 @@ enum RotorFSThunderboltInterfaces {
     /// ports may serve as standalone discovery ports, `livePorts` the
     /// weaker one of which ports hold a cable. `interfaces` is asked only
     /// once an active device makes the interfaces matter; a caller that
-    /// already holds a reading passes it.
+    /// already holds a reading passes it. `activeRDMADevices` reads the
+    /// active devices; a test passes its own.
     static func liveInventory(
+        activeRDMADevices: () -> [String]? =
+            TLRDMADeviceEnumeration.activeThunderboltDevices,
         interfaces: () -> RotorFSInterfaceSnapshot? = RotorFSInterfaceSnapshot.read
     ) -> RotorFSThunderboltInventory? {
-        guard let devices = TLRDMADeviceEnumeration.activeThunderboltDevices()
-        else { return nil }
+        guard let devices = activeRDMADevices() else { return nil }
         // No active Thunderbolt device is a reading, not a failure: this
         // Mac holds no cable, and the rest of the inventory cannot change
         // that.
@@ -1576,11 +1578,15 @@ struct RotorFSPeerDiscovery: Sendable {
 }
 
 enum RotorFSPeerReadOnlyCommand {
-    private static let timeout: DispatchTimeInterval = .seconds(2)
     private static let terminationGrace: DispatchTimeInterval = .milliseconds(250)
     private static let maximumOutputBytes = 1024 * 1024
 
-    static func output(_ executable: String, _ arguments: [String]) -> String? {
+    /// The command's output, or nil where it could not run, failed, or
+    /// did not exit within `timeout`. Only tests pass a longer one.
+    static func output(
+        _ executable: String, _ arguments: [String],
+        timeout: DispatchTimeInterval = .seconds(2)
+    ) -> String? {
         guard FileManager.default.isExecutableFile(atPath: executable) else {
             return nil
         }

@@ -209,6 +209,11 @@ struct RotorFSConnectionMountCompletion {
 final class RotorFSConnectionInProcessMount: @unchecked Sendable {
     private let operation:
         TLConnectionPendingOperation<Result<String, Error>>
+    /// Test seam: runs when a wait with no deadline begins, so a test can
+    /// tell that abandoning waits for the outcome before it checks that
+    /// the abandon has not returned. A test sets it before it abandons.
+    /// Never set in production.
+    var unboundedWaitTestObserver: (@Sendable () -> Void)?
 
     convenience init(resourceURL: URL) {
         self.init { TLFSKitMounter.mount(resourceURL: resourceURL) }
@@ -265,6 +270,7 @@ final class RotorFSConnectionInProcessMount: @unchecked Sendable {
                 TLMonotonicTimePolicy.nanoseconds(for: $0),
                 to: DispatchTime.now().uptimeNanoseconds)
         }
+        if deadline == nil { unboundedWaitTestObserver?() }
         while true {
             if let result = operation.result { return result }
             if let deadline,

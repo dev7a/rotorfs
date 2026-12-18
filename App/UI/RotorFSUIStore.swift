@@ -223,6 +223,10 @@ final class RotorFSUIStore {
     /// how a change reaches the Connections view within one interval.
     private(set) var folderColorName: String? =
         RotorFSPalette.currentFolderColorName()
+    /// The defaults the folder colour is read through: the standard ones,
+    /// which search the global domain Appearance writes; a property so a
+    /// test reads a suite of its own.
+    @ObservationIgnored var folderColorDefaults: UserDefaults = .standard
     private(set) var isPerformingServiceAction = false
     /// A Remove Trust or Change Access the user confirmed and that is still
     /// running. Its only report is `sheetActionError`, an alert of the
@@ -285,6 +289,11 @@ final class RotorFSUIStore {
     /// Pruned to the requests still pending, so a later epoch from the
     /// same Mac is mirrored on its own merits.
     private var mirroredTrustIDs: Set<UUID> = []
+    /// How many mirror answers this store has started. A mirror is decided
+    /// within the status pass and answered on a task after it, so a test
+    /// reads this to know no answer was started rather than waiting to
+    /// see none arrive.
+    @ObservationIgnored private(set) var mirroredTrustAnswers = 0
     private var shareFolderChoiceTask: Task<Void, Never>?
     private var selectedShareFolderTask: Task<Void, Never>?
     private var selectedShareFolderID: UUID?
@@ -311,6 +320,11 @@ final class RotorFSUIStore {
     /// the folders this Mac opens connect one at a time. See
     /// `connect(_:of:)` and `holdTurnWhileStarting()`.
     private let connectTurn = RotorFSUITurn()
+    /// How many presses wait for each turn: a test reads them to know a
+    /// press is parked behind the one that holds the turn before it says
+    /// that press has not reached the Agent.
+    var trustVerbTurnWaiters: Int { trustVerbTurn.waiting }
+    var connectTurnWaiters: Int { connectTurn.waiting }
     /// When each Mac's last background browse was *started*, which is what
     /// the refresh throttle is measured from; a Mac waiting its turn in a
     /// batch has no stamp yet, and a cancelled browse gives its stamp back
@@ -420,6 +434,13 @@ final class RotorFSUIStore {
     @ObservationIgnored var agentJobIsMissing: @Sendable () -> Bool = {
         RotorFSServiceRegistration.agentJobIsMissing()
     }
+    /// The Agent's registration as ServiceManagement reports it, which
+    /// decides whether a refresh asks the Agent at all; a property so a
+    /// test can say what it is.
+    @ObservationIgnored var registrationStateRead:
+        @Sendable () -> RotorFSServiceRegistrationState = {
+            RotorFSServiceRegistration.state
+        }
     /// A note taken whose registration has not succeeded yet: it stays
     /// until one does, since the note itself is gone.
     @ObservationIgnored private var strayAgentRepairPending = false
@@ -774,7 +795,8 @@ final class RotorFSUIStore {
     /// The global preference behind Appearance › Folder color, as it is
     /// now; nil while it is Automatic.
     func readFolderColor() {
-        let name = RotorFSPalette.currentFolderColorName()
+        let name = RotorFSPalette.currentFolderColorName(
+            in: folderColorDefaults)
         if name != folderColorName { folderColorName = name }
     }
 
@@ -834,7 +856,7 @@ final class RotorFSUIStore {
             }
         }
 
-        let registrationState = RotorFSServiceRegistration.state
+        let registrationState = registrationStateRead()
         // Raised here, lowered only with the answer that replaces the
         // approval-era snapshot: a registration just allowed still has
         // the scan and the reload to wait for, and until they return the
@@ -3004,6 +3026,7 @@ final class RotorFSUIStore {
         guard request.canApprove,
               !answeringTrustIDs.contains(request.trustID),
               mirroredTrustIDs.insert(request.trustID).inserted else { return }
+        mirroredTrustAnswers += 1
         Task { @MainActor [weak self] in
             await self?.answerTrustRequest(
                 request, approve: true, mirrored: true)
@@ -4789,6 +4812,9 @@ final class RotorFSUITurn {
     private var waiters: [(
         ticket: UUID, continuation: CheckedContinuation<Bool, Never>
     )] = []
+
+    /// How many callers wait for the turn now.
+    var waiting: Int { waiters.count }
 
     /// Waits until the turn is this caller's, and returns holding it; a
     /// caller cancelled while it waits throws and holds nothing.

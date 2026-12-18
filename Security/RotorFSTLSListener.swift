@@ -29,6 +29,8 @@ final class RotorFSTLSListener: @unchecked Sendable {
     }
 
     private let parameters: NWParameters
+    /// How long each admission has from its accept.
+    private let admissionMilliseconds: Int
     private let acceptSource: DispatchSourceRead
     private let retrySource: DispatchSourceTimer
     /// The accept and retry sources until their cancellation handlers ran,
@@ -42,8 +44,14 @@ final class RotorFSTLSListener: @unchecked Sendable {
     private var acceptSuspended = false
 
     /// Listens on `address` and `port` (0 for any; "0.0.0.0" listens
-    /// dual-stack) presenting `identity`.
-    init(address: String, port: UInt16, identity: SecIdentity) throws(RotorFSTLSError) {
+    /// dual-stack) presenting `identity`. Each admission has
+    /// `admissionMilliseconds` from its accept; only tests pass a value
+    /// other than the handshake timeout.
+    init(
+        address: String, port: UInt16, identity: SecIdentity,
+        admissionMilliseconds: Int = RotorFSTLS.handshakeTimeoutMilliseconds
+    ) throws(RotorFSTLSError) {
+        self.admissionMilliseconds = admissionMilliseconds
         parameters = try RotorFSTLS.parameters(identity: identity, expectedPeer: nil)
         let (descriptor, bound) = try RotorFSTLS.listeningSocket(address: address, port: port)
         self.port = bound
@@ -178,8 +186,7 @@ final class RotorFSTLSListener: @unchecked Sendable {
             }
             // One absolute deadline from this accept covers the whole
             // admission.
-            let deadline = DispatchTime.now() +
-                .milliseconds(RotorFSTLS.handshakeTimeoutMilliseconds)
+            let deadline = DispatchTime.now() + .milliseconds(admissionMilliseconds)
             condition.lock()
             let admitted = !cancelled &&
                 activeRelays.count + results.count < RotorFSTLS.maximumPendingAdmissions

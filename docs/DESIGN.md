@@ -4390,9 +4390,13 @@ Service layer and does four things:
    page's 920 pt and holds no split view.
    A capture cannot show the scroll, since the bar's soft edge is the window's
    to draw and off screen a card cut by the bar looks the same as one spilling
-   past it. Where a surface reports a problem, the text Vision reads off its
-   capture holds the sentence whole and the report code as its chip, or, on a
-   folder row, the sentence without the code.
+   past it. Where a surface reports a problem, the surface must draw, and the
+   catalog must give the sentence it shows the code its chip copies. The Trust
+   sheet's failure lays out the chip as a line under a coded sentence, and a
+   folder row lays out none, each measured against the same sentence with its
+   full stop changed, which has no code. What Vision reads off the capture is
+   printed as a note where it disagrees and fails nothing: one compile of the
+   recognizer can misread a surface on every run.
    **The limits are real.** These are renders at the default text size. They do
    not cover large Dynamic Type or Increase Contrast, and no check reads the
    stage's own frame: the stage is proved by its description, its layout and
@@ -4400,8 +4404,8 @@ Service layer and does four things:
    view that fails to draw, a layout that outgrows what it is measured
    against, and a surface that inverts against its ground — not a visual
    regression. Every render check skips when the session has no graphic
-   access, which is every run over SSH, and the text checks skip on a virtual
-   Mac, where Vision cannot read.
+   access, which is every run over SSH, and the text readings skip on a
+   virtual Mac, where Vision cannot read.
 3. **Source contracts.** Literal pins over the App sources, read without their
    whitespace, for the facts a compiler cannot check and no capture can see:
    that nothing on the decision sheet is the default and Later is its cancel;

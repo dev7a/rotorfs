@@ -543,6 +543,9 @@ enum RotorFSTrustWorkflowTests {
         pending.localPreparationReceipt = receipt.receiptID
         pending = try requesterStore.upsertPeerTrustTransaction(
             pending, beforeCommit: {})
+        // Completing the fixture wakes the proof worker, which saves the
+        // receipt on its own queue; a status poll does not wait for it.
+        try coordinator.synchronize(reference, expiresAt: transaction.expiresAt)
         let prepared = try client.status(reference)
         try check(
             prepared.responderPreparationReceipt == remoteReceipt &&
@@ -1374,6 +1377,9 @@ enum RotorFSTrustWorkflowTests {
             reference: reference,
             challenge: transaction.physicalProofChallenge,
             receiptID: remoteReceipt))
+        // The proof worker saves the receipt on its own queue; the polls
+        // below read it, and none of them waits for it.
+        try coordinator.synchronize(reference, expiresAt: transaction.expiresAt)
         var served = 1
         do {
             for _ in 0..<(RotorFSPeerControlConstants
@@ -1916,6 +1922,8 @@ enum RotorFSTrustWorkflowTests {
             throw RotorFSTrustWorkflowTestFailure(
                 description: "a bounded wait claimed an outcome the mount has not reported")
         }
+        let waiting = DispatchSemaphore(value: 0)
+        mount.unboundedWaitTestObserver = { waiting.signal() }
         let abandoned = DispatchSemaphore(value: 0)
         let abandonedOutcome =
             RotorFSTrustWorkflowBox<Result<String, Error>?>(nil)
@@ -1924,21 +1932,30 @@ enum RotorFSTrustWorkflowTests {
             abandonedOutcome.withLock { $0 = late }
             abandoned.signal()
         }
-        guard abandoned.wait(timeout: .now() + .milliseconds(300)) == .timedOut,
+        // An abandon that starts a wait with no deadline returns only with
+        // the outcome, which the test still holds; the timeout only guards
+        // a hang.
+        guard waiting.wait(timeout: .now() + .seconds(60)) == .success else {
+            throw RotorFSTrustWorkflowTestFailure(
+                description: "abandoning did not start waiting for the mount's outcome within 60 seconds")
+        }
+        guard abandoned.wait(timeout: .now()) == .timedOut,
               mount.isRunning else {
             throw RotorFSTrustWorkflowTestFailure(
                 description: "abandoning released the mount request before its outcome")
         }
         outcome.signal()
-        guard abandoned.wait(timeout: .now() + .seconds(5)) == .success else {
+        // Abandoning returns once the mount reports the outcome just
+        // released; the timeout only guards a hang.
+        guard abandoned.wait(timeout: .now() + .seconds(60)) == .success else {
             throw RotorFSTrustWorkflowTestFailure(
-                description: "abandoning did not return once the late outcome arrived")
+                description: "abandoning did not return within 60 seconds of the late outcome")
         }
         guard case .success("/Volumes/Late")? = abandonedOutcome.get() else {
             throw RotorFSTrustWorkflowTestFailure(
                 description: "abandoning discarded the late volume instead of returning it")
         }
-        let completed = mount.waitForCompletion(timeoutSeconds: 1)
+        let completed = mount.waitForCompletion(timeoutSeconds: 60)
         guard completed.completed, completed.succeeded, !mount.isRunning else {
             throw RotorFSTrustWorkflowTestFailure(
                 description: "the late outcome is not visible to the session that owns the request")

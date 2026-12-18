@@ -667,9 +667,24 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         /// An overlapping caller captured the in-flight pass and is about
         /// to wait for it. Its result is already bound to that pass.
         case overlappedPassCaptured
+        /// An admitted pass recorded its reply and has not cleared
+        /// admission yet: a caller that asks now still captures it.
+        case admittedPassReturned
         /// An admitted pass recorded its reply and cleared admission, and
         /// has not yet released its waiters.
         case admittedPassCleared
+    }
+
+    /// The timers of one item that `scheduleLocked` sets, which a service
+    /// test can take and fire itself.
+    enum TimerKind: Sendable {
+        /// A failed share's next start.
+        case shareRetry
+        /// The next rung of an automatic reconnect's ladder, or the
+        /// settle wait after an interface change.
+        case reconnectRung
+        /// The longest an interruption's held banner waits.
+        case heldBanner
     }
 
     /// One admitted activation or inventory pass. `reply` is confined to
@@ -1131,21 +1146,122 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
     /// mounted after that are not a restart.
     private var hasReconciledInventory = false
     private var peerRuntimeRemovalGenerations: [UUID: Int] = [:]
+    /// Guards the test seams below: a test sets them on its own thread
+    /// while the supervisor's queues read them.
+    private let testSeamLock = NSLock()
     /// Test seam: runs off-queue between a peer operation's prepare and
     /// apply phases so removal/add interleavings can be exercised
     /// deterministically. Never set in production.
-    var peerOperationTestInterleave: (@Sendable () -> Void)?
+    var peerOperationTestInterleave: (@Sendable () -> Void)? {
+        get { testSeamLock.withLock { peerOperationTestInterleaveValue } }
+        set { testSeamLock.withLock { peerOperationTestInterleaveValue = newValue } }
+    }
+    private var peerOperationTestInterleaveValue: (@Sendable () -> Void)?
     /// Test seam: reports reload admission transitions off-queue so pass
     /// and waiter interleavings can be exercised deterministically. Never
     /// set in production.
-    var reloadPassTestObserver: (@Sendable (ReloadPassTestEvent) -> Void)?
+    var reloadPassTestObserver: (@Sendable (ReloadPassTestEvent) -> Void)? {
+        get { testSeamLock.withLock { reloadPassTestObserverValue } }
+        set { testSeamLock.withLock { reloadPassTestObserverValue = newValue } }
+    }
+    private var reloadPassTestObserverValue:
+        (@Sendable (ReloadPassTestEvent) -> Void)?
     /// Test seams: hold the document notification before its supervisor-
     /// queue handoff and report when process termination has been enqueued.
     /// They make final-event/exit ordering deterministic without changing
     /// production scheduling.
-    var connectionDocumentRouteTestInterleave: (@Sendable () -> Void)?
-    var runtimeExitEnqueueTestObserver: (@Sendable () -> Void)?
+    var connectionDocumentRouteTestInterleave: (@Sendable () -> Void)? {
+        get { testSeamLock.withLock { connectionDocumentRouteTestInterleaveValue } }
+        set { testSeamLock.withLock { connectionDocumentRouteTestInterleaveValue = newValue } }
+    }
+    private var connectionDocumentRouteTestInterleaveValue:
+        (@Sendable () -> Void)?
+    var runtimeExitEnqueueTestObserver: (@Sendable () -> Void)? {
+        get { testSeamLock.withLock { runtimeExitEnqueueTestObserverValue } }
+        set { testSeamLock.withLock { runtimeExitEnqueueTestObserverValue = newValue } }
+    }
+    private var runtimeExitEnqueueTestObserverValue: (@Sendable () -> Void)?
 #if ROTORFS_SERVICE_TESTING
+    /// Test seam: reports when a hosted share's exit has been enqueued on
+    /// the supervisor queue, as `runtimeExitEnqueueTestObserver` does for a
+    /// connection's.
+    var shareExitEnqueueTestObserver: (@Sendable () -> Void)? {
+        get { testSeamLock.withLock { shareExitEnqueueTestObserverValue } }
+        set { testSeamLock.withLock { shareExitEnqueueTestObserverValue = newValue } }
+    }
+    private var shareExitEnqueueTestObserverValue: (@Sendable () -> Void)?
+    /// Test seam: sees each timer `scheduleLocked` sets, with its item and
+    /// delay. It returns true to take the timer, and then calls `fire`
+    /// when the timer is to come due; false leaves the timer to the
+    /// queue's clock.
+    var timerTestScheduler: (@Sendable (
+        _ kind: TimerKind, _ itemID: UUID, _ delay: TimeInterval,
+        _ fire: @escaping @Sendable () -> Void
+    ) -> Bool)? {
+        get { testSeamLock.withLock { timerTestSchedulerValue } }
+        set { testSeamLock.withLock { timerTestSchedulerValue = newValue } }
+    }
+    private var timerTestSchedulerValue: (@Sendable (
+        TimerKind, UUID, TimeInterval, @escaping @Sendable () -> Void
+    ) -> Bool)?
+    /// Test seam: an inventory call that starts while this is set times
+    /// out once the test sets the flag, as well as at its deadline.
+    var inventoryExpiryTestTrigger: RotorFSAbandonedFlag? {
+        get { testSeamLock.withLock { inventoryExpiryTestTriggerValue } }
+        set { testSeamLock.withLock { inventoryExpiryTestTriggerValue = newValue } }
+    }
+    private var inventoryExpiryTestTriggerValue: RotorFSAbandonedFlag?
+    /// Test seam: while this is set, the wait of a port that went off for
+    /// its folders is over once the test sets the flag, and not at
+    /// `folderPortHandoverSeconds`.
+    var folderPortHandoverTestExpiry: RotorFSAbandonedFlag? {
+        get { testSeamLock.withLock { folderPortHandoverTestExpiryValue } }
+        set { testSeamLock.withLock { folderPortHandoverTestExpiryValue = newValue } }
+    }
+    private var folderPortHandoverTestExpiryValue: RotorFSAbandonedFlag?
+    /// Test seam: runs on the supervisor queue once a connection's session
+    /// refused a handover and the refusal was applied.
+    var connectionHandoverRefusedTestObserver: (@Sendable () -> Void)? {
+        get { testSeamLock.withLock { connectionHandoverRefusedTestObserverValue } }
+        set { testSeamLock.withLock { connectionHandoverRefusedTestObserverValue = newValue } }
+    }
+    private var connectionHandoverRefusedTestObserverValue:
+        (@Sendable () -> Void)?
+    /// Test seams: replace how long a share's control request waits for
+    /// its answer, how long a share's start or stop and a connection's
+    /// pause are waited for, how long a peer operation waits for that
+    /// peer's connection sessions to end, and the budget shutdown gives the
+    /// connection sessions. A test whose answer, exit or launch is sure to
+    /// come lengthens them, so a slow host cannot reach them.
+    var peerControlTimeoutOverride: TimeInterval? {
+        get { testSeamLock.withLock { peerControlTimeoutValue } }
+        set { testSeamLock.withLock { peerControlTimeoutValue = newValue } }
+    }
+    private var peerControlTimeoutValue: TimeInterval?
+    var shareTransitionTimeoutOverride: TimeInterval? {
+        get { testSeamLock.withLock { shareTransitionTimeoutValue } }
+        set { testSeamLock.withLock { shareTransitionTimeoutValue = newValue } }
+    }
+    private var shareTransitionTimeoutValue: TimeInterval?
+    var peerConnectionStopTimeoutOverride: TimeInterval? {
+        get { testSeamLock.withLock { peerConnectionStopTimeoutValue } }
+        set { testSeamLock.withLock { peerConnectionStopTimeoutValue = newValue } }
+    }
+    private var peerConnectionStopTimeoutValue: TimeInterval?
+    var hostedConnectionShutdownBudgetOverride: DispatchTimeInterval? {
+        get { testSeamLock.withLock { hostedConnectionShutdownBudgetValue } }
+        set { testSeamLock.withLock { hostedConnectionShutdownBudgetValue = newValue } }
+    }
+    private var hostedConnectionShutdownBudgetValue: DispatchTimeInterval?
+    /// Test seam: a control request to this share waits with a deadline
+    /// that has already passed. A test whose share keeps its answer back
+    /// names it, so that wait ends at once and every other share's wait
+    /// keeps its deadline.
+    var peerControlExpiredShareTestID: UUID? {
+        get { testSeamLock.withLock { peerControlExpiredShareValue } }
+        set { testSeamLock.withLock { peerControlExpiredShareValue = newValue } }
+    }
+    private var peerControlExpiredShareValue: UUID?
     /// Test seam: replaces the inventory deadline. A test that holds an
     /// inventory call open on purpose lengthens it, so a slow host cannot
     /// time the held call out, and one that proves the timeout shortens
@@ -1433,6 +1549,7 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             }
         case .admitted(let pass):
             defer {
+                reloadPassTestObserver?(.admittedPassReturned)
                 queue.sync { activeReloadPass = nil }
                 reloadPassTestObserver?(.admittedPassCleared)
                 pass.group.leave()
@@ -1504,7 +1621,7 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             }
         }
 
-        let deadline = DispatchTime.now() + Self.shareTransitionTimeout
+        let deadline = DispatchTime.now() + transitionTimeout
         while DispatchTime.now() < deadline {
             if let reply = queue.sync(execute: {
                 completedShareReloadReplyLocked(
@@ -2109,7 +2226,7 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
     func pauseConnection(id: UUID) -> RotorFSServiceReply {
         let initialReply = queue.sync { pauseLocked(id: id, share: false) }
         guard initialReply.success else { return initialReply }
-        let deadline = DispatchTime.now() + Self.shareTransitionTimeout
+        let deadline = DispatchTime.now() + transitionTimeout
         while DispatchTime.now() < deadline {
             if queue.sync(execute: { connectionIsStoppedLocked(id: id) }) {
                 return initialReply
@@ -2445,7 +2562,13 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
     }
 
     private func waitForPeerConnectionsToStop(_ ids: Set<UUID>) -> Bool {
-        let deadline = DispatchTime.now() + Self.peerConnectionStopTimeout
+#if ROTORFS_SERVICE_TESTING
+        let timeout = peerConnectionStopTimeoutOverride ??
+            Self.peerConnectionStopTimeout
+#else
+        let timeout = Self.peerConnectionStopTimeout
+#endif
+        let deadline = DispatchTime.now() + timeout
         while DispatchTime.now() < deadline {
             if queue.sync(execute: {
                 ids.allSatisfy { connectionDataPathIsStoppedLocked(id: $0) }
@@ -2570,8 +2693,14 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
                     message: "The peer control request could not be written: \(error.localizedDescription)")
             }
 
-            let deadline = Date(
-                timeIntervalSinceNow: Self.peerControlTimeout)
+#if ROTORFS_SERVICE_TESTING
+            let controlTimeout =
+                peerControlExpiredShareTestID == managed.item.id ? 0 :
+                    peerControlTimeoutOverride ?? Self.peerControlTimeout
+#else
+            let controlTimeout = Self.peerControlTimeout
+#endif
+            let deadline = Date(timeIntervalSinceNow: controlTimeout)
             let remaining = max(0, deadline.timeIntervalSinceNow)
             guard let controlResult = coordinator.wait(timeout: remaining) else {
                 if action == .add {
@@ -2802,8 +2931,13 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         // The sessions share one budget so a stuck one cannot hold the
         // Agent past launchd's exit timeout. None of them unmounts: a
         // volume left mounted waits for its eject in Finder.
-        let connectionDeadline =
-            DispatchTime.now() + Self.hostedConnectionShutdownBudget
+#if ROTORFS_SERVICE_TESTING
+        let connectionBudget = hostedConnectionShutdownBudgetOverride ??
+            Self.hostedConnectionShutdownBudget
+#else
+        let connectionBudget = Self.hostedConnectionShutdownBudget
+#endif
+        let connectionDeadline = DispatchTime.now() + connectionBudget
         for launch in connectionLaunches {
             guard let handle = launch.waitForHandle(
                 until: connectionDeadline) else { continue }
@@ -3756,8 +3890,18 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         stopLocked(managed)
     }
 
+    /// How long a share's start or stop, or a connection's pause, is
+    /// waited for.
+    private var transitionTimeout: TimeInterval {
+#if ROTORFS_SERVICE_TESTING
+        shareTransitionTimeoutOverride ?? Self.shareTransitionTimeout
+#else
+        Self.shareTransitionTimeout
+#endif
+    }
+
     private func waitForShareToStop(id: UUID) -> Bool {
-        let deadline = DispatchTime.now() + Self.shareTransitionTimeout
+        let deadline = DispatchTime.now() + transitionTimeout
         while DispatchTime.now() < deadline {
             if queue.sync(execute: { shareIsStoppedLocked(id: id) }) {
                 return true
@@ -4160,6 +4304,9 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
                             generation: generation, status: status,
                             observedAtNanoseconds: observedAtNanoseconds)
                     }
+#if ROTORFS_SERVICE_TESTING
+                    self.shareExitEnqueueTestObserver?()
+#endif
                 }
             } catch {
                 hosted.launch.fail()
@@ -4297,14 +4444,15 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         hosted.handle?.requestStop()
         let itemKey = managed.item.key
         let generation = managed.runtimeGeneration
-        queue.asyncAfter(deadline: .now() + Self.shareTransitionTimeout) {
+        let timeout = transitionTimeout
+        queue.asyncAfter(deadline: .now() + timeout) {
             [weak self] in
             guard let self, let current = self.items[itemKey],
                   current.hostedShare === hosted,
                   current.runtimeGeneration == generation else { return }
             self.markHostedShareOwnershipUnconfirmedLocked(
                 current, hosted: hosted,
-                detail: "RotorFS did not observe the hosted share server stop within \(Int(Self.shareTransitionTimeout)) seconds.")
+                detail: "RotorFS did not observe the hosted share server stop within \(Int(timeout)) seconds.")
         }
     }
 
@@ -5503,6 +5651,9 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
             finishConnectionUpgradeLocked(
                 managed,
                 refusal: "RotorFS could not upgrade the connection to \u{201C}\(eventConnection.cachedShareName)\u{201D} right now. The folder stays connected as it was.")
+#if ROTORFS_SERVICE_TESTING
+            connectionHandoverRefusedTestObserver?()
+#endif
 
         case "connection_interrupted":
             let expectedPreviousTransport = connection.runtimeTransport
@@ -5907,13 +6058,31 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         managed.generation += 1
         let generation = managed.generation
         let itemKey = managed.item.key
-        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+        scheduleLocked(.shareRetry, itemID: itemKey.id, after: delay) {
+            [weak self] in
             guard let self, let current = self.items[itemKey],
                   current.generation == generation,
                   current.desired, !current.hasProcess else { return }
             current.retryPending = false
             self.startLocked(current)
         }
+    }
+
+    /// Runs `body` on the supervisor queue `delay` seconds from now. A
+    /// service test can take the timer and fire it itself
+    /// (`timerTestScheduler`).
+    private func scheduleLocked(
+        _ kind: TimerKind, itemID: UUID, after delay: TimeInterval,
+        _ body: @escaping @Sendable () -> Void
+    ) {
+#if ROTORFS_SERVICE_TESTING
+        let queue = self.queue
+        if let scheduler = timerTestScheduler,
+           scheduler(kind, itemID, delay, { queue.async(execute: body) }) {
+            return
+        }
+#endif
+        queue.asyncAfter(deadline: .now() + delay, execute: body)
     }
 
     // MARK: - Automatic reconnect
@@ -6007,9 +6176,9 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         _ managed: ManagedItem, eventID: UUID
     ) {
         let itemKey = managed.item.key
-        queue.asyncAfter(
-            deadline: .now() +
-                automaticReconnectSchedule.notificationHoldSeconds
+        scheduleLocked(
+            .heldBanner, itemID: itemKey.id,
+            after: automaticReconnectSchedule.notificationHoldSeconds
         ) { [weak self] in
             guard let self, let current = self.items[itemKey],
                   current.automaticReconnect?.eventID == eventID
@@ -6146,7 +6315,8 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         let timer = ladder.timer
         let eventID = ladder.eventID
         let itemKey = managed.item.key
-        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+        scheduleLocked(.reconnectRung, itemID: itemKey.id, after: delay) {
+            [weak self] in
             guard let self, let current = self.items[itemKey],
                   let ladder = current.automaticReconnect,
                   ladder.eventID == eventID, ladder.timer == timer
@@ -6384,7 +6554,13 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
                 })
         }
         let up = folderPorts.linksUp()
-        guard up != 0, DispatchTime.now() < deadline else {
+#if ROTORFS_SERVICE_TESTING
+        let waitOver = folderPortHandoverTestExpiry.map(\.isSet) ??
+            (DispatchTime.now() >= deadline)
+#else
+        let waitOver = DispatchTime.now() >= deadline
+#endif
+        guard up != 0, !waitOver else {
             if up != 0 {
                 RotorFSLog.connection.notice(
                     "folder_ports event=handover_timed_out links=\(up)")
@@ -7237,8 +7413,10 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         let provider = inventoryProvider
 #if ROTORFS_SERVICE_TESTING
         let timeout = inventoryTimeoutOverride ?? Self.inventoryTimeout
+        let expired = inventoryExpiryTestTrigger
 #else
         let timeout = Self.inventoryTimeout
+        let expired: RotorFSAbandonedFlag? = nil
 #endif
         verbsAdmission.lock()
         if let appStep, verbsStop.isSet {
@@ -7251,7 +7429,8 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         defer { verbAwaitEnded() }
         return try perform(
             on: inventoryQueue, timeout: timeout,
-            timedOut: "The RotorFS inventory command timed out: \(command)"
+            timedOut: "The RotorFS inventory command timed out: \(command)",
+            expired: expired
         ) { [weak self] _ in
             defer { self?.verbEnded() }
             return try operation(provider)
@@ -7291,9 +7470,11 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
     /// every later operation on that queue runs after it. The operation's
     /// error is rethrown as is: a caller that presents it reads its
     /// description, and the App verbs map its type to a command error.
+    /// `expired`, set, ends the wait as the deadline does.
     private func perform<T>(
         on verbQueue: DispatchQueue, timeout: DispatchTimeInterval,
         timedOut: String, cancellation: RotorFSAbandonedFlag? = nil,
+        expired: RotorFSAbandonedFlag? = nil,
         _ operation: @escaping @Sendable (
             _ stopRequested: @escaping @Sendable () -> Bool
         ) throws -> T
@@ -7311,14 +7492,14 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         let cancelled = RotorFSServiceSupervisorError.unavailable(
             "The RotorFS operation was cancelled.")
         while true {
-            let slice: DispatchTime = cancellation == nil
+            let slice: DispatchTime = cancellation == nil && expired == nil
                 ? deadline : min(deadline, .now() + .milliseconds(100))
             if finished.wait(timeout: slice) == .success { break }
             if let cancellation, cancellation.isSet {
                 abandoned.set()
                 throw cancelled
             }
-            guard DispatchTime.now() < deadline else {
+            guard DispatchTime.now() < deadline, expired?.isSet != true else {
                 abandoned.set()
                 throw RotorFSServiceSupervisorError.unavailable(timedOut)
             }

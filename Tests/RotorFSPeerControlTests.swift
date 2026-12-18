@@ -114,22 +114,37 @@ private final class RotorFSPeerControlJournal<Value>: @unchecked Sendable {
 
 /// Counts events from any thread, and answers with the count this call
 /// made, so a raced candidate can tell its first attempt from its second.
-private final class RotorFSPeerControlCounter: @unchecked Sendable {
-    private let lock = NSLock()
+/// A thread can wait for the count to reach a value. The server tests
+/// count with it too.
+final class RotorFSPeerControlCounter: @unchecked Sendable {
+    private let condition = NSCondition()
     private var counted = 0
 
     @discardableResult
     func increment() -> Int {
-        lock.lock()
-        defer { lock.unlock() }
+        condition.lock()
+        defer { condition.unlock() }
         counted += 1
+        condition.broadcast()
         return counted
     }
 
     var value: Int {
-        lock.lock()
-        defer { lock.unlock() }
+        condition.lock()
+        defer { condition.unlock() }
         return counted
+    }
+
+    /// Whether the count reached `target` within the hang guard.
+    func wait(untilAtLeast target: Int) -> Bool {
+        let deadline = Date().addingTimeInterval(
+            TimeInterval(TLSLoopbackPair.boundSeconds))
+        condition.lock()
+        defer { condition.unlock() }
+        while counted < target {
+            guard condition.wait(until: deadline) else { return false }
+        }
+        return true
     }
 }
 
@@ -965,11 +980,11 @@ enum RotorFSPeerControlTests {
     // to be lucky about: what one candidate waits for is another
     // candidate having reached a named point.
     private static func testRacedTrustedRouteWalk() throws {
-        // The tie window is generous wherever the proof is that one
-        // candidate ran while another was still in flight rather than
-        // that the window expired.
+        // The tie window cannot run out within a test wherever the proof
+        // is that one candidate ran while another was still in flight
+        // rather than that the window expired.
         let patientPolicy = TLConnectionTransportRacePolicy(
-            staggerSeconds: 0.05, tieWindowSeconds: 5)
+            staggerSeconds: 0.05, tieWindowSeconds: 600)
         let policy = TLConnectionTransportRacePolicy(
             staggerSeconds: 0.05, tieWindowSeconds: 0.3)
         let racedPeer = trustedPeer(state: .active, routeHints: [
@@ -1003,7 +1018,9 @@ enum RotorFSPeerControlTests {
                     wifiAnswered.signal()
                     return RotorFSPeerControlIdleTransport()
                 }
-                guard wifiAnswered.wait(timeout: .now() + 10) == .success else {
+                guard wifiAnswered.wait(
+                    timeout: .now() + .seconds(TLSLoopbackPair.boundSeconds)
+                ) == .success else {
                     throw TLPinnedTLSError.connection(
                         "the next route never started")
                 }
@@ -1043,7 +1060,10 @@ enum RotorFSPeerControlTests {
                     // The first wired attempt is still connecting when
                     // the tie window hands the walk to Wi-Fi, and answers
                     // only once the walk has ended it.
-                    while !stopped() { Thread.sleep(forTimeInterval: 0.01) }
+                    guard awaitEnded(stopped) else {
+                        throw TLPinnedTLSError.connection(
+                            "the walk never ended the first wired attempt")
+                    }
                     observedCancel.increment()
                     return lateTransport
                 }
@@ -1073,19 +1093,30 @@ enum RotorFSPeerControlTests {
         // the coordinator's own thread for a second or more, and a walk
         // blind to its own board for that long would leave a saved route
         // that answered waiting behind a browse it no longer needs. The
-        // direct route here holds the walk for ten staggers and watches
-        // for the browse a walk that only counted staggers would have
-        // started meanwhile.
+        // walk asks whether to stop at the top of each turn, and those
+        // asks are counted. The walk has no stagger here, so every turn
+        // after the first, which starts the direct route, is one in which
+        // a walk that only counted staggers would browse. The direct route
+        // holds the walk until its third turn has begun, so the second
+        // has run to its end, and then looks for a browse.
         let directPeer = trustedPeer(state: .active, routeHints: [
             RotorFSPeerRouteHint(
                 host: "direct.local.", controlPort: 19_819,
                 directAddress: "10.0.20.1", rdmaDevice: "rdma_en2",
                 authenticatedAt: now),
         ])
+        let turns = RotorFSPeerControlCounter()
         let browses = RotorFSPeerControlCounter()
         let browsedWhileConnecting = RotorFSPeerControlCounter()
+        let turnsMissed = RotorFSPeerControlCounter()
         let holding = try RotorFSPeerControlClient(
-            trustedPeer: directPeer, racePolicy: policy,
+            trustedPeer: directPeer,
+            racePolicy: TLConnectionTransportRacePolicy(
+                staggerSeconds: 0, tieWindowSeconds: 0.3),
+            stopRequested: {
+                turns.increment()
+                return false
+            },
             candidateDiscovery: {
                 browses.increment()
                 return [endpoint(
@@ -1097,16 +1128,17 @@ enum RotorFSPeerControlTests {
                 guard candidate.source == .directRDMA else {
                     return RotorFSPeerControlIdleTransport()
                 }
-                let deadline = Date().addingTimeInterval(0.5)
-                while Date() < deadline {
-                    guard browses.value == 0 else {
-                        browsedWhileConnecting.increment()
-                        break
-                    }
-                    Thread.sleep(forTimeInterval: 0.01)
+                guard turns.wait(untilAtLeast: 3) else {
+                    turnsMissed.increment()
+                    throw TLPinnedTLSError.connection(
+                        "the walk took no turn while the direct route connected")
                 }
+                if browses.value > 0 { browsedWhileConnecting.increment() }
                 throw TLPinnedTLSError.connection(candidate.host)
             })
+        try check(
+            turnsMissed.value == 0,
+            "the walk took no turn while the direct route connected")
         try check(
             browsedWhileConnecting.value == 0 && browses.value == 1 &&
                 holding.connectedTrustedRoute?.source == .bonjour,
@@ -1127,7 +1159,10 @@ enum RotorFSPeerControlTests {
                     stopEntries.increment()
                     defer { stopExits.increment() }
                     stopRequested.increment()
-                    while !stopped() { Thread.sleep(forTimeInterval: 0.01) }
+                    guard awaitEnded(stopped) else {
+                        throw TLPinnedTLSError.connection(
+                            "the stopped walk never ended the route")
+                    }
                     throw TLPinnedTLSError.connection("the route was ended")
                 })
             throw RotorFSPeerControlTestFailure(
@@ -1136,11 +1171,24 @@ enum RotorFSPeerControlTests {
             guard case .connection(let detail) = error else { throw error }
             try check(
                 detail == "the route was ended",
-                "a stopped walk reports the failure of the route it started")
+                "a stopped walk reported \"\(detail)\" rather than the failure of the route it started")
         }
         try check(
             stopEntries.value >= 1 && stopExits.value == stopEntries.value,
             "a stopped walk ends every route it started")
+    }
+
+    /// Waits until the walk has ended the candidate `stopped` belongs to.
+    /// A candidate learns it was ended only by asking, so it asks every 10
+    /// ms; false if the hang guard passes first.
+    private static func awaitEnded(_ stopped: () -> Bool) -> Bool {
+        let deadline = DispatchTime.now() +
+            .seconds(TLSLoopbackPair.boundSeconds)
+        while !stopped() {
+            guard DispatchTime.now() < deadline else { return false }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return true
     }
 
     private static func testLocalNetworkDenialShortCircuitsRoutes() throws {
@@ -2389,7 +2437,9 @@ enum RotorFSPeerControlTests {
 
     private static func testSuccessfulEmptyCommandOutput() throws {
         try check(
-            RotorFSPeerReadOnlyCommand.output("/usr/bin/true", []) == "",
+            RotorFSPeerReadOnlyCommand.output(
+                "/usr/bin/true", [],
+                timeout: .seconds(TLSLoopbackPair.boundSeconds)) == "",
             "a successful command with no output is not an execution failure")
     }
 

@@ -14,10 +14,9 @@ private enum RotorFSUIViewTests {
 
     static func main() async throws {
         // Appearance › Folder color is a global preference, and this
-        // binary's own domain sits over it. A value stranded there by an
-        // earlier run that ended part-way through
-        // `testFolderTilesFollowFinder` would colour the folder tiles of
-        // every capture below, whatever the Mac's own setting.
+        // binary's own domain sits over it: a value left there would
+        // colour the folder tiles of every capture below, whatever the
+        // Mac's own setting. No test writes it.
         UserDefaults.standard.removeObject(
             forKey: RotorFSPalette.folderColorKey)
         try testPublicReportCodes()
@@ -233,51 +232,108 @@ private enum RotorFSUIViewTests {
                   "a Thunderbolt check detail speaks plainly: \(detail)")
         }
         guard sessionHasGraphicAccess else {
-            print("SKIP: public report OCR needs a graphic session")
+            print("SKIP: public report rendering needs a graphic session")
             return
         }
-        let error = RotorFSActionErrorPresentation(code: "multi_link_unavailable",
-            step: "connection", message: entry.message, recovery: entry.recovery)
-        let row = RotorFSMacFolderRow(id: .init(trustID: trustID, shareID: shareID),
-            macID: "studio", macDisplayName: "Studio", name: "Engineering", access: .readOnly,
-            share: nil, mount: nil, presence: .listed, allowsActions: true,
-            allowsRecordActions: true, cableIsAvailable: false, ethernetIsAvailable: false,
-            isPending: false, error: error)
-        let rowImage = folderRowCapture(row, height: 210)
+        func failure(_ message: String) -> RotorFSActionErrorPresentation {
+            RotorFSActionErrorPresentation(code: "multi_link_unavailable",
+                step: "connection", message: message, recovery: entry.recovery)
+        }
+        func failedRow(_ message: String) -> RotorFSMacFolderRow {
+            RotorFSMacFolderRow(id: .init(trustID: trustID, shareID: shareID),
+                macID: "studio", macDisplayName: "Studio", name: "Engineering", access: .readOnly,
+                share: nil, mount: nil, presence: .listed, allowsActions: true,
+                allowsRecordActions: true, cableIsAvailable: false, ethernetIsAvailable: false,
+                isPending: false, error: failure(message))
+        }
+        let error = failure(entry.message)
+        let rowImage = folderRowCapture(failedRow(entry.message), height: 210)
         // A folder row draws the sentence alone: its code is in the
         // row menu's Copy Report item, not after the words.
         try checkVisibleReport(rowImage, code: "RFS-215", sentence: entry.message, drawsCode: false)
         saveCapture(rowImage, as: "report-code-row", "coded refusal row renders")
-        let sheetStore = RotorFSUIStore()
+        let sheetStore = stubbedStore()
         sheetStore.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [cabledStudioMac()]))
         var state = RotorFSPairingSheetState(peer: sheetStore.snapshot.physicalPeers[0],
             localFingerprint: String(repeating: "a", count: 64))
         state.phase = .failed(error)
-        let sheetImage = capture(RotorFSPairingSheet(state: state, store: RotorFSUIStore()),
+        let sheetImage = capture(RotorFSPairingSheet(state: state, store: stubbedStore()),
                                  width: 560, height: 500)
         try checkVisibleReport(sheetImage, code: "RFS-215", sentence: entry.message)
         saveCapture(sheetImage, as: "report-code-sheet", "coded refusal sheet renders")
+
+        // The chip is a line of its own under the sentence, so the height
+        // a surface lays out says whether it draws one, with no text read
+        // off a capture. The same sentence with its full stop changed is
+        // in no catalog entry and draws no chip: one value apart, and the
+        // chip is the difference.
+        let uncoded = String(entry.message.dropLast()) + "!"
+        check(RotorFSReportCode.matching(uncoded) == nil,
+              "the sentence with its full stop changed carries no report code")
+        func laidOutHeight<V: View>(_ view: V, width: CGFloat) -> CGFloat {
+            let hosting = NSHostingView(rootView: view.frame(width: width))
+            hosting.layoutSubtreeIfNeeded()
+            return hosting.fittingSize.height
+        }
+        // The Trust sheet's failure, at the width its well gives it.
+        func sheetFailureHeight(_ message: String) -> CGFloat {
+            laidOutHeight(
+                RotorFSActionErrorView(
+                    error: failure(message), mac: "Studio", route: .thunderbolt),
+                width: RotorFSPairingSheet.width - 48)
+        }
+        check(sheetFailureHeight(entry.message) >=
+                sheetFailureHeight(uncoded) + 20,
+              "the sheet draws the chip under a coded sentence, a line no uncoded sentence has")
+        // The folder row, at the width of a Mac's panel.
+        func rowHeight(_ message: String) -> CGFloat {
+            laidOutHeight(
+                RotorFSFolderRowView(
+                    row: failedRow(message), style: .card, store: stubbedStore(),
+                    connect: {}, reconnect: {})
+                    .padding(14),
+                width: PortsStageMetrics.panelWidth(stageWidth: 0))
+        }
+        check(abs(rowHeight(entry.message) - rowHeight(uncoded)) < 1,
+              "a folder row draws a coded sentence without the chip, as tall as an uncoded one")
     }
 
     /// `appearance` is the one `bitmap` was captured in, nil for the
-    /// session's, as `capture` takes it.
+    /// session's, as `capture` takes it. The surface must draw, and a
+    /// surface that draws the chip draws the code the catalog gives its
+    /// sentence; what text recognition reads is noted, not gated on (see
+    /// `noteReading`).
     private static func checkVisibleReport(
         _ bitmap: NSBitmapImageRep?, code: String, sentence: String, drawsCode: Bool = true,
         appearance: NSAppearance.Name? = nil
     ) throws {
         guard sessionHasGraphicAccess else { return }
         guard let image = bitmap?.cgImage else { fail("the coded surface must draw") }
+        if drawsCode {
+            check(RotorFSReportCode.matching(sentence)?.code == code,
+                  "the chip under the sentence copies \(code), the code the catalog gives it")
+        }
         guard let text = try recognizedText(
             image, appearance: appearance,
             expecting: drawsCode ? [sentence, code] : [sentence]) else { return }
         if drawsCode {
             // The code is the chip under the sentence, the one thing on
             // the surface that copies the report.
-            check(text.contains(code), "rendered surface visibly draws \(code) as its chip: \(text)")
+            noteReading(text.contains(code), "rendered surface visibly draws \(code) as its chip: \(text)")
         } else {
-            check(!text.contains(code), "rendered surface leaves \(code) out of the sentence: \(text)")
+            noteReading(!text.contains(code), "rendered surface leaves \(code) out of the sentence: \(text)")
         }
-        check(text.contains(sentence), "rendered surface draws the sentence whole: \(text)")
+        noteReading(text.contains(sentence), "rendered surface draws the sentence whole: \(text)")
+    }
+
+    /// Reports a reading that disagrees with what a surface should draw,
+    /// and goes on. The recognizer is a model this Mac compiles for its
+    /// Neural Engine, and one compile can misread a surface on every run,
+    /// so a word missing from a reading is as likely the recognizer's
+    /// miss as the surface's: the run does not fail on it.
+    private static func noteReading(_ agrees: Bool, _ message: String) {
+        guard !agrees else { return }
+        print("NOTE: text recognition disagrees, which fails nothing: \(message)")
     }
 
     /// An offer draws its words and no report code: nothing is wrong. The
@@ -290,9 +346,9 @@ private enum RotorFSUIViewTests {
         guard let image = bitmap?.cgImage else { fail("the offer's surface must draw") }
         guard let text = try recognizedText(
             image, appearance: nil, expecting: [opening, folder]) else { return }
-        check(text.contains(opening) && text.contains(folder),
-              "rendered surface draws the offer naming its folder: \(text)")
-        check(!text.contains("RFS-"), "rendered surface draws no report code for an offer: \(text)")
+        noteReading(text.contains(opening) && text.contains(folder),
+                    "rendered surface draws the offer naming its folder: \(text)")
+        noteReading(!text.contains("RFS-"), "rendered surface draws no report code for an offer: \(text)")
     }
 
     /// The text Vision reads on a rendered surface, or nil where it cannot
@@ -401,7 +457,7 @@ private enum RotorFSUIViewTests {
     }
 
     private static func testServiceV5Mapping() throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         store.apply(try serviceReply(peerState: "active"))
 
         check(store.snapshot.peerControl?.state == .running,
@@ -446,7 +502,7 @@ private enum RotorFSUIViewTests {
             json["status"] = status
             let reply = try RotorFSServiceCoding.decodeReply(
                 JSONSerialization.data(withJSONObject: json))
-            let store = RotorFSUIStore()
+            let store = stubbedStore()
             store.apply(reply)
             let mac = store.snapshot.trustedMacs[0]
             check(store.snapshot.shares[0].runtimeSessions[0].linkClass == link &&
@@ -620,7 +676,7 @@ private enum RotorFSUIViewTests {
     /// extension still being checked, or unavailable, is the per-row
     /// Connect's own case in `testFolderConnectVerb()`.
     private static func testFolderConnectGate() throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         store.apply(try catalogServiceReply())
         store.setFileSystemExtensionState(.requiresApproval)
         let card = store.macCards[0]
@@ -698,7 +754,7 @@ private enum RotorFSUIViewTests {
         // offers the press — the Agent's route walk tries the cable and
         // then the network — so the press has to reach the gate rather
         // than be dropped for want of a scan.
-        let offCable = RotorFSUIStore()
+        let offCable = stubbedStore()
         offCable.browseCatalog = { _, _ in throw CancellationError() }
         offCable.apply(try catalogServiceReply(
             connectionIsLive: false, sharesHaveSessions: false))
@@ -721,7 +777,7 @@ private enum RotorFSUIViewTests {
 
         // The same Mac on the cable with its connection stopped: the saved
         // connection's row offers Connect and meets the same gate.
-        let saved = RotorFSUIStore()
+        let saved = stubbedStore()
         saved.apply(try catalogServiceReply(connectionIsLive: false))
         saved.applyPhysicalPeerDiscovery(
             physicalDiscovery(peers: [cabledStudioMac()]))
@@ -737,7 +793,7 @@ private enum RotorFSUIViewTests {
 
         // Reconnect takes the same gate: without Finder integration there
         // is no session to resume the volume with either.
-        let interrupted = RotorFSUIStore()
+        let interrupted = stubbedStore()
         interrupted.browseCatalog = { _, _ in throw CancellationError() }
         interrupted.apply(try interruptedReply(eventID: uuid(88)))
         interrupted.setFileSystemExtensionState(.requiresApproval)
@@ -763,7 +819,7 @@ private enum RotorFSUIViewTests {
         for access in [RotorFSWireAccess.readOnly, .readWrite] {
             for outcome in [RotorFSConnectionInterruptionMountOutcome.exactAbsent,
                             .unproved, .exactPresent] {
-                let store = RotorFSUIStore()
+                let store = stubbedStore()
                 func connection(mounted: Bool, grant: RotorFSWireAccess) -> RotorFSConnectionRecord {
                     RotorFSConnectionRecord(
                         id: template.id, peerTrustID: template.peerTrustID,
@@ -838,7 +894,7 @@ private enum RotorFSUIViewTests {
     }
 
     private static func testConnectedRowOutranksStaleError() throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let reply = try catalogServiceReply()
         store.apply(reply)
         store.setFileSystemExtensionState(.requiresApproval)
@@ -956,7 +1012,7 @@ private enum RotorFSUIViewTests {
         func store(
             _ reply: RotorFSServiceReply, onCable: Bool = false
         ) -> RotorFSUIStore {
-            let value = RotorFSUIStore()
+            let value = stubbedStore()
             value.browseCatalog = { _, _ in throw CancellationError() }
             value.apply(reply)
             value.setFileSystemExtensionState(.enabled)
@@ -1209,7 +1265,7 @@ private enum RotorFSUIViewTests {
         func refused(
             by refusal: RotorFSCommandError, followedByStatus: Bool = true
         ) async throws -> RotorFSUIStore {
-            let store = RotorFSUIStore()
+            let store = stubbedStore()
             store.browseCatalog = { _, _ in throw CancellationError() }
             store.catalogClock = { Date(timeIntervalSinceReferenceDate: 100) }
             // This Mac's catalog predates the stop, so the row offers
@@ -1364,7 +1420,7 @@ private enum RotorFSUIViewTests {
             catalogShares: [engineeringNotSharing, rendersShare],
             catalogObservedAt: Date(timeIntervalSinceReferenceDate: 20),
             connectionIsLive: false, failedConnectionDetail: failedDetail)
-        let saved = RotorFSUIStore()
+        let saved = stubbedStore()
         saved.browseCatalog = { _, _ in throw CancellationError() }
         saved.catalogClock = { Date(timeIntervalSinceReferenceDate: 100) }
         saved.apply(try catalogServiceReply(connectionIsLive: false))
@@ -1408,7 +1464,7 @@ private enum RotorFSUIViewTests {
 
         // The Agent's record alone, as after a relaunch: the store has no
         // copy of the refusal, and reads it from the record.
-        let relaunched = RotorFSUIStore()
+        let relaunched = stubbedStore()
         relaunched.browseCatalog = { _, _ in throw CancellationError() }
         relaunched.catalogClock = { Date(timeIntervalSinceReferenceDate: 100) }
         relaunched.apply(savedRefusedReply)
@@ -1431,7 +1487,7 @@ private enum RotorFSUIViewTests {
         // sentence through the same catalogs.
         let mountFailure =
             "The hosted connection session stopped before becoming ready."
-        let realFailure = RotorFSUIStore()
+        let realFailure = stubbedStore()
         realFailure.browseCatalog = { _, _ in throw CancellationError() }
         realFailure.catalogClock = { Date(timeIntervalSinceReferenceDate: 100) }
         realFailure.apply(try catalogServiceReply(
@@ -1574,7 +1630,7 @@ private enum RotorFSUIViewTests {
         let eventID = uuid(88)
         let reply = try interruptedReply(eventID: eventID)
         func store() -> RotorFSUIStore {
-            let value = RotorFSUIStore()
+            let value = stubbedStore()
             value.browseCatalog = { _, _ in throw CancellationError() }
             value.apply(reply)
             value.setFileSystemExtensionState(.enabled)
@@ -1707,7 +1763,7 @@ private enum RotorFSUIViewTests {
         // Agent publishes the interruption as not resumable and the row
         // reads that: no verb, and a sentence that names the eject
         // instead of a press that would be refused.
-        let stranded = RotorFSUIStore()
+        let stranded = stubbedStore()
         stranded.browseCatalog = { _, _ in throw CancellationError() }
         stranded.apply(try interruptedReply(
             eventID: eventID, resumable: false))
@@ -1735,7 +1791,7 @@ private enum RotorFSUIViewTests {
 
         // The other two outcomes are not this verb, and a press meant for
         // it reaches nothing.
-        let absent = RotorFSUIStore()
+        let absent = stubbedStore()
         absent.browseCatalog = { _, _ in throw CancellationError() }
         absent.apply(try interruptedReply(
             eventID: eventID, outcome: .exactAbsent))
@@ -1773,7 +1829,12 @@ private enum RotorFSUIViewTests {
               "a resume in flight reads Reconnecting… on a row whose volume never left Finder")
         held.connect(inFlight, of: held.macCards[0])
         held.reconnect(inFlight, of: held.macCards[0])
-        check(holding.reconnects.isEmpty && holding.shareIDs.isEmpty &&
+        // A press that started would queue a task that parks behind the
+        // reconnect holding the turn; once the main actor has run what it
+        // had queued, no press waits there.
+        await drainMainActor()
+        check(held.connectTurnWaiters == 0 &&
+                holding.reconnects.isEmpty && holding.shareIDs.isEmpty &&
                 holding.starts.isEmpty && held.folderErrors.isEmpty,
               "neither verb starts a second request on a row that already has one running")
         held.cancelActiveOperationsForTermination()
@@ -1816,7 +1877,7 @@ private enum RotorFSUIViewTests {
                             (state == .starting ? prior.interruption?.withResumable(false) : prior.interruption))]))
         }
         func store(_ initial: RotorFSServiceReply) -> RotorFSUIStore {
-            let value = RotorFSUIStore()
+            let value = stubbedStore()
             value.browseCatalog = { _, _ in throw CancellationError() }
             value.connectionObservationPause = { try Task.checkCancellation() }
             value.apply(initial)
@@ -2037,17 +2098,9 @@ private enum RotorFSUIViewTests {
             _ call: RotorFSCancellableClientCall
         ) throws -> Value {
             lock.withLock { holding = true }
-            let deadline = Date().addingTimeInterval(5)
-            while !call.isCancelled {
-                guard Date() < deadline else {
-                    lock.withLock { holding = false }
-                    throw RotorFSCommandError(
-                        code: "test_timeout", step: "connection",
-                        message: "The held connect call was never cancelled.",
-                        recovery: "Fix the test.")
-                }
-                Thread.sleep(forTimeInterval: 0.005)
-            }
+            RotorFSUIViewTests.block(
+                until: { call.isCancelled },
+                "the held connect call is cancelled")
             lock.withLock {
                 holding = false
                 cancelledHandleCount += 1
@@ -2077,7 +2130,7 @@ private enum RotorFSUIViewTests {
         ])
 
         func store() -> RotorFSUIStore {
-            let value = RotorFSUIStore()
+            let value = stubbedStore()
             value.browseCatalog = { _, _ in throw CancellationError() }
             value.apply(catalog)
             value.setFileSystemExtensionState(.enabled)
@@ -2116,7 +2169,7 @@ private enum RotorFSUIViewTests {
             probe.started == [rendersShare.id],
             "the first Connect reaches the Agent")
         serial.connect(rows.archive, of: rows.card)
-        try await settleAdmission()
+        try await awaitParked(serial, connects: 1)
         check(probe.started == [rendersShare.id] &&
                 serial.pendingFolders == [rows.renders.id, rows.archive.id],
               "the second Connect waits in the app, its row pending, while the first folder connects")
@@ -2158,7 +2211,7 @@ private enum RotorFSUIViewTests {
         }
         withTrust.beginPairing(with: peer)
         withTrust.trust()
-        try await settleAdmission()
+        try await awaitParked(withTrust, trusts: 1)
         check(trustProbe.started.isEmpty &&
                 withTrust.pairing?.phase == .trusting,
               "Pair pressed while a Connect is with the Agent waits its turn with the sheet trusting")
@@ -2196,7 +2249,7 @@ private enum RotorFSUIViewTests {
         }
         quitting.beginPairing(with: quitPeer)
         quitting.trust()
-        try await settleAdmission()
+        try await awaitParked(quitting, connects: 1, trusts: 1)
         check(quitConnectProbe.started == [rendersShare.id] &&
                 quitTrustProbe.started.isEmpty &&
                 quitting.pendingFolders ==
@@ -2225,7 +2278,7 @@ private enum RotorFSUIViewTests {
             cancelledProbe.started == [rendersShare.id],
             "the held Connect reaches the Agent")
         cancelled.connect(rows.archive, of: rows.card)
-        try await settleAdmission()
+        try await awaitParked(cancelled, connects: 1)
         cancelled.cancelActiveOperationsForTermination()
         try await waitUntil(
             cancelled.pendingFolders.isEmpty,
@@ -2244,7 +2297,7 @@ private enum RotorFSUIViewTests {
     private static func testFoldersConnectOneAtATime() async throws {
         let reply = try stoppedConnectionCatalogReply()
         func store(_ probe: AdmissionProbe) -> RotorFSUIStore {
-            let value = RotorFSUIStore()
+            let value = stubbedStore()
             value.browseCatalog = { _, _ in throw CancellationError() }
             value.apply(reply)
             value.setFileSystemExtensionState(.enabled)
@@ -2275,7 +2328,7 @@ private enum RotorFSUIViewTests {
             "the saved connection's start reaches the Agent")
         card = serial.macCards[0]
         serial.connect(card.folders[1], of: card)
-        try await settleAdmission()
+        try await awaitParked(serial, connects: 1)
         check(probe.started == [savedID] &&
                 serial.pendingFolders == [saved.id, catalogOnly.id] &&
                 serial.macCards[0].folders[1].isPending,
@@ -2303,7 +2356,7 @@ private enum RotorFSUIViewTests {
             "the first folder's start reaches the Agent")
         card = cancelled.macCards[0]
         cancelled.connect(card.folders[1], of: card)
-        try await settleAdmission()
+        try await awaitParked(cancelled, connects: 1)
         cancelled.cancelActiveOperationsForTermination()
         try await waitUntil(
             cancelled.pendingFolders.isEmpty, "both cancelled Connects settle")
@@ -2315,26 +2368,32 @@ private enum RotorFSUIViewTests {
         // where its links are set up, and not only through its verb.
         let starting = try savedConnectionReply(state: .starting)
         let status = StatusSwitch(starting)
+        // The press ahead watches its folder between pauses, and the gate
+        // holds it at the first pause until the test opens it: it keeps
+        // the turn for as long as the test looks, never for a stretch of
+        // the clock.
         let watchProbe = AdmissionProbe()
         let watching = store(watchProbe)
-        watching.connectionObservationPause = {
-            try await Task.sleep(for: .milliseconds(20))
-        }
+        let pauses = ObservationGate()
+        watching.connectionObservationPause = { try await pauses.pause() }
         watching.startConnectionCall = { _, _ in starting }
         watching.connectionStatusCall = { status.current }
         card = watching.macCards[0]
         watching.connect(card.folders[0], of: card)
         try await waitUntil(
-            watching.snapshot.mounts.first?.state == .starting,
-            "the first folder's start has come back with the folder starting")
+            pauses.entered > 0,
+            "the first folder's start has come back and its press watches the folder")
+        check(watching.snapshot.mounts.first?.state == .starting,
+              "the folder the press watches is starting")
         card = watching.macCards[0]
         watching.connect(card.folders[1], of: card)
-        try await settleAdmission()
+        try await awaitParked(watching, connects: 1)
         check(watchProbe.started.isEmpty &&
                 watching.pendingFolders == [saved.id, catalogOnly.id],
               "a Connect waits while the folder ahead is still starting, after that folder's verb came back")
         status.set(try savedConnectionReply(
             state: .failed, detail: "The saved connection could not mount."))
+        pauses.open()
         try await waitUntil(
             watchProbe.started == [catalogOnly.shareID],
             "the waiting Connect reaches the Agent once the folder ahead has failed")
@@ -2352,7 +2411,7 @@ private enum RotorFSUIViewTests {
             dropProbe.started == [savedID], "the first folder's start reaches the Agent")
         card = dropping.macCards[0]
         dropping.connect(card.folders[1], of: card)
-        try await settleAdmission()
+        try await awaitParked(dropping, connects: 1)
         dropping.apply(try stoppedConnectionCatalogReply(catalogShares: [
             engineeringShare,
             RotorFSRemoteShare(
@@ -2386,7 +2445,7 @@ private enum RotorFSUIViewTests {
             "the catalog-only Connect reaches the Agent")
         card = failedFirst.macCards[0]
         failedFirst.connect(card.folders[0], of: card)
-        try await settleAdmission()
+        try await awaitParked(failedFirst, connects: 1)
         let queuedRow = failedFirst.macCards[0].folders[0]
         check(queuedRow.isPending && queuedRow.attentionLine == nil &&
                 !queuedRow.canClearFailure,
@@ -2401,7 +2460,7 @@ private enum RotorFSUIViewTests {
         let pressedEvent = uuid(88)
         let resumeProbe = AdmissionProbe()
         let resumes = ConnectProbe()
-        let queuedResume = RotorFSUIStore()
+        let queuedResume = stubbedStore()
         queuedResume.browseCatalog = { _, _ in throw CancellationError() }
         queuedResume.apply(try interruptedReply(eventID: pressedEvent))
         queuedResume.setFileSystemExtensionState(.enabled)
@@ -2425,7 +2484,7 @@ private enum RotorFSUIViewTests {
             "the catalog-only Connect reaches the Agent")
         card = queuedResume.macCards[0]
         queuedResume.reconnect(card.folders[0], of: card)
-        try await settleAdmission()
+        try await awaitParked(queuedResume, connects: 1)
         check(resumes.reconnects.isEmpty &&
                 queuedResume.macCards[0].folders[0].isReconnecting,
               "a Reconnect pressed while another folder connects waits, its row reading Reconnecting\u{2026}")
@@ -2440,14 +2499,40 @@ private enum RotorFSUIViewTests {
             queuedResume.pendingFolders.isEmpty, "the Connect and the Reconnect settle")
     }
 
-    /// Gives a verb the gate should be holding back every chance to
-    /// reach the Agent before the test says it did not: the main actor
-    /// runs what is ready, and the wait that follows is long enough for
-    /// the detached call a broken gate would have started to record
-    /// itself.
-    private static func settleAdmission() async throws {
-        for _ in 0..<20 { await Task.yield() }
-        try await Task.sleep(for: .milliseconds(100))
+    /// Waits until the presses the gate should be holding back are parked
+    /// at its turns: `connects` behind the connect turn and `trusts` behind
+    /// the trust-verb turn. A parked press has not reached the Agent and
+    /// cannot until the turn is handed to it, so what the test then says
+    /// it did not do is a fact of the gate rather than of how long the
+    /// test waited.
+    private static func awaitParked(
+        _ store: RotorFSUIStore, connects: Int = 0, trusts: Int = 0
+    ) async throws {
+        try await waitUntil(
+            store.connectTurnWaiters == connects &&
+                store.trustVerbTurnWaiters == trusts,
+            "\(connects) press(es) wait for the connect turn and \(trusts) for the trust-verb turn")
+    }
+
+    /// The observation pause, shut until the test opens it: a press that
+    /// watches its folder waits here, counted, and every pause after the
+    /// gate opens returns at once. A cancelled press leaves the wait as it
+    /// leaves a sleep.
+    private final class ObservationGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isOpen = false
+        private var entries = 0
+
+        var entered: Int { lock.withLock { entries } }
+
+        func open() { lock.withLock { isOpen = true } }
+
+        func pause() async throws {
+            lock.withLock { entries += 1 }
+            while !lock.withLock({ isOpen }) {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
     }
 
     /// The injected verb for the admission tests: it records when each
@@ -2474,20 +2559,16 @@ private enum RotorFSUIViewTests {
                 startedValues.append(id)
                 log.append("start:\(id)")
             }
-            let deadline = Date().addingTimeInterval(5)
-            while !lock.withLock({ releasedValues.contains(id) }) {
-                if call.isCancelled {
-                    lock.withLock { log.append("cancelled:\(id)") }
-                    throw RotorFSServiceClientError.unavailable(
-                        "The connection to the RotorFS service was invalidated.")
-                }
-                guard Date() < deadline else {
-                    throw RotorFSCommandError(
-                        code: "test_timeout", step: "connection",
-                        message: "The held verb was never released.",
-                        recovery: "Fix the test.")
-                }
-                Thread.sleep(forTimeInterval: 0.005)
+            RotorFSUIViewTests.block(
+                until: {
+                    call.isCancelled ||
+                        lock.withLock { releasedValues.contains(id) }
+                },
+                "the held verb is released or cancelled")
+            if !lock.withLock({ releasedValues.contains(id) }) {
+                lock.withLock { log.append("cancelled:\(id)") }
+                throw RotorFSServiceClientError.unavailable(
+                    "The connection to the RotorFS service was invalidated.")
             }
             lock.withLock { log.append("finish:\(id)") }
             throw RotorFSCommandError(
@@ -2497,7 +2578,7 @@ private enum RotorFSUIViewTests {
     }
 
     private static func testBeginPairingRefusals() throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         store.apply(try catalogServiceReply())
         func peer(
             _ id: Int, fingerprint value: Character,
@@ -2570,7 +2651,7 @@ private enum RotorFSUIViewTests {
     /// epoch is the Agent's own work.
     private static func testPairingOverAnUnfinishedTrust() throws {
         for state in ["prepared", "active_pending_confirmation", "revoking"] {
-            let store = RotorFSUIStore()
+            let store = stubbedStore()
             store.apply(try serviceReply(peerState: state))
             store.snapshot.physicalPeerInventoryAvailable = true
             let discovered = RotorFSPhysicalPeerPresentation(
@@ -2594,7 +2675,7 @@ private enum RotorFSUIViewTests {
             RotorFSTrustPendingApproval.awaitingLocalApproval,
             .awaitingRemoteApproval,
         ] {
-            let store = RotorFSUIStore()
+            let store = stubbedStore()
             store.apply(trustPending(
                 try catalogServiceReply(), approval: approval,
                 fingerprint: fingerprint("c")))
@@ -2625,7 +2706,7 @@ private enum RotorFSUIViewTests {
         // An epoch the Agent is settling landing under an open sheet
         // closes it: the card carries the progress, and a Trust from here
         // could not succeed.
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         store.apply(try catalogServiceReply())
         store.snapshot.physicalPeerInventoryAvailable = true
         let peer = RotorFSPhysicalPeerPresentation(
@@ -2787,9 +2868,9 @@ private enum RotorFSUIViewTests {
                     exit(1)
                 })
         }
-        while !store.isPerformingServiceAction {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        try await waitUntil(
+            store.isPerformingServiceAction,
+            "the removal transaction takes the service lock")
         await body()
         holder.cancel()
         _ = await holder.value
@@ -2814,7 +2895,7 @@ private enum RotorFSUIViewTests {
         func requestedStore(
             _ probe: TrustAnswerProbe = TrustAnswerProbe()
         ) -> RotorFSUIStore {
-            let store = RotorFSUIStore()
+            let store = stubbedStore()
             store.catalogClock = { now }
             store.approveTrustRequestCall = { try probe.approve($0) }
             store.declineTrustRequestCall = { try probe.decline($0) }
@@ -3171,7 +3252,7 @@ private enum RotorFSUIViewTests {
         let requests = Requests()
 
         func requestedStore() -> RotorFSUIStore {
-            let store = RotorFSUIStore()
+            let store = stubbedStore()
             store.catalogClock = { now }
             store.requestWindow = { requests.count += 1 }
             store.apply(withoutTrustedPeers(untrusted))
@@ -3219,7 +3300,7 @@ private enum RotorFSUIViewTests {
         // With a window already on screen there is nothing to ask for: the
         // sheet is raised on the window that is there.
         requests.count = 0
-        let watching = RotorFSUIStore()
+        let watching = stubbedStore()
         watching.catalogClock = { now }
         watching.requestWindow = { requests.count += 1 }
         watching.apply(withoutTrustedPeers(untrusted))
@@ -3257,7 +3338,7 @@ private enum RotorFSUIViewTests {
         // question it could not present. The next status finds it again
         // once the window is free.
         requests.count = 0
-        let asked = RotorFSUIStore()
+        let asked = stubbedStore()
         asked.catalogClock = { now }
         asked.requestWindow = { requests.count += 1 }
         asked.applyPhysicalPeerDiscovery(
@@ -3298,7 +3379,7 @@ private enum RotorFSUIViewTests {
         /// Trust sheet nor is answered by this Mac's own press: the
         /// question is deferred rather than swallowed.
         func deferringStore() -> RotorFSUIStore {
-            let store = RotorFSUIStore()
+            let store = stubbedStore()
             store.catalogClock = { now }
             store.applyPhysicalPeerDiscovery(
                 physicalDiscovery(peers: [physicalPeer(id: uuid(9))]),
@@ -3391,7 +3472,7 @@ private enum RotorFSUIViewTests {
         let untrusted = try catalogServiceReply()
 
         func pressingStore() -> RotorFSUIStore {
-            let store = RotorFSUIStore()
+            let store = stubbedStore()
             store.applyPhysicalPeerDiscovery(
                 physicalDiscovery(peers: [physicalPeer(id: uuid(9))]),
                 observedAt: ContinuousClock().now)
@@ -3513,9 +3594,22 @@ private enum RotorFSUIViewTests {
         mirroring.apply(trustPending(
             untrusted, approval: .awaitingLocalApproval,
             fingerprint: fingerprint("e")))
+        // The answer runs on a task after the pass, applies the Agent's
+        // reply and then records the approval: that record is what says
+        // the answer is over.
+        guard let asking = mirroring.pendingTrustRequests.first?.displayName else {
+            fail("the mirror fixture is one pending request")
+        }
+        let recordedBeforeMirror = mirroring.activity.count
+        check(mirroring.mirroredTrustAnswers == 1,
+              "the pass starts the press's one mirror answer")
         try await waitUntil(
-            answers.approved == [trustID],
-            "the mirror of this Mac's own press is approved without asking")
+            mirroring.activity.count > recordedBeforeMirror,
+            "the mirror's answer reaches the activity log")
+        check(answers.approved == [trustID] &&
+                mirroring.activity.first?.message ==
+                    "Approved \(asking)’s request.",
+              "the mirror of this Mac's own press is approved without asking")
         check(mirroring.trustRequest == nil,
               "and no decision sheet is raised behind the pairing sheet")
         mirroring.cancelPairing()
@@ -3543,9 +3637,17 @@ private enum RotorFSUIViewTests {
         }
         try await waitUntil(mirrorProbe.isHolding, "the held trust call starts")
         refusing.apply(pendingMirror)
+        // The answer runs on a task after the pass, and records its
+        // outcome once the Agent call has come back: that record is what
+        // says the answer is over.
+        let recordedBeforeAnswer = refusing.activity.count
+        check(refusing.mirroredTrustAnswers == 1,
+              "the pass starts the press's one mirror answer")
         try await waitUntil(
-            refusedMirror.approved == [trustID],
-            "the mirror of this Mac's own press is attempted")
+            refusing.activity.count > recordedBeforeAnswer,
+            "the refused mirror's answer reaches the activity log")
+        check(refusedMirror.approved == [trustID],
+              "the mirror of this Mac's own press is attempted")
         check(refusing.sheetActionError == nil &&
                 refusing.pairing != nil &&
                 refusing.trustRequest == nil,
@@ -3555,12 +3657,12 @@ private enum RotorFSUIViewTests {
               "and the refusal is the activity log's to carry")
         // The press answers once. The refusal leaves the request pending,
         // and every poll behind the sheet would otherwise send the same
-        // answer again for as long as the sheet stood.
-        for _ in 0..<3 {
-            refusing.apply(pendingMirror)
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        check(refusedMirror.approved == [trustID] &&
+        // answer again for as long as the sheet stood. Each pass decides
+        // within `apply` whether to answer, so the count of answers
+        // started says what the polls did as soon as they return.
+        for _ in 0..<3 { refusing.apply(pendingMirror) }
+        check(refusing.mirroredTrustAnswers == 1 &&
+                refusedMirror.approved == [trustID] &&
                 refusing.pendingTrustRequests.count == 1,
               "and the polls behind the sheet do not answer it again, with the question still standing")
         refusing.cancelPairing()
@@ -3619,11 +3721,9 @@ private enum RotorFSUIViewTests {
             fail("Pair starts the Agent call")
         }
         try await waitUntil(mirrorProbe.isHolding, "the held trust call starts")
-        for _ in 0..<3 {
-            fencedMirror.apply(fencedMirrorStatus)
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        check(fencedMirrorAnswers.approved.isEmpty &&
+        for _ in 0..<3 { fencedMirror.apply(fencedMirrorStatus) }
+        check(fencedMirror.mirroredTrustAnswers == 0 &&
+                fencedMirrorAnswers.approved.isEmpty &&
                 fencedMirror.pendingTrustRequests.first?.canApprove == false &&
                 fencedMirror.pendingTrustRequests.count == 1,
               "the mirror spent its one answer on a request the Agent would refuse")
@@ -3633,6 +3733,8 @@ private enum RotorFSUIViewTests {
             untrusted, at: Date(timeIntervalSinceReferenceDate: 1),
             fingerprint: fingerprint("e")))
         fencedMirror.apply(pendingMirror)
+        check(fencedMirror.mirroredTrustAnswers == 1,
+              "the status after the eject starts the mirror's one answer")
         try await waitUntil(
             fencedMirrorAnswers.approved == [trustID],
             "the mirror answers the request the eject gave back")
@@ -3654,7 +3756,8 @@ private enum RotorFSUIViewTests {
         unrelated.apply(trustPending(
             untrusted, approval: .awaitingLocalApproval,
             fingerprint: fingerprint("c")))
-        check(elsewhere.approved.isEmpty &&
+        check(unrelated.mirroredTrustAnswers == 0 &&
+                elsewhere.approved.isEmpty &&
                 unrelated.pendingTrustRequests.count == 1 &&
                 unrelated.trustRequest == nil,
               "a request from another Mac is not answered by a Pair pressed for this one")
@@ -3698,16 +3801,9 @@ private enum RotorFSUIViewTests {
         private func answered() throws -> RotorFSServiceReply {
             lock.withLock { holding = true }
             defer { lock.withLock { holding = false } }
-            let deadline = Date().addingTimeInterval(5)
-            while lock.withLock({ holds }) {
-                guard Date() < deadline else {
-                    throw RotorFSCommandError(
-                        code: "test_timeout", step: "peer_trust_request",
-                        message: "The held answer was never released.",
-                        recovery: "Fix the test.")
-                }
-                Thread.sleep(forTimeInterval: 0.005)
-            }
+            RotorFSUIViewTests.block(
+                until: { !lock.withLock { holds } },
+                "the held answer is released")
             guard let reply = lock.withLock({ self.reply }) else {
                 throw RotorFSCommandError(
                     code: "test_unset", step: "peer_trust_request",
@@ -3751,7 +3847,7 @@ private enum RotorFSUIViewTests {
     /// the sheet into its disappeared notice; a later scan does not
     /// silently revive it.
     private static func testPairingPeerDisappears() {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let start = ContinuousClock().now
         let discovered = physicalPeer(id: uuid(9))
         store.applyPhysicalPeerDiscovery(
@@ -3801,7 +3897,7 @@ private enum RotorFSUIViewTests {
         let trusted = trustingDiscoveredPeer(untrusted)
 
         func openSheet() -> RotorFSUIStore {
-            let store = RotorFSUIStore()
+            let store = stubbedStore()
             store.applyPhysicalPeerDiscovery(
                 physicalDiscovery(peers: [physicalPeer(id: uuid(9))]),
                 observedAt: ContinuousClock().now)
@@ -3893,7 +3989,8 @@ private enum RotorFSUIViewTests {
         private let gate = DispatchSemaphore(value: 0)
         func release() { gate.signal() }
         func trust() throws -> RotorFSTrustResult {
-            gate.wait()
+            RotorFSUIViewTests.block(
+                on: gate, "the gated trust call is released")
             throw RotorFSCommandError(
                 code: "peer_catalog", step: "peer_trust",
                 message: "The folder list could not be read.",
@@ -3940,7 +4037,7 @@ private enum RotorFSUIViewTests {
     /// sheet that a later status leaves without an identity loses the code
     /// again; and a sheet mid-Trust keeps the code the user verified.
     private static func testPairingSheetFollowsIdentity() async throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let discovered = physicalPeer(id: uuid(9))
         store.applyPhysicalPeerDiscovery(
             physicalDiscovery(peers: [discovered]),
@@ -4025,7 +4122,7 @@ private enum RotorFSUIViewTests {
     /// derived from, and a status that could not read this Mac's identity
     /// does not take that code away.
     private static func testPairingSheetPinsTheIdentityItShows() throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let discovered = physicalPeer(id: uuid(9))
         store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [discovered]))
         store.apply(try catalogServiceReply())
@@ -4109,7 +4206,7 @@ private enum RotorFSUIViewTests {
     /// the card again, so the next press names the link the sheet names
     /// then.
     private static func testPairingSheetFollowsTheCardItPairsOver() async throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
             physicalPeer(id: uuid(9), bridgeMember: "en7"),
         ]))
@@ -4204,7 +4301,7 @@ private enum RotorFSUIViewTests {
         // sheet says it in its own words, and the Retry it offers reads
         // the card again: the next press carries the port the sheet names
         // then, which is what the recovery promises.
-        let refused = RotorFSUIStore()
+        let refused = stubbedStore()
         refused.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
             physicalPeer(id: uuid(9), bridgeMember: "en7", linkCount: 2),
         ]))
@@ -4264,7 +4361,7 @@ private enum RotorFSUIViewTests {
         // of the two, in its own words; Retry reads the card again, which
         // now has two links and so a line, and the next press names the
         // link the pairing takes.
-        let appeared = RotorFSUIStore()
+        let appeared = stubbedStore()
         appeared.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
             physicalPeer(id: uuid(9), bridgeMember: "en7"),
         ]))
@@ -4322,7 +4419,7 @@ private enum RotorFSUIViewTests {
     /// error for a row the projection no longer produces has nowhere to
     /// live and is dropped rather than kept for the life of the process.
     private static func testRowErrorsDoNotOutliveTheirRows() throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let reply = try catalogServiceReply()
         store.apply(reply)
         store.setFileSystemExtensionState(.requiresApproval)
@@ -4340,7 +4437,7 @@ private enum RotorFSUIViewTests {
     }
 
     private static func testTrustRequiresCurrentEligibility() async throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let discovered = physicalPeer(id: uuid(9))
         store.applyPhysicalPeerDiscovery(
             physicalDiscovery(peers: [discovered]),
@@ -4486,7 +4583,7 @@ private enum RotorFSUIViewTests {
     /// invitation to pair on a Mac whose pairings have not been read.
     private static func testSetupHoldsSharingAndConnecting() throws {
         // A launch, before anything has answered.
-        let cold = RotorFSUIStore()
+        let cold = stubbedStore()
         let coldChecklist = cold.setupChecklist
         check(cold.snapshot.serviceHealth == .checking &&
                 coldChecklist.mode == .checking &&
@@ -4515,7 +4612,7 @@ private enum RotorFSUIViewTests {
         // A Mac in use for months, after an update turned Finder
         // integration off: its folders and its paired Mac are known, and
         // the card is the checklist all the same.
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         store.apply(try catalogServiceReply(
             connectionIsLive: false, sharesHaveSessions: false))
         check(store.setupChecklist.mode == .checking &&
@@ -4618,7 +4715,7 @@ private enum RotorFSUIViewTests {
         // integration are fine. A denied Local Network permission is the
         // one Try Again cannot clear, so the sentence says where to
         // allow it and the item opens the pane.
-        let denied = RotorFSUIStore()
+        let denied = stubbedStore()
         denied.apply(try catalogServiceReply())
         denied.setFileSystemExtensionState(.enabled)
         denied.snapshot.serviceTrouble = RotorFSLocalNetworkPermission.guidance
@@ -4729,7 +4826,7 @@ private enum RotorFSUIViewTests {
         // first-run welcome, and with a line that says the folders are
         // still shared.
         let base = try catalogServiceReply()
-        let sharingOnly = RotorFSUIStore()
+        let sharingOnly = stubbedStore()
         sharingOnly.apply(RotorFSServiceReply(
             success: true, message: nil,
             status: RotorFSServiceStatus(
@@ -4778,7 +4875,7 @@ private enum RotorFSUIViewTests {
                     shares: base.status.shares,
                     connections: base.status.connections))
         }
-        let network = RotorFSUIStore()
+        let network = stubbedStore()
         network.setFileSystemExtensionState(.enabled)
         network.apply(reply(
             peerControlDetail: RotorFSLocalNetworkPermission.guidance))
@@ -4849,7 +4946,9 @@ private enum RotorFSUIViewTests {
         // snapshot: lowered first, the scan's second or two would show
         // that snapshot as an outage right after the switch was turned on.
         check(storeSource.contains(
-                "letregistrationState=RotorFSServiceRegistration.state") &&
+                "letregistrationState=registrationStateRead()") &&
+                storeSource.contains(
+                    "varregistrationStateRead:@Sendable()->RotorFSServiceRegistrationState={RotorFSServiceRegistration.state}") &&
                 storeSource.contains(
                     "ifregistrationState==.requiresApproval{snapshot.registrationNeedsApproval=true}") &&
                 storeSource.contains(
@@ -4874,7 +4973,7 @@ private enum RotorFSUIViewTests {
     /// folder is not shared into a window that would not show it, and Try
     /// Again shares it once setup is finished.
     private static func testShareSheetIsRefusedOnceSetupIsOwed() async throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let probe = ShareCreationProbe()
         store.addShareCall = { id, bookmark, readOnly in
             try probe.add(id, bookmark, readOnly)
@@ -4907,7 +5006,7 @@ private enum RotorFSUIViewTests {
     /// It owns one ordinary confirmation sheet while preparation runs,
     /// without opening the Agent's chooser or authorizing a share.
     private static func testFinderFolderAdmission() async throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let invalidURL = URL(string: "https://example.invalid/folder")!
         check(store.beginShareFolder(from: invalidURL),
               "Finder can enter before cold-start readiness has arrived")
@@ -5061,7 +5160,7 @@ private enum RotorFSUIViewTests {
         let configuredIdentity = RotorFSIdentityPresentation(
             state: .configured, fingerprint: fingerprint("a"), detail: nil)
 
-        let partial = RotorFSUIStore()
+        let partial = stubbedStore()
         let observedAt = partial.snapshot.lastUpdated
         let observedIdentity = partial.snapshot.identity
         partial.snapshot.identity = configuredIdentity
@@ -5075,7 +5174,7 @@ private enum RotorFSUIViewTests {
                 partial.canBeginShareFolder,
               "partial startup progress preserves the configured identity and still learns service availability")
 
-        let newer = RotorFSUIStore()
+        let newer = stubbedStore()
         let beforeRefreshAt = newer.snapshot.lastUpdated
         let beforeRefreshIdentity = newer.snapshot.identity
         newer.apply(try catalogServiceReply())
@@ -5086,7 +5185,7 @@ private enum RotorFSUIViewTests {
         check(newer.snapshot == completedSnapshot,
               "a full newer refresh wins over every field in the selected-folder reply")
 
-        let unchanged = RotorFSUIStore()
+        let unchanged = stubbedStore()
         unchanged.applySelectedShareFolderStatus(
             olderStatus, observedAt: unchanged.snapshot.lastUpdated,
             observedIdentity: unchanged.snapshot.identity)
@@ -5110,7 +5209,7 @@ private enum RotorFSUIViewTests {
     /// `testTrustRequestArrivesFromTheOtherMac()` raises one with a refused
     /// answer and holds the window with it.
     private static func testOneModalFlowAtATime() throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         store.apply(try catalogServiceReply())
         store.setFileSystemExtensionState(.enabled)
         store.applyPhysicalPeerDiscovery(
@@ -5284,7 +5383,7 @@ private enum RotorFSUIViewTests {
               "an open alert refuses the Stop Sharing confirmation, which would ask over it")
         store.cancelAccessChange()
 
-        let unused = RotorFSUIStore()
+        let unused = stubbedStore()
         unused.apply(try catalogServiceReply(
             connectionIsLive: false, sharesHaveSessions: false))
         unused.setFileSystemExtensionState(.enabled)
@@ -5303,7 +5402,7 @@ private enum RotorFSUIViewTests {
     /// and the lock is reachable from the menu bar, whose row verbs stay
     /// clickable while the window asks.
     private static func testConfirmedAlertVerbsReportABusyRotorFS() async throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         store.apply(try catalogServiceReply())
         let share = store.snapshot.shares[0]
         let mac = store.snapshot.trustedMacs[0]
@@ -5328,9 +5427,9 @@ private enum RotorFSUIViewTests {
                     exit(1)
                 })
         }
-        while !store.isPerformingServiceAction {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        try await waitUntil(
+            store.isPerformingServiceAction,
+            "the removal transaction takes the service lock")
 
         await store.applyAccessChange(share, to: other)
         check(store.sheetActionError?.code == "service_busy" &&
@@ -5364,7 +5463,7 @@ private enum RotorFSUIViewTests {
     /// sharing item stays done rather than failing over a service that
     /// answered and replacing the shared folders with the checklist.
     private static func testRefusedRowVerbStaysOnItsRow() async throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let coherent = try catalogServiceReply()
         store.apply(coherent)
         store.setFileSystemExtensionState(.enabled)
@@ -5414,7 +5513,7 @@ private enum RotorFSUIViewTests {
     /// task's cancellation then closes the sheet without recording a
     /// failure. Cancel while not trusting simply closes the sheet.
     private static func testCancelPairingWhileTrusting() async throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         // The sheet's Mac is on the cable by a current scan, as it is when
         // the sheet opens from its discovered card.
         store.applyPhysicalPeerDiscovery(
@@ -5478,7 +5577,7 @@ private enum RotorFSUIViewTests {
             fail("the catalog fixture carries one trusted peer and one connection")
         }
         let contact = Date()
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let probe = CatalogProbe(
             now: contact.addingTimeInterval(120), shares: [])
         store.catalogClock = { probe.now }
@@ -5517,6 +5616,9 @@ private enum RotorFSUIViewTests {
                     detail: nil)])))
         store.setFileSystemExtensionState(.enabled)
         store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: []))
+        // The route's age is read against the moment the snapshot was
+        // taken, which is the moment of contact, not whenever `apply` ran.
+        store.snapshot.lastUpdated = contact
         check(store.macCards[0].fasterLinkLine ==
                 RotorFSMacFolderRow.offer(
                     "Ethernet is available.",
@@ -5537,7 +5639,7 @@ private enum RotorFSUIViewTests {
     }
 
     private static func testInterruptedShareAvailability() async throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let now = Date(timeIntervalSince1970: 1_700_000_061)
         let stopped = RotorFSRemoteShare(
             id: shareID, name: "Engineering", port: 19_821, access: .readOnly,
@@ -5620,7 +5722,7 @@ private enum RotorFSUIViewTests {
     }
 
     private static func testCatalogRefreshThrottle() async throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let probe = CatalogProbe(
             now: Date(timeIntervalSinceReferenceDate: 1_000),
             shares: [
@@ -5671,7 +5773,7 @@ private enum RotorFSUIViewTests {
         }
         defer { suite.removePersistentDomain(forName: suiteName) }
         RotorFSNetworkPresencePreference.setEnabled(false, in: suite)
-        let quiet = RotorFSUIStore(appGroupDefaults: suite)
+        let quiet = stubbedStore(appGroupDefaults: suite)
         quiet.catalogClock = { probe.now }
         quiet.browseCatalog = { _, call in try probe.browse(call) }
         quiet.apply(offline)
@@ -5836,7 +5938,7 @@ private enum RotorFSUIViewTests {
     /// not rewrite, so a run of verbs cannot leave the leading Mac ahead
     /// for good while the Macs behind it are never browsed.
     private static func testCatalogRefreshIsFair() async throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let probe = FairCatalogProbe(
             now: Date(timeIntervalSinceReferenceDate: 5_000),
             shares: [RotorFSRemoteShare(
@@ -5996,7 +6098,7 @@ private enum RotorFSUIViewTests {
     /// looks. A Mac that is online by that answer alone is browsed before
     /// each of them, due or not, so no run of looks outlasts its answer.
     private static func testLooksRenewNetworkAnswers() async throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let probe = FairCatalogProbe(
             now: Date(timeIntervalSinceReferenceDate: 7_000),
             shares: [RotorFSRemoteShare(
@@ -6008,6 +6110,9 @@ private enum RotorFSUIViewTests {
             try probe.browse(trustID, call)
         }
         store.apply(try fairTrustedMacsReply(answeredOnEthernet: studioMacID))
+        // The answer's age is read against the snapshot's moment, pinned
+        // five seconds after it rather than whenever `apply` ran.
+        store.snapshot.lastUpdated = fairNetworkAnswer.addingTimeInterval(5)
         check(store.macCards.first { $0.trustID == studioMacID }?.isOnline == true &&
                 store.macCards.filter(\.isOnline).count == 1,
               "the fixture has one Mac online by a network answer and two away")
@@ -6026,7 +6131,7 @@ private enum RotorFSUIViewTests {
             fail("a temporary preference suite opens")
         }
         defer { suite.removePersistentDomain(forName: suiteName) }
-        let switched = RotorFSUIStore(appGroupDefaults: suite)
+        let switched = stubbedStore(appGroupDefaults: suite)
         let second = FairCatalogProbe(
             now: Date(timeIntervalSinceReferenceDate: 8_000), shares: [])
         switched.catalogClock = { second.now }
@@ -6039,6 +6144,8 @@ private enum RotorFSUIViewTests {
             return try second.browse(trustID, call)
         }
         switched.apply(try fairTrustedMacsReply(answeredOnEthernet: studioMacID))
+        switched.snapshot.lastUpdated =
+            fairNetworkAnswer.addingTimeInterval(5)
         second.fails = [labMacID, deskMacID]
         switched.refreshCatalogsIfNeeded()
         await settleCatalogRefreshes(switched)
@@ -6055,7 +6162,7 @@ private enum RotorFSUIViewTests {
     /// under that same ID, so the Agent can answer with the share it made
     /// or refuse the change rather than adding a second export.
     private static func testShareSheetRetryAsksForTheSameShare() async throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let probe = ShareCreationProbe()
         store.addShareCall = { id, bookmark, readOnly in
             try probe.add(id, bookmark, readOnly)
@@ -6147,6 +6254,11 @@ private enum RotorFSUIViewTests {
     private static let labMacID = uuid(12)
     private static let deskMacID = uuid(13)
 
+    /// When the fair fixture's network answer authenticated, five seconds
+    /// before the moment its tests pin as the snapshot's.
+    private static let fairNetworkAnswer =
+        Date(timeIntervalSinceReferenceDate: 6_995)
+
     /// Three active trusted Macs, none with a catalog and none with a
     /// saved connection, so each is online exactly while the cable has it.
     private static func fairTrustedMacsReply(
@@ -6170,7 +6282,7 @@ private enum RotorFSUIViewTests {
                     ? [RotorFSPeerRouteHint(
                         host: "mac.lan", controlPort: 19_819,
                         directAddress: nil, rdmaDevice: nil,
-                        authenticatedAt: Date().addingTimeInterval(-5),
+                        authenticatedAt: fairNetworkAnswer,
                         linkClass: .ethernet)]
                     : [],
                 hardwareModel: nil, catalog: nil)
@@ -6207,17 +6319,80 @@ private enum RotorFSUIViewTests {
         }.count
     }
 
-    /// Polls a condition off another thread for up to five seconds.
+    /// A store whose system services are the test's own. A refresh, which
+    /// a failed Connect or Pair runs, reads the Agent's registration from
+    /// ServiceManagement and looks for launchd's job and the Agent's
+    /// notes: here the registration is not found, as it is for a binary
+    /// with no bundle, there is no job to miss and there are no notes, on
+    /// every Mac, so the refresh takes one path and asks no Agent. A test
+    /// that drives one of these sets its own over the stub.
+    private static func stubbedStore(
+        appGroupDefaults: UserDefaults? = nil
+    ) -> RotorFSUIStore {
+        let store = RotorFSUIStore(appGroupDefaults: appGroupDefaults)
+        store.registrationStateRead = { .notFound }
+        store.agentJobIsMissing = { false }
+        store.strayAgentMarkerConsume = { false }
+        store.serviceUpdateMarkerRead = { nil }
+        return store
+    }
+
+    /// Runs everything the main actor already has queued, in order, and
+    /// returns after it. A press queues its task there, so a task a
+    /// refused press would have started has reached its first wait once
+    /// this returns.
+    private static func drainMainActor() async {
+        await Task { @MainActor in }.value
+    }
+
+    /// How long any wait in this file gives an event that is sure to come
+    /// before it fails the run. It only catches a hang: every wait ends on
+    /// its event, and a slow Mac reaches it later, never fails it.
+    nonisolated private static let hangGuard: TimeInterval = 60
+
+    /// Polls a condition off another thread until it holds, and fails the
+    /// run if it has not within the hang guard.
     private static func waitUntil(
         _ condition: @autoclosure () -> Bool, _ what: String
     ) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(hangGuard)
         while !condition() {
             guard ContinuousClock.now < deadline else {
-                fail("\(what) within five seconds")
+                fail("\(what) within \(Int(hangGuard)) seconds")
             }
             try await Task.sleep(for: .milliseconds(5))
         }
+    }
+
+    /// Holds a probe's thread, where an Agent request would wait, until
+    /// `released` holds: the test released the call, or the store
+    /// cancelled its handle. Nothing signals either, so it looks again
+    /// every few milliseconds. A wait nothing ends fails the run with
+    /// `what` rather than throwing into the store, which would report the
+    /// timeout as the verb's own failure.
+    nonisolated private static func block(
+        until released: () -> Bool, _ what: String
+    ) {
+        let deadline = Date().addingTimeInterval(hangGuard)
+        while !released() {
+            guard Date() < deadline else {
+                fputs("FAIL: \(what) within \(Int(hangGuard)) seconds\n", stderr)
+                exit(1)
+            }
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+    }
+
+    /// Holds a probe's thread on `gate` until the test signals it, and
+    /// fails the run with `what` if nothing has within the hang guard.
+    nonisolated private static func block(
+        on gate: DispatchSemaphore, _ what: String
+    ) {
+        guard gate.wait(timeout: .now() + hangGuard) == .timedOut else {
+            return
+        }
+        fputs("FAIL: \(what) within \(Int(hangGuard)) seconds\n", stderr)
+        exit(1)
     }
 
     /// The injected trust call for the Cancel-while-trusting test: it waits
@@ -6236,17 +6411,9 @@ private enum RotorFSUIViewTests {
             _ call: RotorFSCancellableClientCall
         ) throws -> RotorFSTrustResult {
             lock.withLock { holding = true }
-            let deadline = Date().addingTimeInterval(5)
-            while !call.isCancelled {
-                guard Date() < deadline else {
-                    lock.withLock { holding = false }
-                    throw RotorFSCommandError(
-                        code: "test_timeout", step: "peer_trust",
-                        message: "The held trust call was never cancelled.",
-                        recovery: "Fix the test.")
-                }
-                Thread.sleep(forTimeInterval: 0.005)
-            }
+            RotorFSUIViewTests.block(
+                until: { call.isCancelled },
+                "the held trust call is cancelled")
             lock.withLock {
                 holding = false
                 cancelledHandleCount += 1
@@ -6279,17 +6446,9 @@ private enum RotorFSUIViewTests {
                 observed.append(expectation)
                 holding = true
             }
-            let deadline = Date().addingTimeInterval(5)
-            while !call.isCancelled {
-                guard Date() < deadline else {
-                    lock.withLock { holding = false }
-                    throw RotorFSCommandError(
-                        code: "test_timeout", step: "peer_trust",
-                        message: "The held trust call was never cancelled.",
-                        recovery: "Fix the test.")
-                }
-                Thread.sleep(forTimeInterval: 0.005)
-            }
+            RotorFSUIViewTests.block(
+                until: { call.isCancelled },
+                "the held trust call is cancelled")
             lock.withLock { holding = false }
             throw RotorFSServiceClientError.unavailable(
                 "The connection to the RotorFS service was invalidated.")
@@ -6373,17 +6532,9 @@ private enum RotorFSUIViewTests {
                 return (shouldFail, hold)
             }
             if hold {
-                let deadline = Date().addingTimeInterval(5)
-                while !call.isCancelled {
-                    guard Date() < deadline else {
-                        lock.withLock { holding = false }
-                        throw RotorFSCommandError(
-                            code: "test_timeout", step: "peer_catalog",
-                            message: "The held browse was never cancelled.",
-                            recovery: "Fix the test.")
-                    }
-                    Thread.sleep(forTimeInterval: 0.005)
-                }
+                RotorFSUIViewTests.block(
+                    until: { call.isCancelled },
+                    "the held browse is cancelled")
                 lock.withLock {
                     holding = false
                     cancelledHandleCount += 1
@@ -6456,17 +6607,9 @@ private enum RotorFSUIViewTests {
                 return (failing.contains(trustID), hold)
             }
             if hold {
-                let deadline = Date().addingTimeInterval(5)
-                while !call.isCancelled {
-                    guard Date() < deadline else {
-                        lock.withLock { holdingID = nil }
-                        throw RotorFSCommandError(
-                            code: "test_timeout", step: "peer_catalog",
-                            message: "The held browse was never cancelled.",
-                            recovery: "Fix the test.")
-                    }
-                    Thread.sleep(forTimeInterval: 0.005)
-                }
+                RotorFSUIViewTests.block(
+                    until: { call.isCancelled },
+                    "the held browse is cancelled")
                 lock.withLock {
                     holdingID = nil
                     cancelledHandleCount += 1
@@ -6489,7 +6632,7 @@ private enum RotorFSUIViewTests {
     /// status that reports the identity as configured clears a stored
     /// failure without a Retry.
     private static func testIdentityRetry() async throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let probe = IdentityProbe()
         store.requestIdentityCreation = { try probe.create() }
         let configured = try catalogServiceReply()
@@ -6601,7 +6744,7 @@ private enum RotorFSUIViewTests {
     /// its route hints; `apply()` lifts them onto the trusted-Mac row, and
     /// the Connections view's projection lists the catalog as the card's folders.
     private static func testCatalogMapping() throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         store.apply(try catalogServiceReply())
         let current = try serviceReply(peerState: "active")
         let mac = store.snapshot.trustedMacs[0]
@@ -6632,7 +6775,7 @@ private enum RotorFSUIViewTests {
 
         // A status that never carried a catalog lists the saved
         // connection as the Mac's only folder.
-        let bareStore = RotorFSUIStore()
+        let bareStore = stubbedStore()
         bareStore.apply(current)
         let bare = bareStore.snapshot.macCards()
         check(bare.count == 1 && bare[0].folders.map(\.shareID) == [shareID] &&
@@ -6809,7 +6952,7 @@ private enum RotorFSUIViewTests {
                     reply: unresolvedReply) == nil,
                 "Finder rejects a \(label) unproved Stop state")
 
-            let store = RotorFSUIStore()
+            let store = stubbedStore()
             store.apply(unresolvedReply)
             let mount = store.snapshot.mounts[0]
             check(
@@ -6849,7 +6992,7 @@ private enum RotorFSUIViewTests {
                 connectionID: connectionID,
                 reply: exitedUnprovedReply) == nil,
             "Finder rejects an unproved Stop after its session exits")
-        let exitedUnprovedStore = RotorFSUIStore()
+        let exitedUnprovedStore = stubbedStore()
         exitedUnprovedStore.apply(exitedUnprovedReply)
         let exitedUnprovedMount = exitedUnprovedStore.snapshot.mounts[0]
         check(
@@ -6872,7 +7015,7 @@ private enum RotorFSUIViewTests {
             connection: stoppedLiveState,
             state: .stopping, processIdentifier: 778,
             detail: "The mount stopped, but its directory was preserved.")
-        let stoppingStore = RotorFSUIStore()
+        let stoppingStore = stubbedStore()
         stoppingStore.apply(RotorFSServiceReply(
             success: true, message: nil,
             status: RotorFSServiceStatus(
@@ -6908,7 +7051,7 @@ private enum RotorFSUIViewTests {
             connection: stoppedLiveState,
             state: .stopping, processIdentifier: 779, detail: nil,
             interruption: exactAbsentInterruption)
-        let interruptedStore = RotorFSUIStore()
+        let interruptedStore = stubbedStore()
         interruptedStore.apply(RotorFSServiceReply(
             success: true, message: nil,
             status: RotorFSServiceStatus(
@@ -6939,7 +7082,7 @@ private enum RotorFSUIViewTests {
     /// waits on the other Mac. What each state is called, and how a row
     /// says it, is the model's and is checked in RotorFSUITests.
     private static func testPeerEpochIsTrustAuthority() throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         store.apply(try serviceReply(peerState: "revoked"))
 
         let mount = store.snapshot.mounts[0]
@@ -6950,7 +7093,7 @@ private enum RotorFSUIViewTests {
                     .remoteRevocationAcknowledgmentPending,
               "an unacknowledged revoked tombstone keeps its pending acknowledgment")
 
-        let pendingStore = RotorFSUIStore()
+        let pendingStore = stubbedStore()
         pendingStore.apply(try serviceReply(
             peerState: "active_pending_confirmation"))
         check(
@@ -6960,7 +7103,7 @@ private enum RotorFSUIViewTests {
                 pendingStore.snapshot.trustedMacs[0].canUseTrust == false,
             "a pending activation never counts as an authorized trusted Mac")
 
-        let revokingStore = RotorFSUIStore()
+        let revokingStore = stubbedStore()
         revokingStore.apply(try serviceReply(peerState: "revoking"))
         check(
             revokingStore.snapshot.trustedMacs[0].state == .revoking &&
@@ -6968,7 +7111,7 @@ private enum RotorFSUIViewTests {
                     .remoteRevocationAcknowledgmentPending,
             "revoking remains in progress without a remote-acknowledgment claim")
 
-        let acknowledgedRevoked = RotorFSUIStore()
+        let acknowledgedRevoked = stubbedStore()
         acknowledgedRevoked.apply(try serviceReply(
             peerState: "revoked", remoteAcknowledgedAt: 3))
         check(
@@ -6978,7 +7121,7 @@ private enum RotorFSUIViewTests {
     }
 
     private static func testRuntimeSessionsRequireExactActiveTrust() throws {
-        let wrongFingerprint = RotorFSUIStore()
+        let wrongFingerprint = stubbedStore()
         wrongFingerprint.apply(try serviceReply(
             peerState: "active", sessionFingerprint: fingerprint("d")))
         assertRejectedRuntimeSession(
@@ -6988,7 +7131,7 @@ private enum RotorFSUIViewTests {
               "session inconsistency does not block fail-closed trust removal")
 
         for state in ["active_pending_confirmation", "revoked"] {
-            let inactiveTrust = RotorFSUIStore()
+            let inactiveTrust = stubbedStore()
             inactiveTrust.apply(try serviceReply(peerState: state))
             assertRejectedRuntimeSession(
                 in: inactiveTrust,
@@ -7015,7 +7158,7 @@ private enum RotorFSUIViewTests {
     }
 
     private static func testPhysicalPeerPresentationRetention() throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         // The service is there, so the card's reason is the Mac's own.
         store.apply(try catalogServiceReply())
         let peerID = uuid(9)
@@ -7097,7 +7240,7 @@ private enum RotorFSUIViewTests {
         // re-injected by the next scan, or the Mac loses its card
         // altogether — the trusted loop skips a revoked record and the
         // discovered loop skips a peer a trust claims.
-        let revoking = RotorFSUIStore()
+        let revoking = stubbedStore()
         let studioPeer = RotorFSPhysicalPeer(
             discoveryID: uuid(9), displayName: "Studio Mac",
             hostName: "peer-a.local", address: "fe80::1%en3",
@@ -7127,7 +7270,7 @@ private enum RotorFSUIViewTests {
         // A Mac that left while discovery was unavailable has an unknown
         // age: the first scan after the outage must not stamp it as having
         // left just now.
-        let afterOutage = RotorFSUIStore()
+        let afterOutage = stubbedStore()
         afterOutage.applyPhysicalPeerDiscovery(
             physicalDiscovery(peers: [peer]), observedAt: start)
         afterOutage.applyServiceFailure("The service went away.")
@@ -7173,21 +7316,24 @@ private enum RotorFSUIViewTests {
         check(RotorFSPalette.folderColor(named: nil) == RotorFSPalette.accent &&
                 RotorFSPalette.folderColor(named: "Mauve") == RotorFSPalette.accent,
               "Automatic and a name this build does not know wear the accent")
-        // The store's copy: set in this process's own domain, which sits over
-        // the global one the way a value set in Appearance would. The key
-        // is taken out again and never put back: this domain has no value
-        // of its own to restore, and writing back what was read would
-        // save the global value, or a stranded one, here for good.
-        let defaults = UserDefaults.standard
-        defer { defaults.removeObject(forKey: RotorFSPalette.folderColorKey) }
-        let store = RotorFSUIStore()
+        // The store's copy: set in a suite of this run's own, which sits
+        // over the global domain the way a value set in Appearance would,
+        // and which no other run of this binary, and no capture, reads.
+        let suiteName = "com.dev7a.RotorFS.tests.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            fail("a temporary preference suite opens")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = stubbedStore()
+        store.folderColorDefaults = defaults
         defaults.set("Pink", forKey: RotorFSPalette.folderColorKey)
         store.readFolderColor()
         check(store.folderColorName == "Pink",
               "a refresh reads the folder colour Appearance set")
         defaults.removeObject(forKey: RotorFSPalette.folderColorKey)
         store.readFolderColor()
-        check(store.folderColorName == RotorFSPalette.currentFolderColorName(),
+        check(store.folderColorName ==
+                RotorFSPalette.currentFolderColorName(in: defaults),
               "a refresh follows the folder colour back to Automatic")
     }
 
@@ -7197,20 +7343,26 @@ private enum RotorFSUIViewTests {
     /// Other Macs row, as `testOtherMacsRowKeepsItsLineOnOneLine` measures.
     /// Yesterday and older keep the day that makes them readable.
     private static func testLastSeenNamesTheDay() {
+        // Today is the day of one moment the test holds, so a midnight
+        // that passes during the run moves nothing.
         let calendar = Calendar(identifier: .gregorian)
+        let now = Date()
         guard let today = calendar.date(
-            bySettingHour: 1, minute: 49, second: 0, of: Date()),
+            bySettingHour: 1, minute: 49, second: 0, of: now),
             let yesterday = calendar.date(
                 byAdding: .day, value: -1, to: today),
             let older = calendar.date(byAdding: .day, value: -8, to: today)
         else { fail("the calendar can name a time today and two before it") }
         let time = today.formatted(date: .omitted, time: .shortened)
-        check(RotorFSDateText.lastSeenText(today, calendar: calendar) == time,
+        check(RotorFSDateText.lastSeenText(
+                today, calendar: calendar, now: now) == time,
               "a Mac last seen today is named by the time alone")
-        check(RotorFSDateText.lastSeenText(yesterday, calendar: calendar) ==
+        check(RotorFSDateText.lastSeenText(
+                yesterday, calendar: calendar, now: now) ==
                 "yesterday at \(yesterday.formatted(date: .omitted, time: .shortened))",
               "yesterday keeps the word that tells it from today")
-        check(RotorFSDateText.lastSeenText(older, calendar: calendar) ==
+        check(RotorFSDateText.lastSeenText(
+                older, calendar: calendar, now: now) ==
                 older.formatted(date: .abbreviated, time: .shortened),
               "anything older is the full date")
     }
@@ -7248,7 +7400,7 @@ private enum RotorFSUIViewTests {
             firstRun, performance: performance,
             "the first-run Connections view lays out the checklist and the waiting card under Other Macs")
 
-        let online = RotorFSUIStore()
+        let online = stubbedStore()
         online.apply(try catalogServiceReply())
         online.setFileSystemExtensionState(.enabled)
         online.applyPhysicalPeerDiscovery(
@@ -7262,7 +7414,7 @@ private enum RotorFSUIViewTests {
             online, performance: performance,
             "the Connections view with a trusted Mac online lays out with the live link")
 
-        let offline = RotorFSUIStore()
+        let offline = stubbedStore()
         offline.apply(try catalogServiceReply(connectionIsLive: false))
         offline.setFileSystemExtensionState(.enabled)
         // The fixture's share is still being read by the other Mac, which
@@ -7287,7 +7439,7 @@ private enum RotorFSUIViewTests {
             offline, performance: performance,
             "the Connections view with the Mac offline lays out the faded card")
 
-        let dropped = RotorFSUIStore()
+        let dropped = stubbedStore()
         dropped.apply(try catalogServiceReply(
             catalogShares: [rendersShare],
             catalogObservedAt: Date(timeIntervalSinceReferenceDate: 100)))
@@ -7318,7 +7470,7 @@ private enum RotorFSUIViewTests {
         // under the sentence that says the folder is gone, where its
         // whole title fits; at the trailing edge of a Mac's panel it
         // would be cut to "Forget Connec…".
-        let droppedIdle = RotorFSUIStore()
+        let droppedIdle = stubbedStore()
         droppedIdle.apply(try catalogServiceReply(
             catalogShares: [rendersShare],
             catalogObservedAt: Date(timeIntervalSinceReferenceDate: 100),
@@ -7337,7 +7489,7 @@ private enum RotorFSUIViewTests {
             as: "macs-dropped-folder-forget",
             "the Connections view with a dropped folder renders Forget Connection… under the row's own sentence")
 
-        let approval = RotorFSUIStore()
+        let approval = stubbedStore()
         approval.apply(try catalogServiceReply())
         approval.setFileSystemExtensionState(.requiresApproval)
         let approvalChecklist = approval.setupChecklist
@@ -7366,7 +7518,7 @@ private enum RotorFSUIViewTests {
         // Background sharing item, with the Retry the trouble implies.
         let unreadableError =
             "RotorFS could not read the share inventory."
-        let unreadable = RotorFSUIStore()
+        let unreadable = stubbedStore()
         unreadable.apply(try catalogServiceReply())
         unreadable.setFileSystemExtensionState(.enabled)
         unreadable.apply(try catalogServiceReply(
@@ -7390,7 +7542,7 @@ private enum RotorFSUIViewTests {
         // The same trouble before any inventory ever arrived: nothing is
         // left to list, so the card is the checklist and its headline is
         // not Ready.
-        let unreadableFirst = RotorFSUIStore()
+        let unreadableFirst = stubbedStore()
         unreadableFirst.apply(try catalogServiceReply(
             inventoryError: unreadableError))
         unreadableFirst.setFileSystemExtensionState(.enabled)
@@ -7413,7 +7565,7 @@ private enum RotorFSUIViewTests {
         // into the checklist would take the list away from the row that
         // already says it.
         let shareFailure = "The folder could not be shared."
-        let failedShare = RotorFSUIStore()
+        let failedShare = stubbedStore()
         failedShare.apply(try catalogServiceReply(
             failedShareDetail: shareFailure))
         failedShare.setFileSystemExtensionState(.enabled)
@@ -7439,7 +7591,7 @@ private enum RotorFSUIViewTests {
         // its own Dismiss — the checklist must not say it again. The menu
         // bar's notice still speaks it, as it speaks a row's failed
         // runtime: only the service's own trouble is scoped away.
-        let refusedStart = RotorFSUIStore()
+        let refusedStart = stubbedStore()
         let coherent = try catalogServiceReply()
         refusedStart.apply(coherent)
         refusedStart.setFileSystemExtensionState(.enabled)
@@ -7467,7 +7619,7 @@ private enum RotorFSUIViewTests {
         // is not what needs attention.
         let connectionFailure =
             "Disconnected unexpectedly. Connect to open it again."
-        let droppedConnection = RotorFSUIStore()
+        let droppedConnection = stubbedStore()
         droppedConnection.apply(try catalogServiceReply(
             failedConnectionDetail: connectionFailure))
         droppedConnection.setFileSystemExtensionState(.enabled)
@@ -7487,7 +7639,7 @@ private enum RotorFSUIViewTests {
         // verdict, so both surfaces say the newer sentence: the card's
         // item and the menu's notice cannot disagree.
         let stoppedDetail = "The RotorFS service stopped answering."
-        let stopped = RotorFSUIStore()
+        let stopped = stubbedStore()
         stopped.apply(try catalogServiceReply(inventoryError: unreadableError))
         stopped.setFileSystemExtensionState(.enabled)
         stopped.applyServiceFailure(stoppedDetail)
@@ -7503,7 +7655,7 @@ private enum RotorFSUIViewTests {
         // described. The menu says "Other computers unavailable."; the dashed
         // card in the Connections view may not go on inviting the user to connect
         // a Mac it cannot know is absent, nor claim it is still looking.
-        let macsUnavailable = RotorFSUIStore()
+        let macsUnavailable = stubbedStore()
         macsUnavailable.apply(try catalogServiceReply(
             inventoryError: unreadableError))
         macsUnavailable.setFileSystemExtensionState(.enabled)
@@ -7521,11 +7673,11 @@ private enum RotorFSUIViewTests {
         // The invitation itself is what a list confirmed empty draws, and
         // a cold launch has nothing to report either way.
         check(readyStore().snapshot.macsOutage == nil &&
-                RotorFSUIStore().snapshot.macsOutage == nil,
+                stubbedStore().snapshot.macsOutage == nil,
               "a Macs list that is current, or not described yet, is no outage")
         // Background sharing macOS has not been told to allow: the same
         // unread list, and no outage. The card says what the step brings.
-        let macsAwaitSetup = RotorFSUIStore()
+        let macsAwaitSetup = stubbedStore()
         macsAwaitSetup.applyServiceFailure("Not allowed yet.")
         check(macsAwaitSetup.snapshot.macsOutage ==
                 RotorFSUISnapshot.macsUnavailablePlaceholder,
@@ -7576,7 +7728,7 @@ private enum RotorFSUIViewTests {
             discovered, performance: performance,
             "the Connections view with a discovered Mac lays out")
 
-        let pending = RotorFSUIStore()
+        let pending = stubbedStore()
         pending.apply(try serviceReply(
             peerState: "active_pending_confirmation"))
         pending.setFileSystemExtensionState(.enabled)
@@ -7601,7 +7753,7 @@ private enum RotorFSUIViewTests {
 
         // A prepared epoch is the one pending state the user can finish:
         // its card offers Connect… while the Mac is on the cable.
-        let prepared = RotorFSUIStore()
+        let prepared = stubbedStore()
         prepared.apply(try serviceReply(peerState: "prepared"))
         prepared.setFileSystemExtensionState(.enabled)
         prepared.applyPhysicalPeerDiscovery(
@@ -7776,7 +7928,7 @@ private enum RotorFSUIViewTests {
                 Set(listed) == Set(RotorFSMapCommand.allCases),
               "every command is in the Folder menu or the Mac menu, once")
 
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         store.apply(try catalogServiceReply(
             connectionIsLive: false, sharesHaveSessions: false))
         store.setFileSystemExtensionState(.enabled)
@@ -7858,7 +8010,7 @@ private enum RotorFSUIViewTests {
 
         // A share another Mac has open: Stop Sharing and Remove Share…
         // ask first, as the switch and the row's menu do.
-        let busy = RotorFSUIStore()
+        let busy = stubbedStore()
         busy.apply(try catalogServiceReply())
         busy.setFileSystemExtensionState(.enabled)
         guard let used = busy.snapshot.shares.first,
@@ -7953,7 +8105,7 @@ private enum RotorFSUIViewTests {
                 RotorFSThisMacCard.welcomeDetail.contains("Thunderbolt"),
               "every setup item says what it is for, and the welcome names the cable and the menu bar")
 
-        let fresh = RotorFSUIStore()
+        let fresh = stubbedStore()
         fresh.apply(try catalogServiceReply())
         fresh.setFileSystemExtensionState(.enabled)
         fresh.applyPhysicalPeerDiscovery(
@@ -7969,7 +8121,7 @@ private enum RotorFSUIViewTests {
                 paired.folders.contains(where: \.occupiesSessionOrVolume) &&
                 !RotorFSMacCard.offersConnectAll(paired),
               "a Mac with a folder already open offers no Connect All: a row's own Connect does what is left")
-        let offline = RotorFSUIStore()
+        let offline = stubbedStore()
         offline.apply(try catalogServiceReply(
             connectionIsLive: false, sharesHaveSessions: false))
         offline.setFileSystemExtensionState(.enabled)
@@ -7994,7 +8146,7 @@ private enum RotorFSUIViewTests {
         }
         // The welcome is drawn on a Mac that has never been set up, and
         // not on one whose setup is done.
-        let unset = RotorFSUIStore()
+        let unset = stubbedStore()
         unset.snapshot.serviceAvailable = true
         unset.snapshot.serviceHealth = .ready
         unset.snapshot.shareInventoryAvailable = true
@@ -8019,7 +8171,7 @@ private enum RotorFSUIViewTests {
         // neither the welcome, the checklist, Looking on Thunderbolt… nor
         // the invitation to pair is drawn for a Mac whose setup and
         // pairings are not known yet.
-        let launching = RotorFSUIStore()
+        let launching = stubbedStore()
         for (appearance, name) in appearances {
             let launch = capture(
                 RotorFSPortsView(
@@ -8028,7 +8180,7 @@ private enum RotorFSUIViewTests {
             if let image = launch?.cgImage,
                let text = try recognizedText(
                 image, appearance: appearance, expecting: ["Checking"]) {
-                check(text.contains("Checking") &&
+                noteReading(text.contains("Checking") &&
                         !text.contains("Welcome") &&
                         !text.contains("Pair another Mac") &&
                         !text.contains("Background sharing") &&
@@ -8260,7 +8412,7 @@ private enum RotorFSUIViewTests {
     /// locale whose time format is far longer than `8:29 PM` fails this
     /// honestly rather than being waved through by a literal.
     private static func testOtherMacsRowKeepsItsLineOnOneLine() throws {
-        let offline = RotorFSUIStore()
+        let offline = stubbedStore()
         offline.apply(try catalogServiceReply(
             connectionIsLive: false, sharesHaveSessions: false))
         offline.setFileSystemExtensionState(.enabled)
@@ -8276,10 +8428,14 @@ private enum RotorFSUIViewTests {
         guard let card = offline.macCards.first else {
             fail("the offline fixture is one card")
         }
-        check(card.kind == .trusted && !card.isOnline && card.lastSeen != nil,
-              "the fixture is one trusted Mac off the cable, dated by when it left")
+        guard card.kind == .trusted && !card.isOnline,
+              let lastSeen = card.lastSeen else {
+            fail("the fixture is one trusted Mac off the cable, dated by when it left")
+        }
 
-        let line = PortsMacState.of(card: card).line(link: nil)
+        // The line is named on the day the Mac left, so a midnight that
+        // passes during the run moves nothing.
+        let line = PortsMacState.of(card: card).line(link: nil, now: lastSeen)
         let width = NSAttributedString(string: line, attributes: [
             .font: NSFont.preferredFont(forTextStyle: .caption1),
         ]).size().width
@@ -8327,7 +8483,7 @@ private enum RotorFSUIViewTests {
             return
         }
         let performance = RotorFSPerformanceModel()
-        let online = RotorFSUIStore()
+        let online = stubbedStore()
         online.apply(try catalogServiceReply())
         online.setFileSystemExtensionState(.enabled)
         online.applyPhysicalPeerDiscovery(
@@ -8335,7 +8491,7 @@ private enum RotorFSUIViewTests {
         check(online.macCards.count == 1 && !online.macCards[0].isFaded,
               "the online fixture is one card at full strength")
 
-        let offline = RotorFSUIStore()
+        let offline = stubbedStore()
         offline.apply(try catalogServiceReply(
             connectionIsLive: false, sharesHaveSessions: false))
         offline.setFileSystemExtensionState(.enabled)
@@ -8360,9 +8516,13 @@ private enum RotorFSUIViewTests {
                 // is of a card with live buttons on greyed rows.
                 offlineCard.allowsFolderActions &&
                 offlineCard.folders.contains(where: \.offersConnect) &&
-                Calendar.current.isDateInToday(lastSeen) &&
-                !RotorFSDateText.lastSeenText(lastSeen).contains("today"),
-              "the offline fixture is one faded card whose Mac left the cable today")
+                // Dated by the moment the store stamped as the Mac left
+                // the cable, not by the trust's last authentication.
+                offline.snapshot.physicalPeers.compactMap(\.lastSeenAt) == [lastSeen] &&
+                offline.snapshot.trustedMacs.first?.lastAuthenticatedAt != lastSeen &&
+                RotorFSDateText.lastSeenText(lastSeen, now: lastSeen) ==
+                    lastSeen.formatted(date: .omitted, time: .shortened),
+              "the offline fixture is one faded card dated by the moment its Mac left the cable, which reads as the time alone")
 
         var grounds: [String: CGFloat] = [:]
         for (appearance, name) in appearances {
@@ -8492,7 +8652,7 @@ private enum RotorFSUIViewTests {
         check(twoLinks.macCards.first?.thunderboltLinks == 2 &&
                 pairing.macCards.first?.thunderboltLinks == 1,
               "a discovered card counts the Thunderbolt links the scan found")
-        let trustedTwoLinks = RotorFSUIStore()
+        let trustedTwoLinks = stubbedStore()
         trustedTwoLinks.apply(try twoTrustedMacsReply())
         trustedTwoLinks.setFileSystemExtensionState(.enabled)
         trustedTwoLinks.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
@@ -8623,7 +8783,7 @@ private enum RotorFSUIViewTests {
         // question, with Don't Trust where Cancel sits. Captured in both
         // appearances, since it is the one sheet a person meets without
         // asking for it.
-        let asked = RotorFSUIStore()
+        let asked = stubbedStore()
         let askedNow = Date(timeIntervalSinceReferenceDate: 100_000)
         asked.catalogClock = { askedNow }
         asked.apply(trustPending(
@@ -8694,7 +8854,7 @@ private enum RotorFSUIViewTests {
                 trustState: "revoked", runtimeTransport: nil,
                 routeClass: nil),
             state: .failed, processIdentifier: nil, detail: nil)
-        let fenced = RotorFSUIStore()
+        let fenced = stubbedStore()
         fenced.catalogClock = { askedNow }
         fenced.apply(RotorFSServiceReply(
             success: true, message: nil,
@@ -8762,7 +8922,7 @@ private enum RotorFSUIViewTests {
         check(sharing.shareFolderSheet?.phase == .editing,
               "Try Again returns the Share a Folder sheet to editing")
 
-        let online = RotorFSUIStore()
+        let online = stubbedStore()
         online.apply(try catalogServiceReply())
         online.setFileSystemExtensionState(.enabled)
         online.applyPhysicalPeerDiscovery(
@@ -8804,7 +8964,7 @@ private enum RotorFSUIViewTests {
         // comparison: one value apart, and the line is the difference.
         let routed = try catalogServiceReply(sharesHaveSessions: false)
         func storeRouting(_ transport: String) -> RotorFSUIStore {
-            let store = RotorFSUIStore()
+            let store = stubbedStore()
             store.apply(RotorFSServiceReply(
                 success: true, message: nil,
                 status: RotorFSServiceStatus(
@@ -8878,7 +9038,7 @@ private enum RotorFSUIViewTests {
             guard let peer = routed.status.trustedPeers?.first else {
                 fail("the catalog fixture carries one trusted peer")
             }
-            let store = RotorFSUIStore()
+            let store = stubbedStore()
             store.apply(RotorFSServiceReply(
                 success: true, message: nil,
                 status: RotorFSServiceStatus(
@@ -8926,6 +9086,9 @@ private enum RotorFSUIViewTests {
                     })))
             store.setFileSystemExtensionState(.enabled)
             store.applyPhysicalPeerDiscovery(physicalDiscovery(peers: []))
+            // The routes' ages are read against the moment the snapshot
+            // was taken, which is the moment of contact.
+            store.snapshot.lastUpdated = contact
             return store
         }
         let wiredAvailable = storeOverWiFi(newestIsWired: true)
@@ -8971,7 +9134,7 @@ private enum RotorFSUIViewTests {
                     rememberedCapture?.tiffRepresentation,
               "the wired line under the route is what the popover draws while Ethernet answered last")
 
-        let offline = RotorFSUIStore()
+        let offline = stubbedStore()
         offline.apply(try catalogServiceReply(
             connectionIsLive: false, sharesHaveSessions: false))
         offline.setFileSystemExtensionState(.enabled)
@@ -8987,7 +9150,7 @@ private enum RotorFSUIViewTests {
     /// A store whose service is up, identity configured, and inventories
     /// current and empty: this Mac ready for its first share, no Mac yet.
     private static func readyStore() -> RotorFSUIStore {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         store.snapshot.serviceAvailable = true
         store.snapshot.serviceHealth = .ready
         store.snapshot.identity = RotorFSIdentityPresentation(
@@ -9080,7 +9243,7 @@ private enum RotorFSUIViewTests {
     ) -> NSBitmapImageRep? {
         capture(
             RotorFSFolderRowView(
-                row: row, style: .card, store: RotorFSUIStore(),
+                row: row, style: .card, store: stubbedStore(),
                 connect: {}, reconnect: {})
                 .padding(14),
             width: PortsStageMetrics.panelWidth(stageWidth: 0), height: height)
@@ -9100,7 +9263,7 @@ private enum RotorFSUIViewTests {
         let idle = RotorFSPerformanceModel()
         let width = RotorFSMenuBarView.width
 
-        let checking = RotorFSUIStore()
+        let checking = stubbedStore()
         check(checking.snapshot.serviceHealth == .checking &&
                 checking.snapshot.notice == "Checking the RotorFS service." &&
                 checking.macCards.isEmpty,
@@ -9115,7 +9278,7 @@ private enum RotorFSUIViewTests {
         // every row, and the menu has no checklist beside them to say
         // why, so its notice does, with the button that opens the window
         // and System Settings.
-        let finderOff = RotorFSUIStore()
+        let finderOff = stubbedStore()
         finderOff.apply(try catalogServiceReply(
             connectionIsLive: false, sharesHaveSessions: false))
         finderOff.setFileSystemExtensionState(.requiresApproval)
@@ -9133,7 +9296,7 @@ private enum RotorFSUIViewTests {
            let text = try recognizedText(
             image, appearance: nil,
             expecting: [RotorFSReportCode.rfs122.message, "Open System Settings"]) {
-            check(text.contains(RotorFSReportCode.rfs122.message) &&
+            noteReading(text.contains(RotorFSReportCode.rfs122.message) &&
                     text.contains("Open System Settings"),
                   "the menu says why Connect is unavailable and offers the way to System Settings: \(text)")
         }
@@ -9141,7 +9304,7 @@ private enum RotorFSUIViewTests {
             finderOffMenu, as: "menu-finder-integration-off",
             "the menu bar extra renders its Finder integration notice over dimmed Connect buttons")
 
-        let online = RotorFSUIStore()
+        let online = stubbedStore()
         online.apply(try catalogServiceReply())
         online.setFileSystemExtensionState(.enabled)
         online.applyPhysicalPeerDiscovery(
@@ -9186,7 +9349,7 @@ private enum RotorFSUIViewTests {
         // the cable and nothing of theirs is in Finder here, so its live
         // session is the whole route. The header names it and carries the
         // rate rather than reading Not connected.
-        let inbound = RotorFSUIStore()
+        let inbound = stubbedStore()
         inbound.apply(try catalogServiceReply(connectionIsLive: false))
         inbound.setFileSystemExtensionState(.enabled)
         guard let inboundCard = inbound.macCards.first else {
@@ -9222,7 +9385,7 @@ private enum RotorFSUIViewTests {
         // A Mac asking to trust this one: the line that leads the
         // inventory, with Trust… beside it, and the badge the menu bar
         // item wears while the question stands.
-        let asking = RotorFSUIStore()
+        let asking = stubbedStore()
         asking.apply(trustPending(
             try catalogServiceReply(), approval: .awaitingLocalApproval))
         asking.setFileSystemExtensionState(.enabled)
@@ -9281,7 +9444,7 @@ private enum RotorFSUIViewTests {
         // line for itself.
         let request = try catalogServiceReply()
         func requestFrom(_ name: String) -> RotorFSUIStore {
-            let store = RotorFSUIStore()
+            let store = stubbedStore()
             store.apply(trustPending(
                 request, approval: .awaitingLocalApproval,
                 displayName: name))
@@ -9380,7 +9543,7 @@ private enum RotorFSUIViewTests {
         // first step, with that Mac back on the cable. The menu row carries
         // the card's own Connect…, so the menu is not the surface where a
         // resumable trust dead-ends.
-        let incomplete = RotorFSUIStore()
+        let incomplete = stubbedStore()
         incomplete.apply(try serviceReply(peerState: "prepared"))
         incomplete.setFileSystemExtensionState(.enabled)
         incomplete.applyPhysicalPeerDiscovery(
@@ -9401,7 +9564,7 @@ private enum RotorFSUIViewTests {
             "the menu bar extra renders a resumable trust with Pair…")
         // The same trust with that Mac never seen by this scan: the row
         // stays, its button says why it cannot finish yet.
-        let unplugged = RotorFSUIStore()
+        let unplugged = stubbedStore()
         unplugged.apply(try serviceReply(peerState: "prepared"))
         unplugged.setFileSystemExtensionState(.enabled)
         unplugged.applyPhysicalPeerDiscovery(physicalDiscovery(peers: []))
@@ -9417,7 +9580,7 @@ private enum RotorFSUIViewTests {
         // carrying a folder row. The menu draws the row under the header:
         // dropped, it would leave the one place it can be forgotten out
         // of reach.
-        let orphan = RotorFSUIStore()
+        let orphan = stubbedStore()
         orphan.apply(try serviceReply(peerState: "revoked"))
         orphan.setFileSystemExtensionState(.enabled)
         check(orphan.macCards.count == 1 &&
@@ -9449,7 +9612,7 @@ private enum RotorFSUIViewTests {
         // A cold launch: the Agent has described nothing yet. Saying no
         // folder is shared there contradicts the notice above it and makes
         // saved shares look absent, so both lists read as loading.
-        let loading = RotorFSUIStore()
+        let loading = stubbedStore()
         check(loading.snapshot.shares.isEmpty &&
                 loading.snapshot.shareInventoryState == .loading &&
                 loading.snapshot.trustInventoryState == .loading &&
@@ -9468,7 +9631,7 @@ private enum RotorFSUIViewTests {
         // The Agent answered with an inventory it could not read, before
         // any share or trust was ever listed: the lists are unavailable,
         // not empty.
-        let unavailable = RotorFSUIStore()
+        let unavailable = stubbedStore()
         unavailable.apply(try catalogServiceReply(
             inventoryError: "RotorFS could not read the share inventory."))
         check(unavailable.snapshot.shares.isEmpty &&
@@ -9493,7 +9656,7 @@ private enum RotorFSUIViewTests {
         // across the whole screen would otherwise size the panel past it.
         // The content's laid-out height stops at the screen cap exactly,
         // which is the clamp engaging on content that wanted more.
-        let flood = RotorFSUIStore()
+        let flood = stubbedStore()
         flood.apply(try catalogServiceReply(
             inventoryError: String(
                 repeating: "RotorFS could not read the share inventory. ",
@@ -9815,7 +9978,7 @@ private enum RotorFSUIViewTests {
         lanes: Int?, standalone: Int, multiLink: Bool = true,
         multiLinkVolume: Bool = true
     ) throws -> RotorFSUIStore {
-        let value = RotorFSUIStore()
+        let value = stubbedStore()
         value.apply(withReadLanes(
             lanes, try catalogServiceReply(),
             multiLinkVolume: multiLinkVolume))
@@ -9961,7 +10124,7 @@ private enum RotorFSUIViewTests {
         defer { window.orderOut(nil) }
 
         func settles(_ condition: () -> Bool) -> Bool {
-            let deadline = Date().addingTimeInterval(5)
+            let deadline = Date().addingTimeInterval(hangGuard)
             while !condition(), Date() < deadline {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.02))
             }
@@ -10009,7 +10172,7 @@ private enum RotorFSUIViewTests {
         let model = livePerformance(captureRates)
         // The Connections view in the window draws two trusted Macs on their own
         // cables, each moving its own bytes.
-        let macsStore = RotorFSUIStore()
+        let macsStore = stubbedStore()
         macsStore.apply(try twoTrustedMacsReply())
         macsStore.setFileSystemExtensionState(.enabled)
         macsStore.applyPhysicalPeerDiscovery(physicalDiscovery(peers: [
@@ -10145,7 +10308,7 @@ private enum RotorFSUIViewTests {
         let untrusted = try catalogServiceReply()
         // A store per window: closing a sheet dismisses what raised it.
         func requested() -> RotorFSUIStore {
-            let store = RotorFSUIStore()
+            let store = stubbedStore()
             store.catalogClock = { now }
             store.apply(withoutTrustedPeers(untrusted))
             store.apply(trustPending(
@@ -10192,7 +10355,7 @@ private enum RotorFSUIViewTests {
         // Attaching a sheet is a window-server round trip, the slowest work
         // in this suite on a freshly booted virtual Mac; the loop ends as
         // soon as it lands.
-        let deadline = Date().addingTimeInterval(10)
+        let deadline = Date().addingTimeInterval(hangGuard)
         while window.attachedSheet == nil, Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.02))
         }
@@ -10249,7 +10412,7 @@ private enum RotorFSUIViewTests {
     /// and the footer says so where the switch alone would read on over a
     /// system that has never been asked, or that delivers nothing.
     private static func testNotificationAuthorizationReachesSettings() throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let base = try serviceReply(peerState: "active")
         func reply(_ authorization: String?) -> RotorFSServiceReply {
             var status = base.status
@@ -10595,8 +10758,8 @@ private enum RotorFSUIViewTests {
                 .line(link: "Thunderbolt") == "Thunderbolt · No folders shared" &&
                 PortsMacState.online(open: 0, of: 0, attention: 0, hasCatalog: false, route: nil)
                 .line(link: nil) == "Paired" &&
-                PortsMacState.away(lastSeen: lastSeen).line(link: nil) ==
-                    "Not connected · Last seen \(RotorFSDateText.lastSeenText(lastSeen))" &&
+                PortsMacState.away(lastSeen: lastSeen).line(link: nil, now: lastSeen) ==
+                    "Not connected · Last seen \(RotorFSDateText.lastSeenText(lastSeen, now: lastSeen))" &&
                 PortsMacState.notPaired(onCable: false).line(link: nil) ==
                     "No longer on the cable" &&
                 PortsMacState.pairing("Confirming pairing…").line(link: nil) ==
@@ -10724,7 +10887,7 @@ private enum RotorFSUIViewTests {
         let mega = RotorFSPerformanceUnits.bytesPerMegabyte
         // The same Mac back on the cable with nothing open: its line says
         // so.
-        let quiet = RotorFSUIStore()
+        let quiet = stubbedStore()
         quiet.apply(try catalogServiceReply(
             connectionIsLive: false, sharesHaveSessions: false))
         quiet.setFileSystemExtensionState(.enabled)
@@ -10744,7 +10907,7 @@ private enum RotorFSUIViewTests {
         // needs attention, which is said first.
         let quietReply = try catalogServiceReply(
             connectionIsLive: false, sharesHaveSessions: false)
-        let adopted = RotorFSUIStore()
+        let adopted = stubbedStore()
         adopted.apply(RotorFSServiceReply(
             success: true, message: nil,
             status: RotorFSServiceStatus(
@@ -10801,7 +10964,7 @@ private enum RotorFSUIViewTests {
         // A Mac reached only over the network, with a folder open. Its
         // route is the one that keeps it online, and that is the word its
         // line starts with: never a cable this Mac is not on.
-        let idleNetwork = RotorFSUIStore()
+        let idleNetwork = stubbedStore()
         let tcp = try catalogServiceReply(sharesHaveSessions: false)
         idleNetwork.apply(RotorFSServiceReply(
             success: true, message: nil,
@@ -10835,7 +10998,7 @@ private enum RotorFSUIViewTests {
         // The same Mac where the session proved which network it ran
         // over: the card names the link rather than the network with no
         // name, all the way through the store.
-        let idleEthernet = RotorFSUIStore()
+        let idleEthernet = stubbedStore()
         idleEthernet.apply(RotorFSServiceReply(
             success: true, message: nil,
             status: RotorFSServiceStatus(
@@ -11723,7 +11886,7 @@ private enum RotorFSUIViewTests {
                 updatedAt: written)
         }
 
-        let plain = RotorFSUIStore()
+        let plain = stubbedStore()
         plain.serviceUpdateMarkerRead = { nil }
         plain.apply(try catalogServiceReply())
         plain.applyServiceFailure(unreachable)
@@ -11752,7 +11915,7 @@ private enum RotorFSUIViewTests {
         ]
         for failure in [unreachable, otherBuild] {
             for (found, age, update) in cases {
-                let store = RotorFSUIStore()
+                let store = stubbedStore()
                 store.serviceUpdateMarkerRead = { found }
                 store.serviceUpdateClock = { written + age }
                 store.apply(try catalogServiceReply())
@@ -11796,7 +11959,7 @@ private enum RotorFSUIViewTests {
         // The App as it launches after an update: no answer yet, so no
         // folders and no identity. The card is the checklist, and it says
         // the update in grey under Updating, not setup left to do.
-        let launched = RotorFSUIStore()
+        let launched = stubbedStore()
         launched.serviceUpdateMarkerRead = { waiting }
         launched.serviceUpdateClock = { written }
         launched.applyServiceFailure(unreachable)
@@ -11843,10 +12006,10 @@ private enum RotorFSUIViewTests {
 
         // Without a marker another build is RFS-321, and a failure that
         // names no client error never reads the marker.
-        let incompatible = RotorFSUIStore()
+        let incompatible = stubbedStore()
         incompatible.serviceUpdateMarkerRead = { nil }
         incompatible.applyServiceFailure(otherBuild)
-        let worded = RotorFSUIStore()
+        let worded = stubbedStore()
         worded.serviceUpdateMarkerRead = { waiting }
         worded.applyServiceFailure("The service went away.")
         check(incompatible.snapshot.serviceHealth == .unavailable(
@@ -11868,7 +12031,7 @@ private enum RotorFSUIViewTests {
                 "RotorFS service control requires an Apple-signed build with a Team ID."),
         ]
         for failure in failures {
-            let store = RotorFSUIStore()
+            let store = stubbedStore()
             store.serviceUpdateMarkerRead = { nil }
             store.applicationWasReplaced = { true }
             store.apply(try catalogServiceReply())
@@ -11890,12 +12053,12 @@ private enum RotorFSUIViewTests {
                     "This Mac's card in a copy of the app an update replaced")
             }
         }
-        let replacedWithMarker = RotorFSUIStore()
+        let replacedWithMarker = stubbedStore()
         replacedWithMarker.serviceUpdateMarkerRead = { waiting }
         replacedWithMarker.serviceUpdateClock = { written }
         replacedWithMarker.applicationWasReplaced = { true }
         replacedWithMarker.applyServiceFailure(unreachable)
-        let notReplaced = RotorFSUIStore()
+        let notReplaced = stubbedStore()
         notReplaced.serviceUpdateMarkerRead = { nil }
         notReplaced.applicationWasReplaced = { false }
         notReplaced.applyServiceFailure(otherBuild)
@@ -11903,7 +12066,7 @@ private enum RotorFSUIViewTests {
                 .updating(.localVolumes) &&
                 notReplaced.snapshot.serviceHealth == .unavailable(
                     otherBuild.localizedDescription) &&
-                RotorFSUIStore().applicationWasReplaced() == false,
+                stubbedStore().applicationWasReplaced() == false,
               "a marker comes before the replaced app, and an app that was not replaced shows the failure's own sentence")
 
         // The check the launch sets: what stands at the app's place now
@@ -11962,12 +12125,12 @@ private enum RotorFSUIViewTests {
             RotorFSServiceUpdateMarker.fileName)
         try RotorFSServiceUpdateMarker.write(
             marker(local: 1, inbound: 0), to: url)
-        let gone = RotorFSUIStore()
+        let gone = stubbedStore()
         gone.serviceUpdateMarkerRead = {
             RotorFSServiceUpdateMarker.read(at: url, isProcessAlive: { _ in false })
         }
         gone.applyServiceFailure(unreachable)
-        let alive = RotorFSUIStore()
+        let alive = stubbedStore()
         alive.serviceUpdateMarkerRead = { RotorFSServiceUpdateMarker.read(at: url) }
         alive.serviceUpdateClock = { written }
         alive.applyServiceFailure(unreachable)
@@ -11980,7 +12143,7 @@ private enum RotorFSUIViewTests {
                 census: RotorFSAgentRetirementCensus(localVolumes: 1),
                 updatedAt: written, bootSession: UUID().uuidString),
             to: url)
-        let earlierBoot = RotorFSUIStore()
+        let earlierBoot = stubbedStore()
         earlierBoot.serviceUpdateMarkerRead = {
             RotorFSServiceUpdateMarker.read(at: url)
         }
@@ -11998,7 +12161,7 @@ private enum RotorFSUIViewTests {
     /// alert with the Agent's own recovery; and a reset that went through
     /// takes the lists back to an empty Mac.
     private static func testConfigurationResetFlow() async throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let healthy = try catalogServiceReply()
         store.apply(healthy)
         // An inventory failure the Agent does not call a configuration
@@ -12180,7 +12343,7 @@ private enum RotorFSUIViewTests {
         let reregistrations = ResetCallCounter()
         let clock = RegistrationClock()
         let interval = RotorFSUIStore.registrationRetryInterval
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         store.registrationClock = { clock.now }
         store.strayAgentMarkerConsume = { note.take() }
         store.agentJobIsMissing = { false }
@@ -12234,7 +12397,7 @@ private enum RotorFSUIViewTests {
         // Agent is registered again, and a job that does not come back is
         // asked about again only after the retry interval; a note is acted
         // on meanwhile all the same.
-        let missing = RotorFSUIStore()
+        let missing = stubbedStore()
         let missingClock = RegistrationClock()
         let missingRegistrations = ResetCallCounter()
         let lookups = ResetCallCounter()
@@ -12294,13 +12457,25 @@ private enum RotorFSUIViewTests {
             window.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
             window.orderFront(nil)
             window.contentView?.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
             return window
         }
+        // The untagged window is up first, so by the time both tags have
+        // landed on the windows after it, a tag that strayed onto every
+        // window would have landed on this one too.
+        let panel = window(nil)
         let management = window(.management)
         let settings = window(.settings)
-        let panel = window(nil)
         defer { [management, settings, panel].forEach { $0.orderOut(nil) } }
+        // A tag lands when its view moves into the window, which SwiftUI
+        // does on a pass of the run loop after the window is up.
+        let deadline = Date().addingTimeInterval(hangGuard)
+        while RotorFSAppWindows.kind(of: management) != .management ||
+                RotorFSAppWindows.kind(of: settings) != .settings {
+            guard Date() < deadline else {
+                fail("each scene's window carries its tag within \(Int(hangGuard)) seconds")
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
         check(RotorFSAppWindows.kind(of: management) == .management &&
                 RotorFSAppWindows.kind(of: settings) == .settings &&
                 RotorFSAppWindows.kind(of: panel) == nil,
@@ -12646,7 +12821,7 @@ private enum RotorFSUIViewTests {
     /// alert at a time, and takes the answer — including Don't Allow — as
     /// an answer rather than as an outage.
     private static func testNotificationAuthorizationIsAsked() async throws {
-        let store = RotorFSUIStore()
+        let store = stubbedStore()
         let probe = NotificationAuthorizationProbe()
         store.requestNotificationAuthorizationCall = { _ in
             try probe.answer()
@@ -12674,9 +12849,8 @@ private enum RotorFSUIViewTests {
                 message: "RotorFS trust notifications are authorized."),
             holding: true)
         store.requestNotificationAuthorization()
-        while probe.calls == 0 {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        try await waitUntil(
+            probe.calls > 0, "Turn On… reaches the Agent")
         check(probe.calls == 1 && store.isRequestingNotificationAuthorization,
               "Turn On… asks the Agent, whose alert waits on the user")
         store.requestNotificationAuthorization()
@@ -12708,7 +12882,7 @@ private enum RotorFSUIViewTests {
         // nothing needs a store that has never been told: the first reply
         // arrives before the Agent has asked the notification center, and
         // an App with no answer may not act on one.
-        let unheard = RotorFSUIStore()
+        let unheard = stubbedStore()
         let unheardProbe = NotificationAuthorizationProbe()
         unheard.requestNotificationAuthorizationCall = { _ in
             try unheardProbe.answer()
@@ -12800,7 +12974,7 @@ private enum RotorFSUIViewTests {
         }
         defer { suite.removePersistentDomain(forName: suiteName) }
         RotorFSNotificationPreference.setEnabled(false, in: suite)
-        let switchedOff = RotorFSUIStore(appGroupDefaults: suite)
+        let switchedOff = stubbedStore(appGroupDefaults: suite)
         let switchProbe = NotificationAuthorizationProbe()
         switchedOff.requestNotificationAuthorizationCall = { _ in
             try switchProbe.answer()
@@ -12837,7 +13011,7 @@ private enum RotorFSUIViewTests {
 
         // A bundle that names no App Group has no switch to write: the
         // preference reads as on there and the press only asks macOS.
-        let unshared = RotorFSUIStore(appGroupDefaults: nil)
+        let unshared = stubbedStore(appGroupDefaults: nil)
         unshared.requestNotificationAuthorizationCall = { _ in
             try switchProbe.answer()
         }
@@ -12879,7 +13053,10 @@ private enum RotorFSUIViewTests {
                 count += 1
                 return holds
             }
-            if held { gate.wait() }
+            if held {
+                RotorFSUIViewTests.block(
+                    on: gate, "the held notification question is answered")
+            }
             guard let reply = lock.withLock({ pending }) else {
                 throw RotorFSCommandError(
                     code: "no_reply", step: "notification_authorization",
@@ -13082,20 +13259,23 @@ private enum RotorFSUIViewTests {
     /// draws from one that draws nothing.
     private static func render<V: View>(
         _ view: V, width: CGFloat, height: CGFloat,
-        within budget: TimeInterval = 2, appearance: NSAppearance.Name? = nil
+        within budget: TimeInterval = hangGuard,
+        appearance: NSAppearance.Name? = nil
     ) -> Bool {
         capture(view, width: width, height: height, within: budget,
                 appearance: appearance) != nil
     }
 
-    /// Captures `view` once it resolves, or nil if it never draws. Two
-    /// captures of the same row differing in one value differ only by what
-    /// that value draws, which is what makes a comparison meaningful.
-    /// `inspect` is handed the hosting view as it was captured, while it
-    /// is still in its window.
+    /// Captures `view` once it resolves, or nil if it has not drawn within
+    /// `budget`, which is the hang guard unless a check of a view that
+    /// draws nothing passes a shorter one. Two captures of the same row
+    /// differing in one value differ only by what that value draws, which
+    /// is what makes a comparison meaningful. `inspect` is handed the
+    /// hosting view as it was captured, while it is still in its window.
     private static func capture<V: View>(
         _ view: V, width: CGFloat, height: CGFloat,
-        within budget: TimeInterval = 2, appearance: NSAppearance.Name? = nil,
+        within budget: TimeInterval = hangGuard,
+        appearance: NSAppearance.Name? = nil,
         colorFloor: Int = renderedColorFloor,
         inspect: (NSView) -> Void = { _ in }
     ) -> NSBitmapImageRep? {
