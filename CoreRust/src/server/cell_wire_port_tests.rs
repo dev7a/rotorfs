@@ -30,7 +30,10 @@ const CANCELLED: u32 = libc::ECANCELED as u32;
 const SENDS: usize = protocol::TLShareCellSendDepth as usize;
 
 /// The Agent's lane on the client's end of the connection's wire. Its
-/// thread is the client's end of the connection.
+/// thread is the client's end of the connection. The test's thread reads
+/// the slowed clock while the lane lives (port_agent_tests.rs), so the
+/// port's waits on it are hang guards, which a server's helper that starts
+/// late does not reach.
 fn agent(rig: &Rig, device: Box<Device>) -> Bench {
     let shared = Arc::clone(&rig.shared);
     Bench::beside(Arc::clone(&rig.wire), device, move |device| {
@@ -309,9 +312,13 @@ fn port_reads_past_the_retry_limit_fail_the_folders_lane() {
     let bench = agent(&rig, device);
     let folder = bench.folder(CHANNEL, 64);
     let content = |offset: u64, length: usize| file[offset as usize..][..length].to_vec();
+    let registry = registry(QUICK);
     thread::scope(|scope| {
-        let server = rig.serve(scope, &s, false, true);
+        let server = rig.serve_in(scope, registry, &s, false, true);
         let _hangup = rig.hangup();
+        let key = connection::key(&s.server, Role::Primary(s.r), &route());
+        let link = registry.find(&key.expect("the session's entry"), &LINK);
+        let link = link.expect("the server's link");
         ring(&rig, &folder);
         let entries: Vec<_> = (0..6).map(|i| (s.handle, i * 100_000, 5000)).collect();
         rig.damage_each(SERVER, 101, 4, 4);
@@ -335,6 +342,22 @@ fn port_reads_past_the_retry_limit_fail_the_folders_lane() {
             Some(libc::EIO)
         );
         bench.settle();
+        // The Agent's lane still takes the server's cells, so the server's
+        // last pass completes and the server waits for its ACK. Its link
+        // has every slot of that pass back once its cells completed, and
+        // settles what the session owes in the same turn. The second
+        // liveness check after that turn comes from a step of the session
+        // that began after it, so the check that finds TLS closed finds
+        // the server not sending.
+        until("the server's last pass", || {
+            link.pool().free() == SERVER_SLOTS - RECEIVES
+        });
+        let turns = link.turns();
+        until("the link's turn after it", || link.turns() > turns);
+        let checks = rig.world(|w| w.checks);
+        until("two of the session's checks after it", || {
+            rig.world(|w| w.checks >= checks + 2)
+        });
         assert_eq!(rig.acks(101, 0), [(4, BAD); 3]);
         assert_eq!(rig.data(SERVER, 101, 0), 6 + 3 * 2);
         rig.close();
@@ -657,6 +680,9 @@ fn a_port_read_given_up_at_its_deadline_is_cancelled_at_the_server() {
         assert_eq!(folder.port.state(), ATTACHED);
 
         bench.end(&[&folder]);
+        // The port has the batch's every cell before its closing ACK
+        // leaves: the batch is over once the session keeps warm.
+        rig.keeping_warm();
         rig.close();
         assert_eq!(server.join().unwrap(), -1);
     });
@@ -901,7 +927,7 @@ fn the_lane_reads_fast_reads_at_most_once_a_second() {
             fetch(&folder, id, &request, &content).unwrap();
             bench.settle();
         };
-        let helped = s.files.helped.load(Relaxed);
+        let helped = s.files.helped();
         // The idle lane reads the setting as it takes a request: off, so
         // the session's thread prepares every part itself.
         step(101);
@@ -915,7 +941,7 @@ fn the_lane_reads_fast_reads_at_most_once_a_second() {
         });
         step(102);
         assert_eq!(rig.world(|w| w.fast_reads_reads), 1);
-        assert_eq!(s.files.helped.load(Relaxed), helped);
+        assert_eq!(s.files.helped(), helped);
         // A second after that reading, the next request reads it again,
         // and its helpers prepare parts: the session thread's preads wait
         // for one of theirs.
@@ -924,9 +950,16 @@ fn the_lane_reads_fast_reads_at_most_once_a_second() {
         s.files.await_helped.store(helped + 1, Relaxed);
         step(103);
         s.files.await_helped.store(0, Relaxed);
+        assert!(
+            !s.files.gave_up.load(Relaxed),
+            "no helper read a part within {HELPER_WAIT:?}"
+        );
         assert_eq!(rig.world(|w| w.fast_reads_reads), 2);
-        assert!(s.files.helped.load(Relaxed) > helped);
+        assert!(s.files.helped() > helped);
         bench.end(&[&folder]);
+        // The port has the read's every cell before its closing ACK
+        // leaves: the read is over once the session keeps warm.
+        rig.keeping_warm();
         rig.close();
         assert_eq!(server.join().unwrap(), -1);
     });
@@ -974,6 +1007,10 @@ fn a_session_past_its_keep_warm_sleeps_on_tls_and_a_stop_ends_it() {
         step(103);
         assert_eq!(rig.world(|w| w.doorbells), 2);
         bench.end(&[&folder]);
+        // The port has the batch's every cell before its closing ACK
+        // leaves: the batch is over once the session keeps warm, and the
+        // stop finds the session idle.
+        rig.keeping_warm();
         rig.world(|w| w.stopped = true);
         assert_eq!(server.join().unwrap(), 0);
     });
@@ -1214,6 +1251,17 @@ fn a_lost_cell_retires_the_link_that_misses_it() {
                     assert_eq!(folder.port.state(), LOST);
                     assert_eq!(folder.watch.error(), libc::EPROTO as u32);
                     assert_eq!(rig.acks(101, 0), []);
+                    // The retired lane posts no receive again, but the
+                    // receives it left still take the server's cells. Until
+                    // they run out, the server can wait for its next part
+                    // with nothing on its way, and its liveness check then
+                    // finds it not sending. A SEND the wire holds has no
+                    // receive to land in and stays there, so the server is
+                    // sending when its TLS channel closes.
+                    until("a server cell no one takes", || {
+                        rig.wire.posted(SERVER).0 != 0
+                    });
+                    assert_eq!(rig.wire.posted(CLIENT).1, 0);
                     rig.close();
                     assert_eq!(server.join().unwrap(), -1);
                     bench.end(&[&folder]);
@@ -1512,30 +1560,55 @@ fn staged_stream_reads_hand_off_to_real_server_without_stray() {
 
         // Cancel a pipelined seat-1 READ cleanly via Port::cancel while seat 0
         // is still active, and verify the lane keeps working with zero leaked
-        // slots.
+        // slots. The wire holds READ 204's first server cell, as it held
+        // READ 201's, so REQUEST(205) is on the wire, and its CANCEL behind
+        // it, while READ 204 is in flight at the server.
+        let mark = rig.mark();
+        rig.tapped(|t| t.stall = Some((SERVER, DATA, 204, 0)));
         let mut active = Reading::open(&folder, 204, &read(h, 0, chunk));
+        until("READ 204 started on server", || {
+            rig.tapped(|t| t.stall.is_none())
+        });
         let staged_slots = folder.take(48);
         let staged_seat = folder
             .port
             .open(205, &read(h, chunk, (3 * MIB) as u64), &staged_slots, &|| 0)
             .unwrap();
+        until("REQUEST 205 pipelined ahead of ACK 204", || {
+            rig.control(CLIENT, mark).contains(&(REQUEST, 205, 0, 0))
+        });
         assert_eq!(folder.port.cancel(staged_seat, &|| 0), Ok(()));
         folder.pool.give(&staged_slots);
+        until("CANCEL 205 on the wire", || {
+            rig.control(CLIENT, mark).contains(&(CANCEL, 205, 0, 0))
+        });
+        rig.wire.release();
         assert_eq!(active.follow(&folder, &content).unwrap().last(), Some(&192));
         active.close(&folder);
+        until("the server's FINAL", || !rig.answers(mark).is_empty());
         bench.settle();
+        assert_eq!(rig.answers(mark), [(FINAL, 0, CANCELLED, 0)]);
+        assert_eq!(
+            rig.control(CLIENT, mark),
+            [
+                (REQUEST, 204, 0, 0),
+                (REQUEST, 205, 0, 0),
+                (CANCEL, 205, 0, 0),
+                (ACK, 204, 192, 0)
+            ]
+        );
         assert_eq!(folder.pool.free(), folder.slots as usize);
 
         bench.end(&[&folder]);
+        // The port has READ 204's every cell before its closing ACK
+        // leaves: the read is over once the session keeps warm.
+        rig.keeping_warm();
         rig.close();
         assert_eq!(server.join().unwrap(), -1);
     });
-    assert!(
-        rig.failures()
-            .iter()
-            .all(|f| f == &format!("failure read_cancelled {}", libc::ECANCELED)),
-        "unexpected failures: {:?}",
-        rig.failures()
+    assert_eq!(
+        rig.failures(),
+        [format!("failure read_cancelled {}", libc::ECANCELED)]
     );
 }
 
@@ -1560,6 +1633,12 @@ fn cancelling_staged_read_after_wire_request_drains_cleanly_and_serves_followup(
         let _hangup = rig.hangup();
         ring(&rig, &folder);
 
+        // Hold READ 207's first server DATA cell on the wire so READ 207 is
+        // guaranteed to be actively in flight at the server when cancelled.
+        // The hold is set before either read opens: the server may send
+        // that cell as soon as READ 206's last one.
+        rig.tapped(|t| t.stall = Some((SERVER, DATA, 207, 0)));
+
         // Open READ 206 on seat 0 and pre-stage READ 207 on seat 1.
         let mark = rig.mark();
         let mut active = Reading::open(&folder, 206, &read(h, 0, chunk));
@@ -1568,10 +1647,6 @@ fn cancelling_staged_read_after_wire_request_drains_cleanly_and_serves_followup(
             .port
             .open(207, &read(h, chunk, chunk), &staged_slots, &|| 0)
             .unwrap();
-
-        // Hold READ 207's first server DATA cell on the wire so READ 207 is
-        // guaranteed to be actively in flight at the server when cancelled.
-        rig.tapped(|t| t.stall = Some((SERVER, DATA, 207, 0)));
 
         // Finish READ 206; REQUEST(207) already pipelined while READ 206 ran.
         assert_eq!(active.follow(&folder, &content).unwrap().last(), Some(&192));
@@ -1626,6 +1701,9 @@ fn cancelling_staged_read_after_wire_request_drains_cleanly_and_serves_followup(
         assert_eq!(folder.pool.free(), folder.slots as usize);
 
         bench.end(&[&folder]);
+        // The port has READ 209's every cell before its closing ACK
+        // leaves: the read is over once the session keeps warm.
+        rig.keeping_warm();
         rig.close();
         assert_eq!(server.join().unwrap(), -1);
     });

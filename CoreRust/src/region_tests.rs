@@ -60,18 +60,23 @@ const SLOT: usize = 256;
 /// A slab with a slot for every cell of the longest read, and more.
 const MANY: u16 = 512;
 /// Longer than any test waits for what must happen at once: a wait that
-/// lasts this long failed.
-const LONG: Duration = Duration::from_secs(30);
+/// lasts this long failed. A wait on a seat with this slice that lasts half
+/// of it lost its wake, as region::wait sleeps for 60 s at most.
+const LONG: Duration = Duration::from_secs(60);
 
 // The region's slab is the client's, and a seat lists a read's whole table.
 const _: () = assert!(crate::cache::SLOTS == region::TLRegionSlots as usize);
 const _: () = assert!(crate::cells::port_read::CELLS == SEAT_SLOTS);
 
-/// A name no other test of this process and no other process uses.
+/// A name no other test of this process and no other process uses, with no
+/// object under it. A run that was killed leaves its names, and a later
+/// process may have its ID: such a name goes before a test uses it.
 fn name() -> CString {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let next = NEXT.fetch_add(1, Ordering::Relaxed);
-    CString::new(format!("/rfs-t{}-{next}", std::process::id())).unwrap()
+    let name = CString::new(format!("/rfs-t{}-{next}", std::process::id())).unwrap();
+    let _ = region::unlink(&name);
+    name
 }
 
 /// A name that is unlinked when its test lets it go, however the test ends.
@@ -407,6 +412,9 @@ fn a_name_is_one_to_31_bytes() {
     let unique = unique.to_str().unwrap();
     let longest = Name(CString::new(format!("{unique}{}", "n".repeat(31 - unique.len()))).unwrap());
     assert_eq!(longest.0.to_bytes().len(), 31);
+    // The lengthened name is this test's alone as well, and a killed run's
+    // object of it goes first, as `name` does for its own names.
+    let _ = region::unlink(&longest.0);
     let agent = Region::create(&longest.0, SLOTS, SLOT).unwrap();
     assert!(Region::open(&longest.0, agent.bytes()).is_ok());
 }
@@ -1027,14 +1035,18 @@ fn a_feed_is_cells_of_its_write_in_slots_of_the_slab() {
 
 /// A wait that nothing ends returns on its time with the count it saw, and
 /// leaves the seat not sleeping. A count that already moved returns at once.
+/// A wait may also end early with the count unchanged, so the caller waits
+/// again for the rest of its time.
 #[test]
 fn a_wait_ends_on_its_time_or_on_a_count_that_moved() {
     let Pair { agent, extension } = pair();
     let sleeping = seat_at(0, offset_of!(TLRegionSeat, sleeping));
     let slice = Duration::from_millis(5);
     let start = Instant::now();
-    assert_eq!(extension.await_event(0, 0, slice), Ok(0));
-    assert!(start.elapsed() >= slice);
+    while start.elapsed() < slice {
+        let rest = slice.saturating_sub(start.elapsed());
+        assert_eq!(extension.await_event(0, 0, rest), Ok(0));
+    }
     assert_eq!(peek(&agent, sleeping), 0);
     assert_eq!(extension.await_event(0, 0, Duration::ZERO), Ok(0));
 
@@ -1087,6 +1099,31 @@ fn an_event_wait_counts_its_sleep() {
     assert!(after.event_sleep_ns > before.event_sleep_ns);
 }
 
+/// The extension's wait on `seat` until its count differs from `seen`,
+/// waiting again after a wait that ended early with the count unchanged. A
+/// wait whose wake was lost sleeps its whole slice of LONG, so one that
+/// lasted half of it fails the test, and so do waits that keep ending early
+/// for LONG in all.
+fn awoken(extension: &Region, seat: usize, seen: u32) -> Result<u32, c_int> {
+    let start = Instant::now();
+    loop {
+        let began = Instant::now();
+        let event = extension.await_event(seat, seen, LONG);
+        let waited = began.elapsed();
+        assert!(
+            waited < LONG / 2,
+            "seat {seat}, count {seen}: the wake was lost: {waited:?}"
+        );
+        if event != Ok(seen) {
+            return event;
+        }
+        assert!(
+            start.elapsed() < LONG,
+            "seat {seat}, count {seen}: the waits kept ending with the count unchanged"
+        );
+    }
+}
+
 /// A thread that sleeps on a seat through one mapping wakes when another
 /// thread signals the seat through the other: the wake reaches the sleeper
 /// by the memory the two addresses share. The signal comes once the sleeper
@@ -1097,9 +1134,8 @@ fn a_signal_wakes_a_sleeper_on_the_other_mapping() {
     let sleeping = seat_at(1, offset_of!(TLRegionSeat, sleeping));
     thread::scope(|scope| {
         let sleeper = scope.spawn(|| {
-            let start = Instant::now();
-            let event = extension.await_event(1, 0, LONG);
-            (event, extension.get(1, Word::Ready), start.elapsed())
+            let event = awoken(&extension, 1, 0);
+            (event, extension.get(1, Word::Ready))
         });
         let start = Instant::now();
         while peek(&agent, sleeping) == 0 {
@@ -1108,9 +1144,8 @@ fn a_signal_wakes_a_sleeper_on_the_other_mapping() {
         }
         agent.set(1, Word::Ready, 48);
         agent.signal(1);
-        let (event, ready, elapsed) = sleeper.join().unwrap();
+        let (event, ready) = sleeper.join().unwrap();
         assert_eq!((event, ready), (Ok(1), 48));
-        assert!(elapsed < LONG / 2, "the wake was lost: {elapsed:?}");
     });
     assert_eq!(peek(&agent, sleeping), 0);
 }
@@ -1124,9 +1159,8 @@ fn a_state_wakes_every_seat() {
         let sleepers = [0, 1, 2].map(|seat| {
             let extension = &extension;
             scope.spawn(move || {
-                let start = Instant::now();
-                let event = extension.await_event(seat, 0, LONG);
-                (event, extension.state(), extension.error(), start.elapsed())
+                let event = awoken(extension, seat, 0);
+                (event, extension.state(), extension.error())
             })
         });
         let start = Instant::now();
@@ -1136,13 +1170,12 @@ fn a_state_wakes_every_seat() {
         }
         agent.set_state(region::TLRegionStateLost, libc::ENETDOWN as u32);
         for sleeper in sleepers {
-            let (event, state, error, elapsed) = sleeper.join().unwrap();
+            let (event, state, error) = sleeper.join().unwrap();
             assert_eq!(event, Ok(1));
             assert_eq!(
                 (state, error),
                 (region::TLRegionStateLost, libc::ENETDOWN as u32)
             );
-            assert!(elapsed < LONG / 2, "the wake was lost: {elapsed:?}");
         }
     });
 }
@@ -1154,13 +1187,14 @@ fn a_state_wakes_every_seat() {
 /// in one round after a time that goes, in steps of a tenth of a
 /// microsecond, from half the waiter's loads to half as long again, so
 /// around the moment the waiter stops loading; in the next as soon as the
-/// waiter says it sleeps. A lost wake would hold a round for the slice.
+/// waiter says it sleeps. A lost wake would hold a round for the slice,
+/// which `awoken` fails; each round's own waits have their own guard, so
+/// the rounds take as long as the machine needs.
 #[test]
 fn no_signal_is_lost_around_the_moment_a_waiter_sleeps() {
     const ROUNDS: u32 = 4000;
     let Pair { agent, extension } = pair();
     let sleeping = seat_at(0, offset_of!(TLRegionSeat, sleeping));
-    let start = Instant::now();
     thread::scope(|scope| {
         let waiter = scope.spawn(|| {
             for round in 0..ROUNDS {
@@ -1171,15 +1205,11 @@ fn no_signal_is_lost_around_the_moment_a_waiter_sleeps() {
                         ..Default::default()
                     })
                     .unwrap();
-                let mut event = round;
-                while event == round {
-                    assert!(start.elapsed() < LONG, "round {round} was never signalled");
-                    event = extension.await_event(0, round, LONG).unwrap();
-                }
-                assert_eq!(event, round + 1);
+                assert_eq!(awoken(&extension, 0, round), Ok(round + 1));
             }
         });
         for round in 0..ROUNDS {
+            let start = Instant::now();
             let taken = loop {
                 if let Some(taken) = agent.pop().unwrap() {
                     break taken;
@@ -1204,11 +1234,6 @@ fn no_signal_is_lost_around_the_moment_a_waiter_sleeps() {
         }
         waiter.join().unwrap();
     });
-    assert!(
-        start.elapsed() < LONG / 2,
-        "a wake was lost: {:?}",
-        start.elapsed()
-    );
 }
 
 /// While one thread writes anything over the whole head through the
@@ -1553,7 +1578,6 @@ crate::property::properties! {
     ) {
         let Pair { agent, extension } = pair();
         let stop = AtomicBool::new(false);
-        let start = Instant::now();
         thread::scope(|scope| -> Result<(), TestCaseError> {
             scope.spawn(|| {
                 for (index, (seat, status, refused, response)) in results.iter().enumerate() {
@@ -1587,6 +1611,7 @@ crate::property::properties! {
                 };
                 prop_assert_eq!(extension.push(open), Ok(()));
                 let counts = [3 * id as u32, 5 * id as u32, 0, 0, 0];
+                let start = Instant::now();
                 loop {
                     prop_assert!(start.elapsed() < LONG, "request {} never ended", id);
                     let (serving, flags, ended, said, record) = said(&extension, seat);

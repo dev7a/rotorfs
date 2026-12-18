@@ -29,8 +29,11 @@ use crate::{
     },
 };
 use std::{
+    cell::Cell,
     collections::VecDeque,
     slice,
+    sync::atomic::AtomicUsize,
+    thread::ScopedJoinHandle,
     time::{Duration, Instant},
 };
 
@@ -65,9 +68,11 @@ const FREE: Limit<'static> = Limit {
     stop: &RUNS,
     deadline: f64::INFINITY,
 };
+/// Longer than any test waits for a nap or a sleep to end on its own.
+const HOUR: Duration = Duration::from_secs(3600);
 /// A link that sleeps as soon as nothing happens, until it is woken.
 const ASLEEP: Timing = Timing {
-    slice: Duration::from_secs(3600),
+    slice: HOUR,
     ..QUICK
 };
 
@@ -252,6 +257,40 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
         thread::sleep(Duration::from_millis(1));
     }
 }
+
+thread_local! {
+    /// Where this thread counts its reads of a test's clock, if its test
+    /// counts them (`counted`).
+    static READS: Cell<Option<&'static AtomicUsize>> = const { Cell::new(None) };
+}
+/// Counts each read this thread makes of a test's clock (`read`) in
+/// `reads`.
+fn counted(reads: &'static AtomicUsize) {
+    READS.set(Some(reads));
+}
+/// A test's clock, which stands at `clock` milliseconds: the read is
+/// counted first, if the reading thread counts its reads, so a read counted
+/// after a test moved the clock sees the time it moved it to.
+fn read(clock: &AtomicU64) -> f64 {
+    if let Some(reads) = READS.get() {
+        reads.fetch_add(1, Ordering::SeqCst);
+    }
+    clock.load(Ordering::SeqCst) as f64 / 1000.
+}
+/// Whether `call`, whose thread counts its clock reads in `reads`, waits
+/// on after the first look it began once `from` was taken from `reads`: it
+/// read the clock four times since, and has not ended. A call's wait reads
+/// the clock once as it begins, for its deadline, and once a look, and a
+/// call that ends reads it once more as it ends (`Finish`), and then no
+/// more. So a call whose wait began after `from` and ended on its first
+/// look stops at three reads. That look saw the clock and the registry as
+/// the test left them before it took `from`.
+fn waits_on<T>(reads: &AtomicUsize, from: usize, call: &ScopedJoinHandle<'_, T>) -> bool {
+    until("clock reads or end of the call", || {
+        reads.load(Ordering::SeqCst) >= from + 4 || call.is_finished()
+    });
+    !call.is_finished()
+}
 /// A registry of a test's own. A link's thread borrows its registry for
 /// as long as the process runs, so a test's is never freed.
 fn registry(timing: Timing) -> &'static Registry {
@@ -382,9 +421,11 @@ impl End {
         self.turns(4 * u64::from(CHECK_POLLS));
         assert!(!self.handle.asleep());
     }
-    /// Waits until the link's thread sleeps.
+    /// Waits until the link's thread sleeps with nothing on its way to wake
+    /// it (`Handle::rests`): it is past the check of its word, so a wake
+    /// from here ends that sleep and is counted with it.
     fn sleeps(&self) {
-        until("sleep", || self.handle.asleep());
+        until("sleep", || self.handle.rests());
     }
     /// Waits until the link's thread made `count` more turns.
     fn turns(&self, count: u64) {
@@ -936,6 +977,8 @@ fn a_link_counts_its_turns_and_sleeps() {
     );
     for round in 1..=3 {
         let turns = a.handle.turns();
+        // The sleep under way lasts at least as long as this thread waits
+        // before its wake, which the count of its time must show.
         thread::sleep(Duration::from_millis(2));
         a.handle.wake();
         until("turn", || a.handle.turns() > turns);
@@ -1795,15 +1838,17 @@ fn a_link_whose_channel_polls_never_naps_or_sleeps() {
 }
 
 /// A channel that awaits a count of the peer's cells lets the link's thread
-/// nap toward the earliest the last of them could land, turn after turn
-/// while none lands, and keeps it from sleeping while it expects them. One
-/// that must take the next cell at once, as a folder's channel whose bell
-/// is not confirmed must, holds the thread polling, and it naps no more.
-/// Once the channel awaits nothing, the thread sleeps.
+/// nap, turn after turn while none lands, and keeps it from sleeping while
+/// it expects them. One that must take the next cell at once, as a folder's
+/// channel whose bell is not confirmed must, holds the thread polling, and
+/// it naps no more. Once the channel awaits nothing, the thread sleeps.
+/// Each nap lasts LONGEST here (`Handle::naps`), so the thread naps however
+/// long its turns take.
 #[test]
 fn a_link_naps_until_a_channels_cells_are_due() {
     let (wire, [first, _second]) = Wire::pair(LKEY, ENTRIES);
     let a = End::adopt(registry(ASLEEP), first, 1, 7);
+    a.handle.naps(pace::LONGEST);
     let (channel, script) = channel();
     {
         let mut script = script.lock().unwrap();
@@ -1872,11 +1917,13 @@ fn a_link_holds_no_turn_while_an_answer_is_on_its_way() {
 /// lasting at least its cap, and keeps it from sleeping, though nothing is
 /// in flight and no channel expects a cell: only an open pace sleeps. With
 /// nothing else to nap toward the listener holds the thread polling, and
-/// once it listens no more the thread sleeps.
+/// once it listens no more the thread sleeps. The target is an hour off
+/// here (`Handle::naps`), so the thread naps however long its turns take.
 #[test]
 fn a_listening_channel_lets_the_link_nap_only_toward_a_target_and_never_sleep() {
     let (wire, [first, _second]) = Wire::pair(LKEY, ENTRIES);
     let a = End::adopt(registry(ASLEEP), first, 1, 7);
+    a.handle.naps(HOUR);
     // The listener first, so no nap comes before it listens.
     let (listener, listens) = channel();
     listens.lock().unwrap().listens = true;
@@ -1901,8 +1948,8 @@ fn a_listening_channel_lets_the_link_nap_only_toward_a_target_and_never_sleep() 
         "{ns} ns in {naps}"
     );
     // Nor does any last longer than planned, LISTENING, but by its timer's
-    // lateness, which the profile counts apart: the target, 16 cells' landing
-    // away, is past LISTENING. A wake or a ring that ended a nap past its
+    // lateness, which the profile counts apart: the target, an hour away, is
+    // past LISTENING. A wake or a ring that ended a nap past its
     // planned end adds no lateness, so the bound is read only without one.
     let late = capped.nap_late_ns - before.nap_late_ns;
     if (capped.naps_woken, capped.naps_rung) == (before.naps_woken, before.naps_rung) {
@@ -1939,67 +1986,54 @@ fn a_listening_channel_lets_the_link_nap_only_toward_a_target_and_never_sleep() 
 
 /// A channel that starts to listen while the link's thread naps toward
 /// another channel's cells wakes the thread, as a session that starts to
-/// listen does (cells/server.rs, `Lane::hold`): the wake ends the nap
-/// under way, which no cap bounded, and every nap after it is capped. A
-/// wake that comes between two naps ends none, as the thread sees it
-/// before the next: the channel then stops listening and starts again.
+/// listen does (cells/server.rs, `Lane::hold`): the wake ends the nap under
+/// way, which no cap bounded, and every nap after it is capped. A nap with
+/// no cap lasts an hour here (`Handle::naps`), so only the wake ends it,
+/// however long this thread takes to send it.
 #[test]
 fn listening_ends_a_long_nap_and_the_next_is_capped() {
     let (wire, [first, _second]) = Wire::pair(LKEY, ENTRIES);
     let a = End::adopt(registry(ASLEEP), first, 1, 7);
+    a.handle.naps(HOUR);
     let (streamer, cells) = channel();
-    {
-        let mut script = cells.lock().unwrap();
-        (script.busy, script.cells) = (true, Some(48));
-    }
     let (listener, listens) = channel();
     let numbers = [
         a.handle.attach(streamer).unwrap(),
         a.handle.attach(listener).unwrap(),
     ];
-    let listen = |on: bool| listens.lock().unwrap().listens = on;
-    let uncapped = |profile: &Profile| profile.naps - profile.naps_capped;
-    let mut rounds = 0;
-    let woken = loop {
-        rounds += 1;
-        assert!(rounds <= 100, "no wake of 100 ended a nap");
-        let start = a.handle.profile();
-        until("an uncapped nap", || {
-            uncapped(&a.handle.profile()) > uncapped(&start)
-        });
-        // Nothing else rings the thread, so a nap a ring ended is the
-        // one under way at this wake. A read of the profile takes the lock
-        // the thread publishes it under, which lets this thread go on just
-        // as that one turns, so the wake waits for a nap it sees under
-        // way.
-        let before = a.handle.profile();
-        until("a nap under way", || {
-            let word = a.handle.word.load(Ordering::SeqCst);
-            a.handle.resting.load(Ordering::SeqCst) == marker(NAPPING, word)
-        });
-        listen(true);
-        a.handle.wake();
-        until("the wake", || a.handle.profile().wakes > before.wakes);
-        let woken = a.handle.profile();
-        if woken.naps_woken > before.naps_woken {
-            break woken;
-        }
-        listen(false);
-    };
+    // Nothing to nap toward yet: the thread sleeps, and its profile is the
+    // one it wrote before that sleep.
+    a.sleeps();
+    let before = a.handle.profile();
+    {
+        let mut script = cells.lock().unwrap();
+        (script.busy, script.cells) = (true, Some(48));
+    }
+    a.handle.wake();
+    // The thread naps toward the streamer's cells. Nothing else rings it,
+    // so this nap ends only at the next wake.
+    until("an uncapped nap under way", || {
+        let word = a.handle.word.load(Ordering::SeqCst);
+        a.handle.resting.load(Ordering::SeqCst) == marker(NAPPING, word)
+    });
+    listens.lock().unwrap().listens = true;
+    a.handle.wake();
     until("capped naps", || {
-        a.handle.profile().naps_capped >= woken.naps_capped + 3
+        a.handle.profile().naps_capped >= before.naps_capped + 3
     });
     let after = a.handle.profile();
+    // One nap had no cap, and the wake ended it.
+    assert_eq!(after.naps_woken - before.naps_woken, 1);
     assert_eq!(
-        after.naps - woken.naps,
-        after.naps_capped - woken.naps_capped,
+        after.naps - before.naps,
+        1 + after.naps_capped - before.naps_capped,
         "every nap after the wake is capped"
     );
     {
         let mut script = cells.lock().unwrap();
         (script.busy, script.cells) = (false, None);
     }
-    listen(false);
+    listens.lock().unwrap().listens = false;
     a.sleeps();
     for number in numbers {
         assert_eq!(a.handle.detach(number), Ok(()));
@@ -2313,6 +2347,10 @@ fn a_port_that_is_off_proves_no_route_and_its_links_retire() {
             .map(Some)
     });
     let own = own.unwrap();
+    // The process's registry has the product's waits: a link with no
+    // channel retires after its stall time. Held, it retires only as the
+    // test makes it.
+    assert_eq!(own.hold(), Ok(()));
     assert_eq!(own.retired(), None);
 
     let names = [c"rdma_en91".as_ptr()];
@@ -2479,9 +2517,19 @@ fn a_hello_that_crosses_this_process_own_is_settled_by_the_gids() {
     assert!(low.empty());
 
     thread::scope(|scope| {
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
         let (entered, started) = mpsc::channel();
         let (go, gone) = mpsc::channel::<()>();
         let own = scope.spawn(move || {
+            // The call's raw clock stands still, and counts its reads.
+            let _clock = crate::clock_hooks::arm(
+                || {
+                    static STILL: AtomicU64 = AtomicU64::new(0);
+                    read(&STILL)
+                },
+                None,
+            );
+            counted(&LOOKS);
             high.ensure(far(1), &FREE, |attempt| {
                 entered.send(()).unwrap();
                 gone.recv().unwrap();
@@ -2495,15 +2543,22 @@ fn a_hello_that_crosses_this_process_own_is_settled_by_the_gids() {
         let answering = high.answer(far(1)).unwrap();
         assert!(high.answers(&far(1)));
         assert_eq!(high.calling(&far(1)), Some(true));
+        let from = LOOKS.load(Ordering::SeqCst);
         go.send(()).unwrap();
+        // The call gave way, and waits for the link the peer brings.
+        assert!(waits_on(&LOOKS, from, &own), "the call that gave way ended");
         let setup = setup(&mut second, SLOTS as usize);
         let answered = answering.adopt([7; 16], setup, fence(), None).unwrap();
-        // The link is up, and the call still waits: the hello's connection
-        // has yet to tell the peer so.
+        // The link is up, and the call still waits after it looked: the
+        // hello's connection has yet to tell the peer so.
+        let from = LOOKS.load(Ordering::SeqCst);
         assert!(Arc::ptr_eq(&high.up(&far(1)).unwrap(), &answered));
         let late = scope.spawn(|| high.ensure(far(1), &FREE, |_| unreachable!("the peer's link")));
         until("the call that waits", || high.waiting(&far(1)) == 1);
-        assert!(!own.is_finished());
+        assert!(
+            waits_on(&LOOKS, from, &own),
+            "the call ended while the hello was answered"
+        );
         drop(answering);
         for call in [own, late] {
             assert!(Arc::ptr_eq(&call.join().unwrap().unwrap(), &answered));
@@ -2527,8 +2582,9 @@ fn a_hello_that_crosses_this_process_own_is_settled_by_the_gids() {
 fn a_call_that_gave_way_waits_for_the_peers_link_for_the_stall_time() {
     static CLOCK: AtomicU64 = AtomicU64::new(0);
     fn clock() -> f64 {
-        CLOCK.load(Ordering::SeqCst) as f64 / 1000.
+        read(&CLOCK)
     }
+    static LOOKS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
     let scripted = Timing {
         stall: 10.,
         clock,
@@ -2539,14 +2595,21 @@ fn a_call_that_gave_way_waits_for_the_peers_link_for_the_stall_time() {
     // The lower GID's end, whose hello the peer should never refuse: it
     // waits all the same, and takes the hello that then comes.
     thread::scope(|scope| {
-        let refused = scope.spawn(|| registry.ensure(key(1), &FREE, |_| Ok(None)));
+        let refused = scope.spawn(|| {
+            counted(&LOOKS[0]);
+            registry.ensure(key(1), &FREE, |_| Ok(None))
+        });
         until("the call that waits", || {
             registry.calling(&key(1)) == Some(true)
         });
         CLOCK.store(9_999, Ordering::SeqCst);
+        let from = LOOKS[0].load(Ordering::SeqCst);
         let waiter = scope.spawn(|| registry.ensure(key(1), &FREE, |_| unreachable!("one call")));
         until("the second call", || registry.waiting(&key(1)) == 1);
-        assert!(!refused.is_finished());
+        assert!(
+            waits_on(&LOOKS[0], from, &refused),
+            "the call ended before its stall time"
+        );
         CLOCK.store(10_000, Ordering::SeqCst);
         assert_eq!(refused.join().unwrap().err(), Some(libc::ETIMEDOUT));
         assert_eq!(waiter.join().unwrap().err(), Some(libc::ETIMEDOUT));
@@ -2554,16 +2617,23 @@ fn a_call_that_gave_way_waits_for_the_peers_link_for_the_stall_time() {
     assert!(registry.empty());
 
     thread::scope(|scope| {
-        let refused = scope.spawn(|| registry.ensure(key(1), &FREE, |_| Ok(None)));
+        let refused = scope.spawn(|| {
+            counted(&LOOKS[1]);
+            registry.ensure(key(1), &FREE, |_| Ok(None))
+        });
         until("the call that waits", || {
             registry.calling(&key(1)) == Some(true)
         });
         // Its ten seconds count from when it gave way.
         CLOCK.store(19_999, Ordering::SeqCst);
+        let from = LOOKS[1].load(Ordering::SeqCst);
         let answering = registry.answer(key(1)).unwrap();
         let setup = setup(&mut first, SLOTS as usize);
         let answered = answering.adopt([7; 16], setup, fence(), None).unwrap();
-        assert!(!refused.is_finished());
+        assert!(
+            waits_on(&LOOKS[1], from, &refused),
+            "the call ended before its stall time"
+        );
         drop(answering);
         assert!(Arc::ptr_eq(&refused.join().unwrap().unwrap(), &answered));
         answered.retire(libc::ECANCELED);
@@ -2814,8 +2884,9 @@ fn a_callers_stop_ends_its_own_call_and_no_other() {
 fn a_callers_deadline_ends_its_waits() {
     static CLOCK: AtomicU64 = AtomicU64::new(0);
     fn clock() -> f64 {
-        CLOCK.load(Ordering::SeqCst) as f64 / 1000.
+        read(&CLOCK)
     }
+    static LOOKS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
     let scripted = Timing {
         stall: 10.,
         clock,
@@ -2831,6 +2902,7 @@ fn a_callers_deadline_ends_its_waits() {
     // waits for the first.
     thread::scope(|scope| {
         let first = scope.spawn(|| {
+            counted(&LOOKS[0]);
             registry.ensure(key(1), &by(8.), |attempt| {
                 assert_eq!(attempt.left(), 8.);
                 Ok(None)
@@ -2840,6 +2912,7 @@ fn a_callers_deadline_ends_its_waits() {
             registry.calling(&key(1)) == Some(true)
         });
         let second = scope.spawn(|| {
+            counted(&LOOKS[1]);
             registry.ensure(key(1), &by(9.), |attempt| {
                 // The first call's deadline ended it, and this one asked
                 // again: it gives way too.
@@ -2849,7 +2922,15 @@ fn a_callers_deadline_ends_its_waits() {
         });
         until("the second call", || registry.waiting(&key(1)) == 1);
         CLOCK.store(7_999, Ordering::SeqCst);
-        assert!(!first.is_finished() && !second.is_finished());
+        let from = LOOKS.each_ref().map(|looks| looks.load(Ordering::SeqCst));
+        assert!(
+            waits_on(&LOOKS[0], from[0], &first),
+            "the first call ended before its deadline"
+        );
+        assert!(
+            waits_on(&LOOKS[1], from[1], &second),
+            "the second call ended before its deadline"
+        );
         CLOCK.store(8_000, Ordering::SeqCst);
         until("the first call's end", || first.is_finished());
         assert_eq!(first.join().unwrap().err(), Some(libc::ETIMEDOUT));
@@ -2858,7 +2939,11 @@ fn a_callers_deadline_ends_its_waits() {
             registry.calling(&key(1)) == Some(true) && registry.waiting(&key(1)) == 0
         });
         CLOCK.store(8_999, Ordering::SeqCst);
-        assert!(!second.is_finished());
+        let from = LOOKS[1].load(Ordering::SeqCst);
+        assert!(
+            waits_on(&LOOKS[1], from, &second),
+            "the second call ended before its deadline"
+        );
         CLOCK.store(9_000, Ordering::SeqCst);
         until("the second call's end", || second.is_finished());
         assert_eq!(second.join().unwrap().err(), Some(libc::ETIMEDOUT));
@@ -3056,7 +3141,9 @@ fn a_retired_link_registers_no_extent() {
 
 /// A live link records active `Lane::turn` nanoseconds (`turn_active_ns`)
 /// and payload CRC nanoseconds (`crc_ns`, always bounded by
-/// `turn_active_ns`) in `link_profile`.
+/// `turn_active_ns`) in `link_profile`. A test build counts each CRC as at
+/// least 1 ns, so `crc_ns` above zero shows that the CRC was credited to
+/// the turn, not how long it took.
 #[test]
 fn a_link_profile_records_turn_active_and_payload_crc_time() {
     use crate::region::{self, Descriptor, Region};
@@ -3069,6 +3156,9 @@ fn a_link_profile_records_turn_active_and_payload_crc_time() {
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
     let name = CString::new(raw).unwrap();
+    // A run that was killed leaves its name, and a later process may have
+    // its ID: such a name goes before the region is made.
+    let _ = region::unlink(&name);
     let agent = Arc::new(Region::create(&name, 8, SLOT).unwrap());
     let extension = Region::open(&name, agent.bytes()).unwrap();
     let _ = region::unlink(&name);

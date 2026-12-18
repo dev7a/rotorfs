@@ -29,12 +29,15 @@ impl Directory {
     fn new() -> Self {
         Self::at("unit")
     }
+    /// A directory mkdtemp makes under /private/tmp, with a name no other
+    /// test and no earlier run that was killed holds, and the files the
+    /// tests look up in it.
     fn at(name: &str) -> Self {
-        let path = PathBuf::from(format!(
-            "/private/tmp/rotorfs-fs-{name}-{}",
-            std::process::id()
-        ));
-        fs::create_dir(&path).unwrap();
+        let mut template = format!("/private/tmp/rotorfs-fs-{name}.XXXXXX\0").into_bytes();
+        // SAFETY: a writable terminated template.
+        assert!(!unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null());
+        template.pop();
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(&template));
         let root = File::open(&path).unwrap();
         fs::write(path.join("target"), b"hello").unwrap();
         fs::create_dir(path.join("sub")).unwrap();
@@ -301,15 +304,15 @@ fn ownership_unicode_and_descriptor_reuse() {
     // tests opening files. Run the actual operations in a single isolated child.
     const CHILD: &str = "ROTORFS_FILESYSTEM_LIFETIME_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
+        let output = crate::child_process::output(
+            &std::env::current_exe().unwrap(),
+            &[
                 "--exact",
                 "filesystem::tests::ownership_unicode_and_descriptor_reuse",
                 "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
+            ],
+            &[(CHILD, "1")],
+        );
         // A child that matched no test would also succeed.
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(

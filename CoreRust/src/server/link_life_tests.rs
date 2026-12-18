@@ -97,6 +97,9 @@ impl Entered {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let next = NEXT.fetch_add(1, Relaxed);
         let name = CString::new(format!("/rfs-f{}-{next}", std::process::id())).unwrap();
+        // A run that was killed leaves its names, and a later process may
+        // have its ID: such a name goes before the attach makes the region.
+        let _ = region::unlink(&name);
         let fingerprint = CString::new(vec![CERTS[1 - agent]; 64]).unwrap();
         let stop = AtomicI32::new(0);
         let config = link_client::Config {
@@ -261,10 +264,11 @@ fn a_place_that_is_not_bound_yet_holds_its_link() {
 /// call that makes the link, and that call's link has retired by the time
 /// the attach is given it. The attach then makes a link of its own, with
 /// one link hello and one queue pair, and its folder's place is on that
-/// one.
+/// one. Its links never stall (QUICK): the new link, which no channel was
+/// ever attached to, stays up for as long as the test takes to look.
 #[test]
 fn an_attach_whose_link_went_first_makes_the_next() {
-    let pair = Pair::new(PATIENT);
+    let pair = Pair::new(QUICK);
     let (mut lost, mut cable) = (Cable::new(), Cable::new());
     let share = Pair::share(B);
     let (registry, key) = (pair.registry(A), pair.key(A));
@@ -506,11 +510,13 @@ fn a_port_that_goes_down_ends_every_channel_and_its_folders_return_on_one_link()
 /// back in error, A's end retires with EPROTO, as on any completion in
 /// error, the folder A mounts reads lost with it, and the session A serves
 /// ends as one whose lane failed. The queue pair is destroyed once the folder lets go.
-/// Nothing fails at the other end, which goes with its own channels.
+/// Nothing fails at the other end, which goes with its own channels. Its
+/// links never stall (QUICK): the request the other end's folder sent,
+/// which no cell answers, stays open for as long as the test takes to look.
 #[test]
 fn a_queue_pair_that_fails_ends_the_channels_of_both_kinds() {
     let files = [other(), file()];
-    let pair = Pair::new(PATIENT);
+    let pair = Pair::new(QUICK);
     let mut cable = Cable::new();
     let shares = [Pair::share(A), Pair::share(B)];
     thread::scope(|scope| {
@@ -574,12 +580,13 @@ fn a_queue_pair_that_fails_ends_the_channels_of_both_kinds() {
 /// cells, the count of the cells a reader may take stays where it was, and
 /// the request never reads done.
 /// The link stays up, and the other folder on it, whose cells are behind
-/// those on the wire, reads on.
+/// those on the wire, reads on. Its links never stall (QUICK): the cells
+/// the wire holds stay in flight for as long as the test takes to look.
 #[test]
 fn a_folder_let_go_mid_read_is_confirmed_before_its_region_goes() {
     const BEFORE: usize = 20;
     let file = file();
-    let pair = Pair::new(PATIENT);
+    let pair = Pair::new(QUICK);
     let mut cable = Cable::new();
     let shares = [Pair::share(B), Pair::share(B)];
     thread::scope(|scope| {

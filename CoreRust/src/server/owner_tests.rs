@@ -1786,6 +1786,34 @@ mod production {
             // consumes it, and the test uses it no more.
             unsafe { host::destroy(self.server) }
         }
+        /// `destroy` on a helper thread, for a server whose waits only a
+        /// cancel ends (`late`): a destroy that does not cancel them fails
+        /// the test at the guard rather than hanging it.
+        fn destroy_guarded(&self) -> c_int {
+            struct Destroying(*const Server);
+            // SAFETY: a server is Send and Sync, and the helper is the only
+            // user of the test's reference once it has it.
+            unsafe impl Send for Destroying {}
+            let destroying = Destroying(self.server);
+            let (done, destroyed) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let destroying = destroying;
+                // SAFETY: the test's server, raced by no other call; success
+                // consumes it, and the test uses it no more.
+                let status = unsafe { host::destroy(destroying.0) };
+                // A test that stopped waiting has gone with its receiver.
+                let _ = done.send(status);
+            });
+            match destroyed.recv_timeout(GUARD) {
+                Ok(status) => status,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("timed out waiting for destroy")
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("destroy panicked")
+                }
+            }
+        }
     }
     struct Share<'a> {
         root: OwnedFd,
@@ -2009,27 +2037,80 @@ mod production {
     }
     struct Directory(std::path::PathBuf);
     impl Directory {
+        /// A directory mkdtemp makes under /private/tmp, with a name no
+        /// other test and no earlier run that was killed holds.
         fn new(name: &str) -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let path = std::path::PathBuf::from(format!(
-                "/private/tmp/rotorfs-owner-{name}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir(&path).unwrap();
-            Self(path)
+            use std::os::unix::ffi::OsStrExt;
+            let mut template = format!("/private/tmp/rotorfs-owner-{name}.XXXXXX\0").into_bytes();
+            // SAFETY: a writable terminated template.
+            let made = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
+            assert!(
+                !made.is_null(),
+                "mkdtemp failed: {}",
+                std::io::Error::last_os_error()
+            );
+            template.pop();
+            Self(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+                &template,
+            )))
         }
         fn root(&self) -> OwnedFd {
             std::fs::File::open(&self.0).unwrap().into()
         }
+        /// The path of a page beside the directory, not in it. The page goes
+        /// with the directory, so a test that fails leaves neither.
+        fn page(&self) -> CString {
+            CString::new(format!("{}.page", self.0.display())).unwrap()
+        }
     }
     impl Drop for Directory {
+        /// The page goes first: while the directory stands, mkdtemp gives
+        /// its name to no other test, so no other test names the same page.
         fn drop(&mut self) {
+            let _ = std::fs::remove_file(format!("{}.page", self.0.display()));
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
     fn trust(index: u8) -> [u8; 16] {
         peer(index).trust
+    }
+    /// How long a test waits for an event the server is sure to bring: a
+    /// hang guard, which no wait of a test that works reaches.
+    const GUARD: Duration = Duration::from_secs(60);
+    /// Waits on the server's changes until `done` holds of its state. It
+    /// fails after GUARD, naming `what`, with the server's lock given back
+    /// first: a panic that held it would poison it for the server's
+    /// workers, which cannot unwind out of their threads.
+    fn wait_until(server: &Server, what: &str, done: impl Fn(&State) -> bool) {
+        let state = server.lock();
+        let (state, _) = (server.changed)
+            .wait_timeout_while(state, GUARD, |s| !done(s))
+            .unwrap();
+        let reached = done(&state);
+        drop(state);
+        assert!(reached, "timed out waiting for {what}");
+    }
+    /// Waits until no worker of `trust`'s entries and no admission runs or
+    /// is being joined: each session of the trust, and each admission, was
+    /// served to its end.
+    fn quiet(server: &Server, trust: [u8; 16]) {
+        let what = "the trust's workers and the admissions to end";
+        wait_until(server, what, |s| {
+            let busy = |w: &Worker| w.running || w.joining;
+            let mut entries = s.entries.iter().flatten();
+            let mut admissions = s.admissions.iter().flatten();
+            !entries.any(|e| e.identity.trust == trust && busy(&e.worker))
+                && !admissions.any(|a| busy(&a.worker))
+        });
+    }
+    /// `quiet`, then joins what ended, so the trust's next hello finds no
+    /// worker to wait for and its fingerprint's admission places free. A
+    /// primary waits a second at most for the worker before it, and then
+    /// closes its channel with no reply. An entry whose removal stopped
+    /// waiting for its worker is dropped here too.
+    fn settle(server: &Server, trust: [u8; 16]) {
+        quiet(server, trust);
+        assert_eq!(server.reap(), Ok(()));
     }
 
     /// A TCP session writes and reads, resumes, is revoked and readmitted
@@ -2041,7 +2122,7 @@ mod production {
         let contents = b"production owner retained handle\0";
         std::fs::write(directory.0.join("data"), contents).unwrap();
         // The server's page lives beside the share, not in it.
-        let page = CString::new(format!("{}.page", directory.0.display())).unwrap();
+        let page = directory.page();
         let mut peers = [peer(0), peer(1)];
         for peer in &mut peers {
             peer.fingerprint = *FINGERPRINT;
@@ -2106,6 +2187,7 @@ mod production {
         assert_eq!(u32_at(&committed, 8), 0);
         assert_eq!(u64_at(&committed, 40), appended.len() as u64);
         drop(client);
+        settle(server, trust(0));
         let (mut client, reply) = connect(server, FINGERPRINT, &resume(trust(0), &first));
         assert_eq!(u32_at(&reply, 8), 0);
         assert_eq!(reply[156..172], first[156..172]);
@@ -2137,6 +2219,10 @@ mod production {
             b"",
         ));
         assert!(ended(&mut client));
+        // The removal waits a second at most for the session's worker. The
+        // entry goes once the worker is joined, so the add below makes a
+        // new one rather than finding the old one busy.
+        settle(server, trust(0));
         let (_, reply) = connect(server, FINGERPRINT, &resume(trust(0), &first));
         assert_eq!(u32_at(&reply, 8), libc::EACCES as u32);
         server.control(&control(
@@ -2148,6 +2234,7 @@ mod production {
         ));
         let (_, reply) = connect(server, FINGERPRINT, &resume(trust(0), &first));
         assert_eq!(u32_at(&reply, 8), libc::EACCES as u32);
+        settle(server, trust(0));
         let (mut client, reply) = connect(
             server,
             FINGERPRINT,
@@ -2235,7 +2322,6 @@ mod production {
                 "\"telemetryReadBytes\":33,\"telemetryWrittenBytes\":5}"
             ) >= 1
         );
-        std::fs::remove_file(page.to_str().unwrap()).unwrap();
     }
 
     /// A TCP session polls the share's change journal (share opcode 16):
@@ -2366,11 +2452,19 @@ mod production {
 
     /// Admission is per fingerprint and bounded, a revocation reaches a hello
     /// still being read, and destroy ends idle admissions without waiting
-    /// out their hello reads.
+    /// out their hello reads. The server's clock is an hour ahead (`late`),
+    /// so only destroy's cancellation ends those reads.
     #[test]
     fn admissions_are_bounded_revocable_and_ended_by_destroy() {
         let peers = [peer(0), peer(1)];
-        let hosted = Share::new(host::tests::temporary_root(), &peers).start();
+        let hosted = Share {
+            io: Io {
+                clock: late,
+                ..host::IO
+            },
+            ..Share::new(host::tests::temporary_root(), &peers)
+        }
+        .start();
         let server = hosted.server();
         let (unknown, _) = socket_pair();
         assert_eq!(
@@ -2408,31 +2502,25 @@ mod production {
         let mut reply = [0; 204];
         gated.read_exact(&mut reply).unwrap();
         assert_eq!(u32_at(&reply, 8), libc::EACCES as u32);
-        // The query's admission is joined before the per-fingerprint pool
-        // fills.
-        let deadline = host::seconds() + 5.;
-        let mut idle = Vec::new();
-        while idle.len() < crate::server::TLShareServerMaximumAdmissionsPerFingerprint as usize {
-            // SAFETY: the live server.
-            assert_eq!(unsafe { host::RotorFSServerMaintain(server) }, 0);
-            let (ours, theirs) = socket_pair();
-            match admit(server, Socket::new(ours, peers[1].fingerprint)) {
-                Ok(()) => idle.push(UnixStream::from(theirs)),
-                Err(error) => {
-                    assert_eq!(error, libc::EBUSY);
-                    assert!(host::seconds() < deadline);
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-            }
-        }
+        // The query's admission ends, and maintenance joins it, before the
+        // per-fingerprint pool fills.
+        quiet(server, trust(1));
+        // SAFETY: the live server.
+        assert_eq!(unsafe { host::RotorFSServerMaintain(server) }, 0);
+        let limit = crate::server::TLShareServerMaximumAdmissionsPerFingerprint as usize;
+        let idle: Vec<UnixStream> = (0..limit)
+            .map(|_| {
+                let (ours, theirs) = socket_pair();
+                admit(server, Socket::new(ours, peers[1].fingerprint)).unwrap();
+                UnixStream::from(theirs)
+            })
+            .collect();
         let (ours, _) = socket_pair();
         assert_eq!(
             admit(server, Socket::new(ours, peers[1].fingerprint)),
             Err(libc::EBUSY)
         );
-        let started = host::seconds();
-        assert_eq!(hosted.destroy(), 0);
-        assert!(host::seconds() - started < 5.);
+        assert_eq!(hosted.destroy_guarded(), 0);
         for mut client in idle {
             assert!(ended(&mut client));
         }
@@ -2541,6 +2629,7 @@ mod production {
                     if mode == 2 {
                         hello[48..96].copy_from_slice(&fresh[t as usize][156..204]);
                     }
+                    settle(server, trust(t));
                     let (_, reply) = connect(server, &peers[f as usize].fingerprint, &hello);
                     let expected = if t == f { 0 } else { libc::EACCES as u32 };
                     assert_eq!(u32_at(&reply, 8), expected);
@@ -2570,7 +2659,9 @@ mod production {
         assert_eq!(u32_at(&reply, 8), libc::EACCES as u32);
         assert_eq!(reply[140..156], epoch);
         let rw = protocol::TLShareFlagBulkTCP as u64 | protocol::TLShareFlagReadWrite as u64;
+        settle(server, trust(0));
         let (mut first, _) = connect(server, &peers[0].fingerprint, &hello(trust(0), rw));
+        settle(server, trust(1));
         let (mut second, second_config) =
             connect(server, &peers[1].fingerprint, &hello(trust(1), rw));
         // Another fingerprint names no session of this trust.
@@ -2636,6 +2727,7 @@ mod production {
             b"",
         ));
         assert!(ended(&mut second));
+        settle(server, trust(1));
         let (_, reply) = connect(
             server,
             &peers[1].fingerprint,
@@ -2679,6 +2771,7 @@ mod production {
             &hello(trust(0), protocol::TLShareFlagAccessQuery as u64),
         );
         assert_eq!((u32_at(&reply, 8), u32_at(&reply, 12)), (0, 0));
+        settle(server, trust(0));
         let (mut client, reply) = connect(server, &peers[0].fingerprint, &hello(trust(0), rw));
         assert_eq!((u32_at(&reply, 8), u32_at(&reply, 12)), (0, 0));
         let refused = request(
@@ -2748,15 +2841,15 @@ mod production {
         // binary.
         const CHILD: &str = "ROTORFS_OWNER_FD_REUSE_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
+            let output = crate::child_process::output(
+                &std::env::current_exe().unwrap(),
+                &[
                     "--exact",
                     "server::owner::lifecycle_tests::production::cancellation_survives_descriptor_reuse",
                     "--test-threads=1",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
+                ],
+                &[(CHILD, "1")],
+            );
             // A child that matched no test would also succeed.
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
@@ -2796,7 +2889,12 @@ mod production {
         // SAFETY: the reused number is the test's own now.
         let reused = UnixStream::from(unsafe { OwnedFd::from_raw_fd(number) });
         let mut old_peer = UnixStream::from(old_peer);
-        assert!(!ends_within(&mut old_peer, 200));
+        // The owner's drops and the dup2 are done when they return, so a
+        // poll that does not wait sees any end they gave the old socket.
+        assert!(
+            !ends_within(&mut old_peer, 0),
+            "the owner's let-go ended the old socket"
+        );
         // SAFETY: the capture's handle, consumed once.
         unsafe { (host::IO.cancel)(handle) };
         (&reused).write_all(b"x").unwrap();
@@ -2805,7 +2903,12 @@ mod production {
             .read_exact(&mut byte)
             .unwrap();
         assert_eq!(&byte, b"x");
-        assert!(ends_within(&mut old_peer, 5000));
+        // The cancel's shutdown is done when it returns: the minute is only
+        // a hang guard.
+        assert!(
+            ends_within(&mut old_peer, 60_000),
+            "the capture's cancel left the old socket open"
+        );
     }
 
     /// The routes of the channel a query arrived on, as the host's own
@@ -2886,12 +2989,14 @@ mod production {
                     hello[8..12].copy_from_slice(&(protocol::TLShareOperationStat).to_be_bytes());
                 }
             }
+            settle(server, trust(0));
             let (mut client, reply) = connect(server, fingerprint, &hello);
             assert_eq!(u32_at(&reply, 8), libc::EACCES as u32);
             assert!(reply[172..204].iter().all(|b| *b == 0));
             assert!(ended(&mut client));
         }
         for (arrival, unit) in [(Some(c"en7"), 7), (Some(c"en6"), 6), (None, 0)] {
+            settle(server, trust(0));
             let (mut client, reply) = connect_arriving(
                 server,
                 fingerprint,
@@ -2950,6 +3055,7 @@ mod production {
                 rdma[gid + 1] = 0x80;
                 rdma[gid + 15] = last;
             }
+            settle(server, trust(0));
             let (mut client, reply) = connect(server, fingerprint, &rdma);
             // Either refusal names no transport and the frames TCP carries:
             // the lane's is its admission's, as for any hello that has no
@@ -2972,6 +3078,7 @@ mod production {
             assert!(ended(&mut client));
         }
         let tcp = hello(trust(0), protocol::TLShareFlagBulkTCP as u64);
+        settle(server, trust(0));
         let (mut client, reply) = connect(server, fingerprint, &tcp);
         assert_eq!(u32_at(&reply, 8), 0);
         assert_eq!(
@@ -3006,8 +3113,10 @@ mod production {
         assert_eq!(u32_at(&first, 8), 0);
         let mut wrong = resume(trust(0), &first);
         wrong[64] ^= 1;
+        settle(server, trust(0));
         let (_, reply) = connect(server, fingerprint, &wrong);
         assert_eq!(u32_at(&reply, 8), libc::EACCES as u32);
+        settle(server, trust(0));
         let (ours, theirs) = socket_pair();
         let socket = Socket::new(ours, *fingerprint);
         let finishes = Arc::clone(&socket.finishes);
@@ -3050,9 +3159,12 @@ mod production {
         let written = std::fs::read(directory.0.join("data")).unwrap();
         assert_eq!(written.len(), payload);
         assert!(written.iter().all(|b| *b == 0x5a));
+        settle(server, trust(0));
         let (_, reply) = connect(server, fingerprint, &resume(trust(0), &first));
         assert_eq!(u32_at(&reply, 8), libc::EACCES as u32);
         assert_eq!(hosted.destroy(), 0);
+        // Every worker is joined: the session finished once in all.
+        assert_eq!(finishes.load(Ordering::SeqCst), 1);
     }
 
     /// A CreateFile request for `path` with `mode` (share opcode 3), and its
@@ -3406,14 +3518,9 @@ mod production {
         assert!(status == 0 && again != 0 && again != handle);
         // The link hello's admission ends with its connection, and holds
         // no place afterwards.
-        let deadline = host::seconds() + 60.;
-        while admissions(server).0 != 0 {
-            assert!(
-                host::seconds() < deadline,
-                "the link hello's admission ended"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        wait_until(server, "the link hello's admission to end", |s| {
+            !s.admissions.iter().flatten().any(|a| a.worker.running)
+        });
         assert_eq!(held(server, trust(0)), before);
 
         for (end, handle) in [(0, &link), (1, &other)] {
@@ -3489,9 +3596,7 @@ mod production {
         assert_eq!(admissions(server), (limit, limit));
         // The server's deadlines are an hour away: only the stop's cancel
         // ends the connection's wait.
-        let started = host::seconds();
-        assert_eq!(hosted.destroy(), 0);
-        assert!(host::seconds() - started < 60.);
+        assert_eq!(hosted.destroy_guarded(), 0);
         // The connection wrote nothing behind its peer record.
         assert!(ended(&mut client));
         for mut client in idle {

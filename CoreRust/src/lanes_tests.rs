@@ -10,6 +10,9 @@ use std::{
     },
     time::Duration,
 };
+/// How long a lane's job waits at a barrier for the others: only a guard
+/// against a hang, as each runs on a thread of its own.
+const GUARD: Duration = Duration::from_secs(60);
 fn pattern(offset: u64) -> u8 {
     offset.wrapping_mul(31).wrapping_add(offset / 257) as u8
 }
@@ -250,14 +253,17 @@ fn write_submission_failure_joins_all_and_primary_stays_on_caller() {
                                     let mut arrived = barrier.0.lock().unwrap();
                                     *arrived += 1;
                                     barrier.1.notify_all();
-                                    while *arrived != count {
-                                        let (next, timeout) = barrier
-                                            .1
-                                            .wait_timeout(arrived, Duration::from_secs(30))
-                                            .unwrap();
-                                        arrived = next;
-                                        assert!(!timeout.timed_out());
-                                    }
+                                    let (arrived, waited) = barrier
+                                        .1
+                                        .wait_timeout_while(arrived, GUARD, |arrived| {
+                                            *arrived != count
+                                        })
+                                        .unwrap();
+                                    assert!(
+                                        !waited.timed_out(),
+                                        "{} of {count} lanes reached the barrier within {GUARD:?}",
+                                        *arrived
+                                    );
                                 }
                                 *written = n - usize::from(kind == 2 && lane as usize == failed)
                                     + usize::from(kind == 3 && lane as usize == failed);

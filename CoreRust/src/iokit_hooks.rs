@@ -6,6 +6,9 @@
 //!
 //! The made-up registry holds RDMA interfaces, each a name and a RID, which
 //! a test adds, and peer interfaces, which exist only while a test ends one.
+//! A peer that ends fences every lane on its device, and the library's tests
+//! run in parallel in one process, so each test adds names and RIDs of its
+//! own: one that another thread added fails the test that adds it again.
 //! The watcher's terminated notification is recorded when the watcher
 //! starts. `end` makes a peer interface with a RID, or with none, and
 //! delivers its termination to that notification's callback on the calling
@@ -18,15 +21,17 @@
 //!
 //! The binary also defines the unified log's _os_log_impl, which the Rust
 //! core's log writer calls (oslog.rs): it checks the writer's one format and
-//! argument buffer and keeps each line, which `logged` returns, instead of
-//! logging it. The watcher writes lines, and in the library's tests the
-//! Agent's relay does too (relay.rs).
+//! argument buffer and keeps each line, with the thread that wrote it, which
+//! `logged` and `logged_by` return, instead of logging it. The watcher
+//! writes lines, and in the library's tests the Agent's relay does too
+//! (relay.rs).
 use std::{
     cell::RefCell,
     collections::HashMap,
     ffi::{CStr, CString, c_char, c_int, c_void},
     ptr,
     sync::{Mutex, PoisonError},
+    thread::{self, ThreadId},
 };
 
 type Object = u32;
@@ -57,7 +62,8 @@ pub(crate) struct Notification {
 struct Model {
     next: Object,
     objects: HashMap<Object, Entry>,
-    interfaces: Vec<(Vec<u8>, i64)>,
+    /// Each RDMA interface's name and RID, and the thread that added it.
+    interfaces: Vec<(Vec<u8>, i64, ThreadId)>,
     queued: bool,
     notification: Option<Notification>,
     /// The RIDs of the peers that end as the notification is added.
@@ -89,13 +95,31 @@ impl Model {
     }
 }
 
-/// Adds the RDMA interface `name` with RID `rid`, unless it is there.
+/// Adds the RDMA interface `name` with RID `rid`, unless this thread added
+/// it before. A name or a RID that another thread added, or that came with
+/// another RID or name, fails the test, whichever of the two runs first.
 pub(crate) fn interface(name: &[u8], rid: i64) {
-    model(|m| {
-        if !m.interfaces.iter().any(|(n, _)| n == name) {
-            m.interfaces.push((name.to_vec(), rid));
+    let thread = thread::current().id();
+    let added = model(|m| {
+        let found = m.interfaces.iter().find(|(n, r, _)| n == name || *r == rid);
+        let found = found.cloned();
+        if found.is_none() {
+            m.interfaces.push((name.to_vec(), rid, thread));
         }
+        found
     });
+    if let Some((n, r, by)) = added {
+        let shown = String::from_utf8_lossy(name);
+        assert!(
+            n == name && r == rid,
+            "{shown} with RID {rid} clashes with {} with RID {r}: each test adds its own",
+            String::from_utf8_lossy(&n),
+        );
+        assert!(
+            by == thread,
+            "{shown} with RID {rid} was added by another test's thread: each test adds its own"
+        );
+    }
 }
 /// Ends a peer interface whose RID is `rid` (or that has none) once the
 /// watcher's notification is added, before the watcher reads its iterator:
@@ -112,15 +136,25 @@ pub(crate) fn notification() -> Option<Notification> {
 /// The unified log's lines the core wrote that contain `text`, each with
 /// its os_log type.
 pub(crate) fn logged(text: &str) -> Vec<(u8, String)> {
+    lines(|_| true, text)
+}
+/// The lines that contain `text` which `thread` wrote, each with its os_log
+/// type: a test counts its own, whatever the tests beside it write.
+pub(crate) fn logged_by(thread: ThreadId, text: &str) -> Vec<(u8, String)> {
+    lines(|by| by == thread, text)
+}
+fn lines(by: impl Fn(ThreadId) -> bool, text: &str) -> Vec<(u8, String)> {
     LOGGED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
-        .filter(|(_, line)| line.contains(text))
-        .cloned()
+        .filter(|(thread, _, line)| by(*thread) && line.contains(text))
+        .map(|(_, kind, line)| (*kind, line.clone()))
         .collect()
 }
-static LOGGED: Mutex<Vec<(u8, String)>> = Mutex::new(Vec::new());
+/// Each line the core wrote: the thread that wrote it, its os_log type and
+/// its text.
+static LOGGED: Mutex<Vec<(ThreadId, u8, String)>> = Mutex::new(Vec::new());
 /// One line of the log writer's: `format` is "%{public}s", and `buffer` the
 /// compiler's encoding of one public C string, `size` bytes long.
 ///
@@ -146,10 +180,11 @@ unsafe extern "C" fn _os_log_impl(
     let text = u64::from_ne_bytes(bytes[4..].try_into().unwrap()) as usize;
     // SAFETY: the terminated string the buffer names.
     let line = unsafe { CStr::from_ptr(ptr::with_exposed_provenance(text)) };
-    LOGGED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push((kind, line.to_string_lossy().into_owned()));
+    LOGGED.lock().unwrap_or_else(PoisonError::into_inner).push((
+        thread::current().id(),
+        kind,
+        line.to_string_lossy().into_owned(),
+    ));
 }
 
 /// Ends a peer interface whose RID is `rid` (or that has none): delivers its

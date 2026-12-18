@@ -1,30 +1,84 @@
 use super::*;
+use std::ops::Deref;
 use std::time::{Duration, Instant};
 
-/// A warmth of the test's own, with a thread of its own once touched.
-fn warmth() -> &'static Warmth {
-    Box::leak(Box::new(Warmth::new()))
+/// Where a test's clock starts: any time but zero, which is no read yet.
+const START: u64 = 1_000 * HOLD_NS;
+/// How long a wait for the thread may take before the test fails: a hang
+/// guard, which a thread that runs at all never reaches.
+const GUARD: Duration = Duration::from_secs(60);
+
+/// A warmth of the test's own, on a clock of the test's own that stands at
+/// `START` until the test moves it. Its thread, started by the first read,
+/// outlives the test. The warmth is forbidden when the test ends, passing
+/// or failing, so the thread parks rather than spin on in a hold whose
+/// clock stands still.
+struct Own(&'static Warmth);
+
+impl Deref for Own {
+    type Target = &'static Warmth;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
-/// Waits until `condition` holds, for five seconds at most.
-fn eventually(condition: impl Fn() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if condition() {
-            return true;
-        }
+impl Drop for Own {
+    fn drop(&mut self) {
+        self.0.allow(false);
+    }
+}
+
+fn warmth() -> Own {
+    let w = Box::leak(Box::new(Warmth::new(true)));
+    w.time.store(START, SeqCst);
+    Own(w)
+}
+
+impl Warmth {
+    fn set_time(&self, time: u64) {
+        self.time.store(time, SeqCst);
+    }
+    fn spells(&self) -> u64 {
+        self.spells.0.load(SeqCst)
+    }
+    fn parks(&self) -> u64 {
+        self.parks.load(SeqCst)
+    }
+}
+
+/// Waits until `condition` holds. It fails after `GUARD`, naming what the
+/// thread did not do.
+fn wait(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + GUARD;
+    while !condition() {
+        assert!(
+            Instant::now() < deadline,
+            "the warmth's thread did not {what} within {GUARD:?}"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
-    condition()
 }
 
-/// Whether the thread stops spinning: no spell within twice the hold.
-fn rests(w: &Warmth) -> bool {
-    eventually(|| {
-        let before = w.spells.0.load(Relaxed);
-        std::thread::sleep(Duration::from_nanos(2 * HOLD_NS));
-        w.spells.0.load(Relaxed) == before
-    })
+/// Moves the clock to `time` and waits until the thread looked at it: until
+/// it parks, or counts its second spell after the move. The first may have
+/// begun with a look before the move. A park counts from before the move,
+/// so one the move causes is never taken for the baseline.
+fn moves(w: &Warmth, time: u64) {
+    let parks = w.parks();
+    w.set_time(time);
+    let spells = w.spells();
+    wait("look at the clock", || {
+        w.spells() >= spells + 2 || w.parks() > parks
+    });
+}
+
+/// Moves the clock to `time`, past the hold of the latest read, and waits
+/// until the thread parks. Called while the thread spins within the hold,
+/// so the park it waits for is the one the move causes.
+fn hold_ends(w: &Warmth, time: u64) {
+    let parks = w.parks();
+    w.set_time(time);
+    wait("park once the hold ended", || w.parks() > parks);
 }
 
 #[test]
@@ -41,75 +95,61 @@ fn spins_only_within_the_hold_of_a_read_and_when_allowed() {
 fn a_read_starts_the_spinning_and_the_hold_ends_it() {
     let w = warmth();
     assert!(w.worker.get().is_none(), "no thread before the first read");
-    w.touch(clock());
-    assert!(
-        eventually(|| w.spells.0.load(Relaxed) != 0),
-        "the thread spins"
-    );
-    assert!(rests(w), "the thread rests once the hold ended");
-    assert!(eventually(|| w.parked.0.load(SeqCst)), "and parks");
+    w.touch();
+    // The clock stands within the hold, so the thread spins until it moves.
+    wait("spin after a read", || w.spells() != 0);
+    hold_ends(&w, START + HOLD_NS);
     // A later read wakes it.
-    let before = w.spells.0.load(Relaxed);
-    w.touch(clock());
-    assert!(
-        eventually(|| w.spells.0.load(Relaxed) != before),
-        "a read wakes the thread"
-    );
-    assert!(rests(w));
+    let spells = w.spells();
+    w.touch();
+    wait("spin after a later read", || w.spells() != spells);
+    hold_ends(&w, START + 2 * HOLD_NS);
 }
 
 #[test]
 fn a_stream_of_reads_keeps_it_spinning() {
     let w = warmth();
-    w.touch(clock());
-    assert!(eventually(|| w.spells.0.load(Relaxed) != 0));
-    // Reads a fifth of the hold apart, for four holds.
-    let end = Instant::now() + Duration::from_nanos(4 * HOLD_NS);
-    let mut spells = w.spells.0.load(Relaxed);
-    let mut grew = 0;
-    let mut steps = 0;
-    while Instant::now() < end {
-        w.touch(clock());
-        std::thread::sleep(Duration::from_nanos(HOLD_NS / 5));
-        let now = w.spells.0.load(Relaxed);
-        grew += u32::from(now != spells);
-        steps += 1;
-        spells = now;
+    w.touch();
+    wait("spin after a read", || w.spells() != 0);
+    // Reads a fifth of the hold apart, for four holds. The thread looks at
+    // the clock just before each, at the end of the gap, and spins on.
+    let mut time = START;
+    for _ in 0..20 {
+        time += HOLD_NS / 5;
+        moves(&w, time);
+        assert_eq!(w.parks(), 0, "the thread parked within the stream");
+        w.touch();
     }
-    // A busy machine may keep the thread off a processor for a step or two.
-    assert!(
-        grew * 2 > steps,
-        "it spun through the stream: {grew} of {steps} steps"
-    );
-    assert!(rests(w));
+    hold_ends(&w, time + HOLD_NS);
 }
 
 #[test]
 fn nothing_spins_while_it_is_not_allowed() {
     let w = warmth();
     w.allow(false);
-    w.touch(clock());
-    std::thread::sleep(Duration::from_nanos(HOLD_NS / 2));
+    w.touch();
     assert!(w.worker.get().is_none(), "a read starts no thread");
     w.allow(true);
-    w.touch(clock());
-    assert!(
-        eventually(|| w.spells.0.load(Relaxed) != 0),
-        "allowed again, a read spins"
-    );
-    // Forbidden in the middle of a hold, it stops at once.
-    w.touch(clock());
+    w.touch();
+    wait("spin after a read, allowed again", || w.spells() != 0);
+    // Forbidden in the middle of a hold, it parks at its next look.
+    let parks = w.parks();
     w.allow(false);
-    assert!(rests(w));
-    let before = w.spells.0.load(Relaxed);
-    w.touch(clock());
-    std::thread::sleep(Duration::from_nanos(HOLD_NS / 2));
-    assert_eq!(w.spells.0.load(Relaxed), before, "a read does not wake it");
+    wait("park once forbidden", || w.parks() > parks);
+    // A read does not make it spin: woken all the same, it looks at the
+    // clock and parks again without a spell.
+    let spells = w.spells();
+    let parks = w.parks();
+    w.touch();
+    let worker = w.worker.get().cloned().flatten();
+    worker.expect("the thread started").unpark();
+    wait("park again once woken", || w.parks() > parks);
+    assert_eq!(w.spells(), spells, "a read while forbidden makes no spell");
 }
 
 #[test]
 fn hot_fields_sit_on_distinct_cache_lines() {
-    let w = Warmth::new();
+    let w = Warmth::new(true);
     let latest = (&raw const w.latest).addr();
     let parked = (&raw const w.parked).addr();
     let spells = (&raw const w.spells).addr();
@@ -121,15 +161,17 @@ fn hot_fields_sit_on_distinct_cache_lines() {
 #[test]
 fn touch_throttles_redundant_refreshes_within_interval() {
     let w = warmth();
-    let t0 = clock();
-    w.touch(t0);
-    assert!(eventually(|| w.spells.0.load(Relaxed) != 0));
+    w.touch();
+    wait("spin after a read", || w.spells() != 0);
     // A touch within TOUCH_INTERVAL_NS while awake skips rewriting `latest`.
-    w.touch(t0 + TOUCH_INTERVAL_NS / 2);
-    assert_eq!(w.latest.0.load(Relaxed), t0);
+    // The clock stands within the hold, so the thread stays awake.
+    w.set_time(START + TOUCH_INTERVAL_NS / 2);
+    w.touch();
+    assert_eq!(w.latest.0.load(SeqCst), START);
     // Once TOUCH_INTERVAL_NS elapses, `latest` refreshes.
-    let t1 = t0 + TOUCH_INTERVAL_NS;
-    w.touch(t1);
-    assert_eq!(w.latest.0.load(Relaxed), t1);
-    assert!(rests(w));
+    let later = START + TOUCH_INTERVAL_NS;
+    w.set_time(later);
+    w.touch();
+    assert_eq!(w.latest.0.load(SeqCst), later);
+    hold_ends(&w, later + HOLD_NS);
 }

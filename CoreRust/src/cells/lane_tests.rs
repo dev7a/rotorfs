@@ -1548,7 +1548,8 @@ fn a_lane_paces_on_the_earliest_answer_to_its_channels_cells() {
 /// gives no nap.
 #[test]
 fn a_capped_pace_naps_listening_at_most() {
-    let far = Instant::now() + std::time::Duration::from_millis(10);
+    // A target an hour off gives a whole nap, however late it is planned.
+    let far = Instant::now() + std::time::Duration::from_secs(3600);
     let capped = Pace::Capped(far).nap().expect("a nap");
     assert_eq!(capped.until - capped.start, pace::LISTENING);
     let open = Pace::Until(far).nap().expect("a nap");
@@ -1815,8 +1816,12 @@ fn a_folders_slots_come_back_once_its_extension_let_go() {
     let (a3, a5) = (a.open(3), a.open(5));
     let (b3, b5) = (b.open(3), b.open(5));
     let mut extensions = Vec::new();
+    // A copy of each read end the lane keeps, which reads the end of the
+    // stream as the lane's does.
+    let mut ends = Vec::new();
     for script in [&b3, &b5] {
         let (held, extension) = crate::link_client::pipe().unwrap();
+        ends.push(held.try_clone().unwrap());
         let mut script = script.lock().unwrap();
         script.keeps = true;
         script.token = Some(held);
@@ -1833,12 +1838,16 @@ fn a_folders_slots_come_back_once_its_extension_let_go() {
     drop(b.lane.detach(3));
     drop(b.lane.detach(5));
     assert_eq!((b.lane.reclaim(), b.free()), (0, b.idle() - 5));
-    // The second folder's extension lets go: its two slots come back.
+    // The second folder's extension lets go: its two slots come back. The
+    // end of stream comes after a wait only while a child that is
+    // mid-spawn holds a copy of the pipe's write end.
     drop(extensions.pop());
+    crate::child_process::await_end(&ends[1], "the second folder's pipe");
     assert_eq!((b.lane.reclaim(), b.free()), (1, b.idle() - 3));
     assert_eq!((b.lane.reclaim(), b.free()), (0, b.idle() - 3));
     // The first's process ends, which closes its end too.
     extensions.clear();
+    crate::child_process::await_end(&ends[0], "the first folder's pipe");
     assert_eq!((b.lane.reclaim(), b.free()), (1, b.idle()));
     // The slots serve the link again.
     let b7 = b.open(7);

@@ -37,6 +37,9 @@ struct Lane {
 #[derive(Default)]
 pub(super) struct State {
     scan: crate::kernel_advice::Scan,
+    /// The time the scan reads for every callback, once a test pinned it
+    /// (RotorFSVolumePinScanClock); None reads the real clock.
+    scan_clock: Option<Instant>,
     active: usize,
     active_files: BTreeMap<u64, usize>,
     pub(super) failed: bool,
@@ -75,6 +78,9 @@ pub(super) struct State {
     batch_jobs: u64,
     /// When the newest batch began: it takes no read INTAKE_BATCH later.
     batch_began: Option<Instant>,
+    /// The time every read arrives at for its batch, once a test pinned it
+    /// (RotorFSVolumePinIntakeClock); None reads the real clock.
+    intake_clock: Option<Instant>,
 }
 /// One pread's callbacks: contiguous callbacks of one file admitted while
 /// earlier ones are unfinished. FSKit returns a pread only after all of its
@@ -512,7 +518,7 @@ pub(super) unsafe fn release_parked(core: &Core, parked: Vec<Input>) {
                 reads.batch += 1;
                 reads.open = true;
                 reads.batch_jobs = jobs;
-                reads.batch_began = Some(Instant::now());
+                reads.batch_began = Some(reads.intake_clock.unwrap_or_else(Instant::now));
                 reads.scheduled += count;
                 for input in parked {
                     reads.intake.push_back((reads.batch, input));
@@ -1393,11 +1399,13 @@ impl Core {
                             s.reads.scan.reset(None)
                         } else {
                             let serial = s.reads.active == 1 && s.reads.ranges.len() == 1;
+                            let now = s.reads.scan_clock.unwrap_or_else(Instant::now);
                             s.reads.scan.observe(
                                 (key, request.prepared.handle),
                                 offset,
                                 size,
                                 serial,
+                                now,
                             )
                         }
                     }
@@ -1467,6 +1475,39 @@ impl Core {
 pub unsafe extern "C" fn RotorFSVolumeScanEngaged(core: *const Core) -> bool {
     // SAFETY: caller lends a live volume core; `scan_engaged` is atomic.
     unsafe { (&*core).scan_engaged.load(Ordering::Acquire) }
+}
+
+/// Holds the volume's kernel read-ahead scan clock at this instant, so no gap
+/// between read callbacks ever reaches an idle limit. No product code calls
+/// it: only the volume concurrency tests pin it.
+///
+/// # Safety
+/// The caller lends a live volume core.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn RotorFSVolumePinScanClock(core: *const Core) {
+    // SAFETY: caller lends a live volume core.
+    let core = unsafe { &*core };
+    let held = core.lock();
+    // SAFETY: condition held.
+    unsafe { core.state(|s| s.reads.scan_clock = Some(Instant::now())) };
+    drop(held);
+}
+
+/// Holds the time the volume's read intake reads for every arrival at this
+/// instant, so no batch grows too old for the next read: a batch then ends
+/// only for a job queued after it began, or with its drain. No product code
+/// calls it: only the volume suite pins it.
+///
+/// # Safety
+/// The caller lends a live volume core.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn RotorFSVolumePinIntakeClock(core: *const Core) {
+    // SAFETY: caller lends a live volume core.
+    let core = unsafe { &*core };
+    let held = core.lock();
+    // SAFETY: condition held.
+    unsafe { core.state(|s| s.reads.intake_clock = Some(Instant::now())) };
+    drop(held);
 }
 
 unsafe fn finish_request(core: &Core, request: &Request) -> Completion {
@@ -1626,16 +1667,17 @@ pub unsafe extern "C" fn RotorFSVolumeReadAsync(
                 s.reads.ranges.push(input.range(key));
             }
             let reads = &mut s.reads;
+            let arrived = reads.intake_clock.unwrap_or(submitted);
             let begin = !(reads.open
                 && reads.batch_jobs == jobs
-                && reads.batch_began.is_some_and(|began| {
-                    submitted.saturating_duration_since(began) < INTAKE_BATCH
-                }));
+                && reads
+                    .batch_began
+                    .is_some_and(|began| arrived.saturating_duration_since(began) < INTAKE_BATCH));
             if begin {
                 reads.batch += 1;
                 reads.open = true;
                 reads.batch_jobs = jobs;
-                reads.batch_began = Some(submitted);
+                reads.batch_began = Some(arrived);
             }
             reads.intake.push_back((reads.batch, input));
             begin.then_some(reads.batch)

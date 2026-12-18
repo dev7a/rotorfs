@@ -336,6 +336,9 @@ impl EventFile {
             std::process::id(),
             NEXT.fetch_add(1, Relaxed)
         );
+        // A run that was killed leaves its file, and a later process may
+        // have its ID: such a file goes before this one is made.
+        let _ = std::fs::remove_file(&path);
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -688,9 +691,17 @@ fn session_events_bind_page_snapshots_in_line_order() {
             );
         })
     };
-    // Whenever the second writer reached the lock, it reads the page only
-    // once it holds it: after these counts.
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    // The second writer comes to the lock, which the first holds, after
+    // this thread's event and the first's. It reads the page only once it
+    // holds the lock: after these counts.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while events.arrivals.load(SeqCst) < 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the second writer did not come to the event lock within 60 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     page.add_read(100);
     page.add_write(100);
     gate.release();
@@ -741,6 +752,9 @@ fn session_events_bind_page_snapshots_in_line_order() {
 /// capture sets.
 #[test]
 fn channel_adapters_see_buffered_bytes_closure_and_stop() {
+    // A deadline that only guards against a hang: a call that should end at
+    // once ends long before it, with a result its expiry does not give.
+    const GUARD: f64 = 60.;
     let (ours, theirs) = socket_pair();
     let channel = ServerChannel::new(
         ChannelIo::complete(&SOCKETS).unwrap(),
@@ -759,16 +773,19 @@ fn channel_adapters_see_buffered_bytes_closure_and_stop() {
     assert_eq!(channel.wait(), 0);
     assert_eq!(channel.closed(), 0);
     let mut byte = [0];
-    assert_eq!(channel.read_full(byte.as_mut_ptr(), 1, seconds() + 1.), 0);
+    assert_eq!(
+        channel.read_full(byte.as_mut_ptr(), 1, seconds() + GUARD),
+        0
+    );
     assert_eq!(byte, *b"x");
-    // A read that finds nothing ends at its deadline.
+    // A read that finds nothing ends at its deadline, and not before it.
     let started = seconds();
     assert_eq!(
         channel.read_full(byte.as_mut_ptr(), 1, started + 0.05),
         libc::ETIMEDOUT
     );
-    assert!(seconds() - started < 5.);
-    assert_eq!(channel.write_full(b"yz".as_ptr(), 2, seconds() + 1.), 0);
+    assert!(seconds() >= started + 0.05);
+    assert_eq!(channel.write_full(b"yz".as_ptr(), 2, seconds() + GUARD), 0);
     let mut two = [0; 2];
     theirs.read_exact(&mut two).unwrap();
     assert_eq!(&two, b"yz");
@@ -777,13 +794,19 @@ fn channel_adapters_see_buffered_bytes_closure_and_stop() {
         libc::ETIMEDOUT
     );
     theirs.write_all(b"w").unwrap();
+    // The peer ends its socket, which a child that is mid-spawn and holds a
+    // copy of the descriptor cannot hold back, as it could a close alone.
+    theirs.shutdown(std::net::Shutdown::Both).unwrap();
     drop(theirs);
     // Buffered bytes stay readable after the peer's end; closed sees it.
     assert_eq!(channel.readable(0), 1);
     assert_eq!(channel.closed(), libc::ECONNRESET);
-    assert_eq!(channel.read_full(byte.as_mut_ptr(), 1, seconds() + 1.), 0);
     assert_eq!(
-        channel.read_full(byte.as_mut_ptr(), 1, seconds() + 1.),
+        channel.read_full(byte.as_mut_ptr(), 1, seconds() + GUARD),
+        0
+    );
+    assert_eq!(
+        channel.read_full(byte.as_mut_ptr(), 1, seconds() + GUARD),
         libc::ECONNRESET
     );
     channel.stop.store(1, SeqCst);
@@ -791,9 +814,9 @@ fn channel_adapters_see_buffered_bytes_closure_and_stop() {
     assert_eq!(channel.wait(), -1);
     assert_eq!(channel.closed(), libc::EINTR);
     assert_eq!(channel.check(), libc::EINTR);
-    assert_eq!(channel.finish(seconds() + 1.), libc::EINTR);
+    assert_eq!(channel.finish(seconds() + GUARD), libc::EINTR);
     assert_eq!(
-        channel.read_full(byte.as_mut_ptr(), 1, seconds() + 1.),
+        channel.read_full(byte.as_mut_ptr(), 1, seconds() + GUARD),
         libc::EINTR
     );
     // SAFETY: the test's own channel, closed once.
@@ -1229,10 +1252,22 @@ fn create_refuses_an_incomplete_configuration() {
     assert!(events.text().is_empty());
 }
 
+/// The bytes `socket` holds unread.
+fn unread(socket: &OwnedFd) -> c_int {
+    let mut count: c_int = 0;
+    // SAFETY: a live socket and an exclusive output word.
+    let asked = unsafe { libc::ioctl(socket.as_raw_fd(), libc::FIONREAD, &mut count) };
+    assert_eq!(asked, 0);
+    count
+}
+
 /// The control loop applies each 188-byte record from the control descriptor
 /// and answers on the event descriptor after share_ready; destroy stops it.
 #[test]
 fn control_records_arrive_on_the_control_descriptor() {
+    // Only a guard against a hang: the control loop's thread takes each part
+    // of the record in its own time.
+    const GUARD: f64 = 60.;
     let root = temporary_root();
     let events = EventFile::new();
     let (control, ours) = socket_pair();
@@ -1242,7 +1277,6 @@ fn control_records_arrive_on_the_control_descriptor() {
     // SAFETY: a complete configuration.
     let server = unsafe { RotorFSServerCreate(&config, &mut error) };
     assert!(!server.is_null() && error == 0);
-    drop(control);
     let ready =
         "{\"event\":\"share_ready\",\"shareID\":\"08080808-0808-0808-0808-080808080808\"}\n";
     assert_eq!(events.text(), ready);
@@ -1253,13 +1287,28 @@ fn control_records_arrive_on_the_control_descriptor() {
     wire[28..44].fill(8);
     wire[124..132].copy_from_slice(b"rdma_en5");
     let mut ours = UnixStream::from(ours);
-    // The record arrives in two writes, which the loop joins.
+    // The record arrives in two writes, which the loop joins. The second
+    // goes once the loop has read the first: the server reads its own
+    // duplicate of `control`, which then holds nothing unread. In the
+    // library's tests a record has an hour to arrive whole, so the second
+    // comes in time however late this thread sends it.
     ours.write_all(&wire[..100]).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    let deadline = seconds() + GUARD;
+    while unread(&control) != 0 {
+        assert!(
+            seconds() < deadline,
+            "the control loop did not read the record's first part within {GUARD} s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    drop(control);
     ours.write_all(&wire[100..]).unwrap();
-    let deadline = seconds() + 5.;
+    let deadline = seconds() + GUARD;
     while events.text().lines().count() < 2 {
-        assert!(seconds() < deadline, "the control result arrives");
+        assert!(
+            seconds() < deadline,
+            "the control result did not arrive within {GUARD} s"
+        );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let text = events.text();
@@ -1276,8 +1325,10 @@ fn control_records_arrive_on_the_control_descriptor() {
     );
     // SAFETY: the test's server, destroyed once, raced by nothing.
     assert_eq!(unsafe { RotorFSServerDestroy(server) }, 0);
-    // The loop is gone: a record written now is never answered.
-    let _ = ours.write_all(&wire);
+    // The loop is gone, and the server with it: the server's duplicate of
+    // `control`, the last, is closed, so no record can reach the loop.
+    crate::child_process::await_end(&ours, "the control descriptor after destroy");
+    assert_eq!(ours.read(&mut [0; 1]).unwrap(), 0);
     assert_eq!(events.text().lines().count(), 2);
 }
 

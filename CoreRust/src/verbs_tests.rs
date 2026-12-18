@@ -588,16 +588,16 @@ fn a_stream_checks_only_its_lanes_fence_before_its_first_post() {
 /// device posts as before.
 #[test]
 fn a_lane_whose_peer_interface_ends_posts_nothing() {
-    crate::iokit_hooks::interface(b"rdma_test50", 350);
-    crate::iokit_hooks::interface(b"rdma_test51", 351);
+    crate::iokit_hooks::interface(b"rdma_test53", 353);
+    crate::iokit_hooks::interface(b"rdma_test54", 354);
     let mut f = Fixture::new(3 * 32);
     let fence = std::sync::Arc::new(crate::fence::Fence::new());
     let other = std::sync::Arc::new(crate::fence::Fence::new());
-    let _watched = crate::link_watch::watch(b"rdma_test50", &fence);
-    let _other = crate::link_watch::watch(b"rdma_test51", &other);
+    let _watched = crate::link_watch::watch(b"rdma_test53", &fence);
+    let _other = crate::link_watch::watch(b"rdma_test54", &other);
     let mut context = f.context();
     context.fence = std::sync::Arc::as_ptr(&fence);
-    assert_eq!(crate::iokit_hooks::end(Some(350)), 0);
+    assert_eq!(crate::iokit_hooks::end(Some(353)), 0);
     assert!(fence.is_set() && !other.is_set());
     // SAFETY: the fixture owns the slab, both CQs and the control.
     unsafe {

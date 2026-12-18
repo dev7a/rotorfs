@@ -768,6 +768,9 @@ fn lookup_answers_the_spelling_the_directory_holds() {
     let fs = metadata_session(&server, r);
     let base = format!("rotorfs-lookup-spelling-{}", std::process::id());
     let directory = std::path::Path::new("/private/tmp").join(&base);
+    // A run that was killed leaves its directory, and a later process may
+    // have its ID: such a directory goes before the test makes its own.
+    let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(directory.join("Other")).unwrap();
     std::fs::write(directory.join("Mixed.TXT"), b"x").unwrap();
     std::fs::write(directory.join("cafe\u{301}"), []).unwrap();
@@ -865,6 +868,9 @@ fn lookup_cost() {
     let fs = metadata_session(&server, r);
     let base = format!("rotorfs-lookup-cost-{}", std::process::id());
     let root = std::path::Path::new("/private/tmp").join(&base);
+    // A run that was stopped leaves its directory, and a later process may
+    // have its ID: such a directory goes before the run makes its own.
+    let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir(&root).unwrap();
     for entries in [100, 2000, 5000] {
         let directory = root.join(entries.to_string());

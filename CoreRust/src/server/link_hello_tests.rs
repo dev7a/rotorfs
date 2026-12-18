@@ -22,10 +22,14 @@
 //!
 //! No test depends on how long a thread takes. The raw clock of each thread
 //! that runs a link hello stands still, so no step of one reaches its
-//! deadline, and a made-up TLS channel ends a wait only when its other end
-//! closed it. A registry whose time matters reads a clock only its test
-//! moves. A test waits for what another thread does by looking again, and
-//! fails after `until`'s deadline.
+//! deadline, and a made-up TLS channel ends a wait when its other end closes
+//! it, or once no byte has moved on it for LIMIT, a hang guard. A gate that
+//! holds a hello back waits as its channel does. A registry whose time
+//! matters reads a clock only its test moves. A folder's channel times the
+//! writes the test's extension feeds on the slowed clock (link_client.rs,
+//! clock_hooks.rs), on which its stall is a hang guard. A test waits for
+//! what another thread does by looking again, and fails after `until`'s
+//! deadline.
 use super::*;
 use crate::{
     channel::{ChannelIo, ChannelTable},
@@ -35,7 +39,7 @@ use crate::{
 };
 use std::{
     ffi::CString,
-    sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering},
 };
 
 const HELLO: usize = size_of::<protocol::TLShareHelloWire>();
@@ -73,9 +77,12 @@ const WRITE_SEAT: usize = 2;
 /// the slots the scripted extension prepares a write's cells in, in turn.
 const FED: u64 = region::TLRegionSeatFeed as u64;
 const RING: u64 = 2 * FED;
-/// How long a made-up TLS channel waits for its other end, in real time: a
-/// read that lasts this long failed.
-const LIMIT: Duration = Duration::from_secs(30);
+/// How long a made-up TLS channel waits, in real time, with no byte moving
+/// on it, written or read by either end: only a guard against a hang. A
+/// test may hold a hello back at its gate, or a call at one of its steps,
+/// across several of its own waits, each under `until`'s guard: this one
+/// is longer, so a test that stalls names what it waited for first.
+const LIMIT: Duration = Duration::from_secs(120);
 
 /// How often the client's host saw a link hello's channel cancelled and
 /// released.
@@ -102,16 +109,16 @@ impl Tls {
     }
     /// Copies what the server wrote and the client has not read into `out`,
     /// at most `count` bytes: how many, or the errno of a channel that
-    /// closed with nothing left or outlived LIMIT.
+    /// closed with nothing left or on which nothing moved for LIMIT.
     fn read(&self, out: *mut u8, count: usize) -> Result<usize, c_int> {
-        let world = self.shared.world();
+        let mut world = self.shared.world();
         let taken = self.taken.load(Relaxed);
         let written = world.replies.iter().flatten();
         let rest: Vec<u8> = written.skip(taken).take(count.max(1)).copied().collect();
         if rest.is_empty() {
             return if world.closed {
                 Err(libc::ECONNRESET)
-            } else if world.started.elapsed() > LIMIT {
+            } else if world.moved.elapsed() > LIMIT {
                 Err(libc::ETIMEDOUT)
             } else {
                 Ok(0)
@@ -123,6 +130,7 @@ impl Tls {
         // SAFETY: the caller lends `count` writable bytes.
         unsafe { ptr::copy_nonoverlapping(rest.as_ptr(), out, rest.len()) };
         self.taken.store(taken + rest.len(), Relaxed);
+        world.moved = Instant::now();
         Ok(rest.len())
     }
 }
@@ -150,6 +158,7 @@ unsafe extern "C" fn tls_give(
         return libc::EPIPE;
     }
     world.tls.extend(bytes);
+    world.moved = Instant::now();
     0
 }
 unsafe extern "C" fn tls_finish(_: *mut c_void, _: c_int) -> c_int {
@@ -226,6 +235,7 @@ unsafe extern "C" fn take(channel: *mut c_void, out: *mut u8, count: usize, _: f
             let mut world = shared.world();
             if world.tls.len() >= count {
                 let bytes: Vec<u8> = world.tls.drain(..count).collect();
+                world.moved = Instant::now();
                 // SAFETY: the connection lends `count` writable bytes.
                 unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), out, count) };
                 drop(world);
@@ -241,7 +251,7 @@ unsafe extern "C" fn take(channel: *mut c_void, out: *mut u8, count: usize, _: f
             if world.closed {
                 return libc::ECONNRESET;
             }
-            if world.started.elapsed() > LIMIT {
+            if world.moved.elapsed() > LIMIT {
                 return libc::ETIMEDOUT;
             }
         }
@@ -276,12 +286,19 @@ fn create(gid: &[u8; 16], proof: bool) -> endpoint::Setup {
         },
     }
 }
-/// Each ID a server draws differs from the one before, and none is zero.
+/// Each ID a server draws differs from every other one the process draws,
+/// and none is zero: a nonzero byte and a count, low byte first, repeated
+/// for the output's length. The count is the process's, and every test
+/// moves it, so it must never come round again.
 unsafe extern "C" fn draw(out: *mut u8, length: usize) {
-    static NEXT: AtomicU8 = AtomicU8::new(0);
-    let value = NEXT.fetch_add(1, Relaxed) % 250 + 1;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut pattern = [0xa5; 9];
+    pattern[1..].copy_from_slice(&NEXT.fetch_add(1, Relaxed).to_le_bytes());
     // SAFETY: the server's exclusive output range.
-    unsafe { ptr::write_bytes(out, value, length) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out, length) };
+    for (byte, value) in out.iter_mut().zip(pattern.iter().cycle()) {
+        *byte = *value;
+    }
 }
 /// A share's server that takes link hellos and attaching sessions, and
 /// whose one authorized peer presents the certificate `fingerprint`.
@@ -436,8 +453,23 @@ fn admission(
     let _clock = clock_hooks::arm(|| 100., None);
     QUEUE_PAIR.set(setup.map(|handed| handed.0));
     YARD.set(script.yard);
+    // The hello arrives once its gate opens, and waits as its channel does:
+    // until the client closes the channel, or nothing moved on it for LIMIT.
     if let Some(gate) = script.gate {
-        until("the hello's arrival", || gate.load(Relaxed));
+        while !gate.load(Relaxed) {
+            let (closed, idle) = {
+                let world = channel.world();
+                (world.closed, world.moved.elapsed())
+            };
+            if closed {
+                break;
+            }
+            assert!(
+                idle <= LIMIT,
+                "timed out waiting for the hello's arrival: nothing moved on its channel for {LIMIT:?}"
+            );
+            thread::sleep(NAP);
+        }
     }
     let native = Channel(Arc::as_ptr(&channel).cast_mut().cast());
     let mut hello = Hello([0; HELLO]);
@@ -772,6 +804,10 @@ impl Folder {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let next = NEXT.fetch_add(1, Relaxed);
         let name = CString::new(format!("/rfs-l{}-{next}", std::process::id())).unwrap();
+        // A run that was killed leaves its names, and a later process may
+        // have its ID: such a name goes before the attachment makes the
+        // region.
+        let _ = region::unlink(&name);
         let attachment = Attachment::create(Arc::clone(link), &name).unwrap();
         assert!(Arc::ptr_eq(attachment.link(), link));
         assert_eq!(
@@ -1536,6 +1572,9 @@ fn a_link_nobody_attaches_to_retires_at_both_ends() {
         assert!(macs.up(CLIENT).is_none());
         ended(&link, &cable, CLIENT);
         let name = CString::new(format!("/rfs-late-{}", std::process::id())).unwrap();
+        // A run that was killed may leave an object under the name: it goes
+        // first, so the check below sees what the refused attachment left.
+        let _ = region::unlink(&name);
         let refused = Attachment::create(Arc::clone(&link), &name);
         assert_eq!(refused.err(), Some(libc::ETIMEDOUT));
         assert_eq!(

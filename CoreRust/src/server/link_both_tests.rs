@@ -37,11 +37,13 @@ fn real() -> f64 {
     START.elapsed().as_secs_f64()
 }
 /// How the links of these tests' registries wait, where no test moves the
-/// clock: as QUICK's do, but a call that waits for the link its peer
-/// brings gives up after a minute of the process's clock, so a test that
-/// fails ends, and nothing a test does takes that long.
+/// clock: as QUICK's do, but their stall is LIMIT of the process's clock. A
+/// call that waits for the link its peer brings gives up then, and a new
+/// link that no channel took retires, so a test that fails ends. Either
+/// may span several steps of its test, each under `until`'s guard, so the
+/// stall is only a guard against a hang, and the longer.
 const PATIENT: links::Timing = links::Timing {
-    stall: 60.,
+    stall: LIMIT.as_secs_f64(),
     clock: real,
     ..QUICK
 };
@@ -213,10 +215,19 @@ struct Hold {
     released: AtomicBool,
 }
 impl Hold {
-    /// The held step: says that it is reached, and waits to be let go.
+    /// The held step: says that it is reached, and waits to be let go. Its
+    /// test lets it go after several steps of its own, each under
+    /// `until`'s guard, so it waits under LIMIT, a longer one.
     fn wait(&self) {
         self.reached.store(true, Relaxed);
-        until("the held step's release", || self.released.load(Relaxed));
+        let deadline = Instant::now() + LIMIT;
+        while !self.released.load(Relaxed) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the held step's release within {LIMIT:?}"
+            );
+            thread::sleep(NAP);
+        }
     }
     /// Waits until the step is reached.
     fn reached(&self) {

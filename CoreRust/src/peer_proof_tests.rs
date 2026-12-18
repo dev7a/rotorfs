@@ -4,11 +4,15 @@
 //! devices joined as two Macs' ports, with frames tampered on the way, a
 //! peer that presents another certificate, an identity copy that fails, an
 //! exchange that fails at each of its steps, and a stop; and both roles run
-//! whole, from the endpoint each opens to the receipt each writes.
+//! whole, from the endpoint each opens to the receipt each writes. A thread
+//! that runs a proof reads a clock that stands still (helper::tests), so no
+//! deadline passes while it waits for the other party.
 use super::*;
 use crate::{
     endpoint::tests::{CREATION, REFUSED_QP},
-    helper::tests::{EventFile, Mac, SOCKETS, Socket, linked, moves, pair, release, stderr_of},
+    helper::tests::{
+        EventFile, Mac, SOCKETS, Socket, freeze, linked, moves, pair, release, stderr_of,
+    },
     ibv,
 };
 use errno::{Errno, set_errno};
@@ -315,10 +319,16 @@ fn run(party: Party, end: OwnedFd, other: &AtomicI32) -> Proved {
     unsafe { release(channel) };
     result
 }
+/// Proves `party`'s peer as run() does, but a failure stops no one: for a
+/// party that fails after its peer's last step, which the peer finishes on
+/// its own.
+fn run_alone(party: Party, end: OwnedFd, _: &AtomicI32) -> Proved {
+    run(party, end, &AtomicI32::new(0))
+}
 /// What a party learned: the peer's fingerprint, or why it failed.
 type Proved = Result<[u8; 64], Failed>;
-/// Both roles over one wire, each run by `side` on a thread of its own:
-/// (client, server) results, and the Macs.
+/// Both roles over one wire, each run by `side` on a thread of its own
+/// whose clock stands still: (client, server) results, and the Macs.
 fn both<T: Send>(
     change: impl FnOnce(&mut Party, &mut Party),
     wire: impl FnOnce(&crate::helper::tests::Wire),
@@ -348,8 +358,14 @@ fn both<T: Send>(
     change(&mut client, &mut server);
     let (client_end, server_end) = pair();
     let (client, server) = thread::scope(|scope| {
-        let server = scope.spawn(|| side(server, server_end, &stops[0]));
-        let client = scope.spawn(|| side(client, client_end, &stops[1]));
+        let server = scope.spawn(|| {
+            let _clock = freeze();
+            side(server, server_end, &stops[0])
+        });
+        let client = scope.spawn(|| {
+            let _clock = freeze();
+            side(client, client_end, &stops[1])
+        });
         (client.join().unwrap(), server.join().unwrap())
     });
     (client, server, [client_mac, server_mac])
@@ -448,12 +464,16 @@ fn a_frame_that_does_not_check_out_ends_the_proof() {
     assert_eq!((client, server), (stopped(), Err(identity())));
     // The server's frame, checked by the client once the server is done: a
     // field, and the last byte of the largest certificate a frame carries.
-    let (client, server, macs) = prove_both(|_, _| {}, |wire| wire.tamper(1, |f| f[20] ^= 1));
+    // The server's SEND completes once it lands in the client's receive, so
+    // the server finishes on its own, and the client's failure stops no
+    // one: a stop could reach the server before it sees that completion.
+    let (client, server, macs) = both(|_, _| {}, |wire| wire.tamper(1, |f| f[20] ^= 1), run_alone);
     assert_eq!((client, server), (Err(invalid()), Ok(*CLIENT_FINGERPRINT)));
     assert!(macs.iter().all(|mac| mac.slab.iter().all(|&b| b == 0)));
-    let (client, server, _) = prove_both(
+    let (client, server, _) = both(
         |_, _| {},
         |wire| wire.tamper(1, |f| f[CERTIFICATE_AT + CERTIFICATE - 1] ^= 1),
+        run_alone,
     );
     assert_eq!((client, server), (Err(identity()), Ok(*CLIENT_FINGERPRINT)));
 }
@@ -560,13 +580,15 @@ fn a_local_certificate_that_cannot_be_read_fails_the_exchange() {
 }
 
 /// A scripted peer on the other end of the channel: it reads this Mac's
-/// endpoint, then answers with `answer`, or closes for none.
+/// endpoint, then answers with `answer`, or closes for none. The proof runs
+/// on this thread, whose clock stands still while it waits for the peer.
 fn exchange_with(
     mac: &mut Mac,
     server: bool,
     stop: &AtomicI32,
     answer: Option<[u8; PEER_BYTES]>,
 ) -> (Proved, [u8; PEER_BYTES]) {
+    let _clock = freeze();
     let (ours, theirs) = pair();
     let mut theirs = UnixStream::from(theirs);
     let peer = thread::spawn(move || {
@@ -722,16 +744,16 @@ fn a_proof_whose_device_lost_its_peer_posts_nothing() {
     unsafe extern "C" fn empty(_: *mut ibv::ibv_cq, _: c_int, _: *mut ibv::ibv_wc) -> c_int {
         0
     }
-    crate::iokit_hooks::interface(b"rdma_test60", 360);
+    crate::iokit_hooks::interface(b"rdma_test61", 361);
     let mut device = ibv::fake::Device::new(unused_send, unused_receive, empty, 1);
     let mut slab = vec![0u8; FRAME];
     let endpoint = Endpoint::watched(
-        c"rdma_test60",
+        c"rdma_test61",
         ptr::null_mut(),
         device.view(slab.as_mut_ptr(), FRAME, FRAME),
         [0; PEER_BYTES],
     );
-    assert_eq!(crate::iokit_hooks::end(Some(360)), 0);
+    assert_eq!(crate::iokit_hooks::end(Some(361)), 0);
     assert!(endpoint.fence.is_set() && endpoint.fence.lost());
     let stop = AtomicI32::new(0);
     let config = config(true, 2, ptr::dangling_mut(), &stop, &PRESENTS_SERVER);
@@ -748,7 +770,7 @@ fn a_proof_whose_device_lost_its_peer_posts_nothing() {
         ))
     );
     assert_eq!(
-        crate::link_watch::lost(b"rdma_test60"),
+        crate::link_watch::lost(b"rdma_test61"),
         0,
         "the watch ended"
     );

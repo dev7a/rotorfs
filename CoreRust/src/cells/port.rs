@@ -683,7 +683,9 @@ impl Port {
         deadline: &mut Option<f64>,
         live: &dyn Fn() -> c_int,
     ) -> Result<(), Stop> {
-        let deadline = *deadline.get_or_insert_with(|| queue::monotonic() + verbs::TIMEOUT);
+        let deadline = *deadline.get_or_insert_with(|| {
+            queue::monotonic() + crate::links::peer_wait().unwrap_or(verbs::TIMEOUT)
+        });
         let code = match self.region.await_event(index, seen, SLICE) {
             Ok(event) if event != seen => return Ok(()),
             Ok(_) if queue::monotonic() >= deadline => return Err(Stop::Deadline),
@@ -870,7 +872,9 @@ impl Port {
                 Err(libc::EAGAIN) => {}
                 opened => return opened,
             }
-            let deadline = *deadline.get_or_insert_with(|| queue::monotonic() + verbs::TIMEOUT);
+            let deadline = *deadline.get_or_insert_with(|| {
+                queue::monotonic() + crate::links::peer_wait().unwrap_or(verbs::TIMEOUT)
+            });
             let mut slice = Instant::now();
             loop {
                 let code = match region::wait(taken, seen, LOOK) {

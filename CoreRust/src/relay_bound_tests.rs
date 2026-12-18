@@ -35,7 +35,7 @@ use std::{
     mem,
     os::{fd::IntoRawFd, unix::net::UnixStream},
     sync::{Condvar, MutexGuard, atomic::AtomicU32},
-    thread::{self, JoinHandle},
+    thread::{self, JoinHandle, ThreadId},
     time::{Duration, Instant},
 };
 
@@ -66,8 +66,6 @@ const ACCEPTED: usize = size_of::<protocol::TLShareRDMAProofWire>();
 /// How long a test waits for a pump, a byte or a link before it fails
 /// instead of hanging.
 const STALL: Duration = Duration::from_secs(60);
-/// How long a test looks for a byte that must not come.
-const QUIET: Duration = Duration::from_millis(100);
 /// A link that turns every millisecond, and that silence never retires.
 const QUICK: Timing = Timing {
     warm: 0.01,
@@ -174,6 +172,9 @@ impl Folder {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let next = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = CString::new(format!("/rfs-r{}-{next}", std::process::id())).unwrap();
+        // A run that was killed leaves its names, and a later process may
+        // have its ID: such a name goes before the region is made.
+        let _ = region::unlink(&name);
         let link = Arc::clone(link);
         let attachment = if writes {
             Attachment::create_writer(link, &name)
@@ -478,22 +479,25 @@ impl Bound {
         }
         (bytes, passed)
     }
-    /// Whether no byte reaches the extension for a while.
-    fn quiet(&mut self) -> bool {
-        self.extension.set_read_timeout(Some(QUIET)).unwrap();
+    /// Whether no byte waits for the extension at the call.
+    fn empty(&mut self) -> bool {
+        self.extension.set_nonblocking(true).unwrap();
         let mut byte = [0];
         let read = self.extension.read(&mut byte);
-        self.extension.set_read_timeout(Some(STALL)).unwrap();
+        self.extension.set_nonblocking(false).unwrap();
         match read {
             Err(error) => {
-                assert!(matches!(
-                    error.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut
-                ));
+                assert_eq!(error.kind(), ErrorKind::WouldBlock);
                 true
             }
             Ok(_) => false,
         }
+    }
+    /// The thread the upload's pump runs on, which writes the relay's lines
+    /// to the unified log.
+    fn upload(&self) -> ThreadId {
+        let (_, pump) = self.pumps.iter().find(|(upload, _)| *upload).unwrap();
+        pump.thread().id()
     }
     /// Waits for the download's pump, which a failed bind or the remote
     /// stream's end ends.
@@ -603,9 +607,11 @@ fn a_config_passes_unchanged_and_binds_its_folder_however_it_is_cut() {
 
 /// The relay holds back the byte behind the config until the bind has
 /// returned. Here the bind waits: the test holds the attachment. The
-/// extension reads the whole config and nothing behind it, and the region
-/// reads pending. Once the bind goes on, the rest passes, and the region
-/// reads attached before the extension has the next byte.
+/// extension reads the whole config, and once the relay's pump is in the
+/// bind, which comes after anything the pump passes ahead of it, nothing
+/// behind it, and the region reads pending. Once the bind goes on, the rest
+/// passes, and the region reads attached before the extension has the next
+/// byte.
 #[test]
 fn the_byte_behind_the_config_waits_for_the_bind() {
     for cut in [CONFIG, usize::MAX] {
@@ -621,7 +627,8 @@ fn the_byte_behind_the_config_waits_for_the_bind() {
             bound.tls.give(behind);
         }
         assert_eq!(bound.read(CONFIG), config);
-        assert!(bound.quiet(), "a byte passed before the bind");
+        until("the bind", || folder.attachment.binds() == 1);
+        assert!(bound.empty(), "a byte passed before the bind");
         assert_eq!(folder.state(), (PENDING, 0));
         assert!(folder.linked());
         drop(held);
@@ -911,14 +918,16 @@ fn a_bound_relay_passes_no_hello_but_its_attachments() {
         let mut bound = Bound::new(&folder);
         let mut refused = hello(&LINK);
         change(&mut refused);
-        let logged = super::tests::refusals(rule);
-        // The hello, and bytes behind it, in hand at once.
-        bound.extension.write_all(&refused).unwrap();
-        bound.extension.write_all(&[0x5a; 64]).unwrap();
+        let upload = bound.upload();
+        // The hello, and bytes behind it, in hand at once: one write, so
+        // the upload's pump reads them in one chunk.
+        let mut sent = refused.to_vec();
+        sent.extend_from_slice(&[0x5a; 64]);
+        bound.extension.write_all(&sent).unwrap();
         // The relay stops itself: both pumps return. Its one line in the
         // log names the rule that refused the hello.
         bound.ends();
-        assert!(super::tests::refusals(rule) > logged, "{case}");
+        assert_eq!(super::tests::refusals(upload), [rule], "{case}");
         let state = bound.tls.state();
         assert!(state.sent.is_empty(), "{case}: {:?}", state.writes);
         assert_eq!(state.cancels, 1, "{case}");

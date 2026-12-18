@@ -6,7 +6,10 @@ use std::{
     ffi::{CStr, c_int, c_void},
     os::fd::OwnedFd,
     ptr,
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 /// A batch's descriptors with their items, and the device its reads take
@@ -277,6 +280,26 @@ fn next(value: &mut u64) -> u64 {
         *value = 1;
     }
     *value
+}
+/// How long the process's share servers give one control phase, as the
+/// bits of its seconds once a test set it (RotorFSSetServerControlPhase); 0
+/// keeps TLControlPhaseTimeoutSeconds.
+static CONTROL_PHASE: AtomicU64 = AtomicU64::new(0);
+/// How long a share server gives one control phase, in seconds: the read of
+/// a hello, the write of its config or refusal, an RDMA lane's proof, and
+/// each request, reply and lane wait of a session.
+pub(super) fn control_phase() -> f64 {
+    match CONTROL_PHASE.load(Ordering::Relaxed) {
+        0 => crate::server::TLControlPhaseTimeoutSeconds as f64,
+        bits => f64::from_bits(bits),
+    }
+}
+/// Makes the process's share servers give each control phase `seconds` in
+/// place of TLControlPhaseTimeoutSeconds. No product code calls it: only the
+/// service suite sets it, to the guard it gives the steps of its sessions.
+#[unsafe(no_mangle)]
+pub extern "C" fn RotorFSSetServerControlPhase(seconds: f64) {
+    CONTROL_PHASE.store(seconds.to_bits(), Ordering::Relaxed);
 }
 pub struct Server {
     pub(super) native: *mut c_void,
@@ -1013,7 +1036,7 @@ impl Server {
                 channel.0,
                 hello.0.as_mut_ptr(),
                 hello.0.len(),
-                self.clock() + crate::server::TLControlPhaseTimeoutSeconds as f64,
+                self.clock() + control_phase(),
             )
         };
         if read == 0 {

@@ -3,9 +3,12 @@
 //! region's own calls, between the port's calls or while one of them waits
 //! on another thread. A wait that must block is seen asleep on its seat
 //! before the Agent goes on, so no test's outcome hangs on a thread's
-//! timing. The port's clock is real, but in the tests that arm a fake one
-//! (clock_hooks). Every region's name is unlinked when its test lets it go,
-//! however the test ends.
+//! timing. A call that waits on a thread of its own reads the slowed clock
+//! (`waiting`), on which the port's 10 s deadline lasts a minute of real
+//! time, or a fake clock the test arms (clock_hooks). The handshake's wait
+//! (`attached`) takes its deadline from the test: LONG away on the real
+//! clock, or on a fake clock. Every region's name is unlinked when its test
+//! lets it go, however the test ends.
 use super::*;
 use crate::{
     clock_hooks,
@@ -38,16 +41,23 @@ const SLOT: usize = protocol::TLShareCellSlotBytes as usize;
 const CHANNEL: u32 = 0x1717;
 /// Longer than any test waits for what must happen at once: a wait that
 /// lasts this long failed.
-const LONG: Duration = Duration::from_secs(30);
+const LONG: Duration = Duration::from_secs(60);
+/// How long the scripted Agent sleeps between two looks at what the port
+/// does not wake it for.
+const NAP: Duration = Duration::from_micros(100);
 
 /// A name no other test of this process and no other process uses, which is
-/// unlinked when its test lets it go, however the test ends.
+/// unlinked when its test lets it go, however the test ends. A run that was
+/// killed leaves its names, and a later process may have its ID: such a
+/// name goes before a test uses it.
 struct Name(CString);
 impl Name {
     fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let next = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self(CString::new(format!("/rfs-p{}-{next}", std::process::id())).unwrap())
+        let name = CString::new(format!("/rfs-p{}-{next}", std::process::id())).unwrap();
+        let _ = region::unlink(&name);
+        Self(name)
     }
 }
 impl Drop for Name {
@@ -137,12 +147,13 @@ impl Rig {
     /// the ring: the CANCEL of request `id` on `seat`.
     fn cancelled(&self, seat: usize, id: u64) {
         let start = Instant::now();
+        // A push wakes no one here: a look every nap.
         let cancel = loop {
             if let Some(descriptor) = self.agent.pop().unwrap() {
                 break descriptor;
             }
             assert!(start.elapsed() < LONG, "no CANCEL for seat {seat}");
-            thread::yield_now();
+            thread::sleep(NAP);
         };
         assert_eq!(
             cancel,
@@ -166,11 +177,24 @@ impl Rig {
         // before the slab, in a mapping that lives as long as the region.
         let sleeping = unsafe { &*self.agent.slab().sub(head).add(at).cast::<AtomicU32>() };
         let start = Instant::now();
+        // The port wakes no one when it sleeps: a look every nap.
         while sleeping.load(Ordering::SeqCst) == 0 {
             assert!(start.elapsed() < LONG, "no thread slept on seat {seat}");
-            thread::yield_now();
+            thread::sleep(NAP);
         }
     }
+}
+/// Runs `call`, a call of the port that waits, on a thread of `scope` that
+/// reads the slowed clock (clock_hooks): the wait's deadline is a hang
+/// guard, which the test's thread, when it runs late, does not reach.
+fn waiting<'scope, R: Send + 'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    call: impl FnOnce() -> R + Send + 'scope,
+) -> thread::ScopedJoinHandle<'scope, R> {
+    scope.spawn(move || {
+        let _clock = clock_hooks::slowed();
+        call()
+    })
 }
 
 fn read(length: u64) -> cell::Request {
@@ -421,7 +445,7 @@ fn cells_of_a_read_become_ready_in_steps() {
     agent.begin(0, 11).unwrap();
     assert_eq!(port.look(seat), Ok(0));
     thread::scope(|scope| {
-        let waiter = scope.spawn(|| port.wait(seat, 48, &live));
+        let waiter = waiting(scope, || port.wait(seat, 48, &live));
         rig.asleep(0);
         rig.set(0, Word::Ready, 48);
         assert_eq!(waiter.join().unwrap(), Ok(48));
@@ -430,7 +454,7 @@ fn cells_of_a_read_become_ready_in_steps() {
     assert_eq!(port.look(seat), Ok(48));
     assert_eq!(port.close(seat), libc::EBUSY);
     thread::scope(|scope| {
-        let waiter = scope.spawn(|| port.wait(seat, 50, &live));
+        let waiter = waiting(scope, || port.wait(seat, 50, &live));
         rig.asleep(0);
         // A retry of the last group changes a count the port does not
         // wait on.
@@ -568,7 +592,7 @@ fn a_wait_ends_with_its_batch() {
     let seat = port.open(3, &request, &rig.slots(3), &unasked).unwrap();
     rig.begin(0, 3);
     thread::scope(|scope| {
-        let waiter = scope.spawn(|| port.wait(seat, 2, &live));
+        let waiter = waiting(scope, || port.wait(seat, 2, &live));
         rig.asleep(0);
         agent.set(0, Word::Ready, 3);
         agent.finish(0, 0, false, None);
@@ -586,7 +610,7 @@ fn a_refused_read_frees_its_seat() {
     let seat = port.open(3, &request, &slots, &unasked).unwrap();
     rig.begin(0, 3);
     thread::scope(|scope| {
-        let waiter = scope.spawn(|| port.wait(seat, 1, &live));
+        let waiter = waiting(scope, || port.wait(seat, 1, &live));
         rig.asleep(0);
         agent.finish(0, libc::ESTALE as u32, true, None);
         assert_eq!(
@@ -618,7 +642,7 @@ fn a_failed_read_frees_its_seat_and_the_port_goes_on() {
     rig.set(0, Word::Ready, 1);
     assert_eq!(port.wait(seat, 1, &unasked), Ok(1));
     thread::scope(|scope| {
-        let waiter = scope.spawn(|| port.wait(seat, 3, &live));
+        let waiter = waiting(scope, || port.wait(seat, 3, &live));
         rig.asleep(0);
         // The Agent spent the read's retries.
         agent.finish(0, libc::EIO as u32, false, None);
@@ -673,14 +697,14 @@ fn seats_two_batches_or_a_read_or_a_write() {
     thread::scope(|scope| {
         // The first batch's owner waits, and the lane's next batch opens
         // behind it at once.
-        let ahead = scope.spawn(|| port.wait(first, 1, &live));
+        let ahead = waiting(scope, || port.wait(first, 1, &live));
         rig.asleep(0);
         let second = port.open(2, &one, &slots[1..2], &unasked).unwrap();
         busy("two batches");
         assert_eq!(rig.admit(1, 2).1, slots[1..2]);
         agent.begin(1, 2).unwrap();
         // Each seat has its own owner: the second's wait ends first.
-        let behind = scope.spawn(move || port.wait(second, 1, &live));
+        let behind = waiting(scope, move || port.wait(second, 1, &live));
         rig.asleep(1);
         agent.set(1, Word::Ready, 1);
         agent.finish(1, 0, false, None);
@@ -724,17 +748,8 @@ fn seats_two_batches_or_a_read_or_a_write() {
     assert_eq!(port.close(stream), 0);
     // Cancelling the pre-staged READ finishes and frees seat 1 cleanly.
     thread::scope(|scope| {
-        let cancelling = scope.spawn(|| port.cancel(staged, &live));
-        let desc = loop {
-            if let Some(desc) = agent.pop().unwrap() {
-                break desc;
-            }
-            thread::yield_now();
-        };
-        assert_eq!(
-            (desc.operation, desc.seat, desc.id),
-            (CANCEL_OPERATION, 1, 5)
-        );
+        let cancelling = waiting(scope, || port.cancel(staged, &live));
+        rig.cancelled(1, 5);
         agent.finish(1, libc::ECANCELED as u32, false, None);
         assert_eq!(cancelling.join().unwrap(), Ok(()));
     });
@@ -784,7 +799,7 @@ fn old_words_of_a_seat_are_not_its_next_request() {
     assert_eq!(port.look(seat), Ok(0));
     assert_eq!(port.close(seat), libc::EBUSY);
     thread::scope(|scope| {
-        let waiter = scope.spawn(|| port.wait(seat, 1, &live));
+        let waiter = waiting(scope, || port.wait(seat, 1, &live));
         rig.asleep(0);
         // A change that is not this request's leaves the wait asleep or
         // puts it back to sleep.
@@ -861,7 +876,7 @@ fn a_write_fed_past_its_window_waits_for_the_agent() {
     }
     thread::scope(|scope| {
         let (past, last) = (slots[window], slots[window + 1]);
-        let feeder = scope.spawn(move || {
+        let feeder = waiting(scope, move || {
             let fed = port.feed(seat, WINDOW, past, pool, &live);
             (fed, port.feed(seat, WINDOW + 1, last, pool, &live))
         });
@@ -996,7 +1011,7 @@ fn a_write_goes_on_from_the_cell_of_a_retry() {
     rig.set(WRITER, Word::Taken, 6);
     thread::scope(|scope| {
         // The write's owner waits for the server's answer.
-        let owner = scope.spawn(|| port.answer(seat, true, pool, &live));
+        let owner = waiting(scope, || port.answer(seat, true, pool, &live));
         rig.asleep(WRITER);
         rig.rewind(2, 1);
         assert_eq!(
@@ -1051,7 +1066,7 @@ fn a_write_goes_on_from_the_cell_of_a_retry() {
         *byte = index as u8;
     }
     thread::scope(|scope| {
-        let owner = scope.spawn(|| port.answer(seat, true, pool, &live));
+        let owner = waiting(scope, || port.answer(seat, true, pool, &live));
         rig.asleep(WRITER);
         agent.finish(WRITER, libc::ENOSPC as u32, false, Some(&record));
         assert_eq!(
@@ -1091,7 +1106,7 @@ fn a_write_that_ends_early_stops_its_feed() {
     let record = [7; RESPONSE];
     thread::scope(|scope| {
         let past = slots[window];
-        let feeder = scope.spawn(move || port.feed(seat, WINDOW, past, pool, &live));
+        let feeder = waiting(scope, move || port.feed(seat, WINDOW, past, pool, &live));
         rig.asleep(WRITER);
         rig.begin(WRITER, 41);
         agent.finish(WRITER, libc::EDQUOT as u32, false, Some(&record));
@@ -1126,7 +1141,7 @@ fn a_lost_region_fails_a_wait_and_every_later_call() {
         let seat = port.open(1, &request, &slots[..1], &unasked).unwrap();
         rig.begin(0, 1);
         thread::scope(|scope| {
-            let waiter = scope.spawn(|| port.wait(seat, 1, &live));
+            let waiter = waiting(scope, || port.wait(seat, 1, &live));
             rig.asleep(0);
             agent.set_state(LOST, error as u32);
             assert_eq!(
@@ -1203,7 +1218,7 @@ fn a_faulted_region_ends_the_port_with_the_faults_errno() {
         let seat = port.open(1, &request, &slots[..1], &unasked).unwrap();
         rig.begin(0, 1);
         thread::scope(|scope| {
-            let waiter = scope.spawn(|| port.wait(seat, 1, &live));
+            let waiter = waiting(scope, || port.wait(seat, 1, &live));
             rig.asleep(0);
             agent.set_state(FAULTED, error);
             assert_eq!(
@@ -1255,7 +1270,7 @@ fn a_region_the_agent_let_go_fails_a_write() {
         }
         thread::scope(|scope| {
             let past = slots[WINDOW as usize];
-            let feeder = scope.spawn(move || port.feed(seat, WINDOW, past, pool, &live));
+            let feeder = waiting(scope, move || port.feed(seat, WINDOW, past, pool, &live));
             rig.asleep(WRITER);
             agent.set_state(state, error);
             assert_eq!(feeder.join().unwrap(), Err(code), "state {state}");
@@ -1434,7 +1449,8 @@ fn a_write_that_passes_its_deadline_is_given_up() {
         let mut fed = Vec::new();
         let start = Instant::now();
         // The FEEDs wait in the ring, and the CANCEL finds a place behind
-        // them once the Agent took some.
+        // them once the Agent took some. A push wakes no one here: a look
+        // every nap.
         let cancel = loop {
             match agent.pop().unwrap() {
                 Some(descriptor) if descriptor.operation == FEED_OPERATION => {
@@ -1444,7 +1460,7 @@ fn a_write_that_passes_its_deadline_is_given_up() {
                 Some(descriptor) => break descriptor,
                 None => {
                     assert!(start.elapsed() < LONG, "no CANCEL for the write");
-                    thread::yield_now();
+                    thread::sleep(NAP);
                 }
             }
         };
@@ -1668,7 +1684,7 @@ fn an_open_waits_for_a_place_in_a_ring_of_stale_feeds() {
             0
         };
         let seat = thread::scope(|scope| {
-            let opener = scope.spawn(|| {
+            let opener = waiting(scope, || {
                 if writes {
                     port.open_write(2, &later, &ask)
                 } else {
@@ -1921,7 +1937,7 @@ fn a_read_whose_cells_are_ready_waits_for_its_end() {
     rig.set(0, Word::Ready, 2);
     assert_eq!(port.wait(seat, 2, &unasked), Ok(2));
     thread::scope(|scope| {
-        let owner = scope.spawn(|| port.end(seat, &live));
+        let owner = waiting(scope, || port.end(seat, &live));
         rig.asleep(0);
         agent.finish(0, 0, false, None);
         assert_eq!(owner.join().unwrap(), Ok(()));
@@ -2009,13 +2025,18 @@ fn a_port_waits_until_its_region_reads_attached() {
     let rig = pending();
     assert_eq!(rig.port.attached(queue::monotonic()), Err(libc::ETIMEDOUT));
     assert_eq!(rig.port.ended(), libc::ETIMEDOUT);
+    // A deadline ahead: the handshake sleeps on the region and looks at its
+    // clock again until the clock reads the deadline. This thread's fake
+    // clock moves on by a quarter of a second at each read.
     let rig = pending();
-    let started = Instant::now();
-    assert_eq!(
-        rig.port.attached(queue::monotonic() + 0.12),
-        Err(libc::ETIMEDOUT)
+    let _clock = arm(100., 0.25);
+    assert_eq!(rig.port.attached(101.), Err(libc::ETIMEDOUT));
+    let (now, _) = CLOCK.get();
+    assert!(
+        now >= 101.,
+        "the handshake gave up at {now}, before its deadline"
     );
-    assert!(started.elapsed() >= Duration::from_millis(100));
+    assert_eq!(rig.port.ended(), libc::ETIMEDOUT);
 }
 
 /// A port reads no cell before it mapped its link's slab, and none the
@@ -2025,6 +2046,7 @@ fn a_port_waits_until_its_region_reads_attached() {
 /// an object too short for a slot is refused, and its pipe's end closed.
 #[test]
 fn a_port_keeps_the_pipes_end_while_it_maps_its_links_slab() {
+    use crate::child_process::await_end;
     use std::os::fd::{AsRawFd, OwnedFd};
     // What a read of the Agent's end finds, without waiting: -1 while the
     // other end is open, 0 at the end of the stream.
@@ -2042,6 +2064,9 @@ fn a_port_keeps_the_pipes_end_while_it_maps_its_links_slab() {
     let (let_go, held) = crate::link_client::pipe().unwrap();
     let descriptor = short.descriptor().try_clone_to_owned().unwrap();
     assert_eq!(port.take_slab(descriptor, held), Err(libc::EPROTO));
+    // Each end of stream comes after a wait only while a child that is
+    // mid-spawn holds a copy of the pipe's write end.
+    await_end(&let_go, "the refused slab's pipe");
     assert_eq!(read(&let_go), 0);
 
     let link = crate::slab::Slab::create(4 * SLOT).unwrap();
@@ -2056,6 +2081,7 @@ fn a_port_keeps_the_pipes_end_while_it_maps_its_links_slab() {
     drop((agent, link));
     assert_eq!(read(&let_go), -1);
     drop(port);
+    await_end(&let_go, "the mapped slab's pipe");
     assert_eq!(read(&let_go), 0);
 }
 

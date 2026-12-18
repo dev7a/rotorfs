@@ -18,6 +18,12 @@
 //! is bounded. An idle lane thread naps on its queue of jobs, so that it
 //! does not spin while the test's thread works.
 //!
+//! The port's waits and the Agent's write stall run on the slowed clock
+//! (clock_hooks.rs), on which their 10 s last a minute of real time: they
+//! are hang guards, which a thread that only runs late does not reach. The
+//! thread that makes a bench reads that clock until the bench goes, and so
+//! does every thread a test starts to call a port.
+//!
 //! Every region's name is unlinked as soon as its mappings exist, and when
 //! its test lets it go, however the test ends. Each test ends by asserting
 //! that nothing leaked (`Bench::end`).
@@ -30,7 +36,9 @@ use super::{
 };
 use crate::{
     big_endian::{put_u32, put_u64, u32_at, u64_at},
-    cell, clock_hooks, crc,
+    cell,
+    cells::agent_client::SLOWED,
+    clock_hooks, crc,
     ibv::fake::{Device, Fate, Wire},
     protocol::{self, ReadBatchEntry},
     queue,
@@ -46,8 +54,8 @@ use std::{
     ops::Range,
     ptr, slice,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU32, Ordering},
         mpsc,
     },
     thread,
@@ -94,16 +102,20 @@ const SPINS: u32 = 64;
 const NAP: Duration = Duration::from_micros(100);
 /// Longer than any test waits for what must happen: a wait that lasts this
 /// long failed.
-const LONG: Duration = Duration::from_secs(30);
+const LONG: Duration = Duration::from_secs(60);
 
 /// A name no other test of this process and no other process uses, which is
-/// unlinked when its test lets it go, however the test ends.
+/// unlinked when its test lets it go, however the test ends. A run that was
+/// killed leaves its names, and a later process may have its ID: such a
+/// name goes before a test uses it.
 pub(crate) struct Name(pub(crate) CString);
 impl Name {
     fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let next = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self(CString::new(format!("/rfs-b{}-{next}", std::process::id())).unwrap())
+        let name = CString::new(format!("/rfs-b{}-{next}", std::process::id())).unwrap();
+        let _ = region::unlink(&name);
+        Self(name)
     }
 }
 impl Drop for Name {
@@ -544,13 +556,15 @@ impl Stage {
 }
 
 /// One link as a test holds it: the wire, and the thread that turns the
-/// Agent's lane on one of its ends.
+/// Agent's lane on one of its ends. The thread that makes it reads the
+/// slowed clock until it goes.
 pub(crate) struct Bench {
     pub(crate) wire: Arc<Wire>,
     jobs: Option<mpsc::Sender<Job>>,
     thread: Option<thread::JoinHandle<()>>,
     /// The name of every region a folder of this link had.
     names: Mutex<Vec<CString>>,
+    _clock: clock_hooks::Armed,
 }
 impl Bench {
     /// A link whose other end is the scripted server.
@@ -622,6 +636,7 @@ impl Bench {
             jobs: Some(jobs),
             thread: Some(thread.unwrap()),
             names: Mutex::new(Vec::new()),
+            _clock: clock_hooks::slowed(),
         }
     }
     fn send(&self, job: Job) {
@@ -667,7 +682,7 @@ impl Bench {
         let mut port = Port::map(&name.0, agent.bytes()).unwrap();
         let watch = Region::open(&name.0, agent.bytes()).unwrap();
         let pool = Pool::new(port.slab(), slots as usize * SLOT, SLOT, slots).unwrap();
-        let client = Client::new(Arc::clone(&agent), channel, None).unwrap();
+        let client = Client::timed(Arc::clone(&agent), channel, SLOWED, None).unwrap();
         let slab = self.lane(move |stage| {
             let slab = stage.agent.admit(&agent);
             assert_eq!(stage.agent.lane.attach(channel, Box::new(client)), Ok(()));
@@ -702,13 +717,17 @@ impl Bench {
     }
     /// Queues a stop of the lane's thread between two turns, which lasts
     /// until the sender is dropped: the sender, and where the thread says
-    /// that it stopped.
+    /// that it stopped. A stop that lasts LONG fails the lane's thread.
     fn stop_next(&self) -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
         let (gate, open) = mpsc::channel::<()>();
         let (stopped, there) = mpsc::channel();
         self.send(Box::new(move |_| {
             let _ = stopped.send(());
-            let _ = open.recv_timeout(LONG);
+            let held = open.recv_timeout(LONG);
+            assert!(
+                held != Err(mpsc::RecvTimeoutError::Timeout),
+                "the lane's thread stayed stopped for {LONG:?}"
+            );
         }));
         (gate, there)
     }
@@ -888,20 +907,33 @@ impl Folder {
             + offset_of!(TLRegionSeat, sleeping);
         let sleeping = self.head(at);
         let start = Instant::now();
+        // The port wakes no one when it sleeps: a look every nap.
         while sleeping.load(Ordering::SeqCst) == 0 {
             assert!(start.elapsed() < LONG, "no thread slept on seat {seat}");
-            thread::yield_now();
+            thread::sleep(NAP);
         }
     }
 }
 
-/// Returns once `count` holds `value`, which another thread of the test
-/// stores when it gets there.
-fn reaches(count: &AtomicU64, value: u64, what: &str) {
-    let start = Instant::now();
-    while count.load(Ordering::SeqCst) != value {
-        assert!(start.elapsed() < LONG, "{what} did not happen in {LONG:?}");
-        thread::yield_now();
+/// A count that one thread of the test moves on and another waits for.
+#[derive(Default)]
+struct Count {
+    value: Mutex<u64>,
+    moved: Condvar,
+}
+impl Count {
+    fn set(&self, value: u64) {
+        *self.value.lock().unwrap() = value;
+        self.moved.notify_all();
+    }
+    /// Returns once the count holds `value`.
+    fn reaches(&self, value: u64, what: &str) {
+        let held = self.value.lock().unwrap();
+        let waited = self
+            .moved
+            .wait_timeout_while(held, LONG, |held| *held != value);
+        let (held, _) = waited.unwrap();
+        assert_eq!(*held, value, "{what} did not happen in {LONG:?}");
     }
 }
 
@@ -921,13 +953,14 @@ fn now() -> f64 {
 }
 /// Runs `call`, a wait of a port, so that the wait passes its deadline and
 /// the port gives its request up. This thread's monotonic clock stands
-/// still for the call, and the caller's liveness, the first time the wait
-/// asks for it, moves the clock on by a wait's deadline: the wait passes
-/// its deadline at its next slice. The wait for the Agent's answer to the
-/// CANCEL starts behind that and never passes its own, so it lasts until
-/// the Agent, on its own thread and clock, answers.
+/// still for the call, at the time it read before, and the caller's
+/// liveness, the first time the wait asks for it, moves the clock on by a
+/// wait's deadline: the wait passes its deadline at its next slice. The
+/// wait for the Agent's answer to the CANCEL starts behind that and never
+/// passes its own, so it lasts until the Agent, on its own thread and
+/// clock, answers.
 pub(crate) fn lapsing<R>(call: impl FnOnce(&dyn Fn() -> c_int) -> R) -> R {
-    NOW.set(1000.);
+    NOW.set(queue::monotonic());
     let _clock = clock_hooks::arm(now, None);
     let moved = Cell::new(false);
     call(&|| {
@@ -1708,18 +1741,19 @@ fn a_write_fed_ahead_of_a_late_lane_goes_out_in_runs() {
     let total = cells(&request);
     // A write's runs leave two places of the ring free.
     let runs = region::TLRegionRingDescriptors as u32 - 2;
-    let fed = AtomicU64::new(0);
+    let fed = Count::default();
     let gate = bench.stall();
     thread::scope(|scope| {
         let writing = scope.spawn(|| {
+            let _clock = clock_hooks::slowed();
             let payload = |sequence| made_up(29, &request, sequence);
             store(&folder, 29, &request, &payload, &|cells| {
-                fed.store(cells, Ordering::SeqCst);
+                fed.set(cells);
             })
         });
         // The next cell's place in the feed is the first cell's, which
         // the Agent has not taken: the engine waits.
-        reaches(&fed, FEED_WINDOW, "the write filling its feed");
+        fed.reaches(FEED_WINDOW, "the write filling its feed");
         folder.asleep(WRITE_SEAT);
         // The ring holds the OPEN and a run for each of the first cells.
         assert_eq!(
@@ -1763,21 +1797,23 @@ fn the_runs_of_a_write_that_ended_leave_room_for_the_next_requests() {
         }
     });
     let runs = region::TLRegionRingDescriptors as u32 - 2;
-    let fed = AtomicU64::new(0);
+    let fed = Count::default();
     let (go, start) = mpsc::channel::<()>();
     let start = Mutex::new(start);
     let gate = thread::scope(|scope| {
         let writing = scope.spawn(|| {
+            let _clock = clock_hooks::slowed();
             // The engine opens the write and prepares its first cell once
             // the test says so.
             let payload = |sequence| {
                 if sequence == 0 {
-                    let _ = start.lock().unwrap().recv_timeout(LONG);
+                    let go = start.lock().unwrap().recv_timeout(LONG);
+                    go.expect("the test let the write go");
                 }
                 Vec::new()
             };
             store(&folder, 1, &request, &payload, &|cells| {
-                fed.store(cells, Ordering::SeqCst);
+                fed.set(cells);
             })
         });
         let wire = Arc::clone(&bench.wire);
@@ -1789,7 +1825,7 @@ fn the_runs_of_a_write_that_ended_leave_room_for_the_next_requests() {
         // the Agent, and the ring holds every run it has a place for.
         let gate = bench.stall();
         go.send(()).unwrap();
-        reaches(&fed, FEED_WINDOW, "the write filling its feed");
+        fed.reaches(FEED_WINDOW, "the write filling its feed");
         folder.asleep(WRITE_SEAT);
         let full = folder.waiting();
         assert_eq!(full, runs);
@@ -2061,10 +2097,11 @@ fn a_lane_that_retires_fails_the_calls_that_wait_with_eio() {
         stage.model.mute.insert(2);
     });
     let window = HALF as u32;
-    let fed = AtomicU64::new(0);
+    let fed = Count::default();
     let (halfway, there) = mpsc::channel();
     thread::scope(|scope| {
         let reading = scope.spawn(|| {
+            let _clock = clock_hooks::slowed();
             let mut reading = Reading::open(&reader, 1, &asked);
             assert_eq!(reading.wait(&reader, window, &file), Ok(window));
             halfway.send(()).unwrap();
@@ -2073,8 +2110,9 @@ fn a_lane_that_retires_fails_the_calls_that_wait_with_eio() {
             result
         });
         let writing = scope.spawn(|| {
+            let _clock = clock_hooks::slowed();
             store(&writer, 2, &stored, &|_| Vec::new(), &|cells| {
-                fed.store(cells, Ordering::SeqCst);
+                fed.set(cells);
             })
         });
         there.recv_timeout(LONG).expect("the read's first window");
@@ -2082,7 +2120,7 @@ fn a_lane_that_retires_fails_the_calls_that_wait_with_eio() {
         // The Agent sent the write's first window whole, and the engine
         // fed a feed's length past it: its next cell waits for the Agent.
         let filled = 1 + WRITE_WINDOW + FEED_WINDOW;
-        reaches(&fed, filled, "the write filling its feed");
+        fed.reaches(filled, "the write filling its feed");
         writer.asleep(WRITE_SEAT);
         bench.until("the write's first window", |stage| {
             stage.model.sequences(2).len() as u64 == 1 + WRITE_WINDOW
@@ -2128,6 +2166,7 @@ fn a_channel_detached_under_a_waiting_port_fails_the_wait() {
     let (halfway, there) = mpsc::channel();
     thread::scope(|scope| {
         let reading = scope.spawn(|| {
+            let _clock = clock_hooks::slowed();
             let mut reading = Reading::open(&folder, 1, &asked);
             assert_eq!(reading.wait(&folder, window, &file), Ok(window));
             halfway.send(()).unwrap();
@@ -2190,6 +2229,7 @@ fn a_hostile_folder_is_closed_while_the_other_folder_reads_on() {
         bench.lane(|stage| stage.model.mute.insert(1));
         thread::scope(|scope| {
             let waiting = scope.spawn(|| {
+                let _clock = clock_hooks::slowed();
                 let mut batch = Reading::open(&bad, 1, &request);
                 let result = batch.wait(&bad, 1, &file);
                 batch.abandon(&bad);
@@ -2255,6 +2295,7 @@ fn a_fault_of_the_servers_ends_the_port_with_its_errno_and_no_loss() {
         let stored = write(7, 1, PAYLOAD);
         thread::scope(|scope| {
             let waiting = scope.spawn(|| {
+                let _clock = clock_hooks::slowed();
                 if writes {
                     return store_made_up(&bad, 1, &stored).err();
                 }

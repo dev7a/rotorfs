@@ -583,6 +583,10 @@ pub(crate) struct Handle {
     /// it waits in above bit 32 (`marker`); zero while it does not wait.
     #[cfg(test)]
     resting: AtomicU64,
+    /// How long a test makes each nap of the link's thread, in nanoseconds
+    /// (`naps`), or zero for the product's.
+    #[cfg(test)]
+    nap: AtomicU64,
     /// The link's thread, for the test that joins it.
     #[cfg(test)]
     thread: Mutex<Option<thread::JoinHandle<()>>>,
@@ -629,6 +633,8 @@ impl Handle {
             profile: Mutex::new(Profile::default()),
             #[cfg(test)]
             resting: AtomicU64::new(0),
+            #[cfg(test)]
+            nap: AtomicU64::new(0),
             #[cfg(test)]
             thread: Mutex::new(None),
             #[cfg(test)]
@@ -1146,6 +1152,29 @@ pub(crate) fn process() -> &'static Registry {
     &LINKS
 }
 
+/// How long the process's links wait for a peer that went quiet, and a
+/// lane's port for its link to answer, as the bits of its seconds once a
+/// test set it (RotorFSSetPeerWait); 0 keeps the product's ten.
+static PEER_WAIT: AtomicU64 = AtomicU64::new(0);
+
+/// The wait a test set in place of the product's, if any.
+pub(crate) fn peer_wait() -> Option<f64> {
+    match PEER_WAIT.load(Ordering::Relaxed) {
+        0 => None,
+        bits => Some(f64::from_bits(bits)),
+    }
+}
+
+/// Makes the process's links wait `seconds` for a peer that went quiet, and
+/// its lanes' ports as long for their link to answer, in place of the
+/// product's ten. No product code calls it: only the volume concurrency
+/// suite, whose gates hold a lane's cells for as long as a case needs, sets
+/// it longer than any wait of its own.
+#[unsafe(no_mangle)]
+pub extern "C" fn RotorFSSetPeerWait(seconds: f64) {
+    PEER_WAIT.store(seconds.to_bits(), Ordering::Relaxed);
+}
+
 impl Registry {
     pub(crate) const fn new(timing: Timing) -> Self {
         Self {
@@ -1157,6 +1186,12 @@ impl Registry {
             }),
             changed: Condvar::new(),
         }
+    }
+    /// How long the registry's links wait for a peer that went quiet, in
+    /// seconds of the timing's clock: the timing's, unless a test set
+    /// another (RotorFSSetPeerWait).
+    fn stall(&self) -> f64 {
+        peer_wait().unwrap_or(self.timing.stall)
     }
     /// The state holds plain data, so a panic while it was held leaves
     /// nothing half done.
@@ -1492,7 +1527,7 @@ impl Registry {
         owed: bool,
     ) -> Result<Option<Arc<Handle>>, c_int> {
         let clock = self.timing.clock;
-        let deadline = clock() + self.timing.stall;
+        let deadline = clock() + self.stall();
         loop {
             let now = clock();
             let mut state = self.state();
@@ -1773,7 +1808,10 @@ impl Runner {
                 Pace::Until(_) | Pace::Capped(_) => {
                     let capped = matches!(paced, Pace::Capped(_));
                     let seen = self.seen;
-                    if let Some(nap) = paced.nap()
+                    let nap = paced.nap();
+                    #[cfg(test)]
+                    let nap = self.handle.test_nap(paced).or(nap);
+                    if let Some(nap) = nap
                         && let Some(woke) = self.waits(|handle, bells| handle.nap(seen, nap, bells))
                     {
                         let end = Instant::now();
@@ -1932,7 +1970,7 @@ impl Runner {
     ) -> Option<c_int> {
         #[cfg(test)]
         self.handle.checks.fetch_add(1, Ordering::SeqCst);
-        let stall = self.registry.timing.stall;
+        let stall = self.registry.stall();
         if r.fenced() || r.errored() {
             return Some(libc::ENOTCONN);
         }
@@ -2185,6 +2223,32 @@ impl Handle {
     pub(crate) fn rests(&self) -> bool {
         let word = self.word.load(Ordering::SeqCst);
         self.resting.load(Ordering::SeqCst) == marker(SLEEPING, word)
+    }
+    /// Makes each nap of the link's thread aim `length` past its start, in
+    /// place of its pace's target, so the thread naps whenever its pace
+    /// allows a nap, however long its turns take. A nap toward another
+    /// channel's cells lasts `length`, even past LONGEST, so a test may
+    /// make one last until a wake ends it; one beside a listening channel
+    /// is capped as the product caps it.
+    pub(crate) fn naps(&self, length: Duration) {
+        let length = u64::try_from(length.as_nanos()).unwrap_or(u64::MAX);
+        self.nap.store(length.max(1), Ordering::SeqCst);
+    }
+    /// The nap a test set (`naps`) in place of `paced`'s, starting at the
+    /// call: None when it set none.
+    fn test_nap(&self, paced: Pace) -> Option<pace::Nap> {
+        let length = match self.nap.load(Ordering::SeqCst) {
+            0 => return None,
+            length => Duration::from_nanos(length),
+        };
+        let start = Instant::now();
+        match paced {
+            Pace::Capped(_) => Pace::Capped(start + length).nap(),
+            _ => Some(pace::Nap {
+                start,
+                until: start + length,
+            }),
+        }
     }
 }
 /// `Handle::resting` for a thread that waits in `how` on word `seen`.

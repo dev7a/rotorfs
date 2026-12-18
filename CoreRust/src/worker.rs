@@ -75,6 +75,10 @@ pub struct Worker {
     /// seat-1 pre-staging yield immediately after the active range finishes
     /// instead of chaining inline.
     joining: AtomicUsize,
+    /// How many times a foreground caller began to wait on the condition
+    /// for its bank (`prepare_locked`), counted under the condition.
+    #[cfg(test)]
+    waits: AtomicUsize,
     state: UnsafeCell<State>,
 }
 impl Worker {
@@ -407,6 +411,8 @@ pub(crate) fn create(native: *mut c_void) -> Arc<Worker> {
         speculating: AtomicBool::new(false),
         stream_in_flight: AtomicBool::new(false),
         joining: AtomicUsize::new(0),
+        #[cfg(test)]
+        waits: AtomicUsize::new(0),
         state: UnsafeCell::new(State::default()),
     });
     worker
@@ -666,6 +672,8 @@ impl Worker {
             }
             // The wait drops and retakes the condition. No state reference
             // survives it; spurious wakeups retry all predicates.
+            #[cfg(test)]
+            self.waits.fetch_add(1, Ordering::SeqCst);
             condition = self.condition.wait(condition);
         };
         drop(condition);

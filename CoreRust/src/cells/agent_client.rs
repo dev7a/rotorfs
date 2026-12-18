@@ -243,7 +243,8 @@ const BELL_READS: usize = 8;
 /// that reads it, those its read has no room for too, and only the ones the
 /// read gets back can be closed.
 const BELL_RIGHTS: usize = 254;
-/// How a channel waits for its extension.
+/// How a channel waits for its extension, and the clock it times an OPEN's
+/// wait in the ring by.
 #[derive(Clone, Copy)]
 pub(crate) struct Timing {
     /// How long the extension of an open write may feed nothing while the
@@ -251,12 +252,28 @@ pub(crate) struct Timing {
     pub(crate) stall: f64,
     /// The clock, in seconds.
     pub(crate) clock: fn() -> f64,
+    /// The clock an OPEN's push stamp is read against (`pickup`), in
+    /// nanoseconds: CLOCK_UPTIME_RAW, which the extension stamps it from.
+    pub(crate) uptime: fn() -> u64,
+}
+/// CLOCK_UPTIME_RAW in nanoseconds, which both processes read alike.
+fn uptime() -> u64 {
+    crate::clock::nanoseconds(libc::CLOCK_UPTIME_RAW)
 }
 /// The waits of the product's channels: 10 s, as a link allows its peer
 /// (links.rs), on the clock the lanes' deadlines use.
 pub(crate) const PRODUCT: Timing = Timing {
     stall: 10.,
     clock: queue::monotonic,
+    uptime,
+};
+/// The product's waits on the tests' slowed clock (clock_hooks.rs): the
+/// stall lasts a minute of real time, a hang guard that a test's extension
+/// which runs late does not reach.
+#[cfg(test)]
+pub(crate) const SLOWED: Timing = Timing {
+    clock: crate::clock_hooks::slowed_now,
+    ..PRODUCT
 };
 /// The seats a read may take, the first ones, and the seat of a write.
 const READS: usize = 2;
@@ -380,6 +397,11 @@ fn timed_crc(bytes: &[u8]) -> u32 {
     let started = Instant::now();
     let sum = crc::checksum(bytes);
     let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    // A small payload's CRC can end within one tick of the clock and read
+    // 0 ns. The tests count it as 1 ns, so a profile shows that it was
+    // timed.
+    #[cfg(test)]
+    let elapsed = elapsed.max(1);
     CRC_NS.with(|cell| cell.set(cell.get().saturating_add(elapsed)));
     sum
 }
@@ -673,7 +695,7 @@ impl Client {
         Self::timed(region, channel, PRODUCT, bell)
     }
     /// `new`, with the waits a test gives it.
-    fn timed(
+    pub(crate) fn timed(
         region: Arc<Region>,
         channel: u32,
         timing: Timing,
@@ -855,7 +877,7 @@ impl Client {
     fn open(&mut self, descriptor: Descriptor, woke: Option<u64>) -> Result<(), c_int> {
         // An OPEN's b is the time of its push, which the extension wrote
         // and nothing else reads.
-        let now = crate::clock::nanoseconds(libc::CLOCK_UPTIME_RAW);
+        let now = (self.timing.uptime)();
         if let Some(waited) = pickup(descriptor.b, now) {
             OPEN_PICKUP_LINE_MAX_NS.fetch_max(waited, Relaxed);
             if let Some(hop) = rang(descriptor.b, woke, now) {

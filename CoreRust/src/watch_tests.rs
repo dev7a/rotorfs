@@ -75,11 +75,11 @@ impl Drop for Fixture {
 /// Waits until the watched duplicate is closed: libdispatch runs a cancel
 /// handler on the queue once it has taken the source's descriptor back.
 fn await_close(close: &control_hooks::CloseWatch) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !close.closed() {
         assert!(
             std::time::Instant::now() < deadline,
-            "the duplicate was closed"
+            "the duplicate was not closed within 60 s"
         );
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
@@ -91,12 +91,16 @@ fn watch_closes(sources: &[dispatch_hooks::Source]) -> Vec<control_hooks::CloseW
         .map(|source| control_hooks::watch_close(source.descriptor))
         .collect()
 }
-/// Holds the serial queue busy until the returned sender sends or drops.
+/// Holds the serial queue busy until the returned sender sends or drops,
+/// and returns once the work that holds it runs on the queue.
 fn block(queue: &Queue) -> std::sync::mpsc::Sender<()> {
+    /// The work's signal that it runs, and the test's release.
+    type Context = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
     unsafe extern "C" fn wait(context: *mut c_void) {
-        // SAFETY: the blocker's boxed receiver, consumed once.
-        let receiver = unsafe { Box::from_raw(context.cast::<std::sync::mpsc::Receiver<()>>()) };
-        let _ = receiver.recv();
+        // SAFETY: the blocker's boxed pair, consumed once.
+        let (running, release) = *unsafe { Box::from_raw(context.cast::<Context>()) };
+        let _ = running.send(());
+        let _ = release.recv();
     }
     unsafe extern "C" {
         fn dispatch_sync_f(
@@ -105,19 +109,16 @@ fn block(queue: &Queue) -> std::sync::mpsc::Sender<()> {
             work: unsafe extern "C" fn(*mut c_void),
         );
     }
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let (entered, running) = std::sync::mpsc::channel();
+    let (sender, release) = std::sync::mpsc::channel();
+    let (running, ran) = std::sync::mpsc::channel::<()>();
     let queue = queue.raw() as usize;
     std::thread::spawn(move || {
-        let receiver = Box::into_raw(Box::new(receiver));
-        entered.send(()).unwrap();
-        // SAFETY: a live queue; the work consumes the boxed receiver.
-        unsafe { dispatch_sync_f(queue as *mut c_void, receiver.cast(), wait) };
+        let context: *mut Context = Box::into_raw(Box::new((running, release)));
+        // SAFETY: a live queue; the work consumes the boxed pair.
+        unsafe { dispatch_sync_f(queue as *mut c_void, context.cast(), wait) };
     });
-    running.recv().unwrap();
-    // The sync work may not have started yet; an empty fence would run after
-    // it, so a short wait suffices to see it hold the queue.
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    ran.recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the blocker did not run on the queue within 60 s");
     sender
 }
 #[test]
@@ -169,18 +170,24 @@ fn an_event_reaches_the_watch_with_its_own_duplicate() {
     // SAFETY: the exclusive fixture stands in for the reader monitor.
     unsafe { f.watch.start(f.control.as_deref(), readable) }.unwrap();
     f.peer.write_all(&[1]).unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while delivered.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while delivered.lock().unwrap().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the unread byte's event did not reach the watch within 60 s"
+        );
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     let watched = f.sources()[0].descriptor;
     let close = control_hooks::watch_close(watched);
     assert_eq!(delivered.lock().unwrap().first(), Some(&watched));
-    // A pending response suspends delivery of the unread byte.
+    // A pending response suspends the source, so the unread byte delivers
+    // nothing more once the queue has run the events it was given before.
     f.pending(true);
+    let source = f.sources()[0];
+    assert_eq!((source.suspended, source.suspends), (1, 1));
     f.fence();
     let count = delivered.lock().unwrap().len();
-    std::thread::sleep(std::time::Duration::from_millis(20));
     f.fence();
     assert_eq!(delivered.lock().unwrap().len(), count);
     f.pending(false);

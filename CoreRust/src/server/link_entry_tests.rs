@@ -14,6 +14,7 @@
 //! relay_bound_tests.rs.
 use super::*;
 use crate::{
+    cells::port_rig::fresh,
     link_client::{
         RotorFSLinkAttach, RotorFSLinkBind, RotorFSLinkDetach, RotorFSLinkProved, RotorFSLinkWake,
     },
@@ -149,12 +150,6 @@ fn attach(
             open()
         })
     }
-}
-/// A name no other region of this process has.
-fn fresh() -> CString {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let next = NEXT.fetch_add(1, Relaxed);
-    CString::new(format!("/rfs-e{}-{next}", std::process::id())).unwrap()
 }
 /// No queue pair: the attach must find its link up.
 fn found() -> endpoint::Setup {
@@ -754,8 +749,13 @@ fn the_entry_points_refuse_what_they_cannot_serve() {
 #[test]
 fn an_attach_ends_its_waits_at_its_hosts_deadline() {
     static CLOCK: AtomicU64 = AtomicU64::new(500_000);
+    /// The reads of CLOCK, which only the waiting attach's thread reads.
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    /// The read is counted first, so a read counted after the test moved
+    /// the clock sees the time it moved it to.
     fn clock() -> f64 {
-        CLOCK.load(Relaxed) as f64 / 1000.
+        READS.fetch_add(1, Ordering::SeqCst);
+        CLOCK.load(Ordering::SeqCst) as f64 / 1000.
     }
     let macs = Macs::new(QUICK, [LOW, HIGH]);
     let share = linking(TRUSTED);
@@ -791,9 +791,18 @@ fn an_attach_ends_its_waits_at_its_hosts_deadline() {
         until("the attach to wait", || {
             macs.client.calling(&key) == Some(true)
         });
-        CLOCK.store(507_999, Relaxed);
-        assert!(!waits.is_finished());
-        CLOCK.store(508_000, Relaxed);
+        // The attach looks at 507.999 s and waits on. Its wait reads the
+        // clock once as it begins, for its deadline, and once a look, and an
+        // attach that ends reads it once more as it ends, and then no more:
+        // four reads show that the first look at the new time went on
+        // waiting, even when the first of them was the wait's own start.
+        CLOCK.store(507_999, Ordering::SeqCst);
+        let from = READS.load(Ordering::SeqCst);
+        until("the attach's looks at the clock", || {
+            READS.load(Ordering::SeqCst) >= from + 4 || waits.is_finished()
+        });
+        assert!(!waits.is_finished(), "the attach ended before its deadline");
+        CLOCK.store(508_000, Ordering::SeqCst);
         until("the attach's end", || waits.is_finished());
         assert_eq!(waits.join().unwrap(), Some(libc::ETIMEDOUT));
     });
@@ -970,9 +979,8 @@ fn a_folders_hello_cannot_end_the_link_its_sibling_reads_through() {
         };
         // Its extension names another link in its attaching hello, and
         // then another route. The other link's ID is the link's with one bit
-        // changed: the model's server draws an ID as one byte repeated, from
-        // a count every test of the process moves (`draw`), so a fixed ID
-        // may be the link's own.
+        // of its first byte changed, a byte the model's server draws the
+        // same for every ID (`draw`), so no server of the process has it.
         let mut unknown = b.link_id;
         unknown[0] ^= 1;
         let mut other_link = macs.attaching(&second.0, unknown);

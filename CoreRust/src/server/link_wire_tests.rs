@@ -271,7 +271,9 @@ impl Drop for Scripted {
 unsafe extern "C" fn reply(channel: *mut c_void, bytes: *const u8, length: usize, _: f64) -> c_int {
     // SAFETY: the connection's channel, and the record its server lends.
     let (shared, bytes) = unsafe { (shared(channel), slice::from_raw_parts(bytes, length)) };
-    shared.world().replies.push(bytes.to_vec());
+    let mut world = shared.world();
+    world.replies.push(bytes.to_vec());
+    world.moved = Instant::now();
     0
 }
 unsafe extern "C" fn finished(channel: *mut c_void, _: f64) -> c_int {
@@ -420,14 +422,11 @@ impl<'scope> Attached<'scope> {
         let modes = protocol::TLShareRequestFlagOpenRead as u32;
         fs.unwrap().open_handle(name, modes).unwrap().0
     }
-    /// The reads the session's server reported served. The server reports
-    /// a read once its closing ACK landed and the read is over, and takes
-    /// no request behind it after that: the session's next request finds
-    /// the session idle.
+    /// The reads the session's server reported served (`World::served`).
+    /// The server takes no request behind a read it reported: the
+    /// session's next request finds the session idle.
     fn served(&self) -> usize {
-        let world = self.shared.world();
-        let served = |event: &&String| event.starts_with("served ");
-        world.events.iter().filter(served).count()
+        self.shared.world().served()
     }
     /// Revokes the session's peer, as its share's owner does.
     fn revoke(&self) {
@@ -527,6 +526,9 @@ fn a_second_session_attaches_and_both_read_at_once() {
         assert_eq!(link.retired(), None);
         let again = client.read(one, s.handle, 0, MIB);
         assert_eq!(client.ends(one, again), Ok(MIB));
+        // The client has every cell before its closing ACK leaves: the
+        // first session's five reads are over once its server reports them.
+        until("the reads' end at their server", || rig.served() == 5);
         rig.close();
         assert_eq!(server.join().unwrap(), -1);
         assert_eq!(link.retired(), Some(libc::ENOTCONN));
@@ -637,6 +639,7 @@ fn an_attach_that_names_no_link_of_its_peer_is_stale() {
         assert_eq!(link.retired(), None);
         let read = client.read(one, s.handle, 0, MIB);
         assert_eq!(client.ends(one, read), Ok(MIB));
+        until("the read's end at its server", || rig.served() == 1);
         rig.close();
         assert_eq!(server.join().unwrap(), -1);
     });
@@ -684,6 +687,7 @@ fn a_session_that_ends_takes_its_channel_alone() {
                 let read = client.read(0, s.handle, round * 4096, 2 * MIB);
                 assert_eq!(client.ends(0, read), Ok(2 * MIB), "{fault} {round}");
             }
+            until("the reads' end at their server", || rig.served() == 3);
             rig.close();
             assert_eq!(two.first.join().unwrap(), -1);
             assert_eq!(two.link.retired(), Some(libc::ENOTCONN));
@@ -729,6 +733,7 @@ fn a_revoked_request_behind_a_read_is_refused() {
             let read = client.read(0, s.handle, round * 4096, 2 * MIB);
             assert_eq!(client.ends(0, read), Ok(2 * MIB), "{round}");
         }
+        until("the reads' end at their server", || rig.served() == 3);
         rig.close();
         assert_eq!(two.first.join().unwrap(), -1);
         assert_eq!(two.link.retired(), Some(libc::ENOTCONN));
@@ -760,6 +765,9 @@ fn a_link_outlives_the_session_that_made_it() {
             let read = client.read(1, two.handle, round * 70_000, MIB + 5);
             assert_eq!(client.ends(1, read), Ok(MIB + 5), "{round}");
         }
+        until("the reads' end at their server", || {
+            two.second.served() == 3
+        });
         two.second.hangup();
         two.second.join();
         assert_eq!(two.first.join().unwrap(), -1);
@@ -831,6 +839,11 @@ fn a_doorbell_on_either_session_wakes_the_sleeping_link() {
             assert_eq!(client.ends(at, read), Ok(MIB), "channel {at}");
             assert_eq!(worlds[ringer].world().doorbells, rung + 1);
         }
+        // The first session's last read ended before the second's last
+        // one began: it slept on TLS between them.
+        until("the reads' end at their server", || {
+            two.second.served() == 2
+        });
         two.second.hangup();
         two.second.join();
         rig.close();
@@ -886,6 +899,7 @@ fn the_33rd_channel_of_a_link_is_refused() {
         admitted.join();
         drop(places);
         assert_eq!(link.retired(), None);
+        until("the read's end at its server", || rig.served() == 1);
         rig.close();
         assert_eq!(server.join().unwrap(), -1);
         assert_eq!(link.retired(), Some(libc::ENOTCONN));
@@ -914,6 +928,12 @@ fn a_link_fault_ends_every_session_on_it() {
             let read = client.read(at, handle, 0, MIB);
             assert_eq!(client.ends(at, read), Ok(MIB));
         }
+        // The client has every cell before its closing ACK leaves, and a
+        // fenced lane ends before it takes an ACK it was handed: each read
+        // is over once its server reports it.
+        until("the reads' end at their servers", || {
+            rig.served() == 1 && two.second.served() == 1
+        });
         rig.fence.set();
         two.second.join();
         until("the first session's detach", || rig.world(|w| w.left));

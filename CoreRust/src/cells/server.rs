@@ -1033,6 +1033,36 @@ fn unpark(word: &AtomicU32) {
         )
     };
 }
+/// What a front did while it waited, for a test that keeps a log of its
+/// thread's front (`STEPS`): each watch and each park, with how long it
+/// could last and how it ended, and each look at TLS.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// A watch for `spin` at most, and whether the count moved.
+    Watch(Duration, bool),
+    /// A park for `slice` at most, and how the rest ended.
+    Park(Duration, Rest),
+    /// A look at TLS.
+    Readable,
+}
+#[cfg(test)]
+thread_local! {
+    /// The log a test keeps of this thread's front, if it keeps one. A test
+    /// on another thread may hold the same log.
+    pub(crate) static STEPS: std::cell::RefCell<Option<Arc<Mutex<Vec<Step>>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Adds `step` to the log of this thread's front, if a test keeps one.
+#[cfg(test)]
+fn record(step: Step) {
+    STEPS.with_borrow(|steps| {
+        if let Some(steps) = steps {
+            let mut steps = steps.lock().unwrap_or_else(PoisonError::into_inner);
+            steps.push(step);
+        }
+    });
+}
 
 /// The channel's half that the lane's thread calls.
 pub(crate) struct End {
@@ -1505,6 +1535,8 @@ impl<'a> Lane<'a> {
         unsafe { (self.io.clock)() }
     }
     fn readable(&self, milliseconds: c_int) -> c_int {
+        #[cfg(test)]
+        record(Step::Readable);
         // SAFETY: retained native channel; the callback borrows nothing.
         unsafe { (self.io.readable)(self.native, milliseconds) }
     }
@@ -1763,17 +1795,20 @@ impl<'a> Lane<'a> {
     fn watch(&self, seen: u32, spin: Duration) -> bool {
         let version = &self.seat.0.version;
         let start = Instant::now();
-        loop {
+        let changed = 'watch: loop {
             for _ in 0..64 {
                 if version.load(Ordering::Acquire) != seen {
-                    return true;
+                    break 'watch true;
                 }
                 hint::spin_loop();
             }
             if start.elapsed() >= spin {
-                return false;
+                break false;
             }
-        }
+        };
+        #[cfg(test)]
+        record(Step::Watch(spin, changed));
+        changed
     }
     /// Rests until the count of the changes the front waits for moves past
     /// `seen`: watches for SPIN, then parks for SLICE at most. How the rest
@@ -1800,6 +1835,8 @@ impl<'a> Lane<'a> {
             Rest::Woken
         };
         shared.parked.store(false, Ordering::Relaxed);
+        #[cfg(test)]
+        record(Step::Park(slice, rest));
         rest
     }
     /// Lets the lane work while the front has nothing to do: one turn of
@@ -2256,6 +2293,13 @@ impl<'a> Lane<'a> {
     pub(crate) fn parking(&self) -> impl Fn() -> bool + Send + use<> {
         let shared = Arc::clone(&self.seat.0);
         move || shared.parked.load(Ordering::SeqCst)
+    }
+    /// For a test: how many hold the channel's shared half. Each helper of
+    /// a read's fill holds it through the fill's notifier (`notifier`)
+    /// until the helper returns.
+    #[cfg(test)]
+    pub(crate) fn holders(&self) -> usize {
+        Arc::strong_count(&self.seat.0)
     }
     /// For a test that watches the channel from inside the lane's turns:
     /// what the channel needs of the lane's thread, whether the session

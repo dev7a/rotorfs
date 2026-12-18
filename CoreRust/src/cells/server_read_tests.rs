@@ -15,10 +15,10 @@ use crate::{
     cells::{
         lane::{Need, Trigger},
         server::{
-            SLOTS,
+            SLOTS, STEPS, Step,
             tests::{
-                CHANNEL, IDLE, Lent, Rig, Running, When, World, connected, lands, on, opens,
-                received, release, script, sends, takes, until, world,
+                CHANNEL, IDLE, Lent, REAL, Rig, Running, STALL, When, World, connected, lands, on,
+                opens, received, release, script, sends, takes, until, world,
             },
         },
     },
@@ -90,6 +90,8 @@ struct Reads {
     /// The preads made, and those made off the lane thread.
     count: u32,
     helped: u32,
+    /// The preads that started and have not returned.
+    active: u32,
     lane: Option<ThreadId>,
     /// The pread of this count fails (0: none) with this errno; errno 0
     /// reads no bytes, as at the end of a file.
@@ -99,43 +101,39 @@ struct Reads {
     short: usize,
     /// The next pread is interrupted.
     interrupt: bool,
-    /// The pread of this count returns only after this long.
-    slow: Option<(u32, Duration)>,
-    /// The first helper pread at or after this count returns only after this
-    /// long, and sets the atomic once taken so a session pread can wait for a
-    /// helper to enter the group under heavy test load.
-    slow_helper: Option<(u32, Duration, Arc<AtomicBool>)>,
+    /// The first helper pread at or after this count sets the atomic once
+    /// it takes it, so a session pread can wait for a helper to enter the
+    /// group, and then returns only once the test sends on the channel or
+    /// drops its end, or after STALL.
+    held_helper: Option<(u32, mpsc::Receiver<()>, Arc<AtomicBool>)>,
     /// Barrier waited on by every pread at or after this count (proves parallel
     /// execution across the session thread and helpers).
     barrier: Option<(u32, Arc<std::sync::Barrier>)>,
     /// The (descriptor, physical offset) of each pread that returned bytes.
     starts: Vec<(c_int, u64)>,
 }
-/// One pread of a fixture's descriptor. A slow one waits with the fixture
+/// One pread of a fixture's descriptor. A held one waits with the fixture
 /// unlocked, so the lane thread and the other helpers go on meanwhile.
 fn pread(reads: &Mutex<Reads>, fd: c_int, bytes: *mut u8, count: usize, offset: u64) -> isize {
     let lock = || reads.lock().unwrap_or_else(PoisonError::into_inner);
-    let (number, wait, wait_for_helper, barrier) = {
+    let (number, latch, wait_for_helper, barrier) = {
         let mut reads = lock();
         reads.count += 1;
+        reads.active += 1;
         let is_helper = Some(thread::current().id()) != reads.lane;
         if is_helper {
             reads.helped += 1;
         }
         let number = reads.count;
-        let mut wait = reads
-            .slow
-            .filter(|&(slow, _)| slow == number)
-            .map(|(_, d)| d);
+        let mut latch = None;
         let mut wait_for_helper = None;
-        if wait.is_none()
-            && let Some((from, _, taken)) = &reads.slow_helper
+        if let Some((from, _, taken)) = &reads.held_helper
             && number >= *from
         {
             if is_helper {
-                let (_, duration, taken) = reads.slow_helper.take().unwrap();
+                let (_, opens, taken) = reads.held_helper.take().unwrap();
                 taken.store(true, Ordering::Release);
-                wait = Some(duration);
+                latch = Some(opens);
             } else {
                 wait_for_helper = Some(Arc::clone(taken));
             }
@@ -145,20 +143,32 @@ fn pread(reads: &Mutex<Reads>, fd: c_int, bytes: *mut u8, count: usize, offset: 
             .as_ref()
             .filter(|(from, _)| number >= *from)
             .map(|(_, b)| Arc::clone(b));
-        (number, wait, wait_for_helper, barrier)
+        (number, latch, wait_for_helper, barrier)
     };
     if let Some(taken) = wait_for_helper {
+        let deadline = Instant::now() + STALL;
         while !taken.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                // No helper took a part: the test's own wait for one fails.
+                // This pread and those after it go on, so that the read
+                // ends and the test reports it: a pread cannot fail by
+                // unwinding.
+                lock().held_helper = None;
+                break;
+            }
             thread::sleep(Duration::from_micros(100));
         }
     }
     if let Some(barrier) = barrier {
         barrier.wait();
     }
-    if let Some(wait) = wait {
-        thread::sleep(wait);
+    if let Some(latch) = latch {
+        // Sent, or dropped by a test that fails. A read that ends without
+        // the part waits for it, so the part returns after STALL at most.
+        let _ = latch.recv_timeout(STALL);
     }
     let mut reads = lock();
+    reads.active -= 1;
     if std::mem::take(&mut reads.interrupt) {
         set_errno(Errno(libc::EINTR));
         return -1;
@@ -190,6 +200,10 @@ struct Watch {
     damage: VecDeque<u64>,
     /// The sequences of the cells it damaged.
     damaged: Vec<u64>,
+    /// The DATA cell of this request and sequence waits on the wire, with
+    /// every cell the lane sends after it, until the test releases the
+    /// wire (`Wire::release`).
+    hold: Option<(u64, u64)>,
 }
 
 /// One finished transaction as Host::finished reported it.
@@ -445,6 +459,34 @@ fn pump() {
         script(When::Turn(0), pump);
     }
 }
+/// Runs `act` once, at the first turn of the lane at which `ready` holds:
+/// for a read that helpers move along on threads of their own, so that no
+/// count of the lane's turns says how far it got. If `ready` still fails
+/// after STALL, `act` runs all the same, so the read ends instead of
+/// hanging, and the flag this returns is set.
+fn once(ready: impl Fn() -> bool + 'static, act: impl FnOnce() + 'static) -> Rc<Cell<bool>> {
+    fn turn(
+        ready: Box<dyn Fn() -> bool>,
+        act: Box<dyn FnOnce()>,
+        deadline: Instant,
+        late: Rc<Cell<bool>>,
+    ) {
+        script(When::Turn(0), move || {
+            if ready() {
+                act();
+            } else if Instant::now() < deadline {
+                turn(ready, act, deadline, late);
+            } else {
+                late.set(true);
+                act();
+            }
+        });
+    }
+    let late = Rc::new(Cell::new(false));
+    let deadline = Instant::now() + STALL;
+    turn(Box::new(ready), Box::new(act), deadline, Rc::clone(&late));
+    late
+}
 
 /// A READ of `length` bytes at `offset` of the file of `fd`.
 fn read_of(fd: c_int, offset: u64, length: u64) -> cell::Request {
@@ -595,6 +637,7 @@ impl Fixture {
             }
             let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
             let (kind, payload, flags) = (word(8), word(40) as usize, word(44));
+            let request = u64::from_be_bytes(bytes[16..24].try_into().unwrap());
             let sequence = u64::from_be_bytes(bytes[24..32].try_into().unwrap());
             let mut watch = watch.lock().unwrap_or_else(PoisonError::into_inner);
             if bytes[HEADER + payload..].iter().any(|&byte| byte != 0) {
@@ -608,6 +651,9 @@ impl Fixture {
                     watch.damage.pop_front();
                     watch.damaged.push(sequence);
                     bytes[HEADER + payload / 2] ^= 0x40;
+                }
+                if watch.hold == Some((request, sequence)) {
+                    return Fate::Hold;
                 }
             }
             Fate::Deliver
@@ -771,6 +817,22 @@ impl Fixture {
         let record = self.records.pop().unwrap();
         assert_eq!(result.err().unwrap_or(0), record.error);
         (record.error, record.stage)
+    }
+    /// No pread of the fixture's outlives the reads served so far: none
+    /// runs now, and none starts once every helper those reads dispatched
+    /// returned. A helper holds its fill's notifier, and so the lane's
+    /// channel, until it returns (`Lane::holders`): the lane is back to
+    /// `holders`, what it had before the reads, once every helper did.
+    fn settled(&self, lane: &Lane<'_>, holders: usize) {
+        let count = self.reads(|r| {
+            assert_eq!(r.active, 0, "a pread outlived its read");
+            r.count
+        });
+        until("every helper of the reads returned", || {
+            lane.holders() == holders
+        });
+        let (now, active) = self.reads(|r| (r.count, r.active));
+        assert_eq!((now, active), (count, 0), "a pread started after its read");
     }
 }
 /// The sequences of the passes [start, end), in order.
@@ -1508,7 +1570,9 @@ fn a_failed_next_window_group_fails_only_once_it_is_needed() {
 /// A stop, a closed channel and a deadline end a read that waits: for its
 /// SENDs, which never complete on a held wire, or for the ACK of a pass
 /// the client never answers. The lane checks once per CHECK_POLLS turns
-/// that bring nothing.
+/// that bring nothing. The lane is told to end once the read waits: once
+/// it queued three groups on a held wire, or once the client has the
+/// whole pass on an open one.
 #[test]
 fn a_waiting_read_ends_with_the_lane_or_its_deadline() {
     // (SENDs held, helpers, what ends the wait)
@@ -1534,9 +1598,15 @@ fn a_waiting_read_ends_with_the_lane_or_its_deadline() {
                     if held {
                         rig.hold();
                     }
-                    // The read is under way when the lane is told to end.
+                    let queued = lane.probe();
+                    let waits = move || match held {
+                        true => queued(7).2 == Some(HELD as u64),
+                        false => READERS.with_borrow(|readers| {
+                            (readers.first()).is_some_and(|r| r.sequences.len() as u64 == WINDOW)
+                        }),
+                    };
                     let turns = world(|w| w.turns);
-                    script(When::Turn(turns + 40), move || {
+                    let late = once(waits, move || {
                         world(|w| match end {
                             0 => w.stopped = true,
                             1 => w.closed_at = Some((0., libc::ECONNRESET)),
@@ -1545,6 +1615,10 @@ fn a_waiting_read_ends_with_the_lane_or_its_deadline() {
                     });
                     let tx = f.tx(7, &request);
                     let (result, reader) = f.answers(lane, rig, reader, tx);
+                    assert!(
+                        !late.get(),
+                        "{held} {helpers} {end}: no wait within {STALL:?}"
+                    );
                     assert_eq!(f.outcome(result), (expected, stage), "{held} {end}");
                     assert!(reader.acks.is_empty());
                     // A held wire carries nothing; an open one the window.
@@ -1570,16 +1644,47 @@ fn a_waiting_read_ends_with_the_lane_or_its_deadline() {
         }
     }
     // Preparing a part is no SEND wait and no ACK wait: with the clock at a
-    // second per reading, a pread the lane waits for through more checks
-    // than the deadline allows fails the read in neither setting.
+    // second per reading, a read whose helper holds a part through more
+    // checks than the deadline allows still succeeds, as does one whose
+    // lane thread prepares every part itself. The held part returns once
+    // the lane made 16 checks' worth of turns after the helper took it.
     for helpers in [0, 2] {
         connected(1., |lane, rig| {
             let mut f = Fixture::new(rig);
             f.helpers = helpers;
-            f.reads(|r| r.slow = Some((2, Duration::from_millis(150))));
+            // How far the clock moved while the part was held.
+            let moved = Rc::new(Cell::new(0.));
+            let late = (helpers != 0).then(|| {
+                let (open, latch) = mpsc::channel();
+                let taken = Arc::new(AtomicBool::new(false));
+                f.reads(|r| r.held_helper = Some((1, latch, Arc::clone(&taken))));
+                let moved = Rc::clone(&moved);
+                once(
+                    move || taken.load(Ordering::Acquire),
+                    move || {
+                        let (turns, from) = world(|w| (w.turns, w.now));
+                        // An act runs inside a poll, which cannot unwind: a
+                        // part whose hold has ended leaves `moved` at 0.
+                        script(When::Turn(turns + 16 * CHECK_POLLS), move || {
+                            if open.send(()).is_ok() {
+                                moved.set(world(|w| w.now) - from);
+                            }
+                        });
+                    },
+                )
+            });
             let request = read_of(f.fd, 0, 3 * MIB);
             let (result, reader) = f.run(lane, rig, 7, &request);
+            assert!(
+                late.is_none_or(|late| !late.get()),
+                "no helper took a part within {STALL:?}"
+            );
             assert_eq!((f.outcome(result), reader.acks.len()), ((0, ""), 1));
+            assert!(
+                helpers == 0 || moved.get() > lane.timeout(),
+                "the clock moved {} s while the part was held",
+                moved.get()
+            );
         });
     }
 }
@@ -1591,6 +1696,7 @@ fn a_waiting_read_ends_with_the_lane_or_its_deadline() {
 fn helpers_prepare_the_cells_the_lane_thread_prepares() {
     for batch in [false, true] {
         connected(0., |lane, rig| {
+            let holders = lane.holders();
             let mut f = Fixture::new(rig);
             f.helpers = 2;
             let request = if batch {
@@ -1631,9 +1737,7 @@ fn helpers_prepare_the_cells_the_lane_thread_prepares() {
             let (result, _) = f.run(lane, rig, 9, &request);
             assert_eq!(result, Err(libc::EIO));
             assert_eq!(f.records[2].stage, "read_prepare");
-            let after = f.reads(|r| r.count);
-            thread::sleep(Duration::from_millis(20));
-            assert_eq!(f.reads(|r| r.count), after);
+            f.settled(lane, holders);
             assert_eq!((f.watch(|w| w.unclean), lane.pool().free()), (0, IDLE));
         });
     }
@@ -2007,25 +2111,44 @@ fn a_chain_of_batches_is_served_in_order() {
     }
 }
 
+/// The most rests in a row, since step `from` of the log a session keeps
+/// of its front, that each parked a whole slice: a watch that saw nothing
+/// and a park that lasted its slice, with nothing else between them.
+fn whole_slices(log: &Mutex<Vec<Step>>, from: usize) -> usize {
+    let steps = log.lock().unwrap_or_else(PoisonError::into_inner);
+    let (mut run, mut most) = (0, 0);
+    for step in &steps[from..] {
+        match step {
+            Step::Watch(_, false) => continue,
+            Step::Park(_, Rest::Slice) => run += 1,
+            _ => run = 0,
+        }
+        most = most.max(run);
+    }
+    most
+}
+
 /// A session whose helpers fill a group while its cells are on the link
 /// rests until a part is ready, and a helper that publishes one ends the
 /// rest, however few cells are on their way. Here the link and the session
 /// have threads of their own, as in the product, and the test's thread is
 /// the client: the wire holds the first group's three cells while the
-/// helpers fill the second, one of whose parts is slow to read, and the
-/// session rests through that read. Every cell leaves once and in order,
-/// and each part is read once.
+/// helpers fill the second, one of whose parts waits for the test, and the
+/// session rests a whole slice at a time, again and again, while it waits
+/// for that part. Every cell leaves once and in order, and each part is
+/// read once.
 #[test]
 fn a_filling_session_rests_until_a_helper_publishes() {
     world(|w| *w = World::default());
     let rig = Rig::made(SLOTS, false);
     let mut f = Fixture::new(&rig);
     f.helpers = 2;
-    // The first helper part of the second group is slow: the session thread
-    // prepares its own part in parallel, then rests until the slow helper
-    // publishes its part.
-    let slow = Duration::from_millis(50);
-    f.reads(|r| r.slow_helper = Some((4, slow, Arc::new(AtomicBool::new(false)))));
+    // The first helper part of the second group waits for the test: the
+    // session thread prepares its own part in parallel, then rests until
+    // the helper publishes its part.
+    let (open, latch) = mpsc::channel();
+    let taken = Arc::new(AtomicBool::new(false));
+    f.reads(|r| r.held_helper = Some((4, latch, Arc::clone(&taken))));
     let small = 64 << 10;
     let mut ranges: Vec<_> = (0..3).map(|at| (f.fd, at * small, small as u32)).collect();
     ranges.extend((1..4).map(|at| (f.fd, at * MIB, MIB as u32)));
@@ -2034,13 +2157,19 @@ fn a_filling_session_rests_until_a_helper_publishes() {
     let tx = f.tx(7, &request);
     let reads = Arc::clone(&f.reads);
     let slab = Lent((rig.context.slab, rig.context.slab_bytes));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let steps = Arc::clone(&log);
     rig.hold();
-    let (stop, open) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let (stop, links) = (AtomicBool::new(false), AtomicUsize::new(0));
     thread::scope(|scope| {
-        let mut running = Running::new(scope, &rig, &stop, &open);
-        let session = running.session(CHANNEL, move |lane| {
+        // The closure owns the latch's sender: if the test fails, the held
+        // part returns before the scope waits for the session.
+        let open = open;
+        let mut running = Running::new(scope, &rig, &stop, &links);
+        let session = running.session(CHANNEL, &REAL, move |lane| {
             let (slab, mut f) = (slab, f);
             f.reads(|r| r.lane = Some(thread::current().id()));
+            STEPS.set(Some(steps));
             let context = ReadContext {
                 stop: Stop {
                     own: &f.stop,
@@ -2062,8 +2191,22 @@ fn a_filling_session_rests_until_a_helper_publishes() {
         });
         running.starts(&rig, 1);
         on(CHANNEL, |c| c.request(7, &request));
-        // The slow part was read while the link held the first group.
-        until("the slow part", || reads.lock().unwrap().starts.len() >= 6);
+        // The helper holds its part, the other two parts are read, and the
+        // session rests two whole slices in a row, with nothing changed,
+        // before the test lets the part go.
+        until("the held part", || taken.load(Ordering::Acquire));
+        until("the other parts", || {
+            reads.lock().unwrap().starts.len() >= 5
+        });
+        let from = log.lock().unwrap().len();
+        until("two whole slices' rests in a row", || {
+            whole_slices(&log, from) >= 2
+        });
+        open.send(()).expect("the held part waits for the test");
+        // The held part was read while the link held the first group.
+        until("the held part's read", || {
+            reads.lock().unwrap().starts.len() >= 6
+        });
         release(&rig.wire);
         let landed = lands("the batch", cells as usize);
         on(CHANNEL, |c| c.ack(7, cells, 0));
@@ -2072,15 +2215,10 @@ fn a_filling_session_rests_until_a_helper_publishes() {
         let sequences: Vec<u64> = landed.iter().map(|cell| cell.3).collect();
         assert_eq!(sequences, (0..cells).collect::<Vec<_>>());
         assert_eq!(f.reported(), [(7, 0)]);
-        // It rested for nearly all of the slow read, a whole slice at a
-        // time while nothing changed, and each helper's part signalled.
+        // It rested a whole slice at a time while nothing changed, and each
+        // helper's part signalled.
         let phases = &f.records[0].phases;
-        let rested = Duration::from_nanos(
-            phases.rest_watched_ns + phases.rest_woken_ns + phases.rest_slice_ns,
-        );
-        let rests = phases.rests_watched + phases.rests_woken + phases.rests_slice;
-        assert!(rested >= slow * 4 / 5, "{rested:?} in {rests} rests");
-        assert!(phases.rests_slice >= 1);
+        assert!(phases.rests_slice >= 2, "{}", phases.rests_slice);
         assert_eq!(phases.rest_missed, 0);
         assert_eq!(f.reads(|r| (r.count, r.starts.len())), (6, 6));
         assert!(f.reads(|r| r.helped) > 0);
@@ -2112,7 +2250,7 @@ fn session_and_helpers_prepare_all_three_parts_in_parallel_while_sending() {
     let (stop, open) = (AtomicBool::new(false), AtomicUsize::new(0));
     thread::scope(|scope| {
         let mut running = Running::new(scope, &rig, &stop, &open);
-        let session = running.session(CHANNEL, move |lane| {
+        let session = running.session(CHANNEL, &REAL, move |lane| {
             let (slab, mut f) = (slab, f);
             f.reads(|r| r.lane = Some(thread::current().id()));
             let context = ReadContext {
@@ -2171,14 +2309,15 @@ fn a_rest_that_waits_for_its_own_cells_times_out_without_missing_a_signal() {
     let request = batch_of(&[(f.fd, 0, 4096)]);
     let tx = f.tx(7, &request);
     let slab = Lent((rig.context.slab, rig.context.slab_bytes));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let steps = Arc::clone(&log);
     rig.hold();
     let (stop, open) = (AtomicBool::new(false), AtomicUsize::new(0));
     thread::scope(|scope| {
         let mut running = Running::new(scope, &rig, &stop, &open);
-        let (parks, parking) = mpsc::channel();
-        let session = running.session(CHANNEL, move |lane| {
+        let session = running.session(CHANNEL, &REAL, move |lane| {
             let (slab, mut f) = (slab, f);
-            parks.send(lane.parking()).unwrap();
+            STEPS.set(Some(steps));
             let context = ReadContext {
                 stop: Stop {
                     own: &f.stop,
@@ -2199,13 +2338,12 @@ fn a_rest_that_waits_for_its_own_cells_times_out_without_missing_a_signal() {
             (result, f)
         });
         running.starts(&rig, 1);
-        let parking = parking.recv().unwrap();
         on(CHANNEL, |c| c.request(7, &request));
         // The session's one cell is on the wire, which holds it, and the
-        // session parks for its SEND.
+        // session rests a whole slice for its SEND.
         until("the held SEND", || rig.wire.posted(1).0 == 1);
-        until("the park", &parking);
-        thread::sleep(Duration::from_millis(5));
+        let from = log.lock().unwrap().len();
+        until("a whole slice's rest", || whole_slices(&log, from) >= 1);
         release(&rig.wire);
         lands("the cell", 1);
         on(CHANNEL, |c| c.ack(7, 1, 0));
@@ -2902,12 +3040,14 @@ fn an_early_ack_of_the_second_waits_until_it_is_the_first() {
 /// failure is the first's. On a held wire the two hold three groups' cells
 /// between them: the first's in flight and the second's first two groups
 /// queued behind them, with no part read for a fourth group. On an open
-/// one every cell of the second left without the first's ACK.
+/// one every cell of the second left without the first's ACK. The lane is
+/// told to end once the reads are that far.
 #[test]
 fn a_lane_with_two_requests_open_ends_with_one_failure() {
     for helpers in [0, 2] {
         for (stop, expected) in [(true, libc::EINTR), (false, libc::ETIMEDOUT)] {
             connected(0., |lane, rig| {
+                let holders = lane.holders();
                 let mut f = Fixture::new(rig);
                 f.helpers = helpers;
                 let (first, second) = (whole(f.fd, 5, 3), whole(f.fd + 1, 9, 12));
@@ -2915,14 +3055,19 @@ fn a_lane_with_two_requests_open_ends_with_one_failure() {
                 one.mute = true;
                 let two = f.reader(8, &second);
                 rig.hold();
-                let turns = world(|w| w.turns);
-                script(When::Turn(turns + 60), move || {
+                let queued = lane.probe();
+                let held = move || (queued(7).2, queued(8).2) == (Some(48), Some(HELD as u64 - 48));
+                let late = once(held, move || {
                     world(|w| match stop {
                         true => w.stopped = true,
                         false => w.tick = 1.,
                     })
                 });
                 let (result, readers) = f.chains(lane, rig, vec![one, two]);
+                assert!(
+                    !late.get(),
+                    "{helpers} {stop}: three groups within {STALL:?}"
+                );
                 assert_eq!(f.records[0].id, 7);
                 assert_eq!(
                     f.outcome(result),
@@ -2934,10 +3079,8 @@ fn a_lane_with_two_requests_open_ends_with_one_failure() {
                 assert_eq!((lane.owed(7), lane.owed(8)), (48, HELD - 48));
                 assert_eq!(lane.pool().free(), IDLE - HELD);
                 assert!(readers.iter().all(|reader| reader.sequences.is_empty()));
-                // No pread outlives the reads.
-                let read = f.reads(|r| r.count);
-                thread::sleep(Duration::from_millis(20));
-                assert_eq!((f.reads(|r| r.count), read), (9, 9));
+                f.settled(lane, holders);
+                assert_eq!(f.reads(|r| r.count), 9);
                 release(&rig.wire);
             });
         }
@@ -2948,9 +3091,15 @@ fn a_lane_with_two_requests_open_ends_with_one_failure() {
             let mut one = f.reader(7, &first);
             one.mute = true;
             let two = f.reader(8, &second);
-            let turns = world(|w| w.turns);
-            script(When::Turn(turns + 40), || world(|w| w.stopped = true));
+            let sent = || {
+                READERS.with_borrow(|readers| {
+                    let sent = |reader: &Reader| reader.sequences.len() as u64 == BATCH_MAX;
+                    readers.len() == 2 && readers.iter().all(sent)
+                })
+            };
+            let late = once(sent, || world(|w| w.stopped = true));
             let (result, readers) = f.chains(lane, rig, vec![one, two]);
+            assert!(!late.get(), "{helpers}: both batches sent within {STALL:?}");
             assert_eq!(f.records[0].id, 7);
             assert_eq!(f.outcome(result), (libc::EINTR, "read_uplink"));
             assert_eq!(readers[0].sequences, passes(&[(0, BATCH_MAX)]));
@@ -3027,11 +3176,16 @@ fn each_requests_sends_have_their_own_deadline() {
 }
 
 /// Protocol 34 stream READ successor: a second 24 MiB READ arriving while the
-/// first READ finishes draining is admitted at once, pre-prepares Group 0 (3
-/// MiB = 48 cells) in parallel with helpers, and streams its cells immediately
-/// behind the first READ's last cell before the first READ's closing ACK.
-/// Ordinary read telemetry records `successors`, `successors_ready`, and
-/// `boundary_ns` identically to batches.
+/// first READ finishes draining is admitted at once, prepares Group 0 (3 MiB
+/// = 48 cells) in parallel with helpers, queues it behind READ 7's last cell
+/// while that cell is on its way, and streams its cells immediately behind
+/// that cell before the first READ's closing ACK. Ordinary read telemetry
+/// records `successors`, `successors_ready`, and `boundary_ns` identically to
+/// batches. The wire holds READ 7's last cell until READ 8's Group 0 is
+/// queued, and the client sends READ 7's ACK once that group landed: helpers
+/// that are slow to start then change neither. For a lane that queued
+/// Group 0 only once READ 7's SENDs completed, the wire stays held until
+/// STALL and the test fails.
 #[test]
 fn a_second_stream_read_pre_prepares_and_follows_before_first_ack() {
     for helpers in [0, 2] {
@@ -3041,11 +3195,29 @@ fn a_second_stream_read_pre_prepares_and_follows_before_first_ack() {
             let first = read_of(f.fd, 0, 24 * MIB);
             let second = read_of(f.fd, 24 * MIB, 24 * MIB);
             let mut one = f.reader(7, &first);
-            one.delay = 200;
+            one.mute = true;
             let mut two = f.reader(8, &second);
             // Staged once at most 4 banks (192 cells) remain in READ 7.
             two.after = WINDOW - 4 * GROUP as u64;
+            f.watch(|w| w.hold = Some((7, WINDOW - 1)));
+            let (queued, wire) = (lane.probe(), Arc::clone(&rig.wire));
+            let group = move || queued(8).2 >= Some(GROUP as u64);
+            let queues = once(group, move || wire.release());
+            let landed = || {
+                READERS.with_borrow(|r| r.get(1).is_some_and(|two| two.sequences.len() >= GROUP))
+            };
+            let answers =
+                || READERS.with_borrow_mut(|r| r.iter_mut().for_each(|reader| reader.mute = false));
+            let lands = once(landed, answers);
             let (result, readers) = f.chains(lane, rig, vec![one, two]);
+            assert!(
+                !queues.get(),
+                "{helpers}: READ 8's group queued within {STALL:?}"
+            );
+            assert!(
+                !lands.get(),
+                "{helpers}: READ 8's group landed within {STALL:?}"
+            );
             assert_eq!(result, Ok(()), "{helpers}");
             assert_eq!(readers[0].sequences, passes(&[(0, WINDOW)]));
             assert_eq!(readers[1].sequences, passes(&[(0, WINDOW)]));

@@ -2622,6 +2622,24 @@ fn land_request(end: &mut End, pool: &Pool, id: u64, request: &cell::Request) {
     pool.give(&slot);
 }
 
+/// Rests with `rest` from count `seen` until one rest lasts its whole
+/// slice: how long that rest took. A park may end early with the count
+/// unchanged, as the kernel allows, and the front then rests again, as
+/// every loop around its rests does. A rest that ends any other way fails.
+fn sliced(lane: &Lane<'_>, seen: u32, mut rest: impl FnMut() -> Option<Rest>) -> Duration {
+    loop {
+        let start = Instant::now();
+        match rest() {
+            Some(Rest::Slice) => return start.elapsed(),
+            Some(Rest::Woken) if lane.changes() == seen => {}
+            other => panic!(
+                "a rest from count {seen} ended as {other:?} at count {}",
+                lane.changes()
+            ),
+        }
+    }
+}
+
 /// A front whose lane another thread turns parks while it waits, and wakes
 /// no thread for it: with nothing to end it, a park lasts its slice, and a
 /// REQUEST that lands ends it.
@@ -2638,10 +2656,8 @@ fn a_rest_parks_until_a_cell_lands_and_wakes_no_link() {
     // SAFETY: the static table; no callback reads the native pointer.
     let mut lane = unsafe { Lane::new(seat, &IO, ptr::null_mut(), 10., CHANNEL, runner) }.unwrap();
     let parking = lane.parking();
-    let seen = lane.seat.0.version.load(Ordering::SeqCst);
-    let start = Instant::now();
-    assert_eq!(lane.rest(seen), Rest::Slice);
-    assert!(start.elapsed() >= SPIN + SLICE);
+    let seen = lane.changes();
+    assert!(sliced(&lane, seen, || Some(lane.rest(seen))) >= SPIN + SLICE);
     // The REQUEST lands once the front parks, from another thread: a park
     // that it ends, or the next one, which finds the count moved, ends
     // the rests.
@@ -2654,6 +2670,7 @@ fn a_rest_parks_until_a_cell_lands_and_wakes_no_link() {
         let rest = loop {
             match lane.rest(seen) {
                 Rest::Slice => {}
+                Rest::Woken if lane.changes() == seen => {}
                 rest => break rest,
             }
         };
@@ -2710,14 +2727,12 @@ fn a_change_between_a_look_and_the_poll_ends_the_rest_at_once() {
         notify();
         assert_eq!(lane.poll(), Ok(None));
         assert_eq!(lane.pace_since(seen), None);
-        let start = Instant::now();
-        assert_eq!(lane.pace(), Some(Rest::Slice), "from the poll's count");
-        assert!(start.elapsed() >= SPIN + SLICE);
+        // From the poll's count.
+        let polled = lane.changes();
+        assert!(sliced(lane, polled, || lane.pace()) >= SPIN + SLICE);
         let seen = lane.changes();
         assert_eq!(lane.poll(), Ok(None));
-        let start = Instant::now();
-        assert_eq!(lane.pace_since(seen), Some(Rest::Slice));
-        assert!(start.elapsed() >= SPIN + SLICE);
+        assert!(sliced(lane, seen, || lane.pace_since(seen)) >= SPIN + SLICE);
         // A change after the poll ends it too.
         notify();
         assert_eq!(lane.pace_since(seen), Some(Rest::Watched));
@@ -2915,7 +2930,8 @@ fn three_sessions_hold_their_full_prepared_bound_on_one_link() {
 
 /// A session that waits between requests on a link another thread turns
 /// watches for its next REQUEST, then parks a slice at a time; a REQUEST
-/// that lands while it parks is its next event.
+/// that lands while it parks is its next event. Its clock stands still, so
+/// its keep-warm parks until the REQUEST comes.
 #[test]
 fn idle_spins_then_parks_and_takes_a_request_that_lands() {
     world(|w| *w = World::default());
@@ -2925,7 +2941,7 @@ fn idle_spins_then_parks_and_takes_a_request_that_lands() {
     thread::scope(|scope| {
         let mut running = Running::new(scope, &rig, &stop, &open);
         let (parks, parking) = mpsc::channel();
-        let session = running.session(CHANNEL, move |lane| {
+        let session = running.session(CHANNEL, &FROZEN, move |lane| {
             parks.send(lane.parking()).unwrap();
             lane.idle()
         });
@@ -2933,7 +2949,7 @@ fn idle_spins_then_parks_and_takes_a_request_that_lands() {
         let parking = parking.recv().unwrap();
         until("the park", &parking);
         on(CHANNEL, |c| c.request(7, &request));
-        let idle = session.join().unwrap();
+        let idle = joined("the idle session's event", session);
         assert_eq!(idle, Ok(Idle::Event(Event::Request { id: 7, request })));
         running.stops();
     });
@@ -2960,15 +2976,60 @@ fn idle_returns_control_for_tls_bytes_in_phase_one() {
 /// reads TLS every few microseconds while it watches for its next REQUEST,
 /// and after each short park once it parks, so a metadata request there
 /// waits no 250 us slice. Here the fake clock moves once per read of TLS,
-/// so the keep-warm second ends after a set count of reads, and its real
-/// time is what those reads waited for: a few fit in the watch, and many
-/// take a short park each. Each would take a slice or more if TLS were
-/// read only after the watch and after each slice's park, so the keep-warm
-/// is over sooner than as many whole slices. Another thread parks for
-/// those meanwhile, from the same moment, so a machine that is loaded for
-/// a while stretches both alike.
+/// so the keep-warm second ends after a set count of reads: a few fit in
+/// the watch, and the rest follow a short park each. The front's log of
+/// its waits shows each watch and park short, and each that brought no
+/// change followed by a read of TLS. A watch lasts KEEP_WARM_CONTROL at
+/// least, so no more of them fit in the IDLE_SPIN of watching, and parks
+/// take the rest of the reads.
 #[test]
 fn idle_reads_tls_while_it_watches_and_after_each_short_park() {
+    for reads in [20_u32, 400] {
+        woken(|lane, _rig, _turns, _wakes| {
+            world(|w| w.tick = 1. / f64::from(reads));
+            let log = Arc::new(Mutex::new(Vec::new()));
+            STEPS.set(Some(Arc::clone(&log)));
+            assert_eq!(lane.keep_warm(), Ok(None));
+            STEPS.set(None);
+            let checks = world(|w| std::mem::take(&mut w.readable));
+            assert!(checks.len().abs_diff(reads as usize) <= 1, "{checks:?}");
+            assert!(checks.iter().all(|check| check.1 == 0));
+            let steps = std::mem::take(&mut *log.lock().unwrap());
+            assert_eq!(steps.last(), Some(&Step::Readable), "{steps:?}");
+            for (at, step) in steps.iter().enumerate() {
+                let read = steps.get(at + 1) == Some(&Step::Readable);
+                match *step {
+                    Step::Watch(spin, changed) => {
+                        assert_eq!(spin, KEEP_WARM_CONTROL, "step {at}");
+                        assert!(!changed && read, "step {at}: {steps:?}");
+                    }
+                    Step::Park(slice, rest) => {
+                        assert_eq!(slice, KEEP_WARM_PARK, "step {at}");
+                        assert!(rest == Rest::Woken || read, "step {at}: {steps:?}");
+                    }
+                    Step::Readable => {}
+                }
+            }
+            let watches = steps.iter().filter(|step| matches!(step, Step::Watch(..)));
+            let fit = (IDLE_SPIN.as_nanos() / KEEP_WARM_CONTROL.as_nanos()) as usize + 1;
+            assert!(watches.count() <= fit, "{steps:?}");
+            let parks = steps.iter().filter(|step| matches!(step, Step::Park(..)));
+            assert!(reads as usize <= fit + 1 || parks.count() != 0, "{steps:?}");
+        });
+    }
+}
+
+/// The real time of idle_reads_tls_while_it_watches_and_after_each_short_park:
+/// its keep-warm next to another thread that parks a whole slice for each
+/// read of TLS, from the same moment. Each read would take a slice or more
+/// if TLS were read only after the watch and after each slice's park. It
+/// prints its timings and checks none of them: run it at idle and under
+/// load, with `cargo test --lib
+/// cells::server::tests::keep_warm_time_against_whole_slices -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn keep_warm_time_against_whole_slices() {
     for reads in [20_u32, 400] {
         woken(|lane, _rig, _turns, _wakes| {
             world(|w| w.tick = 1. / f64::from(reads));
@@ -2988,13 +3049,8 @@ fn idle_reads_tls_while_it_watches_and_after_each_short_park() {
                 assert_eq!(lane.keep_warm(), Ok(None));
                 (start.elapsed(), parks.join().unwrap())
             });
-            let checks = world(|w| std::mem::take(&mut w.readable));
-            assert!(checks.len().abs_diff(reads as usize) <= 1, "{checks:?}");
-            assert!(checks.iter().all(|check| check.1 == 0));
-            assert!(
-                elapsed < slices,
-                "{reads} reads of TLS in {elapsed:?}, as many slices in {slices:?}"
-            );
+            let checks = world(|w| std::mem::take(&mut w.readable)).len();
+            println!("{checks} reads of TLS in {elapsed:?}, {reads} slices in {slices:?}");
         });
     }
 }
@@ -3193,7 +3249,9 @@ fn threaded_slots_takes_directly_without_waking_link_when_uncontended() {
         lane.pool().give(&more);
     });
     // When the pool is short on a threaded lane, `slots` falls back to the
-    // link thread and resumes once slots return.
+    // link thread and resumes once slots return. The test takes the slots
+    // once the link posted its receives, and gives them back once the
+    // session waits for its own.
     world(|w| *w = World::default());
     let rig = Rig::made(SLOTS, false);
     let (stop, open) = (AtomicBool::new(false), AtomicUsize::new(0));
@@ -3201,21 +3259,25 @@ fn threaded_slots_takes_directly_without_waking_link_when_uncontended() {
         let mut running = Running::new(scope, &rig, &stop, &open);
         let pool = Arc::clone(&running.pool);
         let (go, gate) = mpsc::channel::<()>();
-        let session = running.session(CHANNEL, move |lane| -> Result<(), c_int> {
-            gate.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (seats, seat) = mpsc::channel();
+        let session = running.session(CHANNEL, &REAL, move |lane| -> Result<(), c_int> {
+            seats.send(Arc::clone(&lane.seat.0)).unwrap();
+            gate.recv_timeout(STALL).expect("the test's go");
             let mut slots = [0; 16];
             lane.slots(&mut slots)?;
             lane.pool().give(&slots);
             Ok(())
         });
         running.starts(&rig, 1);
+        let shared = seat.recv().unwrap();
+        until("the link's receives", || rig.receives() == RECEIVES);
         let mut held = vec![0; IDLE - 8];
         assert!(pool.take(&mut held));
         go.send(()).unwrap();
-        until("session waits on want", || {
-            pool.free() == 8 && !rig.fence().is_set()
+        until("the session's wait for its slots", || {
+            shared.lock().want == 16
         });
-        thread::sleep(Duration::from_millis(5));
+        assert_eq!((pool.free(), rig.fence().is_set()), (8, false));
         pool.give(&held);
         assert_eq!(session.join().unwrap(), Ok(()));
         running.stops();
@@ -3279,6 +3341,8 @@ fn slots_falls_back_when_starved_or_within_control_headroom() {
     });
     // Part 2: on a threaded lane with `pool.free() == WANT + CONTROL - 1`,
     // `Lane::slots` falls back to the link thread and completes cleanly.
+    // The test takes the slots once the link posted its receives, so the
+    // pool has that many free when the session asks.
     world(|w| *w = World::default());
     let rig = Rig::made(SLOTS, false);
     let (stop, open) = (AtomicBool::new(false), AtomicUsize::new(0));
@@ -3286,16 +3350,18 @@ fn slots_falls_back_when_starved_or_within_control_headroom() {
         let mut running = Running::new(scope, &rig, &stop, &open);
         let pool = Arc::clone(&running.pool);
         let (go, gate) = mpsc::channel::<()>();
-        let session = running.session(CHANNEL, move |lane| -> Result<(), c_int> {
-            gate.recv_timeout(Duration::from_secs(10)).unwrap();
+        let session = running.session(CHANNEL, &REAL, move |lane| -> Result<(), c_int> {
+            gate.recv_timeout(STALL).expect("the test's go");
             let mut slots = [0; 16];
             lane.slots(&mut slots)?;
             lane.pool().give(&slots);
             Ok(())
         });
         running.starts(&rig, 1);
+        until("the link's receives", || rig.receives() == RECEIVES);
         let mut held = vec![0; IDLE - (16 + CONTROL - 1)];
         assert!(pool.take(&mut held));
+        assert_eq!(pool.free(), 16 + CONTROL - 1);
         go.send(()).unwrap();
         assert_eq!(session.join().unwrap(), Ok(()));
         pool.give(&held);
@@ -3488,7 +3554,7 @@ fn a_channel_or_a_seat_that_is_let_go_ends_the_other_half() {
 
 /// A session's TLS channel and clock on a thread of its own: TLS is open
 /// and never readable, a sleep on it is a millisecond, and the clock is
-/// the real one.
+/// the real one. A session's waits on it end at STALL, a hang guard.
 pub(crate) static REAL: server_operations::Io = server_operations::Io {
     read: no_read,
     write: no_write,
@@ -3519,16 +3585,49 @@ unsafe extern "C" fn real() -> f64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
     START.elapsed().as_secs_f64()
 }
+/// REAL with a clock that stands still: a session's keep-warm never ends,
+/// so an idle session watches and parks until an event comes, however
+/// late the test's thread gets to it, and no deadline passes.
+static FROZEN: server_operations::Io = server_operations::Io {
+    read: no_read,
+    write: no_write,
+    finish: no_finish,
+    wait: no_wait,
+    readable: quiet,
+    closed: open,
+    stopped: running,
+    clock: frozen,
+    read_failure: no_failure,
+    read_profile: no_read_profile,
+    injected_status: no_status,
+    fast_reads: no_fast_reads,
+};
+unsafe extern "C" fn frozen() -> f64 {
+    0.
+}
+/// How long a test waits for an event on another thread before it fails
+/// instead of hanging: a hang guard, which no step of a test that works
+/// comes near.
+pub(crate) const STALL: Duration = Duration::from_secs(60);
+/// What a session's thread returned, once it ended within STALL: for a
+/// session on FROZEN, whose waits have no deadline that ends them.
+pub(crate) fn joined<R>(what: &str, session: ScopedJoinHandle<'_, R>) -> R {
+    until(what, || session.is_finished());
+    session.join().unwrap()
+}
 /// What a scoped thread borrows of the test's thread, which joins it
 /// before the lender goes.
 pub(crate) struct Lent<T>(pub(crate) T);
 // SAFETY: the test lends what the thread alone uses until it is joined.
 unsafe impl<T> Send for Lent<T> {}
-/// Waits, in real time, until `ready` holds.
+/// Waits, in real time, until `ready` holds, for STALL at most.
 pub(crate) fn until(what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STALL;
     while !ready() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {STALL:?} waiting for {what}"
+        );
         thread::sleep(Duration::from_micros(200));
     }
 }
@@ -3592,12 +3691,14 @@ impl<'scope, 'env> Running<'scope, 'env> {
             ends,
         }
     }
-    /// Starts a session's thread: it makes the front of channel `number`,
-    /// hands its channel over for the link, and runs `body`, whose first
-    /// wait ends once the link runs.
+    /// Starts a session's thread: it makes the front of channel `number`
+    /// on `io`, hands its channel over for the link, and runs `body`, whose
+    /// first wait ends once the link runs. Its waits end at STALL on a
+    /// clock that moves.
     pub(crate) fn session<R: Send + 'scope>(
         &self,
         number: u32,
+        io: &'static server_operations::Io,
         body: impl FnOnce(&mut Lane<'_>) -> R + Send + 'scope,
     ) -> ScopedJoinHandle<'scope, R> {
         let (pool, ends) = (Arc::clone(&self.pool), self.made.clone());
@@ -3606,9 +3707,10 @@ impl<'scope, 'env> Running<'scope, 'env> {
             let runner = Runner::Thread(Box::new(|| ()));
             let (seat, end) = channel(pool);
             ends.send((number, end)).unwrap();
+            let timeout = STALL.as_secs_f64();
             // SAFETY: the static table; no callback reads the native
             // pointer.
-            let made = unsafe { Lane::new(seat, &REAL, ptr::null_mut(), 10., number, runner) };
+            let made = unsafe { Lane::new(seat, io, ptr::null_mut(), timeout, number, runner) };
             body(&mut made.unwrap())
         })
     }
@@ -3617,7 +3719,8 @@ impl<'scope, 'env> Running<'scope, 'env> {
     pub(crate) fn starts(&mut self, rig: &Rig, sessions: usize) {
         let mut link = self.link.take().unwrap();
         for _ in 0..sessions {
-            let (number, end) = self.ends.recv_timeout(Duration::from_secs(10)).unwrap();
+            let made = self.ends.recv_timeout(STALL);
+            let (number, end) = made.expect("a session's thread made its channel");
             assert_eq!(link.attach(number, Box::new(end)), Ok(()));
         }
         let context = Lent(&raw const *rig.context);
@@ -3687,7 +3790,7 @@ fn two_sessions_on_one_link_keep_their_own_requests() {
     thread::scope(|scope| {
         let mut running = Running::new(scope, &rig, &stop, &open);
         let (took, taken) = mpsc::channel();
-        let a = running.session(A, move |lane| {
+        let a = running.session(A, &REAL, move |lane| {
             // Two reads, open at once.
             let opened = [takes(lane), takes(lane)];
             assert!(matches!(opened[0], Ok(Event::Request { id: 7, .. })));
@@ -3709,7 +3812,7 @@ fn two_sessions_on_one_link_keep_their_own_requests() {
             let ended = takes(lane);
             (ended, lane.live(), lane.poll())
         });
-        let b = running.session(B, |lane| {
+        let b = running.session(B, &REAL, |lane| {
             // A write, open alone on its channel while the other has two
             // reads open, under the first one's ID.
             let opened = takes(lane);
@@ -3775,7 +3878,7 @@ fn two_sessions_on_one_link_keep_their_own_requests() {
         });
         // A channel that ends hands out no event that still waits, so the
         // session takes its ACKs first.
-        taken.recv_timeout(Duration::from_secs(10)).unwrap();
+        taken.recv_timeout(STALL).expect("the first session's ACKs");
         on(A, |c| c.ack(9, 0, 0));
         let ended = a.join().unwrap();
         let gone = Err(libc::EPROTO);
@@ -3822,11 +3925,11 @@ fn a_cancel_for_a_request_never_opened_ends_its_channel_alone() {
     let (stop, open) = (AtomicBool::new(false), AtomicUsize::new(0));
     thread::scope(|scope| {
         let mut running = Running::new(scope, &rig, &stop, &open);
-        let a = running.session(A, |lane| {
+        let a = running.session(A, &REAL, |lane| {
             let ended = takes(lane);
             (ended, lane.live())
         });
-        let b = running.session(B, |lane| {
+        let b = running.session(B, &REAL, |lane| {
             assert!(matches!(takes(lane), Ok(Event::Request { id: 7, .. })));
             answers(lane, 7, 1);
             let (next, status) = (1, 0);
@@ -3896,7 +3999,7 @@ fn a_write_sent_past_its_window_ends_its_channel() {
     thread::scope(|scope| {
         let mut running = Running::new(scope, &rig, &stop, &open);
         let (staged, full) = mpsc::channel();
-        let session = running.session(CHANNEL, move |lane| {
+        let session = running.session(CHANNEL, &REAL, move |lane| {
             assert_eq!(takes(lane), Ok(Event::Request { id: 7, request }));
             // The session takes none of the write's cells. The link's
             // thread takes a cell's staging slot before it copies the
@@ -3945,7 +4048,9 @@ fn a_write_sent_past_its_window_ends_its_channel() {
 /// A link that retires ends every session on it, in whatever wait its
 /// thread is: for an event, between requests, for a SEND's completion, and
 /// for slots. Each ends with the link's error, and the sessions hold no
-/// slot of the pool afterwards.
+/// slot of the pool afterwards. The link retires once each session parks
+/// in its wait; the idle one's clock stands still, so it stays in its
+/// keep-warm.
 #[test]
 fn a_retired_link_ends_a_session_in_each_of_its_waits() {
     world(|w| *w = World::default());
@@ -3953,18 +4058,36 @@ fn a_retired_link_ends_a_session_in_each_of_its_waits() {
     let (stop, open) = (AtomicBool::new(false), AtomicUsize::new(0));
     thread::scope(|scope| {
         let mut running = Running::new(scope, &rig, &stop, &open);
-        let waits = running.session(CHANNEL, |lane| takes(lane).map(|_| ()));
-        let idles = running.session(CHANNEL + 1, |lane| lane.idle().map(|_| ()));
+        let (parks, parking) = mpsc::channel();
+        let waits = running.session(CHANNEL, &REAL, {
+            let parks = parks.clone();
+            move |lane| {
+                parks.send(("a wait for an event", lane.parking())).unwrap();
+                takes(lane).map(|_| ())
+            }
+        });
+        let idles = running.session(CHANNEL + 1, &FROZEN, {
+            let parks = parks.clone();
+            move |lane| {
+                parks.send(("an idle session", lane.parking())).unwrap();
+                lane.idle().map(|_| ())
+            }
+        });
         let (queued, acked) = mpsc::channel();
-        let settles = running.session(CHANNEL + 2, move |lane| {
-            assert!(matches!(takes(lane), Ok(Event::Request { id: 7, .. })));
-            assert_eq!(lane.ack(7, 0, 0), Ok(()));
-            queued.send(()).unwrap();
-            lane.settle(lane.clock() + lane.timeout())
+        let settles = running.session(CHANNEL + 2, &REAL, {
+            let parks = parks.clone();
+            move |lane| {
+                parks.send(("a wait for a SEND", lane.parking())).unwrap();
+                assert!(matches!(takes(lane), Ok(Event::Request { id: 7, .. })));
+                assert_eq!(lane.ack(7, 0, 0), Ok(()));
+                queued.send(()).unwrap();
+                lane.settle(lane.clock() + lane.timeout())
+            }
         });
         let (go, gate) = mpsc::channel::<()>();
-        let takes_slots = running.session(CHANNEL + 3, move |lane| {
-            gate.recv_timeout(Duration::from_secs(10)).unwrap();
+        let takes_slots = running.session(CHANNEL + 3, &REAL, move |lane| {
+            parks.send(("a wait for slots", lane.parking())).unwrap();
+            gate.recv_timeout(STALL).expect("the test's go");
             let mut slots = [0; 4];
             lane.slots(&mut slots)
         });
@@ -3972,20 +4095,24 @@ fn a_retired_link_ends_a_session_in_each_of_its_waits() {
         rig.hold();
         running.starts(&rig, 4);
         on(CHANNEL + 2, |c| c.request(7, &write(1, 9)));
-        acked.recv_timeout(Duration::from_secs(10)).unwrap();
+        acked.recv_timeout(STALL).expect("the ACK queued");
         until("the held ACK", || rig.wire.posted(1).0 == 1);
         // The pool's free slots have a holder, so no slot returns.
         let pool = Arc::clone(&running.pool);
         let mut rest = vec![0; IDLE - 1];
         assert!(pool.take(&mut rest));
         go.send(()).unwrap();
-        // The sessions reach their waits. One that has not yet ends the
-        // same way, at its first look.
-        thread::sleep(Duration::from_millis(20));
+        // Each session parks in its wait, and in no other: the one that
+        // settles took its REQUEST, and the one that takes slots has its go.
+        for _ in 0..4 {
+            let (what, parks) = parking.recv_timeout(STALL).expect("a session's start");
+            until(what, parks);
+        }
         rig.fence().set();
         let gone = Err(libc::ENOTCONN);
         assert_eq!(waits.join().unwrap(), gone, "a wait for an event");
-        assert_eq!(idles.join().unwrap(), gone, "an idle session");
+        let idle = joined("the idle session's end", idles);
+        assert_eq!(idle, gone, "an idle session");
         assert_eq!(settles.join().unwrap(), gone, "a wait for a SEND");
         assert_eq!(takes_slots.join().unwrap(), gone, "a wait for slots");
         let mut link = running.stops();

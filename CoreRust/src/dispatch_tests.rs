@@ -1,5 +1,6 @@
 //! The hand-declared libdispatch calls, against libdispatch itself.
 use super::*;
+use crate::dispatch_hooks;
 use std::{
     io::Write,
     os::{fd::AsRawFd, unix::net::UnixStream},
@@ -12,6 +13,9 @@ use std::{
 };
 
 static KEY: u8 = 0;
+/// How long a test waits for what libdispatch must do: only a guard
+/// against a hang, as its threads serve every test of the process.
+const GUARD: Duration = Duration::from_secs(60);
 
 #[test]
 fn delayed_work_runs_once_on_its_queue_after_the_delay() {
@@ -33,9 +37,15 @@ fn delayed_work_runs_once_on_its_queue_after_the_delay() {
             ))
             .unwrap();
     });
-    let (current, elapsed) = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (current, elapsed) = receiver
+        .recv_timeout(GUARD)
+        .unwrap_or_else(|error| panic!("the delayed work did not run within {GUARD:?}: {error:?}"));
     assert!(current && elapsed >= Duration::from_millis(45));
-    assert!(receiver.recv_timeout(Duration::from_millis(50)).is_err());
+    // The work ran once: its sender dropped with it, and sent nothing more.
+    assert_eq!(
+        receiver.recv_timeout(GUARD),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
 }
 
 struct Counted {
@@ -71,6 +81,10 @@ fn a_read_source_runs_its_handlers_and_finalizes_its_context() {
         cancels: AtomicUsize::new(0),
         closed: Mutex::new(Some(finalized)),
     });
+    // The test holds the queue, so the source's suspensions are recorded as
+    // libdispatch applies them. The hold drops before the queue, whose
+    // address a later queue may take.
+    let hold = dispatch_hooks::hold(queue.raw());
     let source = Source::read(
         local.as_raw_fd(),
         &queue,
@@ -81,21 +95,29 @@ fn a_read_source_runs_its_handlers_and_finalizes_its_context() {
         },
     )
     .unwrap();
-    // Inactive until resumed: an unread byte delivers nothing yet.
+    // Inactive until resumed: the source is as libdispatch created it,
+    // suspended once and never resumed, so an unread byte delivers nothing.
     peer.write_all(&[1]).unwrap();
-    std::thread::sleep(Duration::from_millis(20));
+    let recorded = hold.sources()[0];
+    assert_eq!((recorded.suspended, recorded.resumes), (1, 0));
     queue.fence();
     assert_eq!(context.events.load(Ordering::SeqCst), 0);
     source.resume();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + GUARD;
     while context.events.load(Ordering::SeqCst) == 0 {
-        assert!(Instant::now() < deadline);
+        assert!(
+            Instant::now() < deadline,
+            "the unread byte's event did not arrive within {GUARD:?}"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
+    // Suspended again, the source delivers nothing more once the queue has
+    // run the events it was given before.
     source.suspend();
+    let recorded = hold.sources()[0];
+    assert_eq!((recorded.suspended, recorded.suspends), (1, 1));
     queue.fence();
     let events = context.events.load(Ordering::SeqCst);
-    std::thread::sleep(Duration::from_millis(20));
     queue.fence();
     assert_eq!(context.events.load(Ordering::SeqCst), events);
     source.cancel();
@@ -105,7 +127,9 @@ fn a_read_source_runs_its_handlers_and_finalizes_its_context() {
     assert_eq!(context.cancels.load(Ordering::SeqCst), 1);
     // The finalizer releases the source's reference after its handlers.
     drop(context);
-    gone.recv_timeout(Duration::from_secs(5)).unwrap();
+    gone.recv_timeout(GUARD).unwrap_or_else(|error| {
+        panic!("the source's finalizer did not run within {GUARD:?}: {error:?}")
+    });
     drop(local);
 }
 

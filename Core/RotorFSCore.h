@@ -906,6 +906,12 @@ void RotorFSRetireFolderPorts(void);
  * thread. */
 size_t RotorFSFolderPortLinksUp(void);
 
+/* Makes the process's links wait `seconds` for a peer that went quiet, and
+ * its lanes' ports as long for their link to answer, in place of ten. No
+ * product code calls it: only the volume concurrency suite sets it, longer
+ * than any of its gates holds a lane's cells, a test-only export. */
+void RotorFSSetPeerWait(double seconds);
+
 /* ---- The TLS relay ---------------------------------------------------------- */
 
 typedef struct RotorFSRelay RotorFSRelay;
@@ -1703,6 +1709,26 @@ uint32_t RotorFSVolumeCoherency(RotorFSVolumeCore *, void *file, uint32_t reques
  * tracking a candidate or holding an active hint. Only the volume concurrency
  * suite reads it. */
 bool RotorFSVolumeScanEngaged(const RotorFSVolumeCore *);
+/* Thread-safe: holds the kernel read-ahead scan tracker's clock at the current
+ * instant, so no gap between read callbacks reaches an idle limit. No product
+ * code calls it: only the volume concurrency suite pins it, a test-only
+ * export. */
+void RotorFSVolumePinScanClock(RotorFSVolumeCore *);
+/* Thread-safe: holds the time the read intake reads for every arrival at the
+ * current instant, so no batch grows too old for the next read. No product
+ * code calls it: only the volume suite pins it, a test-only export. */
+void RotorFSVolumePinIntakeClock(RotorFSVolumeCore *);
+/* Thread-safe: holds the volume's folder-change clock at `nanoseconds`, no
+ * earlier than any time the volume read on the raw monotonic clock: from then
+ * on the folder changes read that time, which only the next call moves. No
+ * product code calls it: only the volume suite holds it, a test-only export.
+ * The suite also reads when the scheduled tick is due on that clock, 0 while
+ * none is, and whether the folder changes have nothing under way until the
+ * next tick: no purge being made or queued, no check queued and no turn of
+ * their pump waiting. */
+void RotorFSVolumeHoldChangesClock(RotorFSVolumeCore *, uint64_t nanoseconds);
+uint64_t RotorFSVolumeChangesTickDue(const RotorFSVolumeCore *);
+bool RotorFSVolumeChangesSettled(const RotorFSVolumeCore *);
 /* Thread-safe: the projection FSKit would be handed for file under parent, or
  * under its namespace parent for NULL. Only the volume suites read it. */
 RotorFSVolumeAttributes RotorFSVolumeAttributesForFile(RotorFSVolumeCore *, void *file, void *parent);
@@ -1917,6 +1943,13 @@ void RotorFSServerNoteChanges(RotorFSServer *, const RotorFSServerChange *change
  * the server. Failure keeps the server for another try; no other call may
  * race it. */
 int RotorFSServerDestroy(RotorFSServer *);
+/* Makes the process's share servers give each control phase `seconds` in
+ * place of TLControlPhaseTimeoutSeconds: the read of a hello, the write of
+ * its config or refusal, an RDMA lane's proof, and each request, reply and
+ * lane wait of a session. 0 keeps TLControlPhaseTimeoutSeconds. No product
+ * code calls it: only the service suite sets it, to the guard it gives the
+ * steps of its sessions, a test-only export. */
+void RotorFSSetServerControlPhase(double seconds);
 
 /* ---- The peer proof and the route probe ------------------------------------- */
 
