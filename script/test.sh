@@ -3,6 +3,23 @@ set -euo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# One gate at a time in a checkout: the gates build into the same build/
+# folder, and a later gate reads what this one built. A second gate waits
+# here, on a lock that lockf holds for this script's run. lockf is then the
+# gate's own process, and a SIGTERM sent to it alone frees the lock and
+# leaves the script running, so stop a gate through its process group, as
+# Control-C does. lockf exits 70 for a script that a signal ends. Python
+# writes no bytecode caches into the tree, so a gate leaves it as it found
+# it.
+GATE_LOCK="$ROOT_DIR/build/gate.lock"
+if [[ "${ROTORFS_GATE_LOCK:-}" != "$GATE_LOCK" ]]; then
+  /bin/mkdir -p "$ROOT_DIR/build"
+  export ROTORFS_GATE_LOCK="$GATE_LOCK"
+  /usr/bin/lockf -s -k -t 0 "$GATE_LOCK" /usr/bin/true ||
+    echo "Waiting for the gate already running in this checkout" >&2
+  exec /usr/bin/lockf -k "$GATE_LOCK" "$ROOT_DIR/script/test.sh" "$@"
+fi
+export PYTHONDONTWRITEBYTECODE=1
 # Every cargo step runs the toolchain rust-toolchain.toml pins, which rustup
 # finds from the working directory; the gate never installs it. The checksum
 # file the release workflow verifies must name the same channel.
@@ -1511,9 +1528,11 @@ RUST_CORE_LIBRARY="$ROOT_DIR/build/rust-core/release/librotorfs_core.a"
 # (Extension/RotorFSBrokerClient.swift), its reads fill real FSKit buffers,
 # the volume's Rust condition and executor are watched through this
 # executable's own pthread and libdispatch calls
-# (Tests/RotorFSVolumeStateHooks.swift), the telemetry's lines are read
-# back from this process's own unified log store, and one case makes a
-# volume core of its own over a namespace table whose constructors refuse.
+# (Tests/RotorFSVolumeStateHooks.swift), each folder-change tick waits for
+# its case to run it on the volume's test clock (Tests/RotorFSVolumeHooks.swift),
+# the telemetry's lines are read back from this process's own unified log
+# store, and one case makes a volume core of its own over a namespace table
+# whose constructors refuse.
 VOLUME_SOURCES=(
   "$ROOT_DIR/Extension/RotorFSRemoteVolume.swift"
   "$ROOT_DIR/Extension/RotorFSFileState.swift"
@@ -1660,9 +1679,20 @@ xcrun swiftc -j "$SWIFT_JOBS" \
 # offsets and sizes, Core's header, read as text, against the values Rust
 # declares for it (CoreRust/src/header_tests.rs), and every record the header
 # declares against the layout Rust holds its mirror to, with the same literals
-# as the Swift layout oracle below (CoreRust/src/layout_tests.rs).
-CARGO_TARGET_DIR="$ROOT_DIR/build/rust-core" cargo test \
-  --manifest-path "$ROOT_DIR/CoreRust/Cargo.toml" --locked
+# as the Swift layout oracle below (CoreRust/src/layout_tests.rs). cargo runs
+# each test binary, the library's and each integration test's, through
+# run_native_test.sh, which starts it as the leader of a process group of its
+# own: a binary that hangs fails the gate at the limit, by name, and the
+# children it forked end with it.
+# The runner's path goes to cargo as a TOML basic string, with its
+# backslashes and double quotes escaped, so any checkout path without a
+# control character reads back whole.
+RUST_HOST="$(rustc -vV | /usr/bin/sed -n 's/^host: //p')"
+NATIVE_TEST_TOML="${NATIVE_TEST//\\/\\\\}"
+NATIVE_TEST_TOML="${NATIVE_TEST_TOML//\"/\\\"}"
+ROTORFS_NATIVE_TEST_GROUP=1 CARGO_TARGET_DIR="$ROOT_DIR/build/rust-core" cargo test \
+  --manifest-path "$ROOT_DIR/CoreRust/Cargo.toml" --locked \
+  --config "target.$RUST_HOST.runner = [\"$NATIVE_TEST_TOML\"]"
 # Clippy lints the library, its tests and the read benchmark example, and
 # fails on any warning.
 CARGO_TARGET_DIR="$ROOT_DIR/build/rust-core" cargo clippy \
@@ -1768,9 +1798,13 @@ xcrun swiftc -j "$SWIFT_JOBS" \
 # its cells run over made-up verbs this executable defines
 # (Tests/RotorFSVolumeVerbs.swift). No reader opens a device. The other
 # readers are the fixtures' own native owners of Rust readers; the suite
-# observes their cores' queues, watch sources, joins, closes and reads
-# (Tests/RotorFSVolumeConcurrencyHooks.swift) and the volume's condition and
-# executor (Tests/RotorFSVolumeStateHooks.swift).
+# observes their cores' queues, watch sources, joins, closes and reads, and
+# holds their delayed jobs and the raw monotonic clock
+# (Tests/RotorFSVolumeConcurrencyHooks.swift), and it observes the volume's
+# condition and executor (Tests/RotorFSVolumeStateHooks.swift). Its volumes
+# read the user's folder-updates and removals switches off, so none polls
+# the change journal, and their links and ports wait ten minutes for a quiet
+# peer, longer than any case holds one.
 xcrun swiftc -j "$SWIFT_JOBS" \
   -parse-as-library \
   -swift-version 5 \

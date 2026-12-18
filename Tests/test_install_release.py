@@ -25,11 +25,26 @@ for arg in "$@"; do args="${args:+$args, }\\"$arg\\""; done
 printf '{"tool": "sleep", "args": [%s]}\\n' "$args" >> "$FIXTURE_ROOT/calls.jsonl"
 """
 
+# With sleep faked, a run takes as long as its fake tools take to start, which
+# a busy machine stretches. The guard only ends a run that hangs, and it stays
+# short enough that a hang in every run still fails within the CI job's time.
+RUN_GUARD_SECONDS = 60
+
 
 AGENT_EXTENSION_ID = "com.dev7a.RotorFS.agent.filesystem"
 
 
 class InstallReleaseTests(unittest.TestCase):
+    # The slowest run and its test. Printed when the tests end, it shows a
+    # slowdown that the guard lets pass.
+    slowest_run = (0.0, "")
+
+    @classmethod
+    def tearDownClass(cls):
+        seconds, test = cls.slowest_run
+        if test:
+            print(f"\nSlowest installer run: {seconds:.1f}s in {test}", file=sys.stderr)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -261,11 +276,24 @@ elif name not in ('codesign', 'diskutil', 'lsregister', 'install_hygiene',
     def identifier_counts(self):
         return [int(line) for line in (self.root / "identifier-counts").read_text().split()]
 
+    def run_script(self, script, *arguments, env):
+        start = time.monotonic()
+        try:
+            result = subprocess.run(
+                ["/bin/bash", str(script), *arguments],
+                env=env, text=True, capture_output=True, timeout=RUN_GUARD_SECONDS,
+            )
+        except subprocess.TimeoutExpired as hang:
+            output = (hang.stdout or b"") + (hang.stderr or b"")
+            self.fail(f"{script.name} hung: it did not end within {RUN_GUARD_SECONDS}s\n"
+                      + output.decode(errors="replace"))
+        seconds = time.monotonic() - start
+        if seconds > InstallReleaseTests.slowest_run[0]:
+            InstallReleaseTests.slowest_run = (seconds, self._testMethodName)
+        return result
+
     def run_install(self, *options):
-        return subprocess.run(
-            ["/bin/bash", str(self.script), *options, str(self.image)],
-            env=self.env, text=True, capture_output=True, timeout=20,
-        )
+        return self.run_script(self.script, *options, str(self.image), env=self.env)
 
     def calls(self, tool):
         return [json.loads(line) for line in self.calls_path.read_text().splitlines()
@@ -290,9 +318,9 @@ elif name not in ('codesign', 'diskutil', 'lsregister', 'install_hygiene',
         driver.write_text("set -euo pipefail\n" + "".join(
             name + "=" + shlex.quote(value) + "\n" for name, value in variables.items()
         ) + function + "open_app\n")
-        return subprocess.run(["/bin/bash", str(driver)], env=dict(
+        return self.run_script(driver, env=dict(
             self.env, FIXTURE_DEVELOPMENT_SIGNATURE="1",
-        ), text=True, capture_output=True, timeout=20)
+        ))
 
     def test_development_replacement_unregisters_before_swap_and_verifies_before_open(self):
         (self.root / "agent-running").touch()
@@ -653,7 +681,9 @@ def run_parallel_installer_tests(workers):
     names = [case.id().removeprefix("__main__.") for suite in suites for case in suite]
     if not names:
         sys.exit("No installer tests discovered")
-    workers = min(workers, len(names))
+    # Each run starts hundreds of processes, so workers past the CPU count
+    # only stretch every run.
+    workers = min(workers, len(names), os.cpu_count() or 1)
     shards = [names[index::workers] for index in range(workers)]
 
     start = time.perf_counter()

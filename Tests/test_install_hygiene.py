@@ -7,6 +7,11 @@ import tempfile
 import unittest
 
 
+# A run only starts a few fake tools. The guard ends a run that hangs, not one
+# that a busy machine slows down.
+RUN_GUARD_SECONDS = 60
+
+
 class InstallHygieneTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -81,17 +86,22 @@ elif name == 'RotorFS':
         self.script = self.root / "install_hygiene.sh"
         self.script.write_text(source)
 
+    def run_script(self, *arguments):
+        try:
+            return subprocess.run(
+                ["/bin/bash", str(self.script), *arguments],
+                env=self.env, text=True, capture_output=True, timeout=RUN_GUARD_SECONDS,
+            )
+        except subprocess.TimeoutExpired as hang:
+            output = (hang.stdout or b"") + (hang.stderr or b"")
+            self.fail(f"install_hygiene.sh hung: it did not end within {RUN_GUARD_SECONDS}s\n"
+                      + output.decode(errors="replace"))
+
     def run_repair(self, app=None):
-        return subprocess.run(
-            ["/bin/bash", str(self.script), "--repair", str(app or self.app)],
-            env=self.env, text=True, capture_output=True, timeout=10,
-        )
+        return self.run_script("--repair", str(app or self.app))
 
     def run_check(self):
-        return subprocess.run(
-            ["/bin/bash", str(self.script), str(self.app)],
-            env=self.env, text=True, capture_output=True, timeout=10,
-        )
+        return self.run_script(str(self.app))
 
     def assert_no_registration_mutation(self):
         calls = self.calls.read_text().splitlines() if self.calls.exists() else []
