@@ -10,6 +10,36 @@ import Synchronization
 // its transactions. The server's authorization and its shared filesystem
 // ownership are tested in Rust.
 
+private typealias PollFunction =
+    @convention(c) (UnsafeMutablePointer<pollfd>?, nfds_t, Int32) -> Int32
+private let systemPoll = systemFunction("poll", as: PollFunction.self)
+
+/// While set, a wait in poll(2) on the armed metadata control
+/// (`metadataControl`) has no deadline: only its descriptors end it.
+let armedControlWaitsUnbounded = Atomic<Bool>(false)
+
+/// The waits in poll(2) on the armed metadata control that ended with a
+/// descriptor ready.
+let armedControlWakes = Atomic<Int>(0)
+
+/// poll(2), which the static linker binds this executable's own calls to,
+/// the Rust core's included: a wait on the armed metadata control waits
+/// without a deadline while a case asks it to, and each such wait that ends
+/// with a descriptor ready is counted.
+@_cdecl("poll")
+func rotorFSMetadataPoll(
+    _ descriptors: UnsafeMutablePointer<pollfd>?, _ count: nfds_t, _ timeout: Int32
+) -> Int32 {
+    let armed = metadataControl.armed
+    let watched =
+        armed >= 0 && timeout != 0
+        && UnsafeBufferPointer(start: descriptors, count: Int(count)).contains { $0.fd == armed }
+    let unbounded = watched && armedControlWaitsUnbounded.load(ordering: .sequentiallyConsistent)
+    let ready = systemPoll(descriptors, count, unbounded ? -1 : timeout)
+    if watched && ready > 0 { armedControlWakes.add(1, ordering: .sequentiallyConsistent) }
+    return ready
+}
+
 /// A metadata sibling's server: the sibling's handshake with its primary's
 /// session, then metadata on the fixture's files, each reply with the fault
 /// a case sets for the next one (1 a damaged magic, 2 another request's ID,
@@ -102,10 +132,9 @@ final class MetadataPeer: @unchecked Sendable {
             let other = handle == 124 || path.hasSuffix("second")
             var answer = response(for: request)
             if operation == TLShareOperationChanges.rawValue {
-                // The removals switch, on for an executable with no App
-                // Group, polls the change journal from a second after the
-                // volume's first operation, so a poll may come at any time.
-                // This share keeps no journal, and a poll counts as no call
+                // The suite reads the removals and folder-updates switches
+                // off, so no volume polls the change journal; a poll would
+                // find that this share keeps none, and counts as no call
                 // and takes no fault.
                 answer.status = wire32(ENOTSUP)
                 if !sendRecord(peer, answer) { return }
@@ -414,6 +443,7 @@ func metadataSiblingProgressesWithBothLanesHeld() {
     for lane in 0..<2 {
         check(f.gate.reads[lane].count == 1 && !arrived(completed[lane]), "lane \(lane) is held")
     }
+    // Nothing here fails, and each call above replied after its own work.
     check(f.gate.controlRetirements.count == 0, "nothing retired")
     f.expire(f.secondFile)
     f.gate.releaseLane(0)
@@ -455,9 +485,14 @@ func metadataStopCancelsBlockedTransaction() {
     f.expire(f.secondFile)
     let requested = DispatchSemaphore(value: 0)
     let stopped = DispatchSemaphore(value: 0)
+    // The transaction's wait for its reply has no deadline, so only the
+    // cancellation can end it.
+    armedControlWaitsUnbounded.store(true, ordering: .sequentiallyConsistent)
+    let wakes = armedControlWakes.load(ordering: .sequentiallyConsistent)
     requestAttributes(f.volume, f.secondFile, expectFailure: true, requested)
     awaitSignal(channel.responseHeld, "the sibling holds its reply")
     check(!arrived(requested), "the transaction waits for its reply")
+    // The held reply shows the transaction went out on the open control.
     check(channel.retiredControls.count == 0, "nothing retired")
     let primary = f.lanes[0]
     DispatchQueue.global(qos: .userInitiated).async {
@@ -466,11 +501,15 @@ func metadataStopCancelsBlockedTransaction() {
     }
     // The real metadata transaction owns its monitor and has no reply.
     // Cancellation shuts its leased descriptor down before the lifecycle
-    // waits for that monitor, well before the ten-second control deadline.
-    let deadline = DispatchTime.now() + 2
-    check(channel.responseCancelled.wait(timeout: deadline) == .success, "the channel ends")
-    check(requested.wait(timeout: deadline) == .success, "the transaction fails")
-    check(stopped.wait(timeout: deadline) == .success, "the invalidation returns")
+    // waits for that monitor: the transaction's wait in poll(2) ends on
+    // the shutdown, the only thing that can end it here.
+    awaitSignal(channel.responseCancelled, "the channel ends")
+    awaitSignal(requested, "the transaction fails")
+    awaitSignal(stopped, "the invalidation returns")
+    armedControlWaitsUnbounded.store(false, ordering: .sequentiallyConsistent)
+    check(
+        armedControlWakes.load(ordering: .sequentiallyConsistent) > wakes,
+        "the shutdown of its descriptor ends the transaction's wait")
     check(
         f.lanes[0].sessionFailed && channel.retiredControls.count == 1,
         "the session and sibling end")
@@ -501,6 +540,12 @@ func metadataSiblingFailureRetainsBothLanes(_ fault: Int) {
         }
     }
     check(outputs[0].object != nil && outputs[1].object != nil, "both reads hold their buffers")
+    // The session's failure holds the volume as a lost lane's does
+    // (laneLossHold), and lane zero's read, which meets it, waits out the
+    // hold's settle: the raw clock and the settle's job are held from
+    // before the failure.
+    let clock = RawClock()
+    let settle = holdingDelays(on: executor(f.volume))
     let watch = DispatchSemaphore(value: 0)
     f.lanes[0].metadataFailedWatch = watch
     if fault == 0 {
@@ -527,18 +572,26 @@ func metadataSiblingFailureRetainsBothLanes(_ fault: Int) {
     check(
         f.lanes[0].sessionFailed && outputs[0].object != nil && outputs[1].object != nil,
         "the failed session keeps both lanes' buffers")
+    // The watch event or the failed reply that would retire the controls
+    // ends before the case's signal.
     check(f.gate.controlRetirements.count == 0, "nothing retired")
     f.gate.releaseLane(0)
-    awaitSignal(done[0])
+    endLaneLossHold(clock, settle, done[0], "lane zero's read")
     awaitSignal(retired[0])
     check(
         outputs[0].object == nil && outputs[1].object != nil,
         "lane zero's buffer goes with its read")
+    // Lane zero's lane job retires its read from the volume before it lets
+    // the buffer go (`retired[0]`), which is where a family that did not
+    // wait for lane one would retire.
     check(f.gate.controlRetirements.count == 0, "nothing retired")
     let stopped = DispatchSemaphore(value: 0)
+    f.volumeCondition.drainEntered()
     handler(f.volume).deactivateVolume(options: []) { _ in stopped.signal() }
-    awaitSignal(f.volumeCondition.entered, "the stop waits for lane one")
+    awaitSignal(f.volumeCondition.executorEntered, "the stop waits for lane one")
     check(outputs[1].object != nil && !arrived(stopped), "the stop waits for lane one")
+    // A stop that retired the session before it waited would have done so
+    // before its wait.
     check(f.gate.controlRetirements.count == 0, "nothing retired")
     f.gate.releaseLane(1)
     awaitSignal(done[1])

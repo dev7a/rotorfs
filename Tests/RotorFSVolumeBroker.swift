@@ -117,8 +117,10 @@ final class BrokerSpy: Sendable {
 
 /// Every resume report the readers made, by outcome. Installing a spy
 /// clears them, so a test that expects none can say so as plainly as one
-/// that expects exactly one.
+/// that expects exactly one. `resumeReported` signals as each report is
+/// counted.
 let resumeReports = Mutex<[Int]>([0, 0, 0, 0])
+let resumeReported = DispatchSemaphore(value: 0)
 
 func totalResumeReports() -> Int {
     resumeReports.withLock { $0.reduce(0, +) }
@@ -130,8 +132,10 @@ func resumeReports(_ outcome: Int) -> Int {
 
 private let currentSpy = Mutex<BrokerSpy?>(nil)
 /// The handover requests the volumes made, by broker socket: the newest one
-/// each, kept open as the Agent's broker keeps it, for a test to answer.
+/// each, kept open as the Agent's broker keeps it, for a test to answer, and
+/// a signal as each one is kept.
 private let handoverNotices = Mutex<[String: Int32]>([:])
+private let handoverNoticed = DispatchSemaphore(value: 0)
 /// The folder of the RDMA data lane each broker socket last attached.
 private let socketFolders = Mutex<[String: AgentFolder]>([:])
 private let container = Mutex<String?>(nil)
@@ -207,8 +211,8 @@ func rotorFSVolumeTestSend(
         && brokerClient.load(ordering: .sequentiallyConsistent) == descriptor
     {
         let saved = errno
-        if brokerHandled.wait(timeout: .now() + 10) != .success {
-            fail("the broker handles a request within ten seconds")
+        if brokerHandled.wait(timeout: .now() + .seconds(hangGuardSeconds)) != .success {
+            fail("the broker handles a request (no answer in \(hangGuardSeconds) seconds)")
         }
         brokerClient.store(-1, ordering: .sequentiallyConsistent)
         brokerExchange.signal()
@@ -348,6 +352,7 @@ private func handle(_ client: Int32, socket: String) {
             return notices[socket]
         }
         if let previous { _ = Darwin.close(previous) }
+        handoverNoticed.signal()
         brokerHandled.signal()
         return
     }
@@ -359,6 +364,7 @@ private func handle(_ client: Int32, socket: String) {
         let outcome = Int(host32(request.outcome))
         check(outcome < 4, "a known resume outcome")
         resumeReports.withLock { $0[outcome] += 1 }
+        resumeReported.signal()
     } else if magic != UInt32(TLConnectionBrokerTerminalMagic) {
         let intent: BrokerIntent =
             magic == UInt32(TLConnectionBrokerReadWriteIntentMagic) ? .readWrite
@@ -424,29 +430,43 @@ private func handle(_ client: Int32, socket: String) {
     brokerHandled.signal()
 }
 
-/// Waits up to five seconds for a volume's handover request on `socket`,
-/// and takes it.
+/// Waits for a volume's handover request on `socket`, and takes it: nil
+/// once the hang guard runs out.
 func takeHandoverNotice(socket: String = brokerSocketPath()) -> Int32? {
-    for _ in 0..<500 {
+    let deadline = DispatchTime.now() + .seconds(hangGuardSeconds)
+    while true {
         if let notice = handoverNotices.withLock({ $0.removeValue(forKey: socket) }) {
             return notice
         }
-        usleep(10_000)
+        if handoverNoticed.wait(timeout: deadline) == .timedOut { return nil }
     }
-    return nil
 }
 
 /// Sends the handover notice on the request `notice`, which this takes, and
-/// returns the volume's answer, or nil for none within ten seconds.
-func handOver(_ notice: Int32) -> UInt32? {
+/// returns the volume's answer, or nil when the volume ends the request
+/// unanswered. The volume answers once its drain ends or gives up, so a
+/// receive the hang guard ends fails the case.
+func handOver(_ notice: Int32, file: StaticString = #fileID, line: UInt = #line) -> UInt32? {
     defer { _ = Darwin.close(notice) }
-    var timeout = timeval(tv_sec: 10, tv_usec: 0)
+    var timeout = timeval(tv_sec: hangGuardSeconds, tv_usec: 0)
     _ = setsockopt(
         notice, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
     var word = wire32(TLConnectionBrokerHandoverNotice)
     guard sendAll(notice, &word, MemoryLayout<UInt32>.size) else { return nil }
     var answer: UInt32 = 0
-    guard receiveAll(notice, &answer, MemoryLayout<UInt32>.size) else { return nil }
+    var done = 0
+    while done < MemoryLayout<UInt32>.size {
+        let received = withUnsafeMutableBytes(of: &answer) {
+            recv(notice, $0.baseAddress! + done, $0.count - done, 0)
+        }
+        if received < 0 && errno == EINTR { continue }
+        check(
+            !(received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)),
+            "the volume answers the handover notice (no answer in \(hangGuardSeconds) seconds)",
+            file: file, line: line)
+        if received <= 0 { return nil }
+        done += received
+    }
     return host32(answer)
 }
 
@@ -750,6 +770,9 @@ final class AgentFolder: @unchecked Sendable {
             route.client.count == 16 && route.server.count == 16, "a lane's route has its GIDs")
         let number = nextName.add(1, ordering: .sequentiallyConsistent).oldValue
         let name = "/rfs.t\(getpid()).\(number)"
+        // A run that was killed leaves its names, and a later process may
+        // have its ID: such a name goes before the attach makes the region.
+        _ = name.withCString { shm_unlink($0) }
         var attach = Attach(
             call: AgentLinkCall(peer: peer, route: route, trust: trust, share: share))
         var attachment = RotorFSLinkAttachment()
@@ -846,12 +869,10 @@ final class AgentFolder: @unchecked Sendable {
         }
     }
 
-    /// Waits up to five seconds for the folder's relay to end and the folder
-    /// to be detached.
+    /// Waits for the folder's relay to end and the folder to be detached.
     func awaitReleased(file: StaticString = #fileID, line: UInt = #line) {
-        check(
-            ended.wait(timeout: .now() + 5) == .success,
-            "the folder's relay ended and the folder was detached", file: file, line: line)
+        awaitSignal(
+            ended, "the folder's relay ended and the folder was detached", file: file, line: line)
         // It stays ended for the next that asks.
         ended.signal()
         check(lock.withLock { handle == nil }, "a released folder is detached", file: file, line: line)

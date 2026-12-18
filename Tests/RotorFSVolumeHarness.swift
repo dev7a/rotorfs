@@ -84,12 +84,33 @@ func check(
     if !value { fail(message(), file: file, line: line) }
 }
 
-/// Waits up to five seconds for `signal`.
+/// How long a case waits for an event another thread makes before it fails:
+/// a guard against a hang, never a deadline the event has to meet.
+let hangGuardSeconds = 60
+
+/// Waits for `signal`, failing once the hang guard runs out.
 func awaitSignal(
     _ signal: DispatchSemaphore, _ what: String = "callback completes",
     file: StaticString = #fileID, line: UInt = #line
 ) {
-    check(signal.wait(timeout: .now() + 5) == .success, what, file: file, line: line)
+    check(
+        signal.wait(timeout: .now() + .seconds(hangGuardSeconds)) == .success,
+        "\(what) (no signal in \(hangGuardSeconds) seconds)", file: file, line: line)
+}
+
+/// Waits on `signal` until `done` holds, failing once the hang guard runs
+/// out: one guard covers the whole wait, however many signals arrive that
+/// leave `done` false.
+func awaitSignals(
+    _ signal: DispatchSemaphore, until done: () -> Bool, _ what: String,
+    file: StaticString = #fileID, line: UInt = #line
+) {
+    let deadline = DispatchTime.now() + .seconds(hangGuardSeconds)
+    while !done() {
+        check(
+            signal.wait(timeout: deadline) == .success,
+            "\(what) (not in \(hangGuardSeconds) seconds)", file: file, line: line)
+    }
 }
 
 /// Whether `signal` arrives within `milliseconds`.
@@ -142,9 +163,22 @@ func systemFunction<Function>(_ name: String, as type: Function.Type) -> Functio
 
 /// The failed sessions' resume polls that have started and finished, which
 /// an executable that replaces dispatch_after_f counts
-/// (RotorFSVolumeHooks.swift).
+/// (RotorFSVolumeHooks.swift), and a signal as each one finishes, after its
+/// count.
 let resumePollsStarted = Atomic<Int>(0)
 let resumePollsFinished = Atomic<Int>(0)
+let resumePollFinished = DispatchSemaphore(value: 0)
+
+/// Returns once every resume poll that has started has finished.
+func awaitStartedResumePolls(
+    _ what: String, file: StaticString = #fileID, line: UInt = #line
+) {
+    let started = resumePollsStarted.load(ordering: .sequentiallyConsistent)
+    awaitSignals(
+        resumePollFinished,
+        until: { resumePollsFinished.load(ordering: .sequentiallyConsistent) >= started }, what,
+        file: file, line: line)
+}
 
 // MARK: - Wire records and socket transfers
 
@@ -693,6 +727,95 @@ final class Packer: NSObject, @unchecked Sendable {
 func checkReplyGetters() {
     let missing = missingFSKitReplyGetters()
     check(missing.isEmpty, "FSKit still answers \(missing.joined(separator: ", "))")
+}
+
+/// -[NSProcessInfo isLowPowerModeEnabled] as in Low Power Mode.
+nonisolated(unsafe) private let lowPowerMode: @convention(block) (ProcessInfo) -> Bool = {
+    _ in true
+}
+
+/// Keeps the process's read warmth (CoreRust/src/read_warmth.rs) off, so no
+/// thread spins on a core beside the suite's own. The telemetry allows it
+/// again with each read report unless the Mac is in Low Power Mode, which
+/// the process's ProcessInfo reports from here on. `checkReadWarmthStayedOff`
+/// confirms it at the suite's end.
+func keepReadWarmthOff() {
+    guard
+        let processInfo = object_getClass(ProcessInfo.processInfo),
+        let method = class_getInstanceMethod(
+            processInfo, #selector(getter: ProcessInfo.isLowPowerModeEnabled))
+    else { fail("ProcessInfo's Low Power Mode is there to replace") }
+    method_setImplementation(method, imp_implementationWithBlock(lowPowerMode))
+    check(ProcessInfo.processInfo.isLowPowerModeEnabled, "the process reports Low Power Mode")
+    RotorFSReadWarmthAllow(false)
+}
+
+/// The suite of the App Group the volumes of this run read the user's
+/// switches from (Extension/RotorFSRemoteVolume.swift), the run's own: once
+/// `nameRunAppGroup` replaces the lookup, the main bundle names it as its
+/// RotorFSIPCApplicationGroup, which a test executable has no Info.plist to
+/// name, and `forgetRunAppGroup` puts the lookup back and removes the suite
+/// at the run's end. A switch the run never sets reads on.
+let folderUpdatesSuite = "com.dev7a.RotorFS.tests.folder-updates." + UUID().uuidString
+
+private typealias InfoValueFunction = @convention(c) (Bundle, Selector, NSString) -> AnyObject?
+nonisolated(unsafe) private var systemInfoValue: IMP?
+
+/// -[NSBundle objectForInfoDictionaryKey:], which names the run's suite as
+/// the main bundle's App Group and answers every other key as the system
+/// does.
+nonisolated(unsafe) private let infoValue: @convention(block) (Bundle, NSString) -> AnyObject? = {
+    bundle, key in
+    if bundle == Bundle.main, key as String == "RotorFSIPCApplicationGroup" {
+        return folderUpdatesSuite as NSString
+    }
+    return unsafeBitCast(systemInfoValue!, to: InfoValueFunction.self)(
+        bundle, NSSelectorFromString("objectForInfoDictionaryKey:"), key)
+}
+
+private func infoValueMethod() -> Method {
+    guard
+        let method = class_getInstanceMethod(Bundle.self, NSSelectorFromString("objectForInfoDictionaryKey:"))
+    else { fail("NSBundle's Info.plist values are there to replace") }
+    return method
+}
+
+/// Names the run's suite as the main bundle's App Group.
+func nameRunAppGroup() {
+    let method = infoValueMethod()
+    systemInfoValue = method_getImplementation(method)
+    method_setImplementation(method, imp_implementationWithBlock(infoValue))
+}
+
+/// Puts the main bundle's Info.plist lookup back and removes the run's suite.
+func forgetRunAppGroup() {
+    method_setImplementation(infoValueMethod(), systemInfoValue!)
+    UserDefaults(suiteName: folderUpdatesSuite)!.removePersistentDomain(forName: folderUpdatesSuite)
+}
+
+/// Fails the suite if the read warmth's thread runs. The first read the
+/// warmth allows starts it, and it lives as long as the process, so none at
+/// the suite's end means the warmth stayed off throughout.
+func checkReadWarmthStayedOff() {
+    var threads: thread_act_array_t?
+    var count: mach_msg_type_number_t = 0
+    guard task_threads(mach_task_self_, &threads, &count) == KERN_SUCCESS, let threads else {
+        fail("the process lists its threads")
+    }
+    defer {
+        for index in 0..<Int(count) { mach_port_deallocate(mach_task_self_, threads[index]) }
+        vm_deallocate(
+            mach_task_self_, vm_address_t(UInt(bitPattern: threads)),
+            vm_size_t(Int(count) * MemoryLayout<thread_act_t>.stride))
+    }
+    for index in 0..<Int(count) {
+        guard let thread = pthread_from_mach_thread_np(threads[index]) else { continue }
+        var name = [CChar](repeating: 0, count: 64)
+        check(
+            pthread_getname_np(thread, &name, name.count) != 0
+                || String(cString: name) != "RotorFS read warmth",
+            "the read warmth's thread runs: a read was allowed to keep the clock up")
+    }
 }
 
 // MARK: - The volume's own state

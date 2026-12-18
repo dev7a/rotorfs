@@ -67,10 +67,11 @@ private func overlapAndBarriers(closeFirst: Bool) {
     }
     // Each operation goes first once, so neither can hide behind the other's
     // blocked executor job when proving its read barrier.
+    f.volumeCondition.drainEntered()
     (closeFirst ? requestClose : requestMetadata)()
-    awaitSignal(f.volumeCondition.entered, "the first operation waits for the reads")
+    awaitSignal(f.volumeCondition.executorEntered, "the first operation waits for the reads")
     (closeFirst ? requestMetadata : requestClose)()
-    DispatchQueue.global(qos: .userInitiated).async {
+    let writer = f.volumeCondition.call {
         // A write waits only for a read it overlaps or a file it grows, which
         // an empty one does not, but also behind the operations that fence
         // its file: the close and the metadata call, which wait for the
@@ -80,7 +81,7 @@ private func overlapAndBarriers(closeFirst: Bool) {
             written.signal()
         }
     }
-    awaitSignal(f.volumeCondition.entered, "the write waits behind the fenced operations")
+    writer.awaitWait("the write waits behind the fenced operations")
     check(!arrived(metadata) && !arrived(closed) && !arrived(written), "every operation waits")
     check(f.gate.metadata.count == metadataBefore, "no metadata went")
     f.gate.releaseLane(0)
@@ -130,9 +131,17 @@ private func failureCancelsQueuedAndRetainsOutput(failedLanes: Int, firstLane: I
     f.gate.waitForArrivals(1, lane: 0)
     f.gate.waitForArrivals(1, lane: 1)
     check(held.object != nil, "the volume holds the buffer")
+    // The failure of a family of two lanes holds the volume (laneLossHold),
+    // and the queued read that meets it waits out the hold's settle: the raw
+    // clock and the settle's job are held from before the failure.
+    let clock = RawClock()
+    let settle = holdingDelays(on: executor(f.volume))
     f.gate.releaseLane(firstLane)
-    awaitSignal(cancelled)
+    endLaneLossHold(clock, settle, cancelled, "the queued read")
     check(f.gate.reads[firstLane].count == 1, "the queued read never reached its lane")
+    // A cleanup the failure runs before the queued read parks comes before
+    // its reply. One elected as the queued read retires would wait for the
+    // held lane's monitor, which that lane's read holds.
     check(f.gate.controlRetirements.count == 0, "nothing retired")
     check(!arrived(completed) && held.object != nil, "the other lane still holds the read")
     f.gate.releaseLane(1 - firstLane)
@@ -201,8 +210,9 @@ private func batchTravelsBesideAnotherFilesRead() {
     verifiedRead(f, f.file, f.source, 0, length, other)
     awaitSignal(other, "a read of another file is answered beside the batch")
     let same = DispatchSemaphore(value: 0)
+    f.volumeCondition.drainEntered()
     verifiedRead(f, f.secondFile, f.secondSource!, 4 * length, length, same)
-    usleep(200_000)
+    awaitSignal(f.volumeCondition.executorEntered, "a read of the batch's file waits for the batch")
     check(!arrived(same), "a read of the batch's file waits for the batch")
     released.signal()
     awaitSignal(same, "the file's read follows its batch")
@@ -235,16 +245,23 @@ private func readAdmittedBeforeAFilesBatchWaitIsAsked() {
         found.signal()
     }
     awaitSignal(f.gate.lookupArrived, "the lookup is with the server")
+    // Each read joins the intake before its call returns, in the order of
+    // the calls; the lookup's job holds the executor, which starts them and
+    // counts each start.
+    let started = RotorFSReadProfileReadSnapshot().queuedReads
     let other = DispatchSemaphore(value: 0)
     verifiedRead(f, f.file, f.source, 0, length, other)
-    usleep(50_000)
     let same = DispatchSemaphore(value: 0)
     verifiedRead(f, f.secondFile, f.secondSource!, 4 * length, length, same)
-    usleep(50_000)
+    check(
+        RotorFSReadProfileReadSnapshot().queuedReads == started,
+        "the executor the lookup holds starts neither read")
     check(!arrived(other) && !arrived(same), "both reads wait behind the lookup")
+    f.volumeCondition.drainEntered()
     f.gate.lookupReleased.signal()
     awaitSignal(found, "the lookup returns")
     awaitSignal(other, "the other file's read is asked while the file's read waits")
+    awaitSignal(f.volumeCondition.executorEntered, "the read of the batch's file waits for the batch")
     check(!arrived(same), "the read of the batch's file waits for the batch")
     hold.released.signal()
     awaitSignal(same, "the file's read follows its batch")
@@ -306,13 +323,15 @@ private func operationsWaitForTheirFilesBatch() {
     requestAttributes(f.volume, f.file, other)
     awaitSignal(other, "an operation on another file runs beside the batch")
     let same = DispatchSemaphore(value: 0)
+    f.volumeCondition.drainEntered()
     requestAttributes(f.volume, f.secondFile, same)
+    // The volume's operation queues behind the file's on the serial executor.
     let whole = DispatchSemaphore(value: 0)
-    DispatchQueue.global().async {
-        check(synchronize(f.volume) == nil, "the volume synchronizes")
+    handler(f.volume).synchronize(flags: .wait) { error in
+        check(error == nil, "the volume synchronizes")
         whole.signal()
     }
-    usleep(200_000)
+    awaitSignal(f.volumeCondition.executorEntered, "the file's operation waits for its batch")
     check(!arrived(same) && !arrived(whole), "the file's operation and the volume's wait")
     hold.released.signal()
     awaitSignal(same, "the file's operation follows its batch")
@@ -432,11 +451,13 @@ private func spaceSampleWaitsForATravellingBatch() {
         found.signal()
     }
     awaitSignal(f.gate.lookupArrived, "the lookup is with the server")
-    check(
-        write(f.volume, f.secondFile, Int64(old) + Int64(length), data) == nil,
-        "a write is admitted while the lookup keeps the executor")
+    let timer = holdingNextDelay {
+        check(
+            write(f.volume, f.secondFile, Int64(old) + Int64(length), data) == nil,
+            "a write is admitted while the lookup keeps the executor")
+    }
     // The write's flush timer ends, and its job queues behind the lookup.
-    usleep(50_000)
+    timer.end("the write arms its flush timer")
     hold.released.signal()
     check(
         eventually { settled() == old + UInt64(length) },
@@ -545,6 +566,12 @@ private func cachedCohortObservesEOF() {
     check(
         f.gate.reads[0].count == 1 && f.gate.locked { f.gate.arrivals[0] } == 1,
         "the hit needed no DMA")
+    // The session's failure holds the volume as a lost lane's does
+    // (laneLossHold), and the next read waits out the hold's settle at
+    // admission: the raw clock and the settle's job are held from before the
+    // failure.
+    let clock = RawClock()
+    let settle = holdingDelays(on: executor(f.volume))
     let watch = DispatchSemaphore(value: 0)
     f.lanes[0].failedWatch = watch
     f.disconnectLane(0)
@@ -552,22 +579,33 @@ private func cachedCohortObservesEOF() {
     // no manual watch call, delay or cache miss advances this.
     awaitSignal(watch, "lane zero's watch sees its channel end")
     check(f.lanes[0].sessionFailed && held.object != nil, "the session failed, the held read holds")
+    // The watch event that would retire the controls ends before `watch`.
     check(f.gate.controlRetirements.count == 0, "nothing retired")
+    let answered = DispatchSemaphore(value: 0)
     let reentered = DispatchSemaphore(value: 0)
     let completed = DispatchSemaphore(value: 0)
     let failedReplies = Counter()
-    concurrentRead(f, 0, cached) { result, error in
-        check(result == nil && error != nil, "a read on the failed family fails")
-        failedReplies.add()
-        requestAttributes(f.volume, f.file, expectFailure: true, reentered)
-        awaitSignal(reentered)
-        completed.signal()
+    f.volumeCondition.drainEntered()
+    // Admission holds its caller, as it holds FSKit's thread.
+    let asking = f.volumeCondition.call {
+        concurrentRead(f, 0, cached) { result, error in
+            check(result == nil && error != nil, "a read on the failed family fails")
+            failedReplies.add()
+            answered.signal()
+            requestAttributes(f.volume, f.file, expectFailure: true, reentered)
+            awaitSignal(reentered)
+            completed.signal()
+        }
     }
-    awaitSignal(f.volumeCondition.entered, "the metadata waits for the held lane")
+    asking.awaitWait("the read on the failed family waits at admission")
+    endLaneLossHold(clock, settle, answered, "the read on the failed family")
+    awaitSignal(f.volumeCondition.executorEntered, "the metadata waits for the held lane")
     check(
         f.gate.reads[0].count == 1 && f.gate.locked { f.gate.arrivals[0] } == 1, "no further DMA")
     check(!arrived(finished) && held.object != nil, "the held read is still held")
     check(!arrived(completed), "the failed read's metadata waits")
+    // The failed read's admission, the hold's end and its reply come before
+    // its metadata waits.
     check(f.gate.controlRetirements.count == 0, "nothing retired")
     f.gate.releaseLane(1)
     awaitSignal(finished)
@@ -723,8 +761,9 @@ private func queuedBatch(_ scenario: Int) {
             // A write waits only for a read it overlaps or a file it grows;
             // an empty one does neither.
             awaitSignal(written, "the empty write does not wait for the batch")
+            f.volumeCondition.drainEntered()
             handler(f.volume).close(f.secondFile, context: testContext()) { closed.signal() }
-            awaitSignal(f.volumeCondition.entered, "the close waits for the batch")
+            awaitSignal(f.volumeCondition.executorEntered, "the close waits for the batch")
             check(!arrived(closed), "the close waits")
         } else if scenario == 3 {
             let watch = DispatchSemaphore(value: 0)
@@ -732,9 +771,12 @@ private func queuedBatch(_ scenario: Int) {
             f.disconnectLane(0)
             awaitSignal(watch)
             check(f.lanes[0].sessionFailed, "the primary failed")
+            // The watch event that would retire the controls ends before
+            // `watch`.
             check(f.gate.controlRetirements.count == 0, "nothing retired")
+            f.volumeCondition.drainEntered()
             handler(f.volume).deactivateVolume(options: []) { _ in stopped.signal() }
-            awaitSignal(f.volumeCondition.entered, "the stop waits for the batch")
+            awaitSignal(f.volumeCondition.executorEntered, "the stop waits for the batch")
             check(!arrived(stopped), "the stop waits")
         }
     }
@@ -758,7 +800,16 @@ private func queuedBatch(_ scenario: Int) {
         awaitSignal(requested, "the successor's REQUEST")
         check(f.gate.retryAcks.count == 0, "the successor's REQUEST goes ahead of the retry")
     }
+    // The batch's failure (2) fails a family of two lanes, which holds the
+    // volume (laneLossHold): its members wait out the hold's settle, whose
+    // raw clock and job are held from before the failure.
+    let hold =
+        scenario == 2 ? (clock: RawClock(), settle: holdingDelays(on: executor(f.volume))) : nil
     f.gate.releaseLane(lane)
+    if let hold {
+        endLaneLossHold(hold.clock, hold.settle, completed, "a member of the batch")
+        awaited += 1
+    }
     while awaited < count {
         awaitSignal(completed)
         awaited += 1
@@ -799,6 +850,7 @@ private func queuedBatch(_ scenario: Int) {
         // a rebind.
         let reader = f.lanes[0]
         let retainedVolume = f.volume
+        f.awaitConnectedControlsRetired("the failed family's controls")
         check(reader.sessionFailed && f.gate.controlRetirements.count == 2, "the family failed")
         let caseFormat = reader.fileSystemCaseFormat
         let (descriptor, resumedPeer, configured) = credentialChannel(
@@ -895,12 +947,10 @@ private func publishedCohortBeforeOrdinaryAck(hasMiss: Bool) {
         check(!arrived(completed), "the miss's cohort waits")
     } else {
         // Waiting for the producer's end cannot satisfy this while the READ
-        // is held there. The deadline is shorter than the hold's, so a
-        // failure names this check rather than the hold's.
+        // is held there. The hold's guard outlasts this one, so a failure
+        // names this check rather than the hold's.
         for _ in 0..<count {
-            check(
-                completed.wait(timeout: .now() + 2) == .success,
-                "published cache-only cohort waited for the producer final ACK")
+            awaitSignal(completed, "published cache-only cohort waited for the producer final ACK")
         }
     }
     check(
@@ -1050,9 +1100,11 @@ private func partialSuccessorLeavesEarly() {
     f.gate.waitForArrivals(2, lane: 0)
     for _ in 0..<3 { f.gate.releaseNext(0) }
     f.gate.locked {
-        let deadline = Date(timeIntervalSinceNow: 5)
+        let deadline = Date(timeIntervalSinceNow: TimeInterval(hangGuardSeconds))
         while f.gate.batches[0].count < 2 {
-            check(f.gate.condition.wait(until: deadline), "the successor's batch goes")
+            check(
+                f.gate.condition.wait(until: deadline),
+                "the successor's batch goes (not in \(hangGuardSeconds) seconds)")
         }
     }
     check(f.gate.batchEntries[0].count == 15, "the successor names the other three")
@@ -1062,7 +1114,7 @@ private func partialSuccessorLeavesEarly() {
     let attributed = DispatchSemaphore(value: 0)
     f.volumeCondition.drainEntered()
     requestAttributes(f.volume, f.file, attributed)
-    awaitSignal(f.volumeCondition.entered, "the metadata waits for the lane")
+    awaitSignal(f.volumeCondition.executorEntered, "the metadata waits for the lane")
     check(!arrived(attributed), "the metadata waits")
     f.gate.releaseLane(0)
     for _ in early..<15 { awaitSignal(completed) }
@@ -1150,10 +1202,11 @@ private func burstDispatch(_ scenario: Int) {
     }
     if scenario == 3 { burstRead(f, lone, 4096, trailed) }
     if scenario == 4 { burstRead(f, laneOffset(0, 11 * mib), mib, trailed) }
+    f.volumeCondition.drainEntered()
     release.signal()
     if scenario == 1 { awaitSignal(trailed) }
     if scenario == 2 {
-        awaitSignal(f.volumeCondition.entered, "a later job waits on the burst's reads")
+        awaitSignal(f.volumeCondition.executorEntered, "a later job waits on the burst's reads")
     }
     if scenario >= 3 { awaitSignal(linked) }
     if scenario != 2 { f.awaitPreparation() }
@@ -1271,7 +1324,9 @@ private func stripeCrossingBurst() {
 /// read, whose failure leaves the family whole: lane one delivers both
 /// callbacks before its ACK, the straddle replying with lane zero's error,
 /// and the reads still retire (3). A trailing read behind lane zero's
-/// transaction then shows that lane's end: it is cancelled.
+/// transaction then shows that lane's end: it is cancelled. Lane zero's
+/// failure holds the volume as a lost lane's does (laneLossHold), so the
+/// trailing read waits out the hold's settle first (1 to 3).
 private func verifiedStraddle(_ scenario: Int) {
     fputs("verified-straddle scenario=\(scenario)\n", stderr)
     let f = ConcurrentFixture(secondFile: true)
@@ -1340,15 +1395,17 @@ private func verifiedStraddle(_ scenario: Int) {
         awaitSignal(probed)
         f.volumeCondition.drainEntered()
         requestAttributes(f.volume, f.file, attributed)
-        awaitSignal(f.volumeCondition.entered, "the straddle's file waits for lane zero")
+        awaitSignal(f.volumeCondition.executorEntered, "the straddle's file waits for lane zero")
         check(!arrived(attributed), "the straddle's file waits")
         ackReleased.signal()
         awaitSignal(attributed)
         f.lanes[0].afterBatchPass = nil
     } else if scenario == 3 {
+        let clock = RawClock()
+        let settle = holdingDelays(on: executor(f.volume))
         f.lanes[0].failCompletion = true
         f.gate.releaseLane(0)
-        awaitSignal(trailed)
+        endLaneLossHold(clock, settle, trailed, "the trailing read")
         check(!arrived(straddled), "the straddle waits for lane one")
         // Lane one delivers the straddle's last fragment while its batch is
         // held at its end: the straddle replies with the error lane zero
@@ -1371,9 +1428,11 @@ private func verifiedStraddle(_ scenario: Int) {
             awaitSignal(other)
             check(!arrived(straddled), "the straddle waits for lane zero")
         }
+        let clock = RawClock()
+        let settle = holdingDelays(on: executor(f.volume))
         f.lanes[0].failBatchCompletion = true
         f.gate.releaseLane(0)
-        awaitSignal(trailed)
+        endLaneLossHold(clock, settle, trailed, "the trailing read")
         if scenario == 1 {
             check(!arrived(straddled), "the straddle waits for lane one")
             f.gate.releaseLane(1)
@@ -1428,6 +1487,8 @@ private func batchStartsSuccessorBeforeCopy(_ scenario: Int) {
     // metadata call and then tells the case.
     let laneEnded = DispatchSemaphore(value: 0)
     let cohortRetired = DispatchSemaphore(value: 0)
+    // Signalled as each read that fails has its reply.
+    let failedReply = DispatchSemaphore(value: 0)
     burstRead(f, laneOffset(lane, 12 * payloadBytes), 4096, led)
     f.gate.waitForArrivals(1, lane: lane)
     let replies = Counter()
@@ -1468,6 +1529,7 @@ private func batchStartsSuccessorBeforeCopy(_ scenario: Int) {
                         + "error=\(code(error)) expectedFailure=\(failed)")
                 if !failed { weak.object?.verify(source, offset: offset) }
                 if index < 12 { delivered.signal() }
+                if failed { failedReply.signal() }
                 replies.add()
                 if index == 0 && !failSuccessorStart {
                     // Cohort one's lane ends behind a barrier queued ahead
@@ -1544,6 +1606,13 @@ private func batchStartsSuccessorBeforeCopy(_ scenario: Int) {
     awaitSignal(led)
     f.gate.waitForArrivals(2, lane: lane)
     check(f.gate.batches[lane].count == 1, "cohort one's batch")
+    // The successor's failed start (1, 3) and the primary's end (2) each fail
+    // a family of two lanes, which holds the volume (laneLossHold): the reads
+    // that meet the failure wait out the hold's settle, whose raw clock and
+    // job the case holds from before the failure.
+    var hold =
+        failSuccessorStart
+        ? (clock: RawClock(), settle: holdingDelays(on: executor(f.volume))) : nil
     // Land cohort one's first three groups, each of the first two once the
     // reader delivered the one before it. The reader then hands the
     // successor to the Agent's part, which posts its REQUEST on its own
@@ -1583,16 +1652,21 @@ private func batchStartsSuccessorBeforeCopy(_ scenario: Int) {
             // the independently owned successor, whose cells are still held
             // at the gate.
             awaitSignal(
-                f.volumeCondition.entered, "the callback's metadata waits for the successor")
+                f.volumeCondition.executorEntered,
+                "the callback's metadata waits for the successor")
+            hold = (clock: RawClock(), settle: holdingDelays(on: executor(f.volume)))
             let watch = DispatchSemaphore(value: 0)
             f.lanes[0].failedWatch = watch
             f.disconnectLane(0)
             awaitSignal(watch)
             check(f.lanes[0].sessionFailed, "the primary failed")
+            // The watch event that would retire the controls ends before
+            // `watch`.
             check(f.gate.controlRetirements.count == 0, "nothing retired")
         }
         f.gate.releaseLane(lane)
     }
+    if let hold { endLaneLossHold(hold.clock, hold.settle, failedReply, "a failed read") }
     for _ in 0..<24 { awaitSignal(completed) }
     for _ in 0..<24 { awaitSignal(retired) }
     check(
@@ -1613,6 +1687,7 @@ private func batchStartsSuccessorBeforeCopy(_ scenario: Int) {
     }
     if failSuccessorStart {
         check(f.lanes[lane].sessionFailed, "the failed start failed the family")
+        f.awaitConnectedControlsRetired("the failed family's controls")
         check(f.gate.controlRetirements.count == 2, "both controls retired")
     }
     reader.beforeRequest = nil
@@ -1686,7 +1761,9 @@ private func denseRun(secondFile: Bool, split: Bool) -> ConcurrentFixture {
 
 /// Observe the primary's hint as the Agent would, with the shared
 /// memory mapped before the relay unlinks it. Read these words only
-/// between settled callbacks, with no publisher active.
+/// between settled callbacks, with no publisher active. Each fixture's
+/// scan clock is pinned, so no gap between settled reads reaches an idle
+/// limit and every run of 64 serial reads publishes at its last read.
 private func kernelScanHint(readOnly: Bool) {
     let source = oracleSource().copy()
     source.grow(to: 256 * payloadBytes)
@@ -1735,10 +1812,12 @@ private func kernelScanHint(readOnly: Bool) {
         return String(decoding: bytes, as: UTF8.self)
     }
 
-    let maxScanAttempts = 5
+    func pinScanClock(_ fixture: ConcurrentFixture) {
+        RotorFSVolumePinScanClock(volumeCore(fixture.volume))
+    }
 
-    /// Runs a 64 MiB sequential scan with bounded retries from `startMiB` so
-    /// an occasional >30 ms CI scheduling stall cannot flake a positive check.
+    /// Runs a 64 MiB sequential scan from `startMiB`, which publishes a hint
+    /// that names `expectedName` and follows the scan's last read.
     func publishScan(
         _ fixture: ConcurrentFixture, _ item: FSItem, _ itemSource: Source,
         _ regionHead: UnsafeMutableRawPointer,
@@ -1746,19 +1825,8 @@ private func kernelScanHint(readOnly: Bool) {
         message: String, file: StaticString = #fileID, line: UInt = #line
     ) {
         let expectedOffset = UInt64((startMiB + 64) * payloadBytes)
-        let resetMiB = startMiB == 0 ? 192 : 0
-        for attempt in 0..<maxScanAttempts {
-            if attempt > 0 {
-                settledRead(fixture, item, itemSource, resetMiB * payloadBytes, payloadBytes)
-            }
-            for mib in startMiB..<(startMiB + 64) {
-                settledRead(fixture, item, itemSource, mib * payloadBytes, payloadBytes)
-            }
-            if pathLen(regionHead) == expectedLen && hintName(regionHead) == expectedName
-                && adviceOffset(regionHead) == expectedOffset
-            {
-                return
-            }
+        for mib in startMiB..<(startMiB + 64) {
+            settledRead(fixture, item, itemSource, mib * payloadBytes, payloadBytes)
         }
         check(
             pathLen(regionHead) == expectedLen && hintName(regionHead) == expectedName
@@ -1793,76 +1861,43 @@ private func kernelScanHint(readOnly: Bool) {
     ) { region in
         head = mapRegion(region)
     }
+    pinScanClock(f)
     f.gate.releaseLane(0)
     f.gate.releaseLane(1)
 
-    var initialPublished = false
     let fCore = volumeCore(f.volume)
-    for _ in 0..<maxScanAttempts {
-        for mib in 0..<64 {
-            check(pathLen(head) == 0, "no kernel hint before the full scan")
-            settledRead(f, f.file, source, mib * payloadBytes, payloadBytes)
-            if mib == 0 {
-                check(
-                    RotorFSVolumeScanEngaged(fCore),
-                    "first eligible 1 MiB read engages scan tracking")
-            }
+    for mib in 0..<64 {
+        check(pathLen(head) == 0, "no kernel hint before the full scan")
+        settledRead(f, f.file, source, mib * payloadBytes, payloadBytes)
+        if mib == 0 {
+            check(
+                RotorFSVolumeScanEngaged(fCore),
+                "first eligible 1 MiB read engages scan tracking")
         }
-        if pathLen(head) == 7 {
-            initialPublished = true
-            break
-        }
-        // Reset any partial streak before retrying from offset 0.
-        settledRead(f, f.file, source, 192 * payloadBytes, payloadBytes)
     }
-    check(initialPublished, "initial 64 MiB scan publishes a kernel hint")
+    check(pathLen(head) == 7, "initial 64 MiB scan publishes a kernel hint")
     check(adviceFile(head) == f.file.file.identifier, "hint names the mounted inode")
     check(adviceSize(head) == UInt64(256 * payloadBytes), "hint carries the file size")
     check(adviceOffset(head) == UInt64(64 * payloadBytes), "hint follows demand")
     check(pathLen(head) == 7 && hintName(head) == "fixture", "relative name")
     // Out-of-order clusters inside the active forward window keep the hint
-    // live without withdrawing or re-issuing. Retry from a fresh scan if a
-    // scheduling stall exceeds `ACTIVE_IDLE` (150 ms).
-    var activeWindowLive = false
-    for attempt in 0..<maxScanAttempts {
-        if attempt > 0 {
-            settledRead(f, f.file, source, 192 * payloadBytes, payloadBytes)
-            publishScan(
-                f, f.file, source, head, startMiB: 0, expectedLen: 7, expectedName: "fixture",
-                message: "re-establish hint before active-window retry")
-        }
-        var kept = true
-        for mib in [65, 64, 67, 66] {
-            settledRead(f, f.file, source, mib * payloadBytes, payloadBytes)
-            if adviceOffset(head) != UInt64(64 * payloadBytes) || pathLen(head) != 7 {
-                kept = false
-                break
-            }
-        }
-        if kept {
-            activeWindowLive = true
-            break
-        }
+    // live without withdrawing or re-issuing.
+    for mib in [65, 64, 67, 66] {
+        settledRead(f, f.file, source, mib * payloadBytes, payloadBytes)
+        check(
+            adviceOffset(head) == UInt64(64 * payloadBytes) && pathLen(head) == 7,
+            "active window stays live")
     }
-    check(activeWindowLive, "active window stays live")
     // Jumping far ahead (as to a second extent) withdraws immediately and
     // starts tracking the new run, re-issuing after 64 consecutive clusters.
-    var jumpPublished = false
-    for _ in 0..<maxScanAttempts {
-        settledRead(f, f.file, source, 160 * payloadBytes, payloadBytes)
-        check(pathLen(head) == 0, "a far jump withdraws the prior scan")
-        for mib in 161..<224 {
-            settledRead(f, f.file, source, mib * payloadBytes, payloadBytes)
-        }
-        if adviceOffset(head) == UInt64(224 * payloadBytes) && pathLen(head) == 7 {
-            jumpPublished = true
-            break
-        }
-        publishScan(
-            f, f.file, source, head, startMiB: 0, expectedLen: 7, expectedName: "fixture",
-            message: "re-establish hint before far jump retry")
+    settledRead(f, f.file, source, 160 * payloadBytes, payloadBytes)
+    check(pathLen(head) == 0, "a far jump withdraws the prior scan")
+    for mib in 161..<224 {
+        settledRead(f, f.file, source, mib * payloadBytes, payloadBytes)
     }
-    check(jumpPublished, "new extent re-triggers after 64 MiB")
+    check(
+        adviceOffset(head) == UInt64(224 * payloadBytes) && pathLen(head) == 7,
+        "new extent re-triggers after 64 MiB")
     // A competing read on another file withdraws immediately.
     settledRead(f, f.secondFile, f.secondSource!, 0, 16 * 1024)
     check(pathLen(head) == 0, "a competing file withdraws advice")
@@ -1873,28 +1908,22 @@ private func kernelScanHint(readOnly: Bool) {
         // disengages the tracker when the 64 MiB threshold is reached; with
         // adviceEnable still clear, a subsequent serial 1 MiB read never
         // re-engages tracking.
-        var disengagedOnDisabledIssue = false
-        for _ in 0..<maxScanAttempts {
-            head.storeBytes(of: UInt32(1), toByteOffset: enableOffset, as: UInt32.self)
-            settledRead(f, f.file, source, 0, payloadBytes)
+        settledRead(f, f.file, source, 0, payloadBytes)
+        check(
+            RotorFSVolumeScanEngaged(fCore),
+            "first serial 1 MiB read engages tracking while adviceEnable is set")
+        head.storeBytes(of: UInt32(0), toByteOffset: enableOffset, as: UInt32.self)
+        for mib in 1..<64 {
             check(
                 RotorFSVolumeScanEngaged(fCore),
-                "first serial 1 MiB read engages tracking while adviceEnable is set")
-            head.storeBytes(of: UInt32(0), toByteOffset: enableOffset, as: UInt32.self)
-            for mib in 1..<64 {
-                settledRead(f, f.file, source, mib * payloadBytes, payloadBytes)
-                check(
-                    pathLen(head) == 0,
-                    "no hint publishes after adviceEnable is cleared mid-scan")
-            }
-            if !RotorFSVolumeScanEngaged(fCore) {
-                disengagedOnDisabledIssue = true
-                break
-            }
-            settledRead(f, f.secondFile, f.secondSource!, 0, 16 * 1024)
+                "tracking stays engaged until the 64 MiB threshold")
+            settledRead(f, f.file, source, mib * payloadBytes, payloadBytes)
+            check(
+                pathLen(head) == 0,
+                "no hint publishes after adviceEnable is cleared mid-scan")
         }
         check(
-            disengagedOnDisabledIssue,
+            !RotorFSVolumeScanEngaged(fCore),
             "reaching 64 MiB with adviceEnable cleared disengages scan tracking")
         settledRead(f, f.file, source, 64 * payloadBytes, payloadBytes)
         check(
@@ -1948,6 +1977,7 @@ private func kernelScanHint(readOnly: Bool) {
                 region in
                 h2 = mapRegion(region)
             }
+            pinScanClock(f2)
             f2.gate.releaseLane(0)
             f2.gate.releaseLane(1)
             publishScan(
@@ -1960,6 +1990,11 @@ private func kernelScanHint(readOnly: Bool) {
             } else {
                 // Read past the cached scan + read-ahead window on lane 1 so the
                 // request hits the failing transport and triggers hold_for_lane_loss.
+                // The raw clock holds from before the failure, so the hold
+                // lasts until the case moves the clock past its settle, and
+                // the settle's job waits for the case to queue it.
+                let clock = RawClock()
+                let settle = holdingDelays(on: executor(f2.volume))
                 f2.lanes[1].failCompletion = true
                 let failed = DispatchSemaphore(value: 0)
                 let buf = output(4096)
@@ -1968,10 +2003,13 @@ private func kernelScanHint(readOnly: Bool) {
                     check(error != nil, "lane-loss read fails once settle expires")
                     failed.signal()
                 }
-                check(
-                    eventually { pathLen(h2) == 0 },
-                    "lane loss withdraws active advice")
+                awaitSignal(settle.kept, "lane loss holds the volume and schedules its settle")
+                check(pathLen(h2) == 0, "lane loss withdraws active advice")
+                check(!arrived(failed), "the lane-loss read waits out the hold")
+                clock.advance(by: laneLossSettle)
+                settle.end()
                 awaitSignal(failed)
+                clock.release()
             }
             f2.retire()
         }
@@ -2305,6 +2343,7 @@ private func kernelScanHint(readOnly: Bool) {
             region in
             rHead = mapRegion(region)
         }
+        pinScanClock(fResume)
         fResume.gate.releaseLane(0)
         fResume.gate.releaseLane(1)
 
@@ -2436,10 +2475,10 @@ private func kernelScanHint(readOnly: Bool) {
             "hint is live and scan tracker is engaged on pre-drop region before disconnect")
         fResume.disconnectCurrentPrimary()
         check(
-            eventually(10) { fResume.lanes[0].sessionFailed },
+            eventually { fResume.lanes[0].sessionFailed },
             "unsolicited primary disconnect fails session without handover")
         check(
-            eventually(10) { pathLen(dropped) == 0 },
+            eventually { pathLen(dropped) == 0 },
             "unsolicited disconnect withdraws active hint on pre-drop region")
         check(
             RotorFSVolumeScanEngaged(rCore),
@@ -2452,19 +2491,11 @@ private func kernelScanHint(readOnly: Bool) {
             !RotorFSVolumeScanEngaged(rCore),
             "Kind::Resume disengages scan tracker via core.cancel_advice(None)")
         check(pathLen(rHead) == 0, "Kind::Resume clears scan state before binding new region")
-        var postResumePublished = false
-        for _ in 0..<maxScanAttempts {
-            for mib in 0..<64 {
-                check(pathLen(rHead) == 0, "no stale scan hint before fresh 64 MiB run")
-                settledRead(fResume, fResume.file, source, mib * payloadBytes, payloadBytes)
-            }
-            if pathLen(rHead) == 7 {
-                postResumePublished = true
-                break
-            }
-            settledRead(fResume, fResume.file, source, 192 * payloadBytes, payloadBytes)
+        for mib in 0..<64 {
+            check(pathLen(rHead) == 0, "no stale scan hint before fresh 64 MiB run")
+            settledRead(fResume, fResume.file, source, mib * payloadBytes, payloadBytes)
         }
-        check(postResumePublished, "fresh 64 MiB run after Kind::Resume publishes hint")
+        check(pathLen(rHead) == 7, "fresh 64 MiB run after Kind::Resume publishes hint")
         fResume.retire()
     }
 }
@@ -2541,7 +2572,11 @@ private func holdFirstOrdinaryAck(
     lane.afterOrdinaryPass = {
         if held.exchange(true, ordering: .sequentiallyConsistent) { return }
         entered.signal()
-        awaitSignal(released, "the case releases the first READ's end")
+        // Twice the hang guard: a case's own wait behind the hold fails
+        // first, and names what it waited for.
+        check(
+            released.wait(timeout: .now() + .seconds(2 * hangGuardSeconds)) == .success,
+            "the case releases the first READ's end (not in \(2 * hangGuardSeconds) seconds)")
     }
 }
 
@@ -2841,6 +2876,8 @@ private func cachedCohortCopiesABankRun() {
 /// lane's worker and nothing else. The next read's admission finds it with
 /// every lane's monitor held, lets the auxiliary lane's go, and fails the
 /// whole family, whose cleanup invalidates that lane under its own monitor.
+/// The failure of a family of two lanes holds the volume (laneLossHold), so
+/// the next read waits out the hold's settle and then meets the failure.
 private func failedReadAheadFailsTheNextRead() {
     fputs("failed-read-ahead-admission\n", stderr)
     let f = denseRun(secondFile: false, split: false)
@@ -2857,6 +2894,11 @@ private func failedReadAheadFailsTheNextRead() {
     // The leader's fill chained lane zero's read-ahead; its transfer fails.
     gate.waitForArrivals(arrivals + 2, lane: 0)
     check(gate.reads[0].count == reads + 2, "the chained read-ahead")
+    // The raw clock holds from before the failure, so the hold lasts until
+    // the case moves the clock past its settle, and the settle's job waits
+    // for the case to queue it.
+    let clock = RawClock()
+    let settle = holdingDelays(on: executor(f.volume))
     f.lanes[0].failCompletion = true
     gate.releaseNext(0)
     f.settle()
@@ -2872,7 +2914,7 @@ private func failedReadAheadFailsTheNextRead() {
         check(result == nil && error != nil, "the next read fails")
         failed.signal()
     }
-    awaitSignal(failed)
+    endLaneLossHold(clock, settle, failed, "the next read")
     check(f.lanes[0].sessionFailed, "the family failed")
     f.retire()
 }
@@ -2888,6 +2930,11 @@ private func failedReadAheadFailsTheNextRead() {
 private func laneLossHold(resume: Bool) {
     let f = ConcurrentFixture()
     let reader = f.lanes[0]
+    // The raw clock holds from before the failure, so the hold lasts until
+    // the case moves the clock past its settle, and the settle's job waits
+    // for the case to queue it.
+    let clock = RawClock()
+    let settle = holdingDelays(on: executor(f.volume))
     f.lanes[1].failCompletion = true
     let outcomes = Mutex<[Int: Int]>([:])
     let first = output(4096)
@@ -2899,35 +2946,43 @@ private func laneLossHold(resume: Bool) {
     f.gate.waitForArrivals(1, lane: 1)
     let executor = f.holdExecutor()
     f.gate.releaseLane(1)
-    for _ in 0..<200 where !reader.sessionFailed { usleep(5000) }
-    check(reader.sessionFailed, "the family failed")
-    check(
-        firstAnswered.wait(timeout: .now() + 0.3) == .timedOut,
-        "the read that met the failure waits")
+    // The session fails as the family's last read retires, and its cleanup
+    // stops the control watch, so no watch event is sure to report it: the
+    // case reads the session's state.
+    check(eventually { reader.sessionFailed }, "the family failed")
+    awaitSignal(settle.kept, "the failure holds the volume and schedules its settle")
+    // The read that met the failure joined the hold's reads before its
+    // retirement failed the session. Without a resume, a read answered EIO
+    // at once ends the same way; the resumed case, which answers the kept
+    // read from the new session, tells the two apart.
+    check(!arrived(firstAnswered), "the read that met the failure waits")
     let second = output(4096)
     let secondAnswered = DispatchSemaphore(value: 0)
     // Admission holds its caller, as it holds FSKit's thread.
-    DispatchQueue.global().async {
+    let asking = f.volumeCondition.call {
         concurrentRead(f, 0, second) { result, error in
             outcomes.withLock { $0[1] = result == nil ? code(error) : 0 }
             secondAnswered.signal()
         }
     }
-    check(
-        secondAnswered.wait(timeout: .now() + 0.3) == .timedOut,
-        "a read asked for during the hold waits")
+    asking.awaitWait("a read asked for during the hold waits at admission")
+    check(!arrived(secondAnswered), "a read asked for during the hold waits")
+    clock.advance(by: laneLossSettle)
     guard resume else {
+        settle.end()
         executor.signal()
         awaitSignal(firstAnswered, "the settle ends the hold")
         awaitSignal(secondAnswered, "the settle ends the hold")
         check(
             outcomes.withLock { $0 == [0: Int(EIO), 1: Int(EIO)] },
             "with the session still failed both reads meet it")
+        clock.release()
         f.retire()
         return
     }
     // The resumed reads leave on lane zero's queue pair.
     let (peer, peerDone, channel) = rebindOverRDMA(f)
+    settle.end()
     executor.signal()
     f.gate.waitForArrivals(1, lane: 0)
     f.gate.releaseLane(0)
@@ -2945,6 +3000,7 @@ private func laneLossHold(resume: Bool) {
     reader.failedWatch = nil
     awaitSignal(peerDone)
     _ = Darwin.close(peer)
+    clock.release()
     f.retire()
     channel.finish()
 }

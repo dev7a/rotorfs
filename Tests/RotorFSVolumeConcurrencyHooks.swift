@@ -2,16 +2,19 @@ import Darwin
 import Dispatch
 import Foundation
 import ObjectiveC
+import RotorFSCore
 import Synchronization
 
-// This executable's close, recv, dispatch_sync_f, dispatch_queue_create,
-// dispatch_source_create and dispatch_source_set_event_handler_f, which the
+// This executable's close, recv, dispatch_sync_f, dispatch_after_f,
+// dispatch_queue_create, dispatch_source_create,
+// dispatch_source_set_event_handler_f and clock_gettime_nsec_np, which the
 // static linker binds its own calls to, the extension's and the Rust core's
 // included; every other image keeps the system's. Its dispatch_queue_create
 // also records each volume's serial executor (RotorFSVolumeStateHooks.swift). Each fault matches its
 // exact descriptor once, so a cancellation or a reused descriptor cannot
 // meet a later socket, and the production reader, its control channel and
-// its worker stay in the path.
+// its worker stay in the path. A case may hold delayed jobs in place of
+// their timers, and the raw monotonic clock the Rust core reads.
 
 /// A descriptor one hook matches exactly once, -1 for none.
 final class DescriptorSlot: Sendable {
@@ -44,9 +47,36 @@ final class HookAction<Argument>: Sendable {
 
 // MARK: - close and recv
 
-/// The control channels of a fixture's two lanes, as their readers hold
-/// them; each one's close is a control retirement.
-let borrowedControls = [DescriptorSlot(), DescriptorSlot()]
+/// A lane's control channels, as its readers hold them. Each control a case
+/// arms stays armed until its close, which is its retirement, so a control
+/// armed in place of one still open leaves that one armed too: a failed
+/// session's cleanup may close the old control after the case armed the
+/// new one. A retirement ends once `controlRetirement` has observed it.
+final class ControlSlot: Sendable {
+    /// The armed controls whose retirement has not ended, oldest first.
+    private let open = Mutex<[Int32]>([])
+    /// Signalled as each retirement ends.
+    let retired = DispatchSemaphore(value: 0)
+
+    func arm(_ descriptor: Int32) { open.withLock { $0.append(descriptor) } }
+
+    /// The newest armed control, -1 for none.
+    var armed: Int32 { open.withLock { $0.last ?? -1 } }
+
+    /// The armed controls whose retirement has not ended.
+    var unretired: [Int32] { open.withLock { $0 } }
+
+    /// Retires `descriptor` if it is armed: runs `observe`, then disarms it.
+    fileprivate func retire(_ descriptor: Int32, _ observe: () -> Void) {
+        guard descriptor >= 0, open.withLock({ $0.contains(descriptor) }) else { return }
+        observe()
+        open.withLock { open in open.removeAll { $0 == descriptor } }
+        retired.signal()
+    }
+}
+
+/// The control channels of a fixture's two lanes.
+let borrowedControls = [ControlSlot(), ControlSlot()]
 let controlRetirement = HookAction<Void>()
 /// The reader's end of a metadata sibling's channel; its close is the
 /// sibling's retirement.
@@ -61,7 +91,7 @@ private let systemClose = systemFunction("close", as: CloseFunction.self)
 @_cdecl("close")
 func rotorFSConcurrencyClose(_ descriptor: Int32) -> Int32 {
     brokerClosed(descriptor)
-    for slot in borrowedControls where slot.take(descriptor) { controlRetirement.run(()) }
+    for slot in borrowedControls { slot.retire(descriptor) { controlRetirement.run(()) } }
     if metadataControl.take(descriptor) { metadataControlRetirement.run(()) }
     return systemClose(descriptor)
 }
@@ -135,6 +165,199 @@ func rotorFSConcurrencyDispatchSync(
         joinSignal.withLock { $0 }?.signal()
     }
     systemSync(queue, context, work)
+}
+
+// MARK: - dispatch_after_f
+
+private typealias DispatchAfterFunction =
+    @convention(c) (
+        UInt64, UnsafeMutableRawPointer, UnsafeMutableRawPointer?, ConcurrencyDispatchFunction
+    ) -> Void
+private let systemDispatchAfter = systemFunction(
+    "dispatch_after_f", as: DispatchAfterFunction.self)
+private typealias DispatchAsyncFunction =
+    @convention(c) (
+        UnsafeMutableRawPointer, UnsafeMutableRawPointer?, ConcurrencyDispatchFunction
+    ) -> Void
+private let systemDispatchAsync = systemFunction(
+    "dispatch_async_f", as: DispatchAsyncFunction.self)
+
+/// A delayed job the case holds in place of its timer, and queues when the
+/// case ends that timer.
+final class HeldDelay: @unchecked Sendable {
+    // Set on the thread that holds the delay, before `holdingNextDelay`
+    // returns it.
+    fileprivate var queue: UnsafeMutableRawPointer?
+    fileprivate var context: UnsafeMutableRawPointer?
+    fileprivate var work: ConcurrencyDispatchFunction?
+
+    /// Queues the held job onto its queue, as its timer would once it ended.
+    func end(_ what: String, file: StaticString = #fileID, line: UInt = #line) {
+        guard let queue, let work else {
+            fail("\(what): no delayed job was held", file: file, line: line)
+        }
+        systemDispatchAsync(queue, context, work)
+    }
+}
+
+/// The delay this thread holds the next delayed job in, unretained.
+private let holdingKey: pthread_key_t = {
+    var key = pthread_key_t()
+    precondition(pthread_key_create(&key, nil) == 0)
+    return key
+}()
+
+/// Runs `body`, holding the first delayed job it schedules on this thread
+/// for the case to end.
+func holdingNextDelay(_ body: () -> Void) -> HeldDelay {
+    let held = HeldDelay()
+    withExtendedLifetime(held) {
+        pthread_setspecific(holdingKey, Unmanaged.passUnretained(held).toOpaque())
+        body()
+        pthread_setspecific(holdingKey, nil)
+    }
+    return held
+}
+
+/// The delayed jobs one queue is given while a case holds them, from any
+/// thread, in place of their timers: a signal as each is kept, and each
+/// queued onto the queue once the case ends their timers.
+final class HeldDelays: @unchecked Sendable {
+    let queue: UnsafeMutableRawPointer
+    /// Signalled as each delayed job is kept.
+    let kept = DispatchSemaphore(value: 0)
+    /// The queue, which the jobs kept still run on.
+    private let target: DispatchQueue
+    /// Each kept job's context and function, by address, oldest first, and
+    /// whether the hold ended, after which a job given by a thread that
+    /// found the hold before it ended keeps its time.
+    private let jobs = Mutex<(ended: Bool, kept: [(context: UInt, work: UInt)])>((false, []))
+
+    fileprivate init(_ queue: DispatchQueue) {
+        self.queue = Unmanaged.passUnretained(queue).toOpaque()
+        target = queue
+    }
+
+    fileprivate func keep(
+        _ when: UInt64, _ context: UnsafeMutableRawPointer?, _ work: ConcurrencyDispatchFunction
+    ) {
+        let job = (
+            context: UInt(bitPattern: context), work: UInt(bitPattern: unsafeBitCast(work, to: UnsafeRawPointer.self))
+        )
+        let keeps = jobs.withLock { jobs in
+            if !jobs.ended { jobs.kept.append(job) }
+            return !jobs.ended
+        }
+        guard keeps else {
+            systemDispatchAfter(when, queue, context, work)
+            return
+        }
+        kept.signal()
+    }
+
+    /// Stops holding the queue's delayed jobs, and queues each one kept onto
+    /// the queue, oldest first, as its timer would once it ended.
+    func end() {
+        delayHold.withLock { if $0 === self { $0 = nil } }
+        let kept = jobs.withLock { jobs in
+            jobs.ended = true
+            defer { jobs.kept.removeAll() }
+            return jobs.kept
+        }
+        for job in kept {
+            systemDispatchAsync(
+                queue, UnsafeMutableRawPointer(bitPattern: job.context),
+                unsafeBitCast(UnsafeRawPointer(bitPattern: job.work)!, to: ConcurrencyDispatchFunction.self))
+        }
+    }
+}
+
+private let delayHold = Mutex<HeldDelays?>(nil)
+
+/// Holds the delayed jobs `queue` is given, from any thread, until the
+/// case ends the hold.
+func holdingDelays(on queue: DispatchQueue) -> HeldDelays {
+    let held = HeldDelays(queue)
+    delayHold.withLock { $0 = held }
+    return held
+}
+
+/// dispatch_after_f(3). A thread holding its next delayed job hands it to
+/// the case (`holdingNextDelay`), as does a queue whose delayed jobs a case
+/// holds (`holdingDelays`); every other delayed job keeps its time.
+@_cdecl("dispatch_after_f")
+func rotorFSConcurrencyDispatchAfter(
+    _ when: UInt64, _ queue: UnsafeMutableRawPointer, _ context: UnsafeMutableRawPointer?,
+    _ work: ConcurrencyDispatchFunction
+) {
+    if let slot = pthread_getspecific(holdingKey) {
+        pthread_setspecific(holdingKey, nil)
+        let held = Unmanaged<HeldDelay>.fromOpaque(slot).takeUnretainedValue()
+        held.queue = queue
+        held.context = context
+        held.work = work
+        return
+    }
+    if let held = delayHold.withLock({ $0 }), held.queue == queue {
+        held.keep(when, context, work)
+        return
+    }
+    systemDispatchAfter(when, queue, context, work)
+}
+
+// MARK: - clock_gettime_nsec_np
+
+private typealias ClockFunction = @convention(c) (clockid_t) -> UInt64
+private let systemClock = systemFunction("clock_gettime_nsec_np", as: ClockFunction.self)
+/// The raw monotonic time a case holds, 0 while none does.
+private let heldRawTime = Atomic<UInt64>(0)
+/// The lead the last hold left: how far the raw clock reads ahead of the
+/// system's once a case let it run again, so it goes on from the time the
+/// case held, at the system's pace.
+private let rawTimeAhead = Atomic<UInt64>(0)
+
+/// clock_gettime_nsec_np(3), whose CLOCK_MONOTONIC_RAW, the clock the Rust
+/// core times a lost lane's settle on, reads the time a case holds
+/// (`RawClock`), or else the system's plus the lead the last hold left;
+/// every other clock reads as the system's. It loads the held time before
+/// it reads the system's, so a read that finds a hold released also finds
+/// that hold's lead, and a system time no earlier than the release read.
+@_cdecl("clock_gettime_nsec_np")
+func rotorFSConcurrencyClock(_ clock: clockid_t) -> UInt64 {
+    guard clock == CLOCK_MONOTONIC_RAW else { return systemClock(clock) }
+    let held = heldRawTime.load(ordering: .sequentiallyConsistent)
+    if held != 0 { return held }
+    return systemClock(clock) + rawTimeAhead.load(ordering: .sequentiallyConsistent)
+}
+
+/// How long a two-lane session that failed holds its volume while the link
+/// watcher may not have spoken yet, in nanoseconds of the raw clock.
+let laneLossSettle = UInt64(RotorFSLaneLossSettleMilliseconds) * 1_000_000
+
+/// The raw monotonic clock, held for a case at the time it began holding
+/// it: it moves only as the case moves it, until the case lets it run
+/// again, on from the time it held at the system's pace.
+final class RawClock {
+    private(set) var now: UInt64
+
+    init() {
+        now = rotorFSConcurrencyClock(CLOCK_MONOTONIC_RAW)
+        heldRawTime.store(now, ordering: .sequentiallyConsistent)
+    }
+
+    /// Moves the clock on by `nanoseconds`.
+    func advance(by nanoseconds: UInt64) {
+        now += nanoseconds
+        heldRawTime.store(now, ordering: .sequentiallyConsistent)
+    }
+
+    /// Lets the clock run again from the time it held, never reading
+    /// earlier, at the system's pace with no stretch where it stands still.
+    func release() {
+        let system = systemClock(CLOCK_MONOTONIC_RAW)
+        rawTimeAhead.store(now > system ? now - system : 0, ordering: .sequentiallyConsistent)
+        heldRawTime.store(0, ordering: .sequentiallyConsistent)
+    }
 }
 
 // MARK: - The reader core's queues
