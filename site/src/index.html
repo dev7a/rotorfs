@@ -30,7 +30,9 @@
 <!-- The drawing and the tour share one stage. With JavaScript, enough room and no Reduce Motion,
      site.js pins the stage while the page scrolls: the view follows the cables onto the board of the Mac
      that opens the folder, which becomes the screenshot of the app's window, and then moves from stop to
-     stop on it. Otherwise everything here is an ordinary drawing, list and pair of screenshots. -->
+     stop on it, while the scroll plays frames of the map on the canvas over the screenshot (turn-dark and
+     turn-light, from 001.avif: frame 0 is the screenshot itself). Otherwise everything here is an ordinary drawing, list and pair
+     of screenshots. -->
 <div class="see">
   <div class="see-pin">
     <div class="see-art" id="hero-art">
@@ -60,9 +62,10 @@
           <figure class="shot see-shot">
             <picture>
               <source media="(prefers-color-scheme: light)" srcset="assets/shots/tour-macs-light.png">
-              <img src="assets/shots/tour-macs-dark.png" width="1640" height="1163" loading="lazy" alt="RotorFS’s Connections view on a Mac Studio, seen from the back. A second Mac Studio sits on top of it, joined by two cables, and a third cable runs to a MacBook Pro. The sidebar lists the folders this Mac shares, Documents, Downloads and hub, its six Thunderbolt ports and the two other computers. The panel for the upper Mac Studio lists the four folders it shares, with Downloads open read and write, and both cables to it are lit, carrying about 8.6 GB/s each way.">
+              <img src="assets/shots/tour-macs-dark.png" width="1640" height="1163" loading="lazy" alt="RotorFS’s Connections view on a Mac Studio. A second Mac Studio sits on top of it, and a cable runs from the lower one to a MacBook Pro. Under the name of the upper Mac Studio, the rates show about 9 GB/s each way. The sidebar lists the folders this Mac shares, Documents, Downloads and hub, its six Thunderbolt ports and the two other computers.">
             </picture>
-            <figcaption>The Connections view on a Mac Studio. It shows every Mac RotorFS knows and the cables between them, with the folders and ports of this Mac in the sidebar. Click a Mac to see the folders it shares.</figcaption>
+            <canvas class="see-turn" data-frames="85" data-opened="24" data-dark="assets/shots/turn-dark/" data-light="assets/shots/turn-light/" aria-hidden="true"></canvas>
+            <figcaption>The Connections view on a Mac Studio. It shows the Mac computers RotorFS knows and how they connect, with the folders and ports of this Mac in the sidebar. Click a Mac to see the folders it shares.</figcaption>
           </figure>
           <figure class="shot see-shot">
             <picture>
