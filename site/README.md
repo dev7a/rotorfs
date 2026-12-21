@@ -61,14 +61,16 @@ site/
     404.html            the page GitHub Pages serves for a missing path
     styles.css          every style; dark by default, light under prefers-color-scheme
     site.js             the home page's motion: the dive into the Connections view, the
-                        race, the routes and the pairing codes, and the Pause
-                        button
+                        tour and its map, the race, the routes and the pairing
+                        codes, and the Pause button
     assets/
       fonts/            Geist, Geist Mono and Instrument Serif (latin), with their licences
       icon-*.png        the app icon, from App/AppIcon.icon
       og.png            the 1200 × 630 link preview image
       shots/tour-*.png  the screenshots of the Connections view and Monitoring for the
                         home page's tour
+      shots/turn-*/     frames of the Connections view that the tour plays as the
+                        page scrolls, one folder for each color scheme
   dist/                 the built site (not committed)
 ```
 
@@ -79,7 +81,7 @@ paints its classes as a blueprint, in dark and light mode, and plays its loop,
 in which the second cable plugs in. The guide's screenshots come from
 `docs/images`, where the README shows the same screenshots. The home page's
 tour has screenshots of its own, `assets/shots/tour-*.png`, taken on the Mac
-Studio with M3 Ultra.
+Studio with M3 Ultra, and frames of the same window in `assets/shots/turn-*`.
 
 The README can't use the page's styles, so it shows the hero from copies of
 its own, `docs/images/lab-blueprint-dark.svg` and `lab-blueprint-light.svg`.
@@ -103,6 +105,20 @@ alt texts and captions, and the pairing scene. The labels, alt texts and
 captions also name the Mac the screenshots were taken on. After new
 screenshots, measure `WIN` and the boxes in `site.js` again, and check each of
 those texts.
+
+The tour's map is a canvas over the Connections screenshot. As the page
+scrolls, it draws frames of the app's window from `assets/shots/turn-dark/` or
+`turn-light/`: the panel of the other Mac Studio opens, then closes as it
+opened, backwards, and the view turns to the cables at the back. The canvas in `index.html` gives the number of
+frames (`data-frames`) and the frame with the panel open (`data-opened`). The
+first frame is the Connections screenshot itself, so each folder starts at
+`001.avif`. The frames up to `data-opened` open the panel, and the rest turn
+the view from the screenshot's to the one at the back, the last. Each frame is
+the window alone, `WIN`'s size, opaque over the page's panel color, as AVIF.
+The Share and Pair boxes are measured on the screenshot, the Open box on
+the frame with the panel open and the Watch box on the last; `PARTS` in
+`site.js` says which frame each stop holds. `check.py` fails if a frame is
+missing or the wrong size.
 
 The icons come from the app icon. To make them again after it changes:
 

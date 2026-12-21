@@ -26,6 +26,10 @@ Exits 1 with one line per problem unless all of these hold:
   animate nothing themselves.
 - The pulses on the drawings follow their lit paths, and the place where site.js lands the screenshot
   of the app's window (SCREEN) is DIVE_FACE in site/hero.py.
+- The tour's map has every frame the home page's canvas names after the first, which is the screenshot
+  under it: AVIF images from 001.avif to one less than data-frames in each of its two folders, which
+  differ, at the URLs site.js forms, complete and all the size of the window in that screenshot (WIN in
+  site.js). data-opened is a frame between the first and the last.
 - The README's drawings, docs/images/lab-blueprint-dark.svg and lab-blueprint-light.svg, are the home page's hero
   as build.py's readme_drawing() makes it now; site/tools/readme_lab.py writes them again.
 Standard library only.
@@ -312,6 +316,67 @@ def check_readme_drawings():
             problem(f"{path.relative_to(REPO)} isn't the home page's hero: run python3 site/tools/readme_lab.py")
 
 
+def avif_size(path):
+    """The image's size: the largest of its items, since an encoder may store it as a grid of tiles. None if
+    the file isn't AVIF or ends before its image data does."""
+    data = path.read_bytes()
+    if data[4:12] != b"ftypavif":
+        return None
+    at, kinds = 0, set()
+    while at + 8 <= len(data):
+        size, kind = struct.unpack_from(">I4s", data, at)
+        if size == 1 and at + 16 <= len(data):
+            size = struct.unpack_from(">Q", data, at + 8)[0]
+        elif size == 0:
+            size = len(data) - at
+        if size < 8:
+            return None
+        kinds.add(kind)
+        at += size
+    if at != len(data) or b"mdat" not in kinds:
+        return None
+    sizes = [struct.unpack_from(">II", data, m.start() + 8) for m in re.finditer(b"ispe", data[:8192])
+             if m.start() + 16 <= len(data)]
+    if not sizes:
+        return None
+    return max(sizes, key=lambda size: size[0] * size[1])
+
+
+def check_turn():
+    """The canvas over the tour's screenshot draws frames of the map: they all have to be there, at its size."""
+    page = (DIST / "index.html").read_text(encoding="utf-8")
+    tag = re.search(r"<canvas class=\"see-turn\"[^>]*>", page)
+    win = re.search(r"var WIN = \[(\d+), (\d+), (\d+), (\d+)\];", (DIST / "site.js").read_text(encoding="utf-8"))
+    if not tag or not win:
+        problem("index.html has no canvas.see-turn, or site.js no WIN")
+        return
+    attrs = dict(re.findall(r'(data-[a-z]+)="([^"]*)"', tag.group(0)))
+    numbers = [attrs.get(name, "") for name in ("data-frames", "data-opened")]
+    if not all(re.fullmatch(r"\d+", number) for number in numbers):
+        problem("canvas.see-turn: data-frames and data-opened have to be whole numbers")
+        return
+    count, opened = map(int, numbers)
+    if not 0 < opened < count - 1:
+        problem(f"canvas.see-turn: data-opened {opened} has to be a frame between the first and the last of its {count}")
+    if attrs.get("data-dark") == attrs.get("data-light"):
+        problem("canvas.see-turn: data-dark and data-light have to name different folders")
+    size = (int(win.group(3)), int(win.group(4)))
+    for theme in ("data-dark", "data-light"):
+        base = attrs.get(theme, "")
+        if not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)+", base):
+            problem(f"canvas.see-turn: {theme} has to be a folder in dist, as a plain path that ends in /, "
+                    "since site.js adds the file's name to it")
+            continue
+        folder = DIST / base
+        names = sorted(path.name for path in folder.glob("*")) if folder.is_dir() else []
+        if names != [f"{i:03d}.avif" for i in range(1, count)]:
+            problem(f"canvas.see-turn: {base} should hold 001.avif to {count - 1:03d}.avif and nothing else")
+            continue
+        for name in names:
+            if avif_size(DIST / (base + name)) != size:
+                problem(f"{base}{name} isn't a {size[0]} × {size[1]} AVIF image")
+
+
 def png_size(path):
     data = path.read_bytes()[:24]
     if data[:8] != b"\x89PNG\r\n\x1a\n":
@@ -337,6 +402,7 @@ def main():
                 if re.search(r"https?://|[\"'`]//", script):
                     problem(f"{name} has an absolute or protocol-relative URL")
     check_hero()
+    check_turn()
     check_readme_drawings()
 
     for image in sorted(i for i in og_images if i):
