@@ -45,9 +45,10 @@ invitation under `Other computers`.
    so the same Mac keeps the same card whether it is reached through a pairing
    record, a discovery row, or a saved connection under a revoked epoch. Two
    revoked epochs of one Mac do not make two cards.
-2. **A connection is Connected or Not Connected, never a switch.** RotorFS
-   mounts a volume but never unmounts one, so a folder row's trailing control
-   is a verb such as Connect, Reconnect or Show in Finder, never a switch.
+2. **A connection is Connected or Not Connected, never a switch.** The app
+   and the Agent mount a volume but never unmount one, so a folder row's
+   trailing control is a verb such as Connect, Reconnect or Show in Finder,
+   never a switch.
    While its volume is mounted, the row's menu states
    `Eject in Finder to disconnect` where a Stop would otherwise be listed.
    Only a folder this Mac shares carries a switch, because starting and
@@ -1430,7 +1431,9 @@ dropped row whose volume is still in Finder, or may still be, keeps
 volume RotorFS could not prove absent is exactly the one the reader has to go
 and look for.
 
-**The eject statement.** RotorFS never unmounts a volume. A mounted row's
+**The eject statement.** The app and the Agent never unmount a volume: the
+user ejects it in Finder, or with `rotorfs eject`, which the
+[command-line tool](COMMAND_LINE_TOOL.md#eject) describes. A mounted row's
 context menu opens with the inert line `Eject in Finder to disconnect` where a
 Stop would otherwise be listed, and a row whose volume may still be there
 states `If the volume is still in Finder, eject it`. Reconnect does not change
@@ -1630,11 +1633,12 @@ not repeat it. A volume RotorFS could not read keeps the ordinary sentence, and
 a pairing that is gone keeps the pairing's sentence, which names the way back. The
 write warning follows both lines on a read-write volume.
 
-RotorFS never unmounts. The Agent reads the mount table once, when the restart
+The Agent never unmounts. It reads the mount table once, when the restart
 adopts the volume or when a session ends without saying where its volume
-stands, and the user's eject in Finder is the only way a volume leaves. A
-session that found the connection held by another has mounted nothing, so its
-end is answered with a wait (RFS-423) rather than a read.
+stands, and the user's eject, in Finder or with `rotorfs eject`, is the only
+way a volume leaves. A session that found the connection held by another has
+mounted nothing, so its end is answered with a wait (RFS-423) rather than a
+read.
 
 **When the pairing is gone.** Every verb one of these rows could offer needs an
 active pairing: a revoked epoch's card offers none, and the Agent refuses the
@@ -3824,7 +3828,9 @@ tooltip (`Copy report RFS-nnn`). A sentence that states a condition or the
 reason a button is disabled carries no chip, though it may have a code: the
 line under the name of a Mac, the reason under `Pair…`, a tooltip, a setup item
 that is simply not done yet. A row's menu and an alert keep `Copy Report` as a
-command, and a notification carries the sentence alone.
+command, and a notification carries the sentence alone. The `rotorfs` command
+writes a sentence on standard error with its code after it, in parentheses:
+`rotorfs: <sentence> (RFS-nnn)`.
 
 Codes are permanent and are never reassigned: a code leaves the table with its
 sentence, and its number joins [Reserved report codes](#reserved-report-codes).
@@ -4277,13 +4283,16 @@ own: VoiceOver reads its four cells, Folder, Mac, Access and Link.
 | `App/UI/RotorFSUIModels.swift` | the whole presentation model, on Foundation and UniformTypeIdentifiers alone: the Mac family a model code names, cards, rows, the checklist and its items' purposes, the sheet states, the alert states, `RotorFSMacRoute` — the link a Mac is named under, the folders it carries and the lesser-link line — who is using a share, the shared-folder row, the sessions table, `RotorFSActivityTitle`, the rule Monitoring names its link by, and every sentence they carry |
 | `App/UI/RotorFSUIStore.swift` | the `@MainActor @Observable` truth for inventory and actions: polling, the mount observer, the modal predicate, the selection and the Folder and Mac menus' commands (`RotorFSMapCommand`), the pending pairing requests and the badge they decide, the two answers to them, the window it asks the App to open when a request arrives with none, and every verb the surfaces call — Connect and Reconnect share one per-row task key, so a row can never have both in flight (`RotorFSPerformanceModel` is the second observable source, for the rates in the Connections view, the sparkline and Monitoring) |
 | `Shared/RotorFSReportCode.swift` | the report codes as shown: a sentence's code, the authored sentence that stands in for a service's own, the interruption sentences, and the report line a chip copies |
+| `Command/` | the `rotorfs` command, which the [command-line tool](COMMAND_LINE_TOOL.md) describes: its usage text and exit statuses (`RotorFSCommandArguments.swift`), its words, folder states and JSON documents (`RotorFSCommandRunner.swift`), and its eject messages (`RotorFSCommandEject.swift`); a sentence the Agent wrote goes through `RotorFSReportCode.display` with its code after it |
 | `App/AppIcon.icon` | the app icon, built into both the app and the Agent |
 | `App/Assets.xcassets` | the template menu bar glyph, in the app alone |
 | `Agent/RotorFSTrustNotificationPublisher.swift` | the notification descriptors, the preference gate, the request the user's own press starts, the authorization macOS last reported — a request records the answer it was given before it completes, so the reply carries it — the record of the app's own polls that decides whether an arriving pairing request is announced by a banner, left to the app, or held until the app stops polling, and the removal that takes a banner back once its request has been answered or has gone, with the bounded record of endings that lets a publication still in flight take its own banner back |
 
 ## Verification
 
-`script/test.sh` runs four suites over this design.
+`script/test.sh` runs four suites over this design, and a fifth,
+`Tests/RotorFSCommandTests.swift`, over the `rotorfs` command, as the
+[command-line tool](COMMAND_LINE_TOOL.md#testing) describes.
 
 `Tests/RotorFSUITests.swift` compiles `App/UI/RotorFSUIModels.swift` with four
 Shared files (the app's and peer control's wire contracts, the report code and its

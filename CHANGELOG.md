@@ -57,6 +57,24 @@ macOS 27 and Thunderbolt 5.
   connections automatically** in **Settings → Connections**.
 - Eject a volume in Finder to disconnect it. RotorFS keeps the saved
   connection for the next **Connect**.
+- The `rotorfs` command-line tool connects a folder and ejects its volume from
+  Terminal or over SSH, for a Mac you reach without its screen, such as a Mac
+  mini in a rack. `rotorfs list`, `connect`, `eject` and `status` work while
+  the same user is logged in at the screen of that Mac; pairing, sharing a
+  folder and settings stay in the app. The tool is in
+  `RotorFS.app/Contents/Helpers`: run it by that path, or link it into a
+  folder on your path. If apps have files open on a volume, `rotorfs eject`
+  names them and stops, unless you add `--force`. Ejecting over SSH needs an
+  administrator account. The first time a folder uses Thunderbolt RDMA, macOS
+  asks at the screen for access to Network Volumes, and the volume can't be
+  ejected until someone answers: `connect` and `status` say that RotorFS is
+  waiting, and `eject` stops. After you update from a version of RotorFS
+  without the tool, turn RotorFS off and on in **System Settings → General →
+  Login Items & Extensions**, or log out and back in, before you use it. Do
+  this when no volume is mounted on this Mac and no other computer is using
+  its folders, because it stops the background service. The [user
+  guide](https://github.com/dev7a/rotorfs/blob/main/docs/USER_GUIDE.md#use-rotorfs-from-terminal)
+  lists every option.
 - If a connection loses its route, the volume stays in Finder, and RotorFS
   reconnects the same volume by itself over a route that works now, for
   example over Wi-Fi once the cable is out. It tries within seconds, then
@@ -231,8 +249,10 @@ macOS 27 and Thunderbolt 5.
   and pairing adds a proof over RDMA on the cable. The name or address of a
   Mac never grants access.
 - The app, the background service and the file system extension run in the
-  App Sandbox, and nothing runs as root. A connected Mac reaches only what is
-  inside the shared folder.
+  App Sandbox, and nothing runs as root. The `rotorfs` tool runs outside the
+  sandbox, because macOS lets only an unsandboxed process eject a volume that
+  another process mounted, and it runs only when you run it. A connected Mac
+  reaches only what is inside the shared folder.
 - On the Thunderbolt cable, each Mac announces its name, identity fingerprint,
   model identifier, such as `Mac15,14`, and Thunderbolt hardware addresses, so
   that two computers can pair. The model identifier also tells the chip family

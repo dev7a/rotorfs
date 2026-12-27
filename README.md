@@ -138,10 +138,11 @@ Studio while it writes another file into the same folder:
 
 ## How it works
 
-On each Mac, RotorFS has three parts: the app; a background service that
+On each Mac, RotorFS has four parts: the app; a background service that
 shares folders, finds other computers, handles pairing and keeps connections
-open; and a file system extension, built on FSKit from Apple, that macOS runs
-for each folder you open from another Mac.
+open; a file system extension, built on FSKit from Apple, that macOS runs for
+each folder you open from another Mac; and the `rotorfs` command-line tool,
+which runs only when you run it.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/macs-dark.png">
@@ -302,6 +303,31 @@ connections automatically** in **Settings → Connections**, click
 The user guide has more on
 [what happens when a connection is interrupted](docs/USER_GUIDE.md#when-a-connection-is-interrupted).
 
+On a Mac you reach over SSH, the `rotorfs` command connects and ejects
+folders, as the next section describes.
+
+### Connect and eject from Terminal
+
+The `rotorfs` command does the everyday steps from Terminal or over SSH, for
+a Mac you reach without its screen, such as a Mac mini in a rack:
+
+```sh
+rotorfs list
+rotorfs connect hub
+rotorfs eject hub
+```
+
+`rotorfs connect` waits until the volume is mounted and prints its path, such
+as `/Volumes/hub`. `rotorfs eject` names the processes that keep files open on
+the volume and stops, unless you add `--force`. `rotorfs status` shows the
+background service and each saved connection. Pairing, sharing a folder and
+settings stay in the app. The command is in
+`/Applications/RotorFS.app/Contents/Helpers`: run it by that path, or link it
+into a folder on your path. The user guide's section on
+[using RotorFS from Terminal](docs/USER_GUIDE.md#use-rotorfs-from-terminal)
+lists every option, and the design of the
+[command-line tool](docs/COMMAND_LINE_TOOL.md) has its exit statuses.
+
 ### Share from Finder
 
 Drag a folder onto the RotorFS window or onto RotorFS's icon in the Dock, or
@@ -375,6 +401,13 @@ and **Status**. The user guide describes
 - **After you log in.** Saved connections don't open at login or after a restart; click
   **Connect** to open them. Folders you were sharing are shared again as soon
   as you log in.
+- **The `rotorfs` command needs a login at the screen.** The command talks
+  to the background service, which runs only while its user is logged in at
+  the screen of the Mac, so over SSH the command works only while that user
+  is logged in there. The first setup and pairing need someone at the screen
+  too, once, and so does turning Finder integration back on after every
+  update, because replacing the app turns it off. Ejecting over SSH needs an
+  administrator account.
 - **File operations.** Apps can create, delete, truncate and atomically
   rename files, and use symbolic links. A RotorFS volume doesn't support hard
   links or changing file permissions. It doesn't show the sockets, named
@@ -403,8 +436,15 @@ and **Status**. The user guide describes
   read that traffic.
 - **Sandboxed.** The app, the background service and the file system
   extension run in the App Sandbox, and RotorFS installs no kernel extension,
-  privileged helper or root daemon. A connected Mac reaches only what's inside
-  the shared folder; the sharing Mac doesn't follow symbolic links out of it.
+  privileged helper or root daemon. The `rotorfs` command-line tool is the one
+  part outside the App Sandbox, because macOS lets only an unsandboxed process
+  eject a volume that another process mounted. It runs only when you run it,
+  claims no entitlements, and reaches the background service through a
+  listener of its own, which admits only the tool, running as the same user,
+  and accepts only its short list of requests: the status, connecting or
+  reconnecting a folder, and refreshing a folder list. A connected Mac reaches only what's
+  inside the shared folder; the sharing Mac doesn't follow symbolic links out
+  of it.
 - **What other devices can see.** Before pairing, a Mac on the Thunderbolt
   cable can see the name, model, Thunderbolt port addresses and identity
   fingerprint of this Mac, and the names and access of its shared folders,
@@ -435,6 +475,9 @@ The [security model](docs/SECURITY.md) describes all of this in full.
   **File System Extensions**, provides each mounted volume to Finder and every
   other app. It's an FSKit extension, so it runs outside the kernel, in a
   separate process that macOS manages.
+- `rotorfs`, in `RotorFS.app/Contents/Helpers`, is the command-line tool. It
+  runs only when you run it, and asks the background service of your own user
+  to connect a folder, or macOS to eject its volume.
 
 ## Update
 
@@ -450,7 +493,8 @@ To update a Mac:
 1. In Finder, eject the RotorFS volumes on this Mac, and quit RotorFS.
    Finder can't replace the app while it's open, and replacing it while a
    volume is mounted ejects that volume, which can lose changes not yet sent
-   to the other Mac.
+   to the other Mac. On a Mac you reach over SSH, eject each volume with
+   `rotorfs eject` before you replace the app.
 2. Drag the new **RotorFS** onto **Applications**, choose **Replace**, and
    eject the disk image.
 3. Open RotorFS. macOS turns Finder integration off whenever the app is
@@ -542,6 +586,8 @@ then click **Reset RotorFS…** under **This Mac** in the sidebar.
   **Help → Troubleshooting** open
 - [User guide](docs/USER_GUIDE.md): the window, pairing, sharing, settings,
   updates and troubleshooting
+- [Command-line tool](docs/COMMAND_LINE_TOOL.md): the `rotorfs` command,
+  its exit statuses and how it reaches the background service
 - [Security model](docs/SECURITY.md)
 - [Thunderbolt connections with IPv6](docs/THUNDERBOLT_IPV6.md)
 - [Changelog](CHANGELOG.md)
@@ -567,9 +613,9 @@ in the app and extension bundles; they're listed in
 ## Trademarks
 
 Apple, Mac, Mac Studio, Mac mini, MacBook, MacBook Pro, macOS, Finder,
-Keychain, iCloud, iCloud Keychain, Bonjour, Metal, App Store, Objective-C,
-RealityKit, Retina, Safari, SF Symbols, Spotlight, Swift, SwiftUI, WebKit and
-Xcode are trademarks of Apple Inc., registered in the U.S. and other countries
-and regions. Thunderbolt is a trademark of Intel Corporation or its
-subsidiaries. RotorFS is an independent project, not affiliated with or
-endorsed by Apple or Intel.
+FileVault, Keychain, iCloud, iCloud Keychain, Bonjour, Metal, App Store,
+Objective-C, RealityKit, Retina, Safari, SF Symbols, Spotlight, Swift,
+SwiftUI, WebKit and Xcode are trademarks of Apple Inc., registered in the
+U.S. and other countries and regions. Thunderbolt is a trademark of Intel
+Corporation or its subsidiaries. RotorFS is an independent project, not
+affiliated with or endorsed by Apple or Intel.

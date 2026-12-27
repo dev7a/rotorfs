@@ -38,19 +38,23 @@
   Off the cable, peer control accepts a connection only from a Mac this Mac
   has paired with, and serves it only what its trust state allows.
 - **Confinement.** The app, the Agent and the FSKit extension run in the App
-  Sandbox. RotorFS installs no root daemon and no privileged helper. It mounts
-  a folder only when someone selects Connect. With **Reconnect folders
-  automatically** and **Upgrade connections automatically**, both on by
-  default, the Agent also starts a new session on a folder that is still
-  mounted, with no press: it resumes one whose connection ended, and upgrades
-  the connection of a running one to a faster link. Whatever those two
+  Sandbox. The `rotorfs` command-line tool, which runs only when someone runs
+  it, is the one part outside it ([Command-line tool](#command-line-tool)).
+  RotorFS installs no root daemon and no privileged helper. It mounts a
+  folder only when someone selects Connect or runs `rotorfs connect`. With
+  **Reconnect folders automatically** and **Upgrade connections
+  automatically**, both on by default, the Agent also starts a new session
+  on a folder that is still mounted, with no press: it resumes one whose
+  connection ended, and upgrades the connection of a running one to a faster
+  link. Whatever those two
   switches say, it also resumes a multi-link folder once when one of its
   Thunderbolt links goes down while another stays up. Each of those sessions
   is a resume, under the same checks as a Reconnect
   ([Automatic reconnect](#automatic-reconnect),
-  [Upgrading a connection](#upgrading-a-connection)). It cannot unmount a
-  volume, so a person disconnects one by ejecting it in Finder. A connected
-  Mac reaches only what is inside the shared folder.
+  [Upgrading a connection](#upgrading-a-connection)). The Agent cannot
+  unmount a volume, so a person disconnects one by ejecting it, in Finder or
+  with `rotorfs eject`. A connected Mac reaches only what is inside the
+  shared folder.
 - **Reset.** **Reset RotorFS…** appears only when RotorFS can't read its
   configuration. It forgets the folders this Mac shares, its saved
   connections and the computers it is paired with. It keeps the folders and
@@ -73,11 +77,13 @@ lowercase SHA-256 fingerprint of the public key (its SPKI) names the identity.
 The per-user RotorFSAgent reads the Keychain identity and the schema-7
 configuration. It hosts the share servers and connection sessions that
 authenticate with that identity, and it handles the app's requests. Only the
-Agent holds the identity access group; the app and the extension have no
-Keychain access group. Of RotorFS's processes, only the Agent may mount FSKit
-volumes, and only the sessions it hosts start a mount. The Agent's XPC
-listener admits only the app. RotorFS.app uses XPC contracts that carry no
-secrets, and it never receives private key material.
+Agent holds the identity access group; the app, the extension and the
+`rotorfs` command have no Keychain access group. Of RotorFS's processes, only
+the Agent may mount FSKit volumes, and only the sessions it hosts start a
+mount. The Agent's first XPC listener admits only the app, and its second
+only the `rotorfs` command, which reaches a narrower interface
+([Command-line tool](#command-line-tool)). Both use XPC contracts that carry
+no secrets, and neither receives private key material.
 
 The Agent creates the identity when the app first runs and none exists. Its
 self-signed certificate is valid for 10 years. The shipped app has no command
@@ -519,8 +525,9 @@ that, or not at all.
 
 A Reconnect begins a new session on the same volume. It, and the connection
 upgrade built on it, are the only things that can change the transport under
-a mount. A person starts one by pressing Reconnect or Reconnect Now; the
-Agent starts the same one on its own under
+a mount. A person starts one by pressing Reconnect or Reconnect Now, or by
+running `rotorfs connect` on an interrupted folder whose volume is still
+mounted; the Agent starts the same one on its own under
 [Automatic reconnect](#automatic-reconnect), after every
 [faster-link handover](#upgrading-a-connection), and when one of a multi-link
 session's Thunderbolt links goes down while another stays up.
@@ -580,7 +587,8 @@ volume mounted and failing, which is the state the eject answers.
 default, lets the Agent arm the broker without a press. It changes who asks
 for a resume, not what a resume is allowed to do. An automatic attempt starts
 only where a press would be accepted. The volume must be one a person mounted
-with Connect, still mounted and proved RotorFS's own, in the Agent that
+with Connect or `rotorfs connect`, still mounted and proved RotorFS's own, in
+the Agent that
 mounted it and kept its broker directory. The trust epoch must be active, the
 connection not paused, and the module must not have refused this
 interruption's resume for good. The attempt then runs the same pinned
@@ -588,7 +596,7 @@ handshake, the same authenticated share resolution with the mount's original
 read-write intent, the same route walk and the same single arm as a press, and
 the module checks the credential exactly as it checks one a press bought. An
 automatic attempt never mounts a volume, so a folder still opens only when
-someone selects Connect.
+someone selects Connect or runs `rotorfs connect`.
 
 What the switch adds is armed windows a person did not ask for. Each attempt
 arms the broker once and holds it for at most the two bounded waits of a
@@ -699,15 +707,17 @@ the stable remote share UUID.
 
 ## Disconnect and revocation
 
-RotorFS runs in the App Sandbox, which grants it no authority to unmount a
-volume. So a person disconnects a mounted connection by ejecting it in Finder.
-The app offers no Stop or Disconnect. It sends the Agent's Stop only to
-dismiss an idle failure and as the first step of **Forget Connection…**. Stop
-refuses a mounted connection and names the eject, instead of attempting an
-unmount it cannot complete. It still ends a session that has no volume on
-disk. The eject is the system's own, so it applies the system's busy rules and
-needs no privilege from RotorFS. Ejecting keeps the pairing and saved
-connections.
+The app and the Agent run in the App Sandbox, which grants them no authority
+to unmount a volume. So a person disconnects a mounted connection by ejecting
+it, in Finder or with `rotorfs eject`, which runs outside the sandbox
+([Command-line tool](#command-line-tool)). The app offers no Stop or
+Disconnect. It sends the Agent's Stop only to dismiss an idle failure and as
+the first step of **Forget Connection…**. Stop refuses a mounted connection
+and names the eject, instead of attempting an unmount it cannot complete. It
+still ends a session that has no volume on disk. Either eject is the system's
+own: Disk Arbitration applies the system's busy and authorization rules, and
+RotorFS holds no privilege of its own for it. Ejecting keeps the pairing and
+saved connections.
 
 After a transport loss, a session that ended, or an Agent restart, RotorFS
 attempts no cleanup of its own. It reads the mount table and reports where the
@@ -754,13 +764,15 @@ peer.
 
 ## Local process authentication
 
-The app reaches the per-user Agent through XPC constrained by code signing.
-The Agent hosts share servers, connection sessions, the route probe and the
-trust proof on its own threads. The FSKit broker uses a protected Unix socket
-in the App Group container and a versioned credential contract. The extension
-accepts only a private socket of this user, in a private session directory
-under the container's broker root. It checks the socket's peer against the
-Agent process ID that the mount resource names.
+The app reaches the per-user Agent through XPC constrained by code signing,
+and the `rotorfs` command reaches it the same way, through a second listener
+of its own ([Command-line tool](#command-line-tool)). The Agent hosts share
+servers, connection sessions, the route probe and the trust proof on its own
+threads. The FSKit broker uses a protected Unix socket in the App Group
+container and a versioned credential contract. The extension accepts only a
+private socket of this user, in a private session directory under the
+container's broker root. It checks the socket's peer against the Agent process
+ID that the mount resource names.
 
 The Agent and the extension share one more thing for each RDMA data lane of
 a mounted folder: a region of POSIX shared memory. The Agent owns the queue
@@ -828,21 +840,22 @@ GID or ID. So the hello a folder's extension sends can end that folder's own
 lane and no other: it cannot make the peer retire the link, and it cannot
 make the Agent retire it.
 
-Since the listener admits only the app, the Agent takes each admitted client's
-poll as the app's. The Agent uses such a poll only to decide whether the app
-is running to announce an arriving pairing request itself, never to decide
-what a client may do.
+Since the first listener admits only the app, the Agent takes each poll that
+arrives through it as the app's. The Agent uses such a poll only to decide
+whether the app is running to announce an arriving pairing request itself,
+never to decide what a client may do. A status request that arrives through
+the second listener, from the `rotorfs` command, is never recorded as a poll.
 
 The Agent owns process lifecycle. It performs every one of the app's
 configuration, identity, discovery, trust and revocation operations itself,
 over authenticated XPC. This separation keeps the app from becoming a Keychain
-or configuration authority. The app and the extension spawn no process, and
-the Agent spawns no helper process of RotorFS's own. The physical proof of a
-trust transaction and the authenticated RDMA route probe run in the Rust core
-on Agent threads, hosted by the Agent's Swift helper host, and the Agent lists
-the RDMA devices in-process through librdma. The only processes the Agent
-launches are two read-only macOS tools at fixed paths, which read the state of
-the bridge interfaces on this Mac:
+or configuration authority. The app, the extension and the `rotorfs` command
+spawn no process, and the Agent spawns no helper process of RotorFS's own. The
+physical proof of a trust transaction and the authenticated RDMA route probe
+run in the Rust core on Agent threads, hosted by the Agent's Swift helper
+host, and the Agent lists the RDMA devices in-process through librdma. The
+only processes the Agent launches are two read-only macOS tools at fixed
+paths, which read the state of the bridge interfaces on this Mac:
 
 - `/sbin/ifconfig bridge0` reads whether the Thunderbolt Bridge has an active
   link, and which member port each hardware address in its address cache was
@@ -865,20 +878,23 @@ on Open at login. FSKit starts the file system extension when the Agent mounts
 a connection. The Agent asks Launch Services to open the installed app, at
 its place in Applications, when the person clicks one of its notifications. The app opens System Settings at a pane the
 person asks for, and asks Finder to show a share's folder or a connected
+volume. Nothing in RotorFS starts the `rotorfs` command: a person runs it, and
+it asks the Agent to connect a folder and Disk Arbitration to unmount a
 volume.
 
 ### App Sandbox
 
-The app, the Agent and the FSKit extension each run in the App Sandbox. Each
-may use the RotorFS App Group container. The Agent and the extension also hold
-a second App Group, `<team>.rotorfs`, which the app does not. The sandbox lets
-a process create or open POSIX shared memory only under a name that starts
-with one of its groups, and this group is short enough to leave room for a
-name. The Agent creates one such object for each RDMA data lane of a mounted
-folder, and the lane's extension maps it
-([Local process authentication](#local-process-authentication)). The Agent
-records each name in the broker's session directory before it creates the
-object, so that a name an Agent left behind can be unlinked. Beyond that:
+The app, the Agent and the FSKit extension each run in the App Sandbox; the
+`rotorfs` command does not, as the next section explains. Each sandboxed
+process may use the RotorFS App Group container. The Agent and the extension
+also hold a second App Group, `<team>.rotorfs`, which the app does not. The
+sandbox lets a process create or open POSIX shared memory only under a name
+that starts with one of its groups, and this group is short enough to leave
+room for a name. The Agent creates one such object for each RDMA data lane of
+a mounted folder, and the lane's extension maps it ([Local process
+authentication](#local-process-authentication)). The Agent records each name
+in the broker's session directory before it creates the object, so that a name
+an Agent left behind can be unlinked. Beyond that:
 
 - The app may read and write a folder the person chooses.
 - The Agent may make and accept network connections, read and write a folder
@@ -927,6 +943,71 @@ object, so that a name an Agent left behind can be unlinked. Beyond that:
   device lost its peer, and when. The extension also writes its own log lines
   to the unified log, the watcher's among them, under the rules in the
   [logs](#logs) section below.
+
+### Command-line tool
+
+`RotorFS.app/Contents/Helpers/rotorfs` is a command-line tool that connects a
+folder and ejects its volume, for a Mac that a person reaches over SSH. A
+person runs it; nothing in RotorFS starts it, and it starts no process.
+
+**Its listener.** The Agent listens on a second Mach service,
+`<team>.com.dev7a.RotorFS.ipc.command`, named below the same App Group as the
+app's `<team>.com.dev7a.RotorFS.ipc.agent`, because the sandboxed Agent may
+check in only to a name that begins with one of its groups. The listener's
+code requirement admits the tool alone: an Apple-issued certificate chain
+(`anchor apple generic`), the team as the leaf certificate's organizational
+unit, and the tool's own signing identifier, `com.dev7a.RotorFS.command`. The
+app does not pass it, and the tool does not pass the app's listener. As on the
+first listener, the Agent then refuses a client whose effective user is not
+its own, and every request before the client's handshake has negotiated the
+service protocol version. The tool in turn requires the Agent's code
+signature and refuses an Agent whose build identifier differs from its own, so
+it works only with the Agent of the app it came in.
+
+**Its requests.** The second listener exports a separate interface of six
+requests: the handshake, the status, starting a saved connection, reconnecting
+an interrupted connection through the interruption it names, connecting a
+folder that a paired Mac shares, and refreshing the folder list of a paired
+Mac. Each runs the same code as the app's request of the same name, under the
+same checks, so the tool can do nothing that Connect, Reconnect and a catalog
+refresh in the app cannot. The interface has no request that pairs, answers a
+pairing request, unpairs, shares a folder or changes its access, opens the
+folder chooser, asks for notification permission, upgrades a connection or
+changes a setting, so a process that passes the requirement still cannot reach
+any of those. The Agent cancels a request whose client goes away, as it does
+for the app. A status the tool reads is never recorded as one of the app's
+polls ([Local process authentication](#local-process-authentication)), so a
+tool that polls in a loop does not hold back the banner of an arriving pairing
+request.
+
+**Why it is not sandboxed.** The Agent cannot unmount a volume, and macOS
+lets only an unsandboxed process unmount a volume that another process
+mounted. So the tool runs outside the App Sandbox, signed with Developer ID
+and the hardened runtime, and claims no entitlements: no App Group, no
+Keychain group and no FSKit capability. It holds no RotorFS identity, reads no
+configuration and mounts nothing itself, and it reaches only the Agent of the
+user who runs it, through the second listener.
+
+**What it ejects.** The kernel's mount table lists the mounts of every user,
+so the tool first keeps only the records with the file system type `rotorfs`
+whose source names, as its broker socket, an absolute path in this user's
+broker root, `~/Library/Group Containers/<team>.com.dev7a.RotorFS.ipc/b/`; a
+record that names no socket counts as another user's. The Agent mounts each
+of this user's volumes through a socket there, and the extension refuses a
+socket outside its own user's broker root
+([Local process authentication](#local-process-authentication)), so another
+user's volume never matches. Of those records, the tool ejects only the one
+whose source names the identifier of one of this user's saved connections,
+and it takes the mount point from that record, never from its command line.
+Disk Arbitration's description of the disk must name the same type and mount
+point. Before it unmounts, the tool lists the processes this user can see
+that have files open on the volume, itself included. It stops if there are
+any, if it cannot read the list, or if the list takes longer than the eject's
+time limit, unless the person adds `--force`: an unmount that fails on a busy
+volume can leave its connection unable to read until the volume is ejected.
+It unmounts through Disk Arbitration in its own process, under the
+authorization rules of macOS, which refuse a standard account over SSH
+because that session cannot show the administrator prompt.
 
 ### Updates
 

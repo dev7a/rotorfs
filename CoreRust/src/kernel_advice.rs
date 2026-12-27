@@ -38,7 +38,7 @@ use std::{
     },
     ptr,
     sync::{
-        Arc, Weak,
+        Arc, Mutex, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -885,6 +885,70 @@ fn drive_scan(
     drive_scan_io(&mut io, hint).map_err(io::Error::from_raw_os_error)
 }
 
+/// The connections whose volumes workers are opening for the first time, one
+/// entry for each worker.
+static OPENING: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+/// A worker's first open of its volume, noted from before the worker's thread
+/// starts until the open returns. macOS holds that open while its Network
+/// Volumes prompt waits for an answer, and an open in progress keeps the
+/// volume from unmounting, though no process has a file open on it. The note
+/// names the connection, as the volume's source does. It is no part of the
+/// attachment, because the open can outlast the attachment, and no mount path,
+/// because a forced unmount takes the volume out of the mount table while the
+/// open still waits.
+struct FirstOpen(Vec<u8>);
+impl FirstOpen {
+    fn note(source: &CStr) -> Self {
+        let connection = connection(source).to_owned();
+        OPENING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(connection.clone());
+        Self(connection)
+    }
+
+    /// Makes the open. The note goes when it returns, whatever it returns.
+    fn during<T>(self, open: impl FnOnce() -> T) -> T {
+        open()
+    }
+}
+impl Drop for FirstOpen {
+    fn drop(&mut self) {
+        let mut opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = opening.iter().position(|entry| *entry == self.0) {
+            opening.swap_remove(index);
+        }
+    }
+}
+
+/// The connection a volume's source names: the last component of its path,
+/// without the query.
+fn connection(source: &CStr) -> &[u8] {
+    let path = source.to_bytes().split(|byte| *byte == b'?').next();
+    path.and_then(|path| path.rsplit(|byte| *byte == b'/').next())
+        .unwrap_or_default()
+}
+
+/// Whether a worker's first open of the volume of `connection`, a UUID's
+/// text, is still in progress (Core/RotorFSCore.h).
+///
+/// # Safety
+/// `connection` is null or a terminated string that stays live for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn RotorFSAdviceIsOpening(connection: *const c_char) -> bool {
+    if connection.is_null() {
+        return false;
+    }
+    // SAFETY: the caller's string stays live through the call.
+    let connection = unsafe { CStr::from_ptr(connection) }.to_bytes();
+    OPENING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|entry| entry.eq_ignore_ascii_case(connection))
+}
+
 /// The worker never holds an attachment, a broker lock, an FSKit resource, or
 /// any open descriptor while idle. Opening, advising and closing a descriptor
 /// can all call the volume back. Detach cancels without ever waiting for those
@@ -894,6 +958,7 @@ fn run(
     region: Weak<Region>,
     stopped: &AtomicBool,
     read_ahead: Option<AdviceEnabled>,
+    first_open: FirstOpen,
 ) -> io::Result<()> {
     // SAFETY: plain pthread QoS hint for the current worker thread.
     unsafe {
@@ -906,7 +971,7 @@ fn run(
     // blocked on macOS's Network Volumes prompt never pins a detached region
     // mapping. Drop the root descriptor immediately so an idle mount never
     // blocks Finder eject.
-    let device = mount.root()?.metadata()?.dev();
+    let device = first_open.during(|| Ok::<_, io::Error>(mount.root()?.metadata()?.dev()))?;
     if stopped.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -995,6 +1060,34 @@ fn run(
     Ok(())
 }
 
+/// What the worker's thread does. The first open is noted here and not on the
+/// thread, so a caller that saw the worker start finds the open in progress
+/// until it returns. A worker that never runs takes its note with it.
+fn worker(
+    region: Weak<Region>,
+    path: &CStr,
+    source: &CStr,
+    stopped: Arc<AtomicBool>,
+    read_ahead: Option<AdviceEnabled>,
+) -> impl FnOnce() + Send + 'static {
+    let mount = Mount {
+        path: path.to_owned(),
+        source: source.to_owned(),
+    };
+    let first_open = FirstOpen::note(source);
+    move || {
+        if let Err(error) = run(mount, region, &stopped, read_ahead, first_open) {
+            oslog::LINK.write(
+                libc::OS_LOG_TYPE_INFO,
+                format_args!(
+                    "kernel_advice disabled errno={}",
+                    error.raw_os_error().unwrap_or(0)
+                ),
+            );
+        }
+    }
+}
+
 pub(crate) fn start(
     region: Weak<Region>,
     path: &CStr,
@@ -1002,23 +1095,9 @@ pub(crate) fn start(
     stopped: Arc<AtomicBool>,
     read_ahead: Option<AdviceEnabled>,
 ) -> bool {
-    let mount = Mount {
-        path: path.to_owned(),
-        source: source.to_owned(),
-    };
     std::thread::Builder::new()
         .name("RotorFS kernel read-ahead".into())
-        .spawn(move || {
-            if let Err(error) = run(mount, region, &stopped, read_ahead) {
-                oslog::LINK.write(
-                    libc::OS_LOG_TYPE_INFO,
-                    format_args!(
-                        "kernel_advice disabled errno={}",
-                        error.raw_os_error().unwrap_or(0)
-                    ),
-                );
-            }
-        })
+        .spawn(worker(region, path, source, stopped, read_ahead))
         .is_ok()
 }
 
@@ -1026,6 +1105,68 @@ pub(crate) fn start(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// A worker's first open is noted for its own connection from before the
+    /// worker runs until the open returns, whatever it returns, and a worker
+    /// that opens nothing leaves no note.
+    #[test]
+    fn first_open_is_noted_until_it_returns() {
+        // Connections no other test names, since the notes are the process's.
+        let source =
+            c"rotorfs://connection/6D1B8E0A-52F4-4C0E-9A33-0F5E7C2B1A01?brokerPID=42&brokerSocket=/tmp/s";
+        let own = c"6d1b8e0a-52f4-4c0e-9a33-0f5e7c2b1a01";
+        let other = c"6D1B8E0A-52F4-4C0E-9A33-0F5E7C2B1A02";
+        // SAFETY: the string outlives the call.
+        let opening = |connection: &CStr| unsafe { RotorFSAdviceIsOpening(connection.as_ptr()) };
+        // SAFETY: null is answered without a read.
+        assert!(!unsafe { RotorFSAdviceIsOpening(ptr::null()) });
+        assert!(!opening(own));
+
+        // The note is there while the open is made and gone once it returns.
+        for result in [Ok(7), Err(libc::EPERM)] {
+            let returned = FirstOpen::note(source).during(|| {
+                assert!(opening(own) && !opening(other) && !opening(c""));
+                result
+            });
+            assert_eq!(returned, result);
+            assert!(!opening(own));
+        }
+
+        // Two workers on one volume, as after a reconnect whose earlier open
+        // still waits: the volume is being opened until both return.
+        let first = FirstOpen::note(source);
+        FirstOpen::note(source).during(|| ());
+        assert!(opening(own));
+        drop(first);
+        assert!(!opening(own));
+
+        // A worker notes its open before it runs. One that never runs, as when
+        // its thread cannot start, one told to stop before it opens anything,
+        // and one that finds no RotorFS volume at its path all end the note.
+        let name = CString::new(format!("/rfs-open-{}", std::process::id())).unwrap();
+        let _ = crate::region::unlink(&name);
+        let region = Arc::new(Region::create(&name, 8, 256).unwrap());
+        let _ = crate::region::unlink(&name);
+        let make = |stopped| {
+            worker(
+                Arc::downgrade(&region),
+                c"/Volumes/rotorfs-first-open-test",
+                source,
+                Arc::new(AtomicBool::new(stopped)),
+                None,
+            )
+        };
+        let never = make(false);
+        assert!(opening(own));
+        drop(never);
+        assert!(!opening(own));
+        for stopped in [true, false] {
+            let run = make(stopped);
+            assert!(opening(own));
+            run();
+            assert!(!opening(own));
+        }
+    }
 
     /// A scan on a clock of its own: each callback finishes 1 ms after the
     /// one before, well inside TRACK_IDLE, and only `idle` adds a longer gap.

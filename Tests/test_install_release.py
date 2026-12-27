@@ -97,10 +97,19 @@ if name == 'id':
 elif name == 'defaults':
     print('com.dev7a.RotorFS')
 elif name == 'codesign' and '-dv' in args:
-    print('TeamIdentifier=ABCDEFGHIJ', file=sys.stderr)
+    # Code at a path ending in FIXTURE_FOREIGN_SIGNED is another team's.
+    foreign = os.environ.get('FIXTURE_FOREIGN_SIGNED')
+    team = 'ZYXWVUTSRQ' if foreign and args[-1].endswith(foreign) else 'ABCDEFGHIJ'
+    print('TeamIdentifier=' + team, file=sys.stderr)
 elif name == 'codesign' and '-R' in args:
     requirement = args[args.index('-R') + 1]
+    # codesign proves no requirement of a path that holds no code.
+    if not pathlib.Path(args[-1]).exists():
+        sys.exit(1)
     if '"ABCDEFGHIJ"' not in requirement:
+        sys.exit(9)
+    foreign = os.environ.get('FIXTURE_FOREIGN_SIGNED')
+    if foreign and args[-1].endswith(foreign):
         sys.exit(9)
     if args[-1].startswith(os.environ['FIXTURE_IMAGE_APP']):
         if os.environ.get('FAIL_SOURCE_SIGNATURE'):
@@ -262,9 +271,13 @@ elif name not in ('codesign', 'diskutil', 'lsregister', 'install_hygiene',
         executable.chmod(0o700)
         (app / "fixture-build").write_text(build)
         self.extension(app).mkdir(parents=True)
+        self.command_tool(app).write_text(build)
 
     def extension(self, app):
         return app / "Contents/Helpers/RotorFSAgent.app/Contents/Extensions/RotorFSFileSystem.appex"
+
+    def command_tool(self, app):
+        return app / "Contents/Helpers/rotorfs"
 
     def set_record(self):
         self.records_path.write_text(json.dumps(self.installed_record()))
@@ -395,6 +408,48 @@ elif name not in ('codesign', 'diskutil', 'lsregister', 'install_hygiene',
         self.assertEqual(self.calls("RotorFS"), [])
         self.assertEqual(self.calls("mv"), [])
         self.assertEqual(self.calls("open"), [])
+
+    def team_checks_of_the_command_tool(self):
+        return [c["args"][-1] for c in self.calls("codesign")
+                if "-R" in c["args"] and c["args"][-1].endswith("/Contents/Helpers/rotorfs")]
+
+    def test_the_command_tool_in_the_image_is_checked_like_the_app(self):
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.team_checks_of_the_command_tool()), 1)
+        self.assertEqual(self.command_tool(self.app).read_text(), "new")
+
+    def test_an_image_without_the_command_tool_installs(self):
+        # An older image carries no rotorfs command. The deep verify proves
+        # the app's seal over what the image does carry, so the team check
+        # names the tool only in an image that holds one.
+        self.command_tool(self.image_app).unlink()
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.team_checks_of_the_command_tool(), [])
+        self.assertEqual((self.app / "fixture-build").read_text(), "new")
+        self.assertFalse(self.command_tool(self.app).exists())
+        self.assertIn("verified and ready", result.stdout)
+
+    def test_a_command_tool_signed_by_another_team_is_refused(self):
+        self.env["FIXTURE_FOREIGN_SIGNED"] = "/Contents/Helpers/rotorfs"
+        for development, expected in (
+            (False, "/Contents/Helpers/rotorfs does not carry a Developer ID Application "
+                    "signature from team ABCDEFGHIJ; the signature it presents names "
+                    "team ZYXWVUTSRQ."),
+            (True, "/Contents/Helpers/rotorfs does not carry an Apple-issued signature "
+                   "from development team ABCDEFGHIJ."),
+        ):
+            with self.subTest(development=development):
+                self.calls_path.unlink(missing_ok=True)
+                result = self.run_development() if development else self.run_install()
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(expected, result.stderr)
+                self.assertEqual((self.app / "fixture-build").read_text(), "old")
+                self.assertEqual(self.command_tool(self.app).read_text(), "old")
+                self.assertEqual(self.calls("RotorFS"), [])
+                self.assertEqual(self.calls("mv"), [])
+                self.assertEqual(self.calls("open"), [])
 
     def test_old_extension_record_is_removed_while_bundle_exists(self):
         result = self.run_install()

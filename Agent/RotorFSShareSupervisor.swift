@@ -1092,6 +1092,9 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
     /// Reads the exact mount table for one connection.
     private let connectionExactMountInspector:
         @Sendable (UUID) -> RotorFSExactMountInspection
+    /// Whether read-ahead's first open of one connection's volume is still in
+    /// progress.
+    private let readAheadIsOpeningVolume: @Sendable (UUID) -> Bool
     /// "Reconnect folders automatically", read each time an attempt
     /// would start.
     private let automaticReconnectEnabled: @Sendable () -> Bool
@@ -1342,6 +1345,8 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         connectionExactMountInspector:
             @escaping @Sendable (UUID) -> RotorFSExactMountInspection =
                 { RotorFSExactMountTable.inspect(connectionID: $0) },
+        readAheadIsOpeningVolume: @escaping @Sendable (UUID) -> Bool =
+            { rotorFSReadAheadIsOpeningVolume(of: $0) },
         monotonicClock: @escaping () -> UInt64 =
             RotorFSShareSupervisor.monotonicNanoseconds,
         automaticReconnectEnabled: @escaping @Sendable () -> Bool =
@@ -1365,6 +1370,7 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
         self.connectionRestartPublisher = connectionRestartPublisher
         self.connectionExactMountInspector =
             connectionExactMountInspector
+        self.readAheadIsOpeningVolume = readAheadIsOpeningVolume
         self.monotonicClock = monotonicClock
         self.automaticReconnectEnabled = automaticReconnectEnabled
         self.automaticReconnectSchedule = automaticReconnectSchedule
@@ -7557,7 +7563,9 @@ final class RotorFSShareSupervisor: @unchecked Sendable {
                 movingToFasterLink:
                     connectionMovingToFasterLinkLocked(managed),
                 awaitsFasterLinkLook:
-                    connectionAwaitsFasterLinkLookLocked(managed))
+                    connectionAwaitsFasterLinkLookLocked(managed),
+                readAheadIsOpeningVolume:
+                    readAheadIsOpeningVolume(connection.id))
         }.sorted {
             let lhs = $0.connection
             let rhs = $1.connection

@@ -1,8 +1,9 @@
 # RotorFS user guide
 
 This guide covers what the [README](../README.md) leaves out: the window,
-pairing in detail, sharing, routes, settings, updates and troubleshooting.
-Start with the README for the requirements, installation and a quick start.
+pairing in detail, sharing, routes, settings, the `rotorfs` command, updates
+and troubleshooting. Start with the README for the requirements, installation
+and a quick start.
 
 As in the README, the **sharing Mac** has the folder and **your Mac** opens
 it. A Mac can be either one, depending on the folder.
@@ -204,7 +205,8 @@ problem's report code, which starts with `RFS-`. Click the chip to copy a
 report: the code, the sentence, the RotorFS build, the name of the Mac, the
 route and the time. For a problem on a folder's row, the folder's **…** menu has
 **Copy Report**, and so do alerts that report a problem. Paste the report
-when you ask for help.
+when you ask for help. The [`rotorfs` command](#use-rotorfs-from-terminal)
+prints the code in parentheses after the sentence it reports.
 
 ## Pair two Mac computers
 
@@ -603,11 +605,94 @@ shared folders stay on, and folders from other computers stay open. Click
 **Quit** to quit, or **Cancel** to go back. To stop sharing a folder, turn
 off its switch; to close a folder from another Mac, eject it in Finder.
 
+## Use RotorFS from Terminal
+
+The `rotorfs` command connects a folder and ejects its volume from Terminal or
+over SSH, for a Mac you reach without its screen, such as a Mac mini in a rack.
+It does the everyday steps only: pairing, sharing a folder and settings stay
+in the app.
+
+The command is inside the app, at
+`/Applications/RotorFS.app/Contents/Helpers/rotorfs`. Run it by that path, or
+link it into a folder on your path yourself.
+
+| Command | What it does |
+|---|---|
+| `rotorfs list [--refresh] [--json]` | Lists each paired Mac, the folders it shares, which of them are connected and where their volumes are. The folders are the ones the background service listed last; `--refresh` asks each paired Mac for its folders first. |
+| `rotorfs connect <folder> [--from <mac>] [--timeout <seconds>]` | Connects the folder as **Connect** does, waits until its volume is mounted and prints the volume's path. If no folder the background service listed has that name, the command asks each paired Mac for its folders once and looks again. An interrupted folder whose volume is still mounted is reconnected. A folder whose volume is still mounted from an earlier session has to be ejected first, and the command says so. While another folder is still connecting, the command waits for it first. It waits 60 seconds unless `--timeout` sets another limit. |
+| `rotorfs eject <folder> [--from <mac>] [--force] [--timeout <seconds>]` | Ejects the folder's volume, as an eject in Finder does. `<folder>` can also be the path where the volume is mounted. The command ejects only volumes that RotorFS mounted for this user. If processes have files open on the volume, the command names them and stops: quit them, or add `--force` to eject anyway, which makes them lose those files and can lose changes not yet sent to the sharing Mac. The command names itself when it holds the volume, for example when its output goes to a file on the volume. The check for open files and the eject take 30 seconds at most, unless `--timeout` sets another limit; when the check doesn't finish in that time, the command stops with status 6, unless you add `--force`. The command then checks, for up to 10 seconds more, that macOS has unmounted the volume, and says it is ejected once macOS doesn't list it. |
+| `rotorfs status [--json]` | Shows the build of the background service, and each saved connection with its state and where its volume is. It also says when RotorFS is still waiting to open a volume. |
+| `rotorfs help` | Lists the commands. |
+| `rotorfs --version` | Shows the version and build of the command. |
+
+`<folder>` is the folder's name as RotorFS shows it. When two paired Mac
+computers share folders with the same name, add `--from` with the name of the
+Mac. Messages go to standard error, and `--json` prints one JSON object on
+standard output, for scripts. On a terminal, a control character in a name,
+which the paired Mac chooses, shows as the replacement character �, and
+`--json` writes it as a `\u` escape. Control-C stops the command and cancels
+its request, and so does closing the SSH session. A folder that has already
+started connecting goes on connecting, and `rotorfs status` shows it. A signal
+the command was started to ignore stays ignored, so `nohup rotorfs connect …`
+keeps waiting after the SSH session closes. After `rotorfs eject`, RotorFS
+keeps the saved connection, as after an eject in Finder, so the folder stays
+listed and `rotorfs connect` or **Connect** opens it.
+
+The command has these requirements and limits:
+
+- **Someone logged in at the screen.** The command talks to the background
+  service, which runs only while its user is logged in at the screen of the
+  Mac. Over SSH, log in as that user. With nobody logged in at the screen, the
+  command reports that the background service isn't running. On a Mac
+  without a display, turn on automatic login for the account that uses
+  RotorFS; macOS allows automatic login only while FileVault is off.
+- **Setup happens at the screen.** Turning on Finder integration, allowing
+  background sharing, the permission prompts at the first mount and pairing
+  all need someone at the screen. Use Screen Sharing for these once, and
+  again for Finder integration after every update, because replacing the app
+  turns Finder integration off.
+- **Answer the network volume prompt first.** The first time a folder uses
+  Thunderbolt RDMA, macOS asks at the screen whether RotorFS may access files
+  on a network volume. The folder works in the meantime, but macOS can't eject
+  its volume until someone answers. `rotorfs connect` and `rotorfs status` say
+  when RotorFS is waiting, and `rotorfs eject` stops with status 4, even with
+  `--force`. Answer the prompt at the screen or through Screen Sharing; macOS
+  asks once. To avoid the prompt, turn off **Read ahead in large files** in
+  **Settings → Advanced** before you connect.
+- **Ejecting over SSH needs an administrator account.** macOS asks a standard
+  account for an administrator's password before it ejects the volume, and an
+  SSH session can't show that prompt, so the command stops with status 5.
+- **Eject before you update.** On a Mac you reach over SSH, eject each
+  volume with `rotorfs eject` before you replace the app.
+- **The same build as the background service.** The command works only with
+  the background service of its own build, so use the one inside the installed
+  app. A copy of the command from another build of RotorFS, such as the one on
+  a newer disk image, reports that the background service is from a different
+  version and stops with status 3.
+  While RotorFS is [finishing an update](#finishing-an-update), the command
+  reports that the background service isn't running or isn't responding, or
+  that it is from a different version, and stops with status 3; try again
+  once the update finishes.
+- **Turn RotorFS off and on after the first update with the command.** After
+  you update from a version of RotorFS without the `rotorfs` command, the
+  command stops with status 3 and says that the background service started
+  before RotorFS was updated. When no volume is mounted on this Mac and no
+  other computer is using its folders, turn RotorFS off and on in
+  **System Settings → General → Login Items & Extensions**, and the command
+  works. Logging out of the Mac and back in, or restarting it, works too.
+
+The command exits with status 0 when it succeeds. The design of the
+[command-line tool](COMMAND_LINE_TOOL.md#exit-status) lists the other exit
+statuses, such as 3 when the background service isn't running and 4 when the
+volume is busy, and explains how the command reaches the background service.
+
 ## Update, reset or remove RotorFS
 
 ### Finishing an update
 
-The README's [Update](../README.md#update) section has the steps. Your
+The README's [Update](../README.md#update) section has the steps. On a Mac
+you reach over SSH, eject each volume with
+[`rotorfs eject`](#use-rotorfs-from-terminal) before you replace the app. Your
 shares, saved connections and pairings carry over, and RotorFS updates them
 for you if a new release stores them differently. While you update a Mac,
 other computers that have its folders open keep using them: the background

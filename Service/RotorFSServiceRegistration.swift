@@ -129,35 +129,11 @@ enum RotorFSServiceRegistration {
         return !advertised
     }
 
-    /// Whether a job in this session advertises the Mach service `name`,
-    /// asked of the bootstrap server as an XPC connection would ask it;
-    /// nil when the lookup cannot be made. `bootstrap_look_up` is in
-    /// libSystem but not in Swift's Darwin module.
+    /// Whether a job in this session advertises the Mach service `name`
+    /// (`rotorFSMachServiceIsAdvertised`, which the `rotorfs` command
+    /// compiles too); nil when the lookup cannot be made.
     static func isAdvertised(_ name: String) -> Bool? {
-        typealias LookUp = @convention(c) (
-            mach_port_t, UnsafePointer<CChar>, UnsafeMutablePointer<mach_port_t>
-        ) -> kern_return_t
-        let unknownService: kern_return_t = 1102  // BOOTSTRAP_UNKNOWN_SERVICE
-        var bootstrap: mach_port_t = 0
-        guard let symbol = dlsym(
-                UnsafeMutableRawPointer(bitPattern: -2),  // RTLD_DEFAULT
-                "bootstrap_look_up"),
-              task_get_special_port(
-                mach_task_self_, TASK_BOOTSTRAP_PORT, &bootstrap) == KERN_SUCCESS
-        else { return nil }
-        defer { mach_port_deallocate(mach_task_self_, bootstrap) }
-        let lookUp = unsafeBitCast(symbol, to: LookUp.self)
-        var port: mach_port_t = 0
-        let result = name.withCString { lookUp(bootstrap, $0, &port) }
-        switch result {
-        case KERN_SUCCESS:
-            mach_port_deallocate(mach_task_self_, port)
-            return true
-        case unknownService:
-            return false
-        default:
-            return nil
-        }
+        rotorFSMachServiceIsAdvertised(name)
     }
 
     /// `--service-register` verification only, as the installer runs it:

@@ -3322,6 +3322,13 @@ private func rotorFSReadAheadSettingEnabled() -> Bool {
         inApplicationGroup: rotorFSReadAheadApplicationGroup)
 }
 
+/// Whether read-ahead's first open of the connection's volume has not returned
+/// yet (`RotorFSAdviceIsOpening`). macOS holds that open while it asks whether
+/// RotorFS may access files on a network volume.
+func rotorFSReadAheadIsOpeningVolume(of connectionID: UUID) -> Bool {
+    RotorFSAdviceIsOpening(connectionID.uuidString)
+}
+
 // Both Dispatch pump closures retain this handle until their Rust calls return.
 final class TLBrokerRelayJob: @unchecked Sendable {
     let core: OpaquePointer

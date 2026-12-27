@@ -455,9 +455,15 @@ if [[ "$SOURCE_BUNDLE_ID" != "$HOST_BUNDLE_ID" ]]; then
 fi
 /usr/bin/codesign --verify --deep --strict --all-architectures \
   --verbose=2 "$SOURCE_APP"
-for code in "$SOURCE_APP" \
-  "$SOURCE_APP/Contents/Helpers/RotorFSAgent.app" \
-  "$SOURCE_EXTENSION"; do
+# The rotorfs command is checked when the image holds one. An older image
+# carries none, and the deep verify above proves the app's seal over what
+# the image does carry.
+signed_code=("$SOURCE_APP" "$SOURCE_APP/Contents/Helpers/RotorFSAgent.app")
+if [[ -e "$SOURCE_APP/Contents/Helpers/rotorfs" ]]; then
+  signed_code+=("$SOURCE_APP/Contents/Helpers/rotorfs")
+fi
+signed_code+=("$SOURCE_EXTENSION")
+for code in "${signed_code[@]}"; do
   if [[ "$DEVELOPMENT_INSTALL" -eq 1 ]]; then
     signed_by_team "$code" "$EXPECTED_TEAM" ||
       fail "$code does not carry an Apple-issued signature from development team $EXPECTED_TEAM."

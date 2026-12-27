@@ -2167,6 +2167,16 @@ void RotorFSLinkWake(const RotorFSLinkFolder *);
 bool RotorFSLinkStartAdvice(RotorFSLinkFolder *, const char *mountPath, const char *source,
     bool (*readAhead)(void));
 
+/* Whether the first open of a connection's volume, by a worker that
+ * RotorFSLinkStartAdvice started, has not returned yet. The connection is the
+ * text of the UUID that the worker's source names, in either case. It is true
+ * from before that call returns, and stays true after the attachment is
+ * detached and after a forced unmount takes the volume out of the mount table.
+ * macOS holds the open while its Network Volumes prompt waits for an answer,
+ * and the volume cannot unmount until the open returns. Any thread may call
+ * this; it never waits for a volume. False for NULL. */
+bool RotorFSAdviceIsOpening(const char *connection);
+
 /* Lets a folder's attachment go, and takes back the reference
  * RotorFSLinkAttach handed out: the caller uses the pointer no more. A bound
  * attachment's channel is detached from the link, and the attachment's hold
