@@ -25,11 +25,13 @@ at the end. The development guide has the details, under
 | `receipt.sh` | Writes `SHA256SUMS` and `release.json` beside a stapled image |
 | `publish.sh` | Creates a draft release, uploads, verifies, then makes it visible |
 | `changelog.py` | Prints one version's section of `CHANGELOG.md`, or `Unreleased` for a beta: the release's notes |
+| `cask.py` | Prints the Homebrew cask that installs a release's disk image and links the `rotorfs` command onto the path |
 | `test_release.py` | Drives `publish.sh` against a fake `gh`: what must never be published |
 | `test_release_tag.py` | Drives `verify-tag.sh` against generated keys and tags |
 | `test_receipt.py` | Drives `receipt.sh` against fixtures, with no Xcode and no Apple |
+| `test_cask.py` | Drives `cask.py` against fixtures |
 
-All three tests run in `script/test.sh` and need no network; `test_release.py`
+All four tests run in `script/test.sh` and need no network; `test_release.py`
 covers `changelog.py` too.
 
 ## Where a tag publishes
