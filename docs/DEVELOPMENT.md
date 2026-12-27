@@ -49,8 +49,10 @@ in the App Sandbox such a name is a group's identifier, a slash and the
 object's own name, in at most 31 bytes, and the first group's identifier
 alone has 32. With a 10-character team prefix the second has 18, which leaves
 12 bytes for the object's own name. The app holds the first group only. The
-order is fixed, because the scripts that name the Agent's Mach service and
-find the group container read the first group from the signed Agent. Each
+order is fixed, because the scripts that name the Agent's two Mach services,
+`<team>.com.dev7a.RotorFS.ipc.agent` for the app and
+`<team>.com.dev7a.RotorFS.ipc.command` for the `rotorfs` command, and find
+the group container read the first group from the signed Agent. Each
 bundle's Info.plist names its groups for the code, as
 `RotorFSIPCApplicationGroup` and `RotorFSSharedMemoryGroup`. The release's
 provisioning profiles list no App Group: the team prefix makes a group the
@@ -58,7 +60,11 @@ team's own, and the signature carries it.
 
 A Developer ID release carries provisioning profiles for the Agent
 (`com.dev7a.RotorFS.agent`) and the FSKit extension
-(`com.dev7a.RotorFS.agent.filesystem`). A development build that
+(`com.dev7a.RotorFS.agent.filesystem`). The `rotorfs` command
+(`com.dev7a.RotorFS.command`) needs none: it claims no entitlements, runs
+outside the App Sandbox and holds no App Group, and its information property
+list, with its identifier and build identifier, is embedded in the
+executable. A development build that
 `script/build_and_run.sh` signs uses automatic signing in Xcode
 (`-allowProvisioningUpdates`) for every target, so Xcode must be signed in to
 the team.
@@ -119,7 +125,15 @@ mounts, peer sessions or another user's processes block replacement, and the
 old Agent is unregistered before the bundle changes.
 `script/build_and_run.sh` verifies the signed nested bundles, their
 identifiers and their entitlements whenever an Apple Development identity is
-available, including with `--build-only`.
+available, including with `--build-only`, and then checks the `rotorfs`
+command's signing identifier and team too. Signed or not, the build must hold
+exactly the Agent and the `rotorfs` command in `Contents/Helpers`.
+
+The app target depends on the `RotorFSCommand` target, which builds the
+command from `Command/` and a few files of `Service/` and `Shared/`, and its
+**Embed Command-Line Tool** phase copies the command into `Contents/Helpers`.
+`./script/test.sh` also builds the command on its own, with its unit tests,
+into its scratch folder; it never installs it.
 
 ## Versions and build identifiers
 
@@ -149,7 +163,8 @@ ROTORFS_NOTARY_PROFILE=your-profile ./script/package_dmg.sh
 The command signs with a Developer ID Application identity from your keychain
 and two Developer ID provisioning profiles made by hand, not by Xcode: one for
 the Agent (`com.dev7a.RotorFS.agent`) and one for the FSKit module
-(`com.dev7a.RotorFS.agent.filesystem`). It looks for them in the Xcode profile
+(`com.dev7a.RotorFS.agent.filesystem`), and none for the `rotorfs` command.
+It looks for them in the Xcode profile
 directory, `~/Library/Developer/Xcode/UserData/Provisioning Profiles`, or in
 the directory that `ROTORFS_DEVELOPER_ID_PROFILES` names, which must hold
 exactly the two. In the Xcode directory it ignores expired profiles,
@@ -174,7 +189,11 @@ team API key. Set all three of those or none; setting only some stops the
 command.
 With credentials, it notarizes the app and then the disk image, waits for each
 to be accepted, staples both tickets, and verifies them with Gatekeeper.
-Without them, the app and disk image are signed but not notarized. The
+Without them, the app and disk image are signed but not notarized. Before
+it notarizes, `package_dmg.sh` checks the export: `Contents/Helpers` holds exactly
+the Agent and the `rotorfs` command, and the command is signed by the same
+team with the identifier `com.dev7a.RotorFS.command`, claims no entitlements,
+and embeds the app's version, build number and build identifier. The
 command prints the build identifier of the app it packaged, which
 `RotorFSBuildIdentifier` in the installed app's `Info.plist` repeats, so what
 a Mac runs can always be matched to the tree it came from.
@@ -273,11 +292,13 @@ It checks again just before it stops the Agent, and again before it replaces
 the app.
 
 It requires the image, and the app, its Agent and its FSKit extension inside
-it, to carry a Developer ID Application signature from one team. The signing
-machinery evaluates the team as a code requirement. The team is the one the
-installed app is proved to belong to, the same way. On a Mac with no RotorFS
-installed, or one whose copy proves no team, it is the team
-`ROTORFS_DISTRIBUTION_TEAM` names. When both are known, they must agree.
+it, to carry a Developer ID Application signature from one team. It checks
+the `rotorfs` command the same way when the image contains one, and an image
+without the command still installs. The signing machinery evaluates the team
+as a code requirement. The team is the one the installed app is proved to
+belong to, the same way. On a Mac with no RotorFS installed, or one whose copy
+proves no team, it is the team `ROTORFS_DISTRIBUTION_TEAM` names. When both
+are known, they must agree.
 
 ### What the script does
 
@@ -419,6 +440,12 @@ share server :19820+ <--- session setup ---> credential broker / FSKit
   never mounts a saved connection automatically.
 - The FSKit extension translates file operations from Finder and any other
   app into RotorFS protocol requests. RotorFS has no file browser of its own.
+- The `rotorfs` command, in `Contents/Helpers`, is a client of the Agent's
+  second XPC listener, which accepts only six requests. It runs outside the
+  App Sandbox, so it can ask Disk Arbitration to unmount a RotorFS volume,
+  which the sandboxed app and Agent cannot. The
+  [command-line tool](COMMAND_LINE_TOOL.md) describes it, and
+  `script/release/cask.py` writes its Homebrew cask.
 
 Persistent supervision starts after login, continues while the screen is
 locked, and ends at logout. RotorFS does not install a root daemon or serve

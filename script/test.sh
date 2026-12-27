@@ -520,11 +520,12 @@ AGENT_INFO="$ROOT_DIR/Agent/Info.plist"
 AGENT_ENTITLEMENTS="$ROOT_DIR/Agent/RotorFSAgent.entitlements"
 AGENT_LAUNCH_PLIST="$ROOT_DIR/Agent/com.dev7a.RotorFS.agent.plist"
 LAUNCH_AGENT_SCRIPT="$ROOT_DIR/script/prepare_embedded_launch_agent.sh"
-# The Agent's Mach service is named below the App Group so a sandboxed
-# client may reach it, and the team prefix is known only at signing. The
-# Swift name is asserted by RotorFSServiceTests; what stays here is the
+# The Agent's Mach services, the app's and the rotorfs command's, are named
+# below the App Group so a sandboxed client may reach them and the sandboxed
+# Agent may check in to them, and the team prefix is known only at signing.
+# The Swift names are asserted by RotorFSServiceTests; what stays here is the
 # declaration the signing script writes into the LaunchAgent, which no test
-# runs, and the Agent's listener and the client both using that name. The
+# runs, and the Agent's listeners and the app's client using them. The
 # scripts' refusals are pinned by their messages: no test can run them, and
 # the message is what shows each refusal is still there. The build phase's
 # first refusal can run, before it reads any signature, and is run: an app
@@ -533,22 +534,39 @@ LAUNCH_AGENT_SCRIPT="$ROOT_DIR/script/prepare_embedded_launch_agent.sh"
 if ! /usr/bin/grep -Fq 'MACH_SERVICE="$APPLICATION_GROUP.$SERVICE_SUFFIX"' \
       "$LAUNCH_AGENT_SCRIPT" ||
    ! /usr/bin/grep -Fq \
+      'COMMAND_MACH_SERVICE="$APPLICATION_GROUP.$COMMAND_SERVICE_SUFFIX"' \
+      "$LAUNCH_AGENT_SCRIPT" ||
+   ! /usr/bin/grep -Fq 'COMMAND_IDENTIFIER="$APP_BUNDLE_ID.command"' \
+      "$LAUNCH_AGENT_SCRIPT" ||
+   ! /usr/bin/grep -Fq \
+      'COMMAND_SERVICE_SUFFIX="${COMMAND_IDENTIFIER#com.dev7a.RotorFS.}"' \
+      "$LAUNCH_AGENT_SCRIPT" ||
+   ! /usr/bin/grep -Fq \
       'the signed service Agent carries no RotorFS App Group' \
       "$LAUNCH_AGENT_SCRIPT" ||
    ! /usr/bin/grep -Fq 'LABEL="$APP_BUNDLE_ID.agent"' "$LAUNCH_AGENT_SCRIPT" ||
    ! /usr/bin/grep -Fq 'SERVICE_SUFFIX="${LABEL#com.dev7a.RotorFS.}"' \
       "$LAUNCH_AGENT_SCRIPT" ||
    ! /usr/bin/grep -Fq \
-      'the LaunchAgent Mach service stays unresolved' \
+      'the LaunchAgent Mach services stay unresolved' \
       "$LAUNCH_AGENT_SCRIPT" ||
    ! /usr/bin/grep -Fq \
       'the bundled LaunchAgent does not declare $AGENT_MACH_SERVICE' \
       "$ROOT_DIR/script/build_and_run.sh" ||
    ! /usr/bin/grep -Fq \
+      'the bundled LaunchAgent does not declare exactly $AGENT_MACH_SERVICE and $COMMAND_MACH_SERVICE' \
+      "$ROOT_DIR/script/build_and_run.sh" ||
+   ! /usr/bin/grep -Fq \
       'the packaged LaunchAgent does not declare $AGENT_MACH_SERVICE' \
       "$ROOT_DIR/script/package_dmg.sh" ||
    ! /usr/bin/grep -Fq \
+      'the packaged LaunchAgent does not declare exactly $AGENT_MACH_SERVICE and $COMMAND_MACH_SERVICE' \
+      "$ROOT_DIR/script/package_dmg.sh" ||
+   ! /usr/bin/grep -Fq \
       'machServiceName: rotorFSAgentMachServiceName(' \
+      "$ROOT_DIR/Agent/RotorFSAgentMain.swift" ||
+   ! /usr/bin/grep -Fq \
+      'machServiceName: rotorFSAgentCommandMachServiceName(' \
       "$ROOT_DIR/Agent/RotorFSAgentMain.swift" ||
    ! /usr/bin/grep -Fq \
       'machServiceName: rotorFSAgentMachServiceName(' \
@@ -566,17 +584,20 @@ if LAUNCH_AGENT_OUTPUT="$(PRODUCT_BUNDLE_IDENTIFIER=com.example.RotorFS \
   echo "the LaunchAgent build phase does not check the app's identifier first" >&2
   exit 1
 fi
+COMMAND_INFO="$ROOT_DIR/Command/Info.plist"
 /usr/bin/plutil -lint \
   "$ROOT_DIR/App/Info.plist" \
   "$AGENT_ENTITLEMENTS" \
   "$AGENT_INFO" \
+  "$COMMAND_INFO" \
   "$AGENT_LAUNCH_PLIST" \
   "$ROOT_DIR/App/PrivacyInfo.xcprivacy" \
   "$ROOT_DIR/Agent/PrivacyInfo.xcprivacy" \
   "$ROOT_DIR/Extension/PrivacyInfo.xcprivacy" >/dev/null
 for info_plist in \
   "$ROOT_DIR/App/Info.plist" \
-  "$AGENT_INFO"; do
+  "$AGENT_INFO" \
+  "$COMMAND_INFO"; do
   if [[ "$(/usr/libexec/PlistBuddy -c \
       'Print :RotorFSBuildIdentifier' "$info_plist")" != \
       '$(ROTORFS_BUILD_IDENTIFIER)' ]]; then
@@ -632,6 +653,13 @@ if [[ "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' \
       "$(/usr/libexec/PlistBuddy -c \
       'Print :MachServices:com.dev7a.RotorFS.ipc.agent' \
       "$AGENT_LAUNCH_PLIST")" != true ||
+      "$(/usr/libexec/PlistBuddy -c \
+      'Print :MachServices:com.dev7a.RotorFS.ipc.command' \
+      "$AGENT_LAUNCH_PLIST")" != true ||
+      "$(/usr/bin/plutil -extract MachServices raw -o - \
+      "$AGENT_LAUNCH_PLIST" | /usr/bin/sort)" != \
+      "$(/usr/bin/printf '%s\n' com.dev7a.RotorFS.ipc.agent \
+      com.dev7a.RotorFS.ipc.command | /usr/bin/sort)" ||
       "$(/usr/libexec/PlistBuddy -c 'Print :KeepAlive' \
       "$AGENT_LAUNCH_PLIST")" != true ||
       "$(/usr/libexec/PlistBuddy -c 'Print :AbandonProcessGroup' \
@@ -692,12 +720,111 @@ if ! /usr/bin/grep -Fq \
   echo "The App, Agent and FSKit extension Resources phases must hold exactly the icon, asset, license notice and privacy manifest files this check lists" >&2
   exit 1
 fi
-# The app embeds one helper, the Agent, in every configuration.
+# The app embeds the same two helpers, the Agent and the rotorfs command, in
+# every configuration: no "Embed Helper Applications" phase adds another, and
+# no configuration excludes source files.
 if /usr/bin/grep -Fq 'Embed Helper Applications' \
       "$ROOT_DIR/RotorFS.xcodeproj/project.pbxproj" ||
    /usr/bin/grep -Fq 'EXCLUDED_SOURCE_FILE_NAMES' \
       "$ROOT_DIR/RotorFS.xcodeproj/project.pbxproj"; then
-  echo "The app embeds a helper other than the Agent" >&2
+  echo "The app embeds a helper other than the Agent and the rotorfs command" >&2
+  exit 1
+fi
+# The rotorfs command is a tool target, not a bundle: the app builds it and
+# copies it, signed, into Contents/Helpers beside the Agent. It links its
+# information property list into its binary, which carries its identifier
+# and build identifier, and it claims no entitlement and no sandbox, so it
+# needs no provisioning profile. Its entitlements file is an empty
+# dictionary: a tool target that names none is signed with Xcode's
+# com.apple.application-identifier, and package_dmg.sh refuses a tool with
+# any entitlement. SKIP_INSTALL keeps the archive an
+# application archive, and its module name stays apart from the app's,
+# which on a case-insensitive volume a module named rotorfs would not. Each
+# of its configurations sets exactly these settings.
+PROJECT_FILE="$ROOT_DIR/RotorFS.xcodeproj/project.pbxproj"
+COMMAND_TARGET=500000000000000000000006
+COMMAND_PRODUCT=5A0000000000000000000007
+COMMAND_SETTINGS=(
+  CODE_SIGN_ENTITLEMENTS=Command/RotorFSCommand.entitlements
+  CODE_SIGN_STYLE=Automatic
+  CREATE_INFOPLIST_SECTION_IN_BINARY=YES
+  ENABLE_HARDENED_RUNTIME=YES
+  GENERATE_INFOPLIST_FILE=NO
+  INFOPLIST_FILE=Command/Info.plist
+  PRODUCT_BUNDLE_IDENTIFIER=com.dev7a.RotorFS.command
+  PRODUCT_MODULE_NAME=RotorFSCommand
+  PRODUCT_NAME=rotorfs
+  SKIP_INSTALL=YES
+  SWIFT_STRICT_CONCURRENCY=complete
+  SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
+  SWIFT_VERSION=5.0
+)
+# A project value by its key path below objects, or nothing.
+project_value() {
+  /usr/bin/plutil -extract "objects.$1" raw -o - "$PROJECT_FILE" 2>/dev/null ||
+    true
+}
+COMMAND_CONFIGURATION_LIST="$(project_value \
+  "$COMMAND_TARGET.buildConfigurationList")"
+if [[ "$(project_value "$COMMAND_TARGET.name")" != RotorFSCommand ||
+      "$(project_value "$COMMAND_TARGET.productType")" != \
+        com.apple.product-type.tool ||
+      "$(project_value "$COMMAND_TARGET.productReference")" != \
+        "$COMMAND_PRODUCT" ||
+      "$(project_value "$COMMAND_PRODUCT.path")" != rotorfs ||
+      "$(project_value "$COMMAND_PRODUCT.sourceTree")" != BUILT_PRODUCTS_DIR ||
+      "$(project_value "$COMMAND_PRODUCT.explicitFileType")" != \
+        compiled.mach-o.executable ||
+      "$(project_value "$COMMAND_CONFIGURATION_LIST.buildConfigurations")" != 2 ]]; then
+  echo "RotorFSCommand is not configured as the rotorfs tool target" >&2
+  exit 1
+fi
+for configuration_index in 0 1; do
+  command_configuration="$(project_value \
+    "$COMMAND_CONFIGURATION_LIST.buildConfigurations.$configuration_index")"
+  if [[ "$(project_value "$command_configuration.buildSettings" |
+          LC_ALL=C /usr/bin/sort)" != \
+        "$(/usr/bin/printf '%s\n' "${COMMAND_SETTINGS[@]%%=*}" |
+          LC_ALL=C /usr/bin/sort)" ]]; then
+    echo "RotorFSCommand's $(project_value "$command_configuration.name") configuration sets other settings than the tool's, such as entitlements or a sandbox" >&2
+    exit 1
+  fi
+  for command_setting in "${COMMAND_SETTINGS[@]}"; do
+    if [[ "$(project_value \
+          "$command_configuration.buildSettings.${command_setting%%=*}")" != \
+          "${command_setting#*=}" ]]; then
+      echo "RotorFSCommand's $(project_value "$command_configuration.name") configuration does not set $command_setting" >&2
+      exit 1
+    fi
+  done
+done
+if [[ "$(/usr/bin/plutil -convert json -o - \
+      "$ROOT_DIR/Command/RotorFSCommand.entitlements" 2>/dev/null)" != '{}' ]]; then
+  echo "Command/RotorFSCommand.entitlements must be an empty dictionary" >&2
+  exit 1
+fi
+# The app builds the tool and copies exactly it into Contents/Helpers,
+# signing it on copy.
+COMMAND_DEPENDENCY=D00000000000000000000005
+COMMAND_EMBED_PHASE=600000000000000000000005
+COMMAND_EMBED_FILE="$(project_value "$COMMAND_EMBED_PHASE.files.0")"
+APP_DEPENDENCIES="$(/usr/bin/plutil -extract \
+  objects.500000000000000000000001.dependencies json -o - "$PROJECT_FILE")"
+APP_BUILD_PHASES="$(/usr/bin/plutil -extract \
+  objects.500000000000000000000001.buildPhases json -o - "$PROJECT_FILE")"
+if [[ "$APP_DEPENDENCIES" != *"\"$COMMAND_DEPENDENCY\""* ||
+      "$(project_value "$COMMAND_DEPENDENCY.target")" != "$COMMAND_TARGET" ||
+      "$APP_BUILD_PHASES" != *"\"$COMMAND_EMBED_PHASE\""* ||
+      "$(project_value "$COMMAND_EMBED_PHASE.name")" != \
+        'Embed Command-Line Tool' ||
+      "$(project_value "$COMMAND_EMBED_PHASE.dstSubfolderSpec")" != 1 ||
+      "$(project_value "$COMMAND_EMBED_PHASE.dstPath")" != Contents/Helpers ||
+      "$(project_value "$COMMAND_EMBED_PHASE.files")" != 1 ||
+      "$(project_value "$COMMAND_EMBED_FILE.fileRef")" != "$COMMAND_PRODUCT" ||
+      "$(project_value "$COMMAND_EMBED_FILE.settings.ATTRIBUTES")" != 1 ||
+      "$(project_value "$COMMAND_EMBED_FILE.settings.ATTRIBUTES.0")" != \
+        CodeSignOnCopy ]]; then
+  echo "The app does not build the rotorfs command and copy it, signed, into Contents/Helpers" >&2
   exit 1
 fi
 if [[ "$(/usr/libexec/PlistBuddy -c \
@@ -833,6 +960,15 @@ if ! /usr/bin/grep -Fq \
   echo "RotorFS signed Agent development validation is incomplete" >&2
   exit 1
 fi
+if ! /usr/bin/grep -Fq \
+      'the app must embed the Agent and the rotorfs command and no other helper: $APP_BUNDLE/Contents/Helpers' \
+      "$ROOT_DIR/script/build_and_run.sh" ||
+   ! /usr/bin/grep -Fq \
+      'signed rotorfs command has the wrong identifier or Team ID' \
+      "$ROOT_DIR/script/build_and_run.sh"; then
+  echo "RotorFS local build validation of the rotorfs command is incomplete" >&2
+  exit 1
+fi
 
 if ! /usr/bin/grep -Fq \
       'if [[ "${ROTORFS_BUILD_IDENTIFIER+x}" == x ]]; then' \
@@ -870,12 +1006,32 @@ if ! /usr/bin/grep -Fq \
    ! /usr/bin/grep -Fq \
       'profile-com-dev7a-RotorFS-agent.plist' "$PACKAGE_SCRIPT" ||
    ! /usr/bin/grep -Fq \
-      'fail "Developer ID export embeds a helper other than the Agent."' \
+      'fail "Developer ID export embeds a helper other than the Agent and the rotorfs command."' \
       "$PACKAGE_SCRIPT" ||
    ! /usr/bin/grep -Fq \
       '"$FILESYSTEM_EXTENSION" "com.dev7a.RotorFS.agent.filesystem" true true false' \
       "$PACKAGE_SCRIPT"; then
   echo "Artifact profile comparison is incomplete" >&2
+  exit 1
+fi
+# The packaged rotorfs command: its Developer ID signature, identifier and
+# team, the identifiers and version in its linked information property list,
+# and no entitlement at all.
+if ! /usr/bin/grep -Fxq '  "$COMMAND_TOOL"; do' "$PACKAGE_SCRIPT" ||
+   ! /usr/bin/grep -Fq \
+      'fail "Developer ID export signed the rotorfs command with the wrong identifier or team."' \
+      "$PACKAGE_SCRIPT" ||
+   ! /usr/bin/grep -Fq \
+      '"RotorFSBuildIdentifier=$BUILD_IDENTIFIER"; do' "$PACKAGE_SCRIPT" ||
+   ! /usr/bin/grep -Fq \
+      'fail "The rotorfs command'"'"'s ${command_info_entry%%=*} does not match the app'"'"'s."' \
+      "$PACKAGE_SCRIPT" ||
+   ! /usr/bin/grep -Fq '"$COMMAND_ENTITLEMENTS_PLIST:rotorfs command"; do' \
+      "$PACKAGE_SCRIPT" ||
+   ! /usr/bin/grep -Fq \
+      'fail "The rotorfs command claims an entitlement; it must claim none."' \
+      "$PACKAGE_SCRIPT"; then
+  echo "Artifact validation of the rotorfs command is incomplete: $PACKAGE_SCRIPT" >&2
   exit 1
 fi
 # The packaged Agent and extension carry exactly their two App Groups, in
@@ -1309,14 +1465,16 @@ LOG_DEFINITION="$ROOT_DIR/Shared/RotorFSLog.swift"
 if [[ "$(/usr/bin/grep -R -l -F 'Logger(' \
       "$ROOT_DIR/Agent" "$ROOT_DIR/App" \
       "$ROOT_DIR/Product" "$ROOT_DIR/Service" "$ROOT_DIR/Shared" \
-      "$ROOT_DIR/Security" "$ROOT_DIR/Server" "$ROOT_DIR/Extension")" != \
+      "$ROOT_DIR/Security" "$ROOT_DIR/Server" "$ROOT_DIR/Extension" \
+      "$ROOT_DIR/Command")" != \
         "$LOG_DEFINITION" ]] ||
    [[ "$(/usr/bin/grep -F -c 'subsystem = "com.dev7a.RotorFS"' \
       "$LOG_DEFINITION")" != 1 ]] ||
    /usr/bin/grep -R -q -F 'subsystem: "' \
       "$ROOT_DIR/Agent" "$ROOT_DIR/App" \
       "$ROOT_DIR/Product" "$ROOT_DIR/Service" "$ROOT_DIR/Shared" \
-      "$ROOT_DIR/Security" "$ROOT_DIR/Server" "$ROOT_DIR/Extension" ||
+      "$ROOT_DIR/Security" "$ROOT_DIR/Server" "$ROOT_DIR/Extension" \
+      "$ROOT_DIR/Command" ||
    ! /usr/bin/grep -Fq 'Logger(subsystem: subsystem, category: "native-rdma")' \
       "$LOG_DEFINITION" ||
    ! /usr/bin/grep -Fq 'Logger(subsystem: subsystem, category: "tls")' \
@@ -1333,11 +1491,13 @@ if [[ "$(/usr/bin/grep -R -l -F 'Logger(' \
    /usr/bin/grep -R -n -F 'OS_LOG_DEFAULT' \
       "$ROOT_DIR/Agent" "$ROOT_DIR/App" \
       "$ROOT_DIR/Product" "$ROOT_DIR/Service" "$ROOT_DIR/Shared" \
-      "$ROOT_DIR/Security" "$ROOT_DIR/Server" "$ROOT_DIR/Extension" ||
+      "$ROOT_DIR/Security" "$ROOT_DIR/Server" "$ROOT_DIR/Extension" \
+      "$ROOT_DIR/Command" ||
    /usr/bin/grep -R -n -E 'os_log_create[[:space:]]*\(' \
       "$ROOT_DIR/Agent" "$ROOT_DIR/App" \
       "$ROOT_DIR/Product" "$ROOT_DIR/Service" "$ROOT_DIR/Shared" \
-      "$ROOT_DIR/Security" "$ROOT_DIR/Server" "$ROOT_DIR/Extension"; then
+      "$ROOT_DIR/Security" "$ROOT_DIR/Server" "$ROOT_DIR/Extension" \
+      "$ROOT_DIR/Command"; then
   echo "RotorFS logging must use the com.dev7a.RotorFS subsystem" >&2
   exit 1
 fi
@@ -1356,7 +1516,7 @@ fi
 if /usr/bin/grep -R -n -F 'privacy: .public' \
   "$ROOT_DIR/Agent" "$ROOT_DIR/App" "$ROOT_DIR/Product" \
   "$ROOT_DIR/Security" "$ROOT_DIR/Service" "$ROOT_DIR/Shared" "$ROOT_DIR/Server" \
-  "$ROOT_DIR/Extension" |
+  "$ROOT_DIR/Extension" "$ROOT_DIR/Command" |
    /usr/bin/sed 's/\\(failure\.interfaceName, privacy: \.public)//g' |
    /usr/bin/grep -E -i \
   '\\\(([^()]|\([^()]*\))*(path|mountpoint|fingerprint|trustid|token|secret|challenge|name|host|url|endpoint|address|team|message|description|failurereason|absolutestring|userinfo| as nserror)([^()]|\([^()]*\))*privacy: \.public|\\\(([a-z_]+\.)*[a-z_]*error, privacy: \.public|describing:[^()]*\)[^()]*privacy: \.public'; then
@@ -1414,7 +1574,8 @@ fi
 for info_plist in \
   "$ROOT_DIR/App/Info.plist" \
   "$ROOT_DIR/Extension/Info.plist" \
-  "$ROOT_DIR/Agent/Info.plist"; do
+  "$ROOT_DIR/Agent/Info.plist" \
+  "$ROOT_DIR/Command/Info.plist"; do
   if [[ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' \
       "$info_plist")" != 27.0 ]]; then
     echo "RotorFS bundle minimum versions must be macOS 27.0" >&2
@@ -2118,6 +2279,62 @@ xcrun swiftc -j "$SWIFT_JOBS" \
 
 "$NATIVE_TEST" "$BUILD_DIR/RotorFSPerformanceViewTests"
 
+# The rotorfs command's logic, against fakes for the background service, the
+# mount table, the process list, Disk Arbitration, the clock and the writes
+# to standard output and standard error, compiled
+# from the files the tool's target compiles (Tests/test_swift_and_rust_only.py
+# --sources) but its entry point. The target is a client of the Agent and
+# nothing more: it compiles nothing of the Agent's, the product's or the Rust
+# core's. The tool itself, its entry point included, is then built as its
+# Release configuration builds it: one optimized module with no compilation
+# condition, under its own module name.
+ROTORFS_COMMAND_MAIN="$ROOT_DIR/Command/RotorFSCommandMain.swift"
+ROTORFS_COMMAND_LISTING="$(/usr/bin/python3 \
+  "$ROOT_DIR/Tests/test_swift_and_rust_only.py" --sources RotorFSCommand)"
+if ! /usr/bin/grep -Fxq "$ROTORFS_COMMAND_MAIN" <<<"$ROTORFS_COMMAND_LISTING"; then
+  echo "RotorFSCommand does not compile its entry point" >&2
+  exit 1
+fi
+ROTORFS_COMMAND_SOURCES=()
+while IFS= read -r rotorfs_command_source; do
+  case "${rotorfs_command_source#"$ROOT_DIR"/}" in
+    Agent/*|Product/*|Core/*|CoreRust/*)
+      echo "RotorFSCommand compiles $rotorfs_command_source" >&2
+      exit 1
+      ;;
+  esac
+  [[ "$rotorfs_command_source" == "$ROTORFS_COMMAND_MAIN" ]] ||
+    ROTORFS_COMMAND_SOURCES+=("$rotorfs_command_source")
+done <<<"$ROTORFS_COMMAND_LISTING"
+
+xcrun swiftc -j "$SWIFT_JOBS" \
+  -parse-as-library \
+  -swift-version 5 \
+  -strict-concurrency=complete \
+  -warnings-as-errors \
+  "${ROTORFS_COMMAND_SOURCES[@]}" \
+  "$ROOT_DIR/Tests/RotorFSCommandTests.swift" \
+  -framework Security \
+  -framework DiskArbitration \
+  -o "$BUILD_DIR/RotorFSCommandTests"
+
+"$NATIVE_TEST" "$BUILD_DIR/RotorFSCommandTests"
+
+target_swiftc RotorFSCommand -O -wmo -module-name RotorFSCommand \
+  -framework Security -framework DiskArbitration \
+  -o "$BUILD_DIR/RotorFSCommand"
+
+# The tool answers help and a command line it cannot read without the
+# background service.
+"$NATIVE_TEST" "$BUILD_DIR/RotorFSCommand" help >/dev/null
+ROTORFS_COMMAND_STATUS=0
+"$NATIVE_TEST" "$BUILD_DIR/RotorFSCommand" frob >/dev/null 2>&1 ||
+  ROTORFS_COMMAND_STATUS=$?
+if [[ "$ROTORFS_COMMAND_STATUS" != 2 ]]; then
+  echo "rotorfs must exit 2 for a command it does not know" >&2
+  exit 1
+fi
+
 xcrun swiftc -j "$SWIFT_JOBS" \
   -I "$ROOT_DIR/Core" \
   -D ROTORFS_SERVICE_TESTING \
@@ -2190,6 +2407,12 @@ done
 target_swiftc RotorFSAgent -O -wmo -module-name RotorFSAgent \
   "$RUST_CORE_LIBRARY" -lrdma -lz -framework CoreFoundation -framework IOKit \
   -o "$BUILD_DIR/RotorFSReleaseAgent"
+# The release Agent admits the rotorfs command by its signing identifier.
+if ! /usr/bin/grep -aFq com.dev7a.RotorFS.command \
+    "$BUILD_DIR/RotorFSReleaseAgent"; then
+  echo "The release Agent does not name the rotorfs command's identifier" >&2
+  exit 1
+fi
 target_swiftc RotorFSFileSystem -O -wmo -module-name RotorFSFileSystem \
   -application-extension \
   "$RUST_CORE_LIBRARY" -lrdma -lz -framework CoreFoundation -framework IOKit \

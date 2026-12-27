@@ -16,6 +16,7 @@ APP_PRODUCT_NAME="RotorFS"
 EXPECTED_BUNDLE_ID="com.dev7a.RotorFS"
 EXPECTED_EXTENSION_BUNDLE_ID="com.dev7a.RotorFS.agent.filesystem"
 EXPECTED_AGENT_BUNDLE_ID="com.dev7a.RotorFS.agent"
+EXPECTED_COMMAND_IDENTIFIER="com.dev7a.RotorFS.command"
 AGENT_PLIST_NAME="com.dev7a.RotorFS.agent.plist"
 
 # A Release build takes its settings from the project alone: an xcconfig
@@ -39,6 +40,7 @@ APP_BUNDLE="$DERIVED_DATA/Build/Products/$CONFIGURATION/$APP_PRODUCT_NAME.app"
 APP_BINARY="$APP_BUNDLE/Contents/MacOS/$APP_PRODUCT_NAME"
 AGENT_APP="$APP_BUNDLE/Contents/Helpers/RotorFSAgent.app"
 AGENT_BINARY="$AGENT_APP/Contents/MacOS/RotorFSAgent"
+COMMAND_TOOL="$APP_BUNDLE/Contents/Helpers/rotorfs"
 FILESYSTEM_EXTENSION="$APP_BUNDLE/Contents/Helpers/RotorFSAgent.app/Contents/Extensions/RotorFSFileSystem.appex"
 INSTALLED_APP="/Applications/$APP_PRODUCT_NAME.app"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
@@ -156,16 +158,19 @@ else
 fi
 
 AGENT_PLIST="$APP_BUNDLE/Contents/Library/LaunchAgents/$AGENT_PLIST_NAME"
-# The app embeds one helper, the Agent, which hosts every runtime on its own
-# threads.
-if [[ "$(/bin/ls -A "$APP_BUNDLE/Contents/Helpers")" != RotorFSAgent.app ]]; then
-  echo "the app must embed the Agent and no other helper: $APP_BUNDLE/Contents/Helpers" >&2
+# The app embeds two helpers: the Agent, which hosts every runtime on its
+# own threads, and the rotorfs command, a client of the Agent.
+if [[ "$(LC_ALL=C /bin/ls -A "$APP_BUNDLE/Contents/Helpers")" != \
+      "$(/usr/bin/printf '%s\n' RotorFSAgent.app rotorfs)" ]]; then
+  echo "the app must embed the Agent and the rotorfs command and no other helper: $APP_BUNDLE/Contents/Helpers" >&2
   exit 1
 fi
-if [[ ! -x "$AGENT_BINARY" ]]; then
-  echo "missing bundled service artifact: $AGENT_BINARY" >&2
-  exit 1
-fi
+for bundled_artifact in "$AGENT_BINARY" "$COMMAND_TOOL"; do
+  if [[ ! -x "$bundled_artifact" || -L "$bundled_artifact" ]]; then
+    echo "missing bundled service artifact: $bundled_artifact" >&2
+    exit 1
+  fi
+done
 
 # The App and the Agent both carry the compiled asset catalog: the App for its
 # icon and its menu bar template symbol, the Agent because
@@ -192,10 +197,22 @@ if [[ "$CAN_LAUNCH" -eq 1 ]]; then
   # A Mach service the plist does not declare fails bootstrap check-in
   # silently: the Agent stays alive and every client times out.
   AGENT_MACH_SERVICE="$TEAM_ID.com.dev7a.RotorFS.ipc.agent"
+  COMMAND_MACH_SERVICE="$TEAM_ID.com.dev7a.RotorFS.ipc.command"
   if [[ "$(/usr/libexec/PlistBuddy -c \
         "Print :MachServices:$AGENT_MACH_SERVICE" "$AGENT_PLIST" \
         2>/dev/null)" != true ]]; then
     echo "the bundled LaunchAgent does not declare $AGENT_MACH_SERVICE" >&2
+    exit 1
+  fi
+  # The rotorfs command's service, and no service beside the two.
+  if [[ "$(/usr/libexec/PlistBuddy -c \
+        "Print :MachServices:$COMMAND_MACH_SERVICE" "$AGENT_PLIST" \
+        2>/dev/null)" != true ||
+        "$(/usr/bin/plutil -extract MachServices raw -o - "$AGENT_PLIST" \
+        2>/dev/null | /usr/bin/sort)" != \
+        "$(/usr/bin/printf '%s\n' "$AGENT_MACH_SERVICE" \
+        "$COMMAND_MACH_SERVICE" | /usr/bin/sort)" ]]; then
+    echo "the bundled LaunchAgent does not declare exactly $AGENT_MACH_SERVICE and $COMMAND_MACH_SERVICE" >&2
     exit 1
   fi
 fi
@@ -205,6 +222,18 @@ if [[ "$CAN_LAUNCH" -eq 1 ]]; then
   if [[ "$AGENT_SIGNING_DETAILS" != *"Identifier=$EXPECTED_AGENT_BUNDLE_ID"* ||
         "$AGENT_SIGNING_DETAILS" != *"TeamIdentifier=$TEAM_ID"* ]]; then
     echo "signed agent app has the wrong identifier or Team ID" >&2
+    exit 1
+  fi
+  # The Agent's second service admits the rotorfs command by this identifier
+  # and team.
+  /usr/bin/codesign --verify --strict --all-architectures "$COMMAND_TOOL"
+  COMMAND_SIGNING_DETAILS="$(/usr/bin/codesign -dv --verbose=4 \
+    "$COMMAND_TOOL" 2>&1)"
+  if [[ "$(/usr/bin/sed -n 's/^Identifier=//p' \
+          <<<"$COMMAND_SIGNING_DETAILS")" != "$EXPECTED_COMMAND_IDENTIFIER" ||
+        "$(/usr/bin/sed -n 's/^TeamIdentifier=//p' \
+          <<<"$COMMAND_SIGNING_DETAILS")" != "$TEAM_ID" ]]; then
+    echo "signed rotorfs command has the wrong identifier or Team ID" >&2
     exit 1
   fi
 fi
@@ -234,6 +263,7 @@ case "$MODE" in
     printf 'build identifier %s\n' "$BUILD_IDENTIFIER"
     printf 'built %s\n' "$APP_BUNDLE"
     printf 'built %s\n' "$AGENT_APP"
+    printf 'built %s\n' "$COMMAND_TOOL"
     ;;
   --debug|debug)
     open_app

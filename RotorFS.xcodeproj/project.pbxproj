@@ -148,6 +148,21 @@
 		1B0000000000000000000003 /* RotorFSMacDetailsPopover.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A0000000000000000000003 /* RotorFSMacDetailsPopover.swift */; };
 		1B0000000000000000000004 /* RotorFSActionErrorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A0000000000000000000004 /* RotorFSActionErrorView.swift */; };
 		410000000000000000000002 /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 410000000000000000000003 /* SystemConfiguration.framework */; };
+		5B0000000000000000000001 /* RotorFSCommandMain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A0000000000000000000001 /* RotorFSCommandMain.swift */; };
+		5B0000000000000000000002 /* RotorFSCommandArguments.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A0000000000000000000002 /* RotorFSCommandArguments.swift */; };
+		5B0000000000000000000003 /* RotorFSCommandServiceClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A0000000000000000000003 /* RotorFSCommandServiceClient.swift */; };
+		5B0000000000000000000004 /* RotorFSCommandRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A0000000000000000000004 /* RotorFSCommandRunner.swift */; };
+		5B0000000000000000000005 /* RotorFSCommandEject.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A0000000000000000000005 /* RotorFSCommandEject.swift */; };
+		5B0000000000000000000006 /* RotorFSWireContracts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000043 /* RotorFSWireContracts.swift */; };
+		5B0000000000000000000007 /* RotorFSReportCode.swift in Sources */ = {isa = PBXBuildFile; fileRef = E10000000000000000000043 /* RotorFSReportCode.swift */; };
+		5B0000000000000000000008 /* RotorFSReportCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000000000000000000043 /* RotorFSReportCatalog.swift */; };
+		5B0000000000000000000009 /* RotorFSLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D0000000000000000000003 /* RotorFSLog.swift */; };
+		5B000000000000000000000A /* RotorFSPeerControlContracts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A0000000000000000000001 /* RotorFSPeerControlContracts.swift */; };
+		5B000000000000000000000B /* RotorFSServiceProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000037 /* RotorFSServiceProtocol.swift */; };
+		5B000000000000000000000C /* RotorFSCodeSigning.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000038 /* RotorFSCodeSigning.swift */; };
+		5B000000000000000000000D /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 20000000000000000000002D /* Security.framework */; };
+		5B000000000000000000000E /* DiskArbitration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5A0000000000000000000008 /* DiskArbitration.framework */; };
+		5B000000000000000000000F /* rotorfs in Embed Command-Line Tool */ = {isa = PBXBuildFile; fileRef = 5A0000000000000000000007 /* rotorfs */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -164,6 +179,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = 500000000000000000000005;
 			remoteInfo = RotorFSAgent;
+		};
+		300000000000000000000005 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 400000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 500000000000000000000006;
+			remoteInfo = RotorFSCommand;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -188,6 +210,17 @@
 				10000000000000000000002A /* RotorFSAgent.app in Embed Service Agent */,
 			);
 			name = "Embed Service Agent";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		600000000000000000000005 /* Embed Command-Line Tool */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = Contents/Helpers;
+			dstSubfolderSpec = 1;
+			files = (
+				5B000000000000000000000F /* rotorfs in Embed Command-Line Tool */,
+			);
+			name = "Embed Command-Line Tool";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		600000000000000000000004 /* Embed LaunchAgent Plist */ = {
@@ -331,6 +364,14 @@
 		3A0000000000000000000003 /* RotorFSMacDetailsPopover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSMacDetailsPopover.swift; sourceTree = "<group>"; };
 		3A0000000000000000000004 /* RotorFSActionErrorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSActionErrorView.swift; sourceTree = "<group>"; };
 		410000000000000000000003 /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
+		5A0000000000000000000001 /* RotorFSCommandMain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSCommandMain.swift; sourceTree = "<group>"; };
+		5A0000000000000000000002 /* RotorFSCommandArguments.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSCommandArguments.swift; sourceTree = "<group>"; };
+		5A0000000000000000000003 /* RotorFSCommandServiceClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSCommandServiceClient.swift; sourceTree = "<group>"; };
+		5A0000000000000000000004 /* RotorFSCommandRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSCommandRunner.swift; sourceTree = "<group>"; };
+		5A0000000000000000000005 /* RotorFSCommandEject.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RotorFSCommandEject.swift; sourceTree = "<group>"; };
+		5A0000000000000000000006 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		5A0000000000000000000007 /* rotorfs */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = rotorfs; sourceTree = BUILT_PRODUCTS_DIR; };
+		5A0000000000000000000008 /* DiskArbitration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = DiskArbitration.framework; path = System/Library/Frameworks/DiskArbitration.framework; sourceTree = SDKROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -368,6 +409,15 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		700000000000000000000006 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5B000000000000000000000D /* Security.framework in Frameworks */,
+				5B000000000000000000000E /* DiskArbitration.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -377,6 +427,7 @@
 				2F000000000000000000000D /* Version.xcconfig */,
 				800000000000000000000002 /* App */,
 				80000000000000000000000C /* Agent */,
+				800000000000000000000011 /* Command */,
 				80000000000000000000000D /* Service */,
 				80000000000000000000000F /* Shared */,
 				800000000000000000000003 /* Extension */,
@@ -444,6 +495,7 @@
 				20000000000000000000002E /* Foundation.framework */,
 				20000000000000000000003B /* ServiceManagement.framework */,
 				2B0000000000000000000006 /* UserNotifications.framework */,
+				5A0000000000000000000008 /* DiskArbitration.framework */,
 			);
 			name = Frameworks;
 			sourceTree = "<group>";
@@ -454,6 +506,7 @@
 				200000000000000000000017 /* RotorFS.app */,
 				200000000000000000000018 /* RotorFSFileSystem.appex */,
 				200000000000000000000033 /* RotorFSAgent.app */,
+				5A0000000000000000000007 /* rotorfs */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -542,6 +595,19 @@
 			path = Agent;
 			sourceTree = "<group>";
 		};
+		800000000000000000000011 /* Command */ = {
+			isa = PBXGroup;
+			children = (
+				5A0000000000000000000006 /* Info.plist */,
+				5A0000000000000000000001 /* RotorFSCommandMain.swift */,
+				5A0000000000000000000002 /* RotorFSCommandArguments.swift */,
+				5A0000000000000000000003 /* RotorFSCommandServiceClient.swift */,
+				5A0000000000000000000004 /* RotorFSCommandRunner.swift */,
+				5A0000000000000000000005 /* RotorFSCommandEject.swift */,
+			);
+			path = Command;
+			sourceTree = "<group>";
+		};
 		80000000000000000000000D /* Service */ = {
 			isa = PBXGroup;
 			children = (
@@ -619,6 +685,7 @@
 				700000000000000000000001 /* Frameworks */,
 				C00000000000000000000001 /* Resources */,
 				600000000000000000000003 /* Embed Service Agent */,
+				600000000000000000000005 /* Embed Command-Line Tool */,
 				600000000000000000000004 /* Embed LaunchAgent Plist */,
 				6F0000000000000000000001 /* Prepare Embedded LaunchAgent */,
 			);
@@ -626,6 +693,7 @@
 			);
 			dependencies = (
 				D00000000000000000000004 /* PBXTargetDependency */,
+				D00000000000000000000005 /* PBXTargetDependency */,
 			);
 			name = RotorFS;
 			productName = RotorFS;
@@ -670,6 +738,22 @@
 			productReference = 200000000000000000000033 /* RotorFSAgent.app */;
 			productType = "com.apple.product-type.application";
 		};
+		500000000000000000000006 /* RotorFSCommand */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A00000000000000000000007 /* Build configuration list for PBXNativeTarget "RotorFSCommand" */;
+			buildPhases = (
+				B00000000000000000000006 /* Sources */,
+				700000000000000000000006 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = RotorFSCommand;
+			productName = rotorfs;
+			productReference = 5A0000000000000000000007 /* rotorfs */;
+			productType = "com.apple.product-type.tool";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -683,6 +767,7 @@
 					500000000000000000000001 = {CreatedOnToolsVersion = 27.0; };
 					500000000000000000000002 = {CreatedOnToolsVersion = 27.0; };
 					500000000000000000000005 = {CreatedOnToolsVersion = 27.0; };
+					500000000000000000000006 = {CreatedOnToolsVersion = 27.0; };
 				};
 			};
 			buildConfigurationList = A00000000000000000000003 /* Build configuration list for PBXProject "RotorFS" */;
@@ -698,6 +783,7 @@
 				500000000000000000000001 /* RotorFS */,
 				500000000000000000000002 /* RotorFSFileSystem */,
 				500000000000000000000005 /* RotorFSAgent */,
+				500000000000000000000006 /* RotorFSCommand */,
 			);
 		};
 /* End PBXProject section */
@@ -883,6 +969,25 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		B00000000000000000000006 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5B0000000000000000000006 /* RotorFSWireContracts.swift in Sources */,
+				5B0000000000000000000007 /* RotorFSReportCode.swift in Sources */,
+				5B0000000000000000000008 /* RotorFSReportCatalog.swift in Sources */,
+				5B0000000000000000000009 /* RotorFSLog.swift in Sources */,
+				5B000000000000000000000A /* RotorFSPeerControlContracts.swift in Sources */,
+				5B000000000000000000000B /* RotorFSServiceProtocol.swift in Sources */,
+				5B000000000000000000000C /* RotorFSCodeSigning.swift in Sources */,
+				5B0000000000000000000002 /* RotorFSCommandArguments.swift in Sources */,
+				5B0000000000000000000003 /* RotorFSCommandServiceClient.swift in Sources */,
+				5B0000000000000000000004 /* RotorFSCommandRunner.swift in Sources */,
+				5B0000000000000000000005 /* RotorFSCommandEject.swift in Sources */,
+				5B0000000000000000000001 /* RotorFSCommandMain.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -895,6 +1000,11 @@
 			isa = PBXTargetDependency;
 			target = 500000000000000000000005 /* RotorFSAgent */;
 			targetProxy = 300000000000000000000004 /* PBXContainerItemProxy */;
+		};
+		D00000000000000000000005 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 500000000000000000000006 /* RotorFSCommand */;
+			targetProxy = 300000000000000000000005 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -1017,6 +1127,44 @@
 			};
 			name = Release;
 		};
+		E00000000000000000000013 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Command/RotorFSCommand.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Command/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = com.dev7a.RotorFS.command;
+				PRODUCT_MODULE_NAME = RotorFSCommand;
+				PRODUCT_NAME = rotorfs;
+				SKIP_INSTALL = YES;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_TREAT_WARNINGS_AS_ERRORS = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		E00000000000000000000014 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Command/RotorFSCommand.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Command/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = com.dev7a.RotorFS.command;
+				PRODUCT_MODULE_NAME = RotorFSCommand;
+				PRODUCT_NAME = rotorfs;
+				SKIP_INSTALL = YES;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_TREAT_WARNINGS_AS_ERRORS = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
 		E00000000000000000000005 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 2F000000000000000000000D /* Version.xcconfig */;
@@ -1079,6 +1227,12 @@
 		A00000000000000000000006 /* Build configuration list for PBXNativeTarget "RotorFSAgent" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (E0000000000000000000000B /* Debug */, E0000000000000000000000C /* Release */, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A00000000000000000000007 /* Build configuration list for PBXNativeTarget "RotorFSCommand" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (E00000000000000000000013 /* Debug */, E00000000000000000000014 /* Release */, );
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};

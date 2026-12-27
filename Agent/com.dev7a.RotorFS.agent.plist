@@ -12,9 +12,13 @@
 	<true/>
 	<key>MachServices</key>
 	<dict>
-		<!-- The build phase replaces this with the team-prefixed App
-		     Group name a sandboxed client is allowed to reach. -->
+		<!-- The app's service and the rotorfs command's. The build phase
+		     prefixes both with the team, as the App Group is, since a
+		     sandboxed process may check in to or reach only a name below
+		     one of its groups. -->
 		<key>com.dev7a.RotorFS.ipc.agent</key>
+		<true/>
+		<key>com.dev7a.RotorFS.ipc.command</key>
 		<true/>
 	</dict>
 	<key>ProcessType</key>

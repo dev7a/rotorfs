@@ -631,12 +631,16 @@ fi
 
 AGENT_APP="$APP_BUNDLE/Contents/Helpers/RotorFSAgent.app"
 FILESYSTEM_EXTENSION="$APP_BUNDLE/Contents/Helpers/RotorFSAgent.app/Contents/Extensions/RotorFSFileSystem.appex"
-# The app embeds one helper, the Agent, which hosts every share server,
-# connection session, route probe, and peer proof on its own threads; the
-# App reaches it over XPC. Any other helper in the export is a packaging
+COMMAND_TOOL="$APP_BUNDLE/Contents/Helpers/rotorfs"
+# The app embeds two helpers: the Agent, which hosts every share server,
+# connection session, route probe, and peer proof on its own threads and
+# which the App reaches over XPC, and the rotorfs command, a client of the
+# Agent's second service. Any other helper in the export is a packaging
 # regression.
-[[ "$(/bin/ls -A "$APP_BUNDLE/Contents/Helpers")" == RotorFSAgent.app ]] ||
-  fail "Developer ID export embeds a helper other than the Agent."
+[[ "$(LC_ALL=C /bin/ls -A "$APP_BUNDLE/Contents/Helpers")" == \
+    "$(/usr/bin/printf '%s\n' RotorFSAgent.app rotorfs)" &&
+   -f "$COMMAND_TOOL" && ! -L "$COMMAND_TOOL" ]] ||
+  fail "Developer ID export embeds a helper other than the Agent and the rotorfs command."
 EXPECTED_AGENT_IPC_GROUP="$TEAM_ID.com.dev7a.RotorFS.ipc"
 EXPECTED_SHARED_MEMORY_GROUP="$TEAM_ID.rotorfs"
 AGENT_BUNDLE_IDENTIFIER="$(/usr/libexec/PlistBuddy -c \
@@ -650,11 +654,23 @@ EXTENSION_IPC_APPLICATION_GROUP="$(/usr/libexec/PlistBuddy -c \
   'Print :RotorFSIPCApplicationGroup' \
   "$FILESYSTEM_EXTENSION/Contents/Info.plist")"
 AGENT_MACH_SERVICE="$EXPECTED_AGENT_IPC_GROUP.agent"
+COMMAND_MACH_SERVICE="$EXPECTED_AGENT_IPC_GROUP.command"
+PACKAGED_LAUNCH_AGENT="$APP_BUNDLE/Contents/Library/LaunchAgents/com.dev7a.RotorFS.agent.plist"
 if [[ "$(/usr/libexec/PlistBuddy -c \
       "Print :MachServices:$AGENT_MACH_SERVICE" \
-      "$APP_BUNDLE/Contents/Library/LaunchAgents/com.dev7a.RotorFS.agent.plist" \
-      2>/dev/null)" != true ]]; then
+      "$PACKAGED_LAUNCH_AGENT" 2>/dev/null)" != true ]]; then
   echo "the packaged LaunchAgent does not declare $AGENT_MACH_SERVICE" >&2
+  exit 1
+fi
+# The rotorfs command's service, and no service beside the two.
+if [[ "$(/usr/libexec/PlistBuddy -c \
+      "Print :MachServices:$COMMAND_MACH_SERVICE" \
+      "$PACKAGED_LAUNCH_AGENT" 2>/dev/null)" != true ||
+      "$(/usr/bin/plutil -extract MachServices raw -o - \
+      "$PACKAGED_LAUNCH_AGENT" 2>/dev/null | /usr/bin/sort)" != \
+      "$(/usr/bin/printf '%s\n' "$AGENT_MACH_SERVICE" \
+      "$COMMAND_MACH_SERVICE" | /usr/bin/sort)" ]]; then
+  echo "the packaged LaunchAgent does not declare exactly $AGENT_MACH_SERVICE and $COMMAND_MACH_SERVICE" >&2
   exit 1
 fi
 if [[ "$AGENT_IPC_APPLICATION_GROUP" != "$EXPECTED_AGENT_IPC_GROUP" ||
@@ -703,7 +719,8 @@ done
 for component in \
   "$APP_BUNDLE" \
   "$AGENT_APP" \
-  "$FILESYSTEM_EXTENSION"; do
+  "$FILESYSTEM_EXTENSION" \
+  "$COMMAND_TOOL"; do
   require_developer_id_signature "$component"
 done
 /usr/bin/codesign --verify --deep --strict --all-architectures \
@@ -716,21 +733,69 @@ if [[ "$COMPONENT_BUILD_IDENTIFIER" != "$BUILD_IDENTIFIER" ]]; then
   fail "The app and agent build identifiers do not match."
 fi
 
+# The rotorfs command is a tool, not a bundle: it signs under the identifier
+# the Agent's second service admits, and the information property list
+# linked into its binary carries that identifier, the version it prints and
+# the build identifier it compares with the Agent's at the handshake.
+COMMAND_SIGNING_DETAILS="$(/usr/bin/codesign -dv --verbose=4 \
+  "$COMMAND_TOOL" 2>&1)"
+if [[ "$(/usr/bin/sed -n 's/^Identifier=//p' \
+        <<<"$COMMAND_SIGNING_DETAILS")" != com.dev7a.RotorFS.command ||
+      "$(/usr/bin/sed -n 's/^TeamIdentifier=//p' \
+        <<<"$COMMAND_SIGNING_DETAILS")" != "$TEAM_ID" ]]; then
+  fail "Developer ID export signed the rotorfs command with the wrong identifier or team."
+fi
+COMMAND_INFO_PLIST="$WORK_DIR/command-info.plist"
+/usr/bin/xcrun segedit "$COMMAND_TOOL" \
+  -extract __TEXT __info_plist "$COMMAND_INFO_PLIST" ||
+  fail "Could not read the information property list linked into the rotorfs command."
+for command_info_entry in \
+  "CFBundleIdentifier=com.dev7a.RotorFS.command" \
+  "CFBundleShortVersionString=$VERSION" \
+  "CFBundleVersion=$BUILD_NUMBER" \
+  "RotorFSBuildIdentifier=$BUILD_IDENTIFIER"; do
+  if [[ "$(/usr/libexec/PlistBuddy -c "Print :${command_info_entry%%=*}" \
+        "$COMMAND_INFO_PLIST" 2>/dev/null || true)" != \
+        "${command_info_entry#*=}" ]]; then
+    fail "The rotorfs command's ${command_info_entry%%=*} does not match the app's."
+  fi
+done
+
 MAIN_ENTITLEMENTS_PLIST="$WORK_DIR/main-entitlements.plist"
 AGENT_ENTITLEMENTS_PLIST="$WORK_DIR/agent-entitlements.plist"
 EXTENSION_ENTITLEMENTS_PLIST="$WORK_DIR/extension-entitlements.plist"
+COMMAND_ENTITLEMENTS_PLIST="$WORK_DIR/command-entitlements.plist"
 write_signed_entitlements "$APP_BUNDLE" "$MAIN_ENTITLEMENTS_PLIST"
 write_signed_entitlements "$AGENT_APP" "$AGENT_ENTITLEMENTS_PLIST"
 write_signed_entitlements \
   "$FILESYSTEM_EXTENSION" "$EXTENSION_ENTITLEMENTS_PLIST"
+write_signed_entitlements "$COMMAND_TOOL" "$COMMAND_ENTITLEMENTS_PLIST"
 
 for entitlements_entry in \
   "$MAIN_ENTITLEMENTS_PLIST:main app" \
   "$AGENT_ENTITLEMENTS_PLIST:Agent" \
-  "$EXTENSION_ENTITLEMENTS_PLIST:FSKit extension"; do
+  "$EXTENSION_ENTITLEMENTS_PLIST:FSKit extension" \
+  "$COMMAND_ENTITLEMENTS_PLIST:rotorfs command"; do
   reject_get_task_allow \
     "${entitlements_entry%%:*}" "${entitlements_entry#*:}"
 done
+
+# The rotorfs command claims no entitlement, so it needs no provisioning
+# profile. It is not sandboxed, because macOS lets only an unsandboxed
+# process unmount a volume another process mounted, and it holds no App
+# Group, Keychain group or FSKit capability: it reaches the Agent by a Mach
+# service name, and the Agent admits it by its signature.
+for command_absent_key in \
+  com.apple.security.app-sandbox \
+  com.apple.security.application-groups \
+  keychain-access-groups \
+  com.apple.developer.fskit.mount \
+  com.apple.developer.fskit.fsmodule; do
+  require_absent_entitlement "$COMMAND_ENTITLEMENTS_PLIST" \
+    "$command_absent_key" 'rotorfs command'
+done
+[[ "$(/usr/bin/plutil -convert json -o - "$COMMAND_ENTITLEMENTS_PLIST")" == '{}' ]] ||
+  fail "The rotorfs command claims an entitlement; it must claim none."
 
 # The App reaches the Agent through its group and accepts Finder-selected
 # folders through Services. Persistent grants and identity stay in the Agent.

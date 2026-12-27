@@ -68,40 +68,55 @@ private final class RotorFSFolderChoiceSlot: @unchecked Sendable {
 }
 
 
-private final class RotorFSAgentService: NSObject, RotorFSAgentXPCProtocol {
-    private let supervisor: RotorFSShareSupervisor
-    private let notificationPublisher: RotorFSTrustNotificationPublisher
-    private let folderChooser: RotorFSShareFolderChooser
-    /// Where the app's own polls are stamped, shared by every connection:
-    /// the trust banner asks it whether RotorFS is running here.
-    private let appPoll: RotorFSAppPollRecord
+/// One client's connection to either of the Agent's listeners: the
+/// protocol gate its handshake opens, the flag its going away sets, and
+/// the verbs the app's interface and the `rotorfs` command's both carry,
+/// so the two services perform them through this one copy.
+private final class RotorFSAgentClientConnection {
+    let supervisor: RotorFSShareSupervisor
     private let protocolGate = RotorFSServiceProtocolGate()
-    private weak var connection: NSXPCConnection?
-    /// Set when the client's connection goes away: the App invalidates
+    private(set) weak var connection: NSXPCConnection?
+    /// Set when the client's connection goes away: a client invalidates
     /// its connection when its task is cancelled, and a running peer verb
     /// treats that as its stop request.
     let cancellation = RotorFSAbandonedFlag()
-    private let folderChoice = RotorFSFolderChoiceSlot()
 
-    init(
-        supervisor: RotorFSShareSupervisor,
-        notificationPublisher: RotorFSTrustNotificationPublisher,
-        folderChooser: RotorFSShareFolderChooser,
-        appPoll: RotorFSAppPollRecord,
-        connection: NSXPCConnection
-    ) {
+    init(supervisor: RotorFSShareSupervisor, connection: NSXPCConnection) {
         self.supervisor = supervisor
-        self.notificationPublisher = notificationPublisher
-        self.folderChooser = folderChooser
-        self.appPoll = appPoll
         self.connection = connection
     }
 
-    /// The client went away: running peer verbs stop, and its folder
-    /// panel closes.
+    /// Whether a client its listener's code-signing requirement let
+    /// through runs as the Agent's own user. NSXPCListener refuses a
+    /// client that fails the requirement before the delegate runs, so only
+    /// the client can log that refusal; the user check is the Agent's own.
+    static func runsAsAgentUser(_ connection: NSXPCConnection) -> Bool {
+        guard connection.effectiveUserIdentifier == geteuid() else {
+            RotorFSLog.xpc.error(
+                "XPC connection refused: pid \(connection.processIdentifier, privacy: .public) runs as uid \(connection.effectiveUserIdentifier, privacy: .public), not the Agent's user")
+            return false
+        }
+        return true
+    }
+
+    /// Exports `service` through `interface` alone and resumes the
+    /// connection. A client that cancels invalidates its connection, and
+    /// `disconnected` is what stops the verbs still running for it.
+    static func export(
+        _ service: NSObject, through interface: Protocol,
+        on connection: NSXPCConnection,
+        disconnected: @escaping () -> Void
+    ) {
+        connection.exportedInterface = NSXPCInterface(with: interface)
+        connection.exportedObject = service
+        connection.invalidationHandler = disconnected
+        connection.interruptionHandler = disconnected
+        connection.resume()
+    }
+
+    /// The client went away: its running peer verbs stop.
     func clientDidDisconnect() {
         cancellation.set()
-        folderChoice.take()?.cancel()
     }
 
     func handshake(
@@ -109,6 +124,109 @@ private final class RotorFSAgentService: NSObject, RotorFSAgentXPCProtocol {
     ) {
         reply(RotorFSServiceCoding.encode(protocolGate.negotiate(
             clientProtocolVersion: clientProtocolVersion)))
+    }
+
+    func startConnection(id: UUID, reply: @escaping (Data) -> Void) {
+        perform(reply: reply) {
+            reply(RotorFSServiceCoding.encode(
+                supervisor.startConnection(id: id)))
+        }
+    }
+
+    /// Reconnect: recorded and returned, as a start is. The route walk
+    /// off the cable is the slow part and it happens on the session's own
+    /// thread, so this must not sit on the delivery queue waiting for it.
+    func reconnectConnection(
+        id: UUID, eventID: UUID, reply: @escaping (Data) -> Void
+    ) {
+        perform(reply: reply) {
+            reply(RotorFSServiceCoding.encode(
+                supervisor.reconnectConnection(id: id, eventID: eventID)))
+        }
+    }
+
+    func browsePeer(trustID: UUID, reply: @escaping (Data) -> Void) {
+        let cancellation = self.cancellation
+        performOffDeliveryQueue(reply: reply) { supervisor in
+            RotorFSServiceCoding.encode(supervisor.browsePeer(
+                trustID: trustID, cancellation: cancellation))
+        }
+    }
+
+    func connectShare(
+        trustID: UUID, shareID: UUID, reply: @escaping (Data) -> Void
+    ) {
+        let cancellation = self.cancellation
+        performOffDeliveryQueue(reply: reply) { supervisor in
+            RotorFSServiceCoding.encode(supervisor.connectShare(
+                trustID: trustID, shareID: shareID,
+                cancellation: cancellation))
+        }
+    }
+
+    /// A verb that does network work or waits on the supervisor replies
+    /// off the XPC delivery queue when it ends.
+    func performOffDeliveryQueue(
+        reply: @escaping (Data) -> Void,
+        operation: @escaping @Sendable (RotorFSShareSupervisor) -> Data
+    ) {
+        perform(reply: reply) {
+            let pendingReply = RotorFSAgentDataReply(reply)
+            let supervisor = self.supervisor
+            DispatchQueue.global(qos: .userInitiated).async {
+                pendingReply.send(operation(supervisor))
+            }
+        }
+    }
+
+    func perform(
+        reply: @escaping (Data) -> Void, operation: () -> Void
+    ) {
+        guard protocolGate.perform(operation) else {
+            RotorFSLog.xpc.error(
+                "XPC verb refused: pid \(self.connection?.processIdentifier ?? 0, privacy: .public) has not negotiated the protocol")
+            reply(Data())
+            connection?.invalidate()
+            return
+        }
+    }
+}
+
+private final class RotorFSAgentService: NSObject, RotorFSAgentXPCProtocol {
+    private let client: RotorFSAgentClientConnection
+    private let notificationPublisher: RotorFSTrustNotificationPublisher
+    private let folderChooser: RotorFSShareFolderChooser
+    /// Where the app's own polls are stamped, shared by every connection:
+    /// the trust banner asks it whether RotorFS is running here.
+    private let appPoll: RotorFSAppPollRecord
+    private let folderChoice = RotorFSFolderChoiceSlot()
+    private var supervisor: RotorFSShareSupervisor { client.supervisor }
+    private var cancellation: RotorFSAbandonedFlag { client.cancellation }
+
+    init(
+        client: RotorFSAgentClientConnection,
+        notificationPublisher: RotorFSTrustNotificationPublisher,
+        folderChooser: RotorFSShareFolderChooser,
+        appPoll: RotorFSAppPollRecord
+    ) {
+        self.client = client
+        self.notificationPublisher = notificationPublisher
+        self.folderChooser = folderChooser
+        self.appPoll = appPoll
+    }
+
+    /// The client went away: running peer verbs stop, and its folder
+    /// panel closes.
+    func clientDidDisconnect() {
+        client.clientDidDisconnect()
+        folderChoice.take()?.cancel()
+    }
+
+    func handshake(
+        clientProtocolVersion: Int, reply: @escaping (Data) -> Void
+    ) {
+        client.handshake(
+            clientProtocolVersion: clientProtocolVersion, reply: reply)
     }
 
     func status(reply: @escaping (Data) -> Void) {
@@ -126,7 +244,8 @@ private final class RotorFSAgentService: NSObject, RotorFSAgentXPCProtocol {
     /// on the XPC delivery queue, before the reply, so no reply carries a
     /// trust the Agent has not yet credited to the app.
     private func noteAppClientPoll() {
-        guard let processIdentifier = connection?.processIdentifier else {
+        guard let processIdentifier = client.connection?.processIdentifier
+        else {
             return
         }
         appPoll.record(processIdentifier: processIdentifier)
@@ -238,22 +357,13 @@ private final class RotorFSAgentService: NSObject, RotorFSAgentXPCProtocol {
     }
 
     func startConnection(id: UUID, reply: @escaping (Data) -> Void) {
-        perform(reply: reply) {
-            reply(RotorFSServiceCoding.encode(
-                supervisor.startConnection(id: id)))
-        }
+        client.startConnection(id: id, reply: reply)
     }
 
-    /// Reconnect: recorded and returned, as a start is. The route walk
-    /// off the cable is the slow part and it happens on the session's own
-    /// thread, so this must not sit on the delivery queue waiting for it.
     func reconnectConnection(
         id: UUID, eventID: UUID, reply: @escaping (Data) -> Void
     ) {
-        perform(reply: reply) {
-            reply(RotorFSServiceCoding.encode(
-                supervisor.reconnectConnection(id: id, eventID: eventID)))
-        }
+        client.reconnectConnection(id: id, eventID: eventID, reply: reply)
     }
 
     /// Upgrade: answered once the volume answered its handover, which
@@ -543,11 +653,7 @@ private final class RotorFSAgentService: NSObject, RotorFSAgentXPCProtocol {
     }
 
     func browsePeer(trustID: UUID, reply: @escaping (Data) -> Void) {
-        let cancellation = self.cancellation
-        performOffDeliveryQueue(reply: reply) { supervisor in
-            RotorFSServiceCoding.encode(supervisor.browsePeer(
-                trustID: trustID, cancellation: cancellation))
-        }
+        client.browsePeer(trustID: trustID, reply: reply)
     }
 
     func trustPeer(
@@ -596,12 +702,7 @@ private final class RotorFSAgentService: NSObject, RotorFSAgentXPCProtocol {
     func connectShare(
         trustID: UUID, shareID: UUID, reply: @escaping (Data) -> Void
     ) {
-        let cancellation = self.cancellation
-        performOffDeliveryQueue(reply: reply) { supervisor in
-            RotorFSServiceCoding.encode(supervisor.connectShare(
-                trustID: trustID, shareID: shareID,
-                cancellation: cancellation))
-        }
+        client.connectShare(trustID: trustID, shareID: shareID, reply: reply)
     }
 
     func revokePeerTrust(trustID: UUID, reply: @escaping (Data) -> Void) {
@@ -612,31 +713,17 @@ private final class RotorFSAgentService: NSObject, RotorFSAgentXPCProtocol {
         }
     }
 
-    /// A verb that does network work or waits on the supervisor replies
-    /// off the XPC delivery queue when it ends.
     private func performOffDeliveryQueue(
         reply: @escaping (Data) -> Void,
         operation: @escaping @Sendable (RotorFSShareSupervisor) -> Data
     ) {
-        perform(reply: reply) {
-            let pendingReply = RotorFSAgentDataReply(reply)
-            let supervisor = self.supervisor
-            DispatchQueue.global(qos: .userInitiated).async {
-                pendingReply.send(operation(supervisor))
-            }
-        }
+        client.performOffDeliveryQueue(reply: reply, operation: operation)
     }
 
     private func perform(
         reply: @escaping (Data) -> Void, operation: () -> Void
     ) {
-        guard protocolGate.perform(operation) else {
-            RotorFSLog.xpc.error(
-                "XPC verb refused: pid \(self.connection?.processIdentifier ?? 0, privacy: .public) has not negotiated the protocol")
-            reply(Data())
-            connection?.invalidate()
-            return
-        }
+        client.perform(reply: reply, operation: operation)
     }
 }
 
@@ -664,28 +751,103 @@ private final class RotorFSAgentListenerDelegate: NSObject, NSXPCListenerDelegat
         shouldAcceptNewConnection connection: NSXPCConnection
     ) -> Bool {
         _ = listener
-        // A client that fails the code-signing requirement is refused by
-        // NSXPCListener before this delegate runs, so only the client can
-        // log that refusal; the user check is the Agent's own.
-        guard connection.effectiveUserIdentifier == geteuid() else {
-            RotorFSLog.xpc.error(
-                "XPC connection refused: pid \(connection.processIdentifier, privacy: .public) runs as uid \(connection.effectiveUserIdentifier, privacy: .public), not the Agent's user")
+        guard RotorFSAgentClientConnection.runsAsAgentUser(connection) else {
             return false
         }
-        connection.exportedInterface = NSXPCInterface(
-            with: RotorFSAgentXPCProtocol.self)
         let service = RotorFSAgentService(
-            supervisor: supervisor,
+            client: RotorFSAgentClientConnection(
+                supervisor: supervisor, connection: connection),
             notificationPublisher: notificationPublisher,
             folderChooser: folderChooser,
-            appPoll: appPoll,
-            connection: connection)
-        connection.exportedObject = service
-        // A client that cancels invalidates its connection; a peer verb
-        // still running for it stops, and its folder panel closes.
-        connection.invalidationHandler = { service.clientDidDisconnect() }
-        connection.interruptionHandler = { service.clientDidDisconnect() }
-        connection.resume()
+            appPoll: appPoll)
+        // A peer verb still running for a client that went away stops,
+        // and its folder panel closes.
+        RotorFSAgentClientConnection.export(
+            service, through: RotorFSAgentXPCProtocol.self,
+            on: connection) { service.clientDidDisconnect() }
+        return true
+    }
+}
+
+/// The `rotorfs` command's side of the Agent, behind a listener of its
+/// own: the six verbs `RotorFSAgentCommandXPCProtocol` declares, performed
+/// by the same code as the app's, on the same supervisor, and nothing
+/// else. It holds the client's connection alone. Its status is the
+/// supervisor's own: a command is not the app, so a status it reads never
+/// tells the Agent that RotorFS is running here, and a pairing request
+/// that arrives while a command polls is announced as it would be with
+/// no command running.
+private final class RotorFSAgentCommandService:
+    NSObject, RotorFSAgentCommandXPCProtocol
+{
+    private let client: RotorFSAgentClientConnection
+
+    init(client: RotorFSAgentClientConnection) {
+        self.client = client
+    }
+
+    func handshake(
+        clientProtocolVersion: Int, reply: @escaping (Data) -> Void
+    ) {
+        client.handshake(
+            clientProtocolVersion: clientProtocolVersion, reply: reply)
+    }
+
+    func status(reply: @escaping (Data) -> Void) {
+        client.perform(reply: reply) {
+            reply(RotorFSServiceCoding.encode(client.supervisor.status()))
+        }
+    }
+
+    func startConnection(id: UUID, reply: @escaping (Data) -> Void) {
+        client.startConnection(id: id, reply: reply)
+    }
+
+    func reconnectConnection(
+        id: UUID, eventID: UUID, reply: @escaping (Data) -> Void
+    ) {
+        client.reconnectConnection(id: id, eventID: eventID, reply: reply)
+    }
+
+    func connectShare(
+        trustID: UUID, shareID: UUID, reply: @escaping (Data) -> Void
+    ) {
+        client.connectShare(trustID: trustID, shareID: shareID, reply: reply)
+    }
+
+    func browsePeer(trustID: UUID, reply: @escaping (Data) -> Void) {
+        client.browsePeer(trustID: trustID, reply: reply)
+    }
+}
+
+/// Admits the `rotorfs` command, which the listener's code-signing
+/// requirement names alone, when it runs as the Agent's own user, and
+/// exports to it the command's interface and nothing else.
+private final class RotorFSAgentCommandListenerDelegate:
+    NSObject, NSXPCListenerDelegate
+{
+    private let supervisor: RotorFSShareSupervisor
+
+    init(supervisor: RotorFSShareSupervisor) {
+        self.supervisor = supervisor
+    }
+
+    func listener(
+        _ listener: NSXPCListener,
+        shouldAcceptNewConnection connection: NSXPCConnection
+    ) -> Bool {
+        _ = listener
+        guard RotorFSAgentClientConnection.runsAsAgentUser(connection) else {
+            return false
+        }
+        let client = RotorFSAgentClientConnection(
+            supervisor: supervisor, connection: connection)
+        // A command that is interrupted, or loses its terminal, drops its
+        // connection, and a peer verb still running for it stops.
+        RotorFSAgentClientConnection.export(
+            RotorFSAgentCommandService(client: client),
+            through: RotorFSAgentCommandXPCProtocol.self,
+            on: connection) { client.clientDidDisconnect() }
         return true
     }
 }
@@ -1002,6 +1164,20 @@ private enum RotorFSAgentMain {
             RotorFSCodeSigning.controlClientRequirement(
                 teamIdentifier: teamIdentifier))
         listener.resume()
+        // The `rotorfs` command reaches the Agent on a service of its own,
+        // which admits that command alone and exports only its verbs, so
+        // the command can neither pair, share, nor open the folder chooser,
+        // and its polls are never taken for the app's.
+        let commandDelegate = RotorFSAgentCommandListenerDelegate(
+            supervisor: supervisor)
+        let commandListener = NSXPCListener(
+            machServiceName: rotorFSAgentCommandMachServiceName(
+                teamIdentifier: teamIdentifier))
+        commandListener.delegate = commandDelegate
+        commandListener.setConnectionCodeSigningRequirement(
+            RotorFSCodeSigning.commandClientRequirement(
+                teamIdentifier: teamIdentifier))
+        commandListener.resume()
 
         // Shutdown lets go of every session directory this Agent's
         // connections kept; an Agent that was killed let go of none, and
@@ -1061,6 +1237,7 @@ private enum RotorFSAgentMain {
             RotorFSLog.agent.notice(
                 "RotorFS per-user service agent received \(signal, privacy: .public); shutting down")
             listener.invalidate()
+            commandListener.invalidate()
             supervisor.shutdown()
             if let updateMarkerURL {
                 RotorFSServiceUpdateMarker.removeIfOwned(
@@ -1087,8 +1264,10 @@ private enum RotorFSAgentMain {
         }
         retirement?.start()
         withExtendedLifetime(mountObservers) {
-            withExtendedLifetime(delegate) {
-                application.run()
+            withExtendedLifetime(commandDelegate) {
+                withExtendedLifetime(delegate) {
+                    application.run()
+                }
             }
         }
     }

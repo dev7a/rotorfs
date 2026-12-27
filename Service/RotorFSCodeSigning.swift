@@ -75,11 +75,19 @@ enum RotorFSCodeSigning {
             identifiers: [rotorFSAgentSigningIdentifier])
     }
 
-    /// The Agent's XPC clients: the App alone.
+    /// The clients of the Agent's first service: the App alone.
     static func controlClientRequirement(teamIdentifier: String) -> String {
         let identifiers = [rotorFSAppSigningIdentifier]
         return requirement(
             teamIdentifier: teamIdentifier, identifiers: identifiers)
+    }
+
+    /// The clients of the Agent's second service: the `rotorfs` command
+    /// alone, in every build.
+    static func commandClientRequirement(teamIdentifier: String) -> String {
+        requirement(
+            teamIdentifier: teamIdentifier,
+            identifiers: [rotorFSCommandSigningIdentifier])
     }
 
 

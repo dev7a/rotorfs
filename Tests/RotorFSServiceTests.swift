@@ -2001,6 +2001,9 @@ private enum RotorFSServiceTests {
         try verifyHostedLinkAttachDeadline()
         try verifyHostsStopAtTheIdentity(root: root)
         try verifyControlClientRequirementAdmitsOnlyTheApp()
+        try verifyCommandClientRequirementAdmitsOnlyTheCommand()
+        try verifyCommandInterfaceCarriesOnlyItsVerbs()
+        try verifyCommandServiceIsNotTheApp()
         try verifySelectedShareFolderGrant()
         try verifyShareFolderChooser()
         try verifyConnectionConfigurationIdentity()
@@ -3896,13 +3899,18 @@ private enum RotorFSServiceTests {
         // a session ends without saying where its volume stands.
         let mountTable = RotorFSTestExactMountInspectionFixture(
             .present("/Volumes/Test"))
+        // The connection whose volume read-ahead is still opening, if any.
+        let openingVolume = Mutex<UUID?>(nil)
         let supervisor = RotorFSShareSupervisor(
             hostedShareLauncher: RotorFSTestHostedShareLauncher(mockURL: bundledMockURL),
             hostedConnectionLauncher: connectionLauncher,
             hostedPeerControlLauncher: RotorFSTestHostedPeerControlLauncher(),
             inventoryProvider: RotorFSTestInventoryProvider(),
             connectionExactMountInspector: { _ in mountTable.current },
-                monotonicClock: performanceClock.read)
+            readAheadIsOpeningVolume: { id in
+                openingVolume.withLock { $0 == id }
+            },
+            monotonicClock: performanceClock.read)
         defer { supervisor.shutdown() }
         // Some of the tests below hold an inventory call open while they
         // wait on a session.
@@ -5558,7 +5566,42 @@ private enum RotorFSServiceTests {
                     == true &&
                 supervisor.status().status.connections[0].state == .running,
             "a maintenance pause refuses a mounted connection intact")
+        // Read-ahead's first open of a volume can outlast the connection: a
+        // forced unmount takes the volume out of the mount table while macOS
+        // still holds the open. The status says so while the volume is
+        // mounted, and still does once the connection ended and a reload
+        // found no volume to take a mount path from.
+        func readAheadIsOpening() -> Bool {
+            supervisor.status().status.connections[0].readAheadIsOpeningVolume
+        }
+        try check(!readAheadIsOpening(),
+                  "a volume read-ahead has opened is not reported")
+        openingVolume.withLock { $0 = UUID() }
+        try check(!readAheadIsOpening(),
+                  "nor is a volume beside one that read-ahead still opens")
+        openingVolume.withLock { $0 = sharedID }
+        try check(readAheadIsOpening(),
+                  "a mounted volume that read-ahead still opens is reported")
         try ejectConnection("the connection before its reload")
+        try write([RotorFSConnectionRecord(
+            id: connection.id, peerTrustID: connection.peerTrustID,
+            remoteShareID: connection.remoteShareID,
+            cachedPeerName: connection.cachedPeerName,
+            cachedShareName: connection.cachedShareName,
+            cachedPort: connection.cachedPort,
+            mountPath: "", mounted: false,
+            cachedAccess: connection.cachedAccess,
+            catalogObservedAt: connection.catalogObservedAt,
+            trustState: connection.trustState, runtimeTransport: nil,
+            routeClass: nil)], to: connectionsURL)
+        reply = supervisor.reload()
+        try check(
+            reply.success &&
+                reply.status.connections[0].connection.mountPath.isEmpty &&
+                reply.status.connections[0].readAheadIsOpeningVolume,
+            "an open that outlasts its connection is reported after a reload")
+        openingVolume.withLock { $0 = nil }
+        try check(!readAheadIsOpening(), "until it returns")
         let connectionReloadPause = supervisor.pauseConnection(id: sharedID)
         guard let connectionReloadToken = connectionReloadPause.pauseToken else {
             throw TestFailure(
@@ -8752,6 +8795,140 @@ private enum RotorFSServiceTests {
                 "anchor apple generic and certificate leaf[subject.OU] = " +
                 "\"ABCDE12345\" and (identifier \"\(rotorFSAppSigningIdentifier)\")",
             "the Agent's XPC listener admits a client other than the app")
+    }
+
+    /// The Agent's second listener admits the `rotorfs` command alone, by
+    /// its own signing identifier under this team, on a service of its own
+    /// named below the same App Group as the app's, so the sandboxed Agent
+    /// can check in to it.
+    private static func verifyCommandClientRequirementAdmitsOnlyTheCommand()
+        throws
+    {
+        try check(
+            rotorFSCommandSigningIdentifier == "com.dev7a.RotorFS.command" &&
+                RotorFSCodeSigning.commandClientRequirement(
+                    teamIdentifier: "ABCDE12345") ==
+                "anchor apple generic and certificate leaf[subject.OU] = " +
+                "\"ABCDE12345\" and (identifier \"com.dev7a.RotorFS.command\")",
+            "the Agent's command listener admits a client other than the rotorfs command")
+        let commandService = rotorFSAgentCommandMachServiceName(
+            teamIdentifier: "TEAMID1234")
+        try check(
+            commandService == "TEAMID1234.com.dev7a.RotorFS.ipc.command" &&
+                commandService.hasPrefix(
+                    "TEAMID1234.\(rotorFSApplicationGroupSuffix).") &&
+                commandService != rotorFSAgentMachServiceName(
+                    teamIdentifier: "TEAMID1234"),
+            "the command's service is not its own, named below the App Group: \(commandService)")
+    }
+
+    /// The command's interface carries the handshake, the status and the
+    /// four verbs that connect a folder or refresh a folder list, and
+    /// nothing else, each declared exactly as the app's interface declares
+    /// it: one client decodes the replies of both, and nothing that pairs,
+    /// shares a folder or asks the person here anything is reachable
+    /// through it.
+    private static func verifyCommandInterfaceCarriesOnlyItsVerbs() throws {
+        func methods(
+            _ declared: Protocol, required: Bool, instance: Bool = true
+        ) -> [String: String] {
+            var count: UInt32 = 0
+            guard let list = protocol_copyMethodDescriptionList(
+                declared, required, instance, &count) else { return [:] }
+            defer { free(list) }
+            var result: [String: String] = [:]
+            for index in 0..<Int(count) {
+                let method = list[index]
+                result[method.name.map(NSStringFromSelector) ?? ""] =
+                    method.types.map { String(cString: $0) } ?? ""
+            }
+            return result
+        }
+        let command = methods(
+            RotorFSAgentCommandXPCProtocol.self, required: true)
+        let app = methods(RotorFSAgentXPCProtocol.self, required: true)
+        try check(
+            Set(command.keys) == [
+                "handshakeWithClientProtocolVersion:reply:",
+                "statusWithReply:",
+                "startConnectionWithId:reply:",
+                "reconnectConnectionWithId:eventID:reply:",
+                "connectShareWithTrustID:shareID:reply:",
+                "browsePeerWithTrustID:reply:",
+            ],
+            "the command interface carries other verbs than its six: \(command.keys.sorted())")
+        try check(
+            methods(RotorFSAgentCommandXPCProtocol.self, required: false)
+                .isEmpty &&
+                methods(
+                    RotorFSAgentCommandXPCProtocol.self, required: true,
+                    instance: false).isEmpty &&
+                methods(
+                    RotorFSAgentCommandXPCProtocol.self, required: false,
+                    instance: false).isEmpty,
+            "the command interface declares an optional or class method")
+        try check(
+            command.allSatisfy { !$0.value.isEmpty && app[$0.key] == $0.value },
+            "a command verb is declared otherwise than the app's same verb")
+    }
+
+    /// The Agent's process file is only typechecked, so the command
+    /// listener's wiring is proved by text, read with its whitespace
+    /// folded: the listener on the command's own service under the
+    /// command's requirement, the narrow interface exported with a service
+    /// object of its own, both listeners' user check, a delegate kept for
+    /// the run loop, and a stop that invalidates both listeners. The
+    /// command's code path — its service, its delegate and the client
+    /// connection both services share — never stamps the app's poll, so a
+    /// command that polls cannot hold back a pairing request's banner, and
+    /// reaches neither the folder chooser nor the notification publisher.
+    private static func verifyCommandServiceIsNotTheApp() throws {
+        let agentMainSource = try flattenedSource("Agent/RotorFSAgentMain.swift")
+        try check(
+            agentMainSource.contains(
+                "let commandListener = NSXPCListener( machServiceName: rotorFSAgentCommandMachServiceName( teamIdentifier: teamIdentifier))") &&
+                agentMainSource.contains(
+                    "commandListener.delegate = commandDelegate commandListener.setConnectionCodeSigningRequirement( RotorFSCodeSigning.commandClientRequirement( teamIdentifier: teamIdentifier)) commandListener.resume()") &&
+                agentMainSource.contains(
+                    "listener.invalidate() commandListener.invalidate() supervisor.shutdown()") &&
+                agentMainSource.contains(
+                    "withExtendedLifetime(commandDelegate) { withExtendedLifetime(delegate) { application.run() } }") &&
+                agentMainSource.contains(
+                    "service, through: RotorFSAgentXPCProtocol.self, on: connection) { service.clientDidDisconnect() }"),
+            "the Agent's command listener is not wired to its own service, requirement and interface for the life of the run loop")
+        let sharedConnection = sourceSlice(
+            agentMainSource,
+            from: "private final class RotorFSAgentClientConnection",
+            through: "private final class RotorFSAgentService:")
+        let commandSide = sourceSlice(
+            agentMainSource,
+            from: "private final class RotorFSAgentCommandService:",
+            through: "final class RotorFSAgentPerformanceRecorder")
+        try check(
+            sharedConnection.contains(
+                "guard connection.effectiveUserIdentifier == geteuid() else {") &&
+                sharedConnection.contains(
+                    "guard protocolGate.perform(operation) else {") &&
+                agentMainSource.components(
+                    separatedBy: "guard RotorFSAgentClientConnection.runsAsAgentUser(connection) else {")
+                    .count == 3 &&
+                commandSide.contains(
+                    "RotorFSAgentCommandService(client: client), through: RotorFSAgentCommandXPCProtocol.self, on: connection) { client.clientDidDisconnect() }") &&
+                commandSide.contains(
+                    "client.perform(reply: reply) { reply(RotorFSServiceCoding.encode(client.supervisor.status())) }") &&
+                !commandSide.contains("RotorFSAgentXPCProtocol"),
+            "the command listener does not check the client's user, or exports more than the command's interface and service")
+        for reach in [
+            "noteAppClientPoll", "appPoll", "AppPoll", "folderChooser",
+            "folderChoice", "notificationPublisher",
+            "carryingNotificationState",
+        ] {
+            try check(
+                !sharedConnection.isEmpty && !commandSide.isEmpty &&
+                    !sharedConnection.contains(reach) &&
+                    !commandSide.contains(reach),
+                "the rotorfs command's code path reaches \(reach)")
+        }
     }
 
     /// What only a signed build gets past: this unsigned test process has

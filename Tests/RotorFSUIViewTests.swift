@@ -13134,7 +13134,8 @@ private enum RotorFSUIViewTests {
               "state": "running",
               "processIdentifier": 789,
               "movingToFasterLink": false,
-              "awaitsFasterLinkLook": false
+              "awaitsFasterLinkLook": false,
+              "readAheadIsOpeningVolume": false
             }]
           }
         }

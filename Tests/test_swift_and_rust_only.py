@@ -313,6 +313,7 @@ class SwiftAndRustOnlyTests(unittest.TestCase):
         sources = target_sources(project())
         self.assertIn("RotorFSAgent", sources)
         self.assertIn("RotorFSFileSystem", sources)
+        self.assertIn("RotorFSCommand", sources)
         for target, paths in sources.items():
             self.assertTrue(paths, target)
             for path in paths:

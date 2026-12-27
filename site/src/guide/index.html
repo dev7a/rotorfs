@@ -148,6 +148,22 @@
 <h3 id="forget">Forget a saved connection</h3>
 <p>Eject the folder in Finder. Then click <strong>…</strong> next to it in the panel for the sharing Mac and choose <strong>Forget Connection…</strong>. Only the saved connection goes: the two computers stay paired, and the files on the sharing Mac are untouched.</p>
 
+<h2 id="terminal">Use RotorFS from Terminal</h2>
+<p>The <code>rotorfs</code> command connects a folder and ejects its volume from Terminal or over SSH, for a Mac you reach without its screen, such as a Mac mini in a rack. Pairing, sharing a folder and settings stay in the app.</p>
+<p>The command is inside the app, at <code>/Applications/RotorFS.app/Contents/Helpers/rotorfs</code>. Run it by that path, or link it into a folder on your path.</p>
+<pre><code>rotorfs list
+rotorfs connect hub
+rotorfs eject hub
+rotorfs status</code></pre>
+<ul>
+  <li><code>rotorfs list</code> shows each paired Mac, the folders it shares, and which of them are connected. Add <code>--refresh</code> to ask each Mac for its folders first.</li>
+  <li><code>rotorfs connect hub</code> connects the folder, waits until its volume is mounted and prints where, such as <code>/Volumes/hub</code>. If no folder RotorFS listed has that name, it asks each paired Mac for its folders once and looks again. When two computers share a folder with the same name, add <code>--from</code> and the name of the Mac.</li>
+  <li><code>rotorfs eject hub</code> ejects the volume. If apps have files open on it, it names them and stops. Quit them, or add <code>--force</code> to eject anyway, which can lose changes not yet sent to the sharing Mac.</li>
+  <li><code>rotorfs status</code> shows the background service and each saved connection. <code>list</code> and <code>status</code> take <code>--json</code> for scripts.</li>
+</ul>
+<p>The command needs someone logged in at the screen of the Mac as the same user, because the background service runs only then. Set up RotorFS and pair at the screen once, for example with Screen Sharing, and turn Finder integration back on there after every update, because replacing the app turns it off. The first time a folder uses Thunderbolt RDMA, macOS asks at the screen whether RotorFS may access files on a network volume. The folder works before anyone answers, but its volume can’t be ejected until then. Ejecting over SSH needs an administrator account. After you update from a version of RotorFS without the command, turn RotorFS off and on under <strong>System Settings → General → Login Items &amp; Extensions</strong> before you use the command, when no volume is mounted on this Mac and no other computer is using its folders.</p>
+<p class="more">The <a href="https://github.com/dev7a/rotorfs/blob/main/docs/COMMAND_LINE_TOOL.md">command-line tool</a> on GitHub lists every option and exit status.</p>
+
 <h2 id="settings">Settings</h2>
 <p>Press ⌘, to open Settings. It has four tabs: <strong>General</strong>, <strong>Connections</strong>, <strong>Advanced</strong> and <strong>Status</strong>. Each switch has a short description under it. The <strong>Status</strong> tab shows the setup checklist and the build that’s running.</p>
 <div class="table-scroll" role="region" tabindex="0" aria-labelledby="table-general">
@@ -192,7 +208,7 @@
 <h2 id="update">Update RotorFS</h2>
 <p>Keep every Mac on the same release. Your shares, saved connections and paired computers carry over, and RotorFS updates them for you if a new release stores them differently.</p>
 <ol>
-  <li>In Finder, eject the RotorFS volumes on this Mac, and quit RotorFS. Replacing the app ejects any volume that’s still mounted, and changes not yet sent to the other Mac can be lost.</li>
+  <li>In Finder, eject the RotorFS volumes on this Mac, and quit RotorFS. Replacing the app ejects any volume that’s still mounted, and changes not yet sent to the other Mac can be lost. On a Mac you reach over SSH, eject each volume with <code>rotorfs eject</code> before you replace the app.</li>
   <li>Drag the new <strong>RotorFS</strong> onto <strong>Applications</strong>, choose <strong>Replace</strong> and eject the disk image.</li>
   <li>Open RotorFS, click <strong>Open System Settings…</strong> next to <strong>Finder integration</strong>, and turn RotorFS on again. macOS turns Finder integration off whenever the app is replaced, so <strong>This Mac</strong> in the sidebar shows the setup checklist in place of your shared folders until you do. Your folders stay shared meanwhile, but <strong>Connect</strong> and <strong>Share Folder…</strong> are dimmed.</li>
 </ol>

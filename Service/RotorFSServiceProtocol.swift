@@ -3,6 +3,7 @@ import Foundation
 let rotorFSAgentLabel = "com.dev7a.RotorFS.agent"
 let rotorFSAgentPlistName = "com.dev7a.RotorFS.agent.plist"
 let rotorFSAppSigningIdentifier = "com.dev7a.RotorFS"
+let rotorFSCommandSigningIdentifier = "com.dev7a.RotorFS.command"
 let rotorFSAgentSigningIdentifier = "com.dev7a.RotorFS.agent"
 let rotorFSFileSystemSigningIdentifier = "com.dev7a.RotorFS.agent.filesystem"
 let rotorFSInstalledApplicationPath = "/Applications/RotorFS.app"
@@ -44,11 +45,50 @@ enum RotorFSSharedMemoryGroup {
 }
 
 private let rotorFSAgentServiceSuffix = "agent"
+private let rotorFSAgentCommandServiceSuffix = "command"
 
 /// `<team>.com.dev7a.RotorFS.ipc.agent`, the name both the Agent's listener
 /// and its clients use.
 func rotorFSAgentMachServiceName(teamIdentifier: String) -> String {
     "\(teamIdentifier).\(rotorFSApplicationGroupSuffix).\(rotorFSAgentServiceSuffix)"
+}
+
+/// `<team>.com.dev7a.RotorFS.ipc.command`, the Agent's second service, for
+/// the `rotorfs` command alone. It is named below the same App Group as the
+/// first, so the sandboxed Agent can check in to it.
+func rotorFSAgentCommandMachServiceName(teamIdentifier: String) -> String {
+    "\(teamIdentifier).\(rotorFSApplicationGroupSuffix).\(rotorFSAgentCommandServiceSuffix)"
+}
+
+/// Whether a job in this session advertises the Mach service `name`,
+/// asked of the bootstrap server as an XPC connection would ask it; nil
+/// when the lookup cannot be made. `bootstrap_look_up` is in libSystem but
+/// not in Swift's Darwin module.
+func rotorFSMachServiceIsAdvertised(_ name: String) -> Bool? {
+    typealias LookUp = @convention(c) (
+        mach_port_t, UnsafePointer<CChar>, UnsafeMutablePointer<mach_port_t>
+    ) -> kern_return_t
+    let unknownService: kern_return_t = 1102  // BOOTSTRAP_UNKNOWN_SERVICE
+    var bootstrap: mach_port_t = 0
+    guard let symbol = dlsym(
+            UnsafeMutableRawPointer(bitPattern: -2),  // RTLD_DEFAULT
+            "bootstrap_look_up"),
+          task_get_special_port(
+            mach_task_self_, TASK_BOOTSTRAP_PORT, &bootstrap) == KERN_SUCCESS
+    else { return nil }
+    defer { mach_port_deallocate(mach_task_self_, bootstrap) }
+    let lookUp = unsafeBitCast(symbol, to: LookUp.self)
+    var port: mach_port_t = 0
+    let result = name.withCString { lookUp(bootstrap, $0, &port) }
+    switch result {
+    case KERN_SUCCESS:
+        mach_port_deallocate(mach_task_self_, port)
+        return true
+    case unknownService:
+        return false
+    default:
+        return nil
+    }
 }
 
 let rotorFSServiceProtocolVersion = 32
@@ -451,13 +491,20 @@ struct RotorFSServiceConnectionStatus: Codable, Equatable, Sendable {
     /// connection, rather than offering Use Faster Link, while its own
     /// evidence finds the faster link too.
     let awaitsFasterLinkLook: Bool
+    /// Whether read-ahead's first open of the folder's volume is in
+    /// progress. It takes a moment, unless macOS holds it while it asks
+    /// whether RotorFS may access files on a network volume: then it lasts
+    /// until someone answers, and the volume cannot unmount before that. The
+    /// open can outlast the connection, so this can be true in any state.
+    let readAheadIsOpeningVolume: Bool
 
     init(
         connection: RotorFSConnectionRecord, state: RotorFSServiceRuntimeState,
         processIdentifier: Int32?, detail: String?,
         interruption: RotorFSConnectionInterruption? = nil,
         movingToFasterLink: Bool = false,
-        awaitsFasterLinkLook: Bool = false
+        awaitsFasterLinkLook: Bool = false,
+        readAheadIsOpeningVolume: Bool = false
     ) {
         self.connection = connection
         self.state = state
@@ -466,6 +513,7 @@ struct RotorFSServiceConnectionStatus: Codable, Equatable, Sendable {
         self.interruption = interruption
         self.movingToFasterLink = movingToFasterLink
         self.awaitsFasterLinkLook = awaitsFasterLinkLook
+        self.readAheadIsOpeningVolume = readAheadIsOpeningVolume
     }
 }
 
@@ -828,6 +876,25 @@ struct RotorFSServiceMessage: Codable, Equatable, Sendable {
     func connectShare(
         trustID: UUID, shareID: UUID, reply: @escaping (Data) -> Void)
     func revokePeerTrust(trustID: UUID, reply: @escaping (Data) -> Void)
+}
+
+/// The Agent's second interface, for the `rotorfs` command alone, on its
+/// own Mach service and listener: the handshake, the status, and the verbs
+/// that start, reconnect and connect a folder and refresh a paired Mac's
+/// folder list. Each one is declared as `RotorFSAgentXPCProtocol` declares
+/// it and replies with the same encoding, so one client decodes both. It
+/// cannot pair, answer a pairing request, share a folder, open the folder
+/// chooser, ask for notification permission or change a setting.
+@objc protocol RotorFSAgentCommandXPCProtocol {
+    func handshake(
+        clientProtocolVersion: Int, reply: @escaping (Data) -> Void)
+    func status(reply: @escaping (Data) -> Void)
+    func startConnection(id: UUID, reply: @escaping (Data) -> Void)
+    func reconnectConnection(
+        id: UUID, eventID: UUID, reply: @escaping (Data) -> Void)
+    func connectShare(
+        trustID: UUID, shareID: UUID, reply: @escaping (Data) -> Void)
+    func browsePeer(trustID: UUID, reply: @escaping (Data) -> Void)
 }
 
 enum RotorFSServiceCoding {
