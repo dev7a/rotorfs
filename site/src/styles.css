@@ -271,6 +271,11 @@ pre code { padding: 0; background: none; font-size: .86rem; }
    steps aside, unless it has keyboard focus: a hidden button loses its focus, and a keyboard can't press it. */
 .pause { transition: opacity .2s ease, visibility .2s; }
 .see-art.is-diving .pause:not(:focus-visible) { opacity: 0; visibility: hidden; }
+/* In a large window the first screen can end with the drawing, so the pinned stage says that the page goes on. */
+.scroll-cue { display: none; position: absolute; left: 50%; bottom: 8px; transform: translateX(-50%); align-items: center; gap: 10px; color: var(--ink-2); font: 500 .85rem/1.2 var(--sans); transition: opacity .2s ease; }
+.scroll-cue::after { content: ""; width: 7px; height: 7px; margin-top: -4px; border: solid var(--cyan); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.see.is-live .scroll-cue { display: flex; }
+.see-art.is-diving .scroll-cue { opacity: 0; }
 /* Under Reduce Motion the drawing holds the loop's last state: both cables plugged in, without the pulses. */
 @media (prefers-reduced-motion: reduce) {
   .pause, .lab-art .pulse, .ra-pulse, .pair-cable .flow { display: none !important; }
@@ -304,6 +309,9 @@ pre code { padding: 0; background: none; font-size: .86rem; }
 /* The pinned stage. .see clips the zoomed drawing at the sides; the pin doesn't clip, because Safari would
    then also cut off the glow above it. */
 .see.is-live .see-pin { position: sticky; top: 0; }
+/* The pin is as tall as the window, so in a large one the drawing grows past its usual 1040px to fill what the
+   headline leaves of the first screen (--see-top, from site.js, is where the stage starts), up to 1760px. */
+.see.is-live .see-art { max-width: max(min(1040px, calc((100vh - 68px) * 15 / 7)), min(1760px, 100vw - 128px, calc((100vh - var(--see-top, 100vh) - 76px) * 15 / 7))); max-width: max(min(1040px, calc((100svh - 68px) * 15 / 7)), min(1760px, 100vw - 128px, calc((100svh - var(--see-top, 100svh) - 76px) * 15 / 7))); }
 .see.is-live .see-grid { position: absolute; top: 0; bottom: 0; left: 0; right: 0; padding: 0; grid-template-columns: minmax(0, 21rem) minmax(0, 1fr); gap: 56px; align-items: center; align-content: center; pointer-events: none; }
 .see.is-live .see-text { opacity: 0; }
 .see.is-live .see-text h2 { font-size: clamp(2rem, 3.1vw, 2.6rem); }

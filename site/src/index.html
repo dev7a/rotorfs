@@ -41,6 +41,7 @@
       </div>
       <div class="wrap art-foot">
         <p class="art-caption" aria-hidden="true">Two Thunderbolt 5 cables run from NVMe storage in one Mac to memory in another. One cable reads at about 9 GB/s, two at about 17.5 GB/s.</p>
+        <p class="scroll-cue" aria-hidden="true">Scroll to see the app</p>
         <button class="pause" type="button" data-pause="hero-art" hidden>Pause animation</button>
       </div>
     </div>
@@ -360,7 +361,7 @@
       </div>
       <div>
         <h3>Sandboxed</h3>
-        <p>RotorFS installs no kernel extension, privileged helper or root daemon, and every part of it runs in the App Sandbox, including the FSKit extension that provides its volumes. Another Mac reaches only what’s inside the folders you share.</p>
+        <p>RotorFS installs no kernel extension, privileged helper or root daemon. The app, its background service and the FSKit extension that provides its volumes run in the App Sandbox. The <code>rotorfs</code> command-line tool runs outside it, because only an unsandboxed process can eject a volume another process mounted, and it runs only when you run it. Another Mac reaches only what’s inside the folders you share.</p>
       </div>
       <div>
         <h3>Encrypted on the network</h3>

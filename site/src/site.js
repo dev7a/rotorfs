@@ -301,6 +301,8 @@
       var vh = window.innerHeight;
       pin.style.height = vh + 'px';
       track.style.height = Math.round((1 + DIVE + END) * vh) + 'px';
+      // Where the stage starts on the page, which styles.css sizes the drawing by.
+      track.style.setProperty('--see-top', Math.round(track.getBoundingClientRect().top + window.scrollY) + 'px');
       var pr = pin.getBoundingClientRect(), ar = art.getBoundingClientRect(), fr = frame.getBoundingClientRect();
       var a = [ar.left - pr.left + zoom.offsetLeft, ar.top - pr.top + zoom.offsetTop], u = zoom.offsetWidth / 1200;
       var f = [fr.left - pr.left, fr.top - pr.top, fr.width, fr.height];
