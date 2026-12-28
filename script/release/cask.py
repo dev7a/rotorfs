@@ -9,11 +9,14 @@ The cask installs RotorFS.app from the release's disk image and links the
 rotorfs command onto the path. A release publishes its image as
 RotorFS-<version>-<build>.dmg under the tag v<version>, so the cask's version
 carries the build after a comma and its download address takes the two apart
-again with version.csv. The hash is the image's: --dmg computes it from the
-image, whose file name must be the one the address names, and --sha256 takes it
-from the release's SHA256SUMS. The cask goes to standard output, or to the file
---output names. Every input is checked before anything is written, and a value
-that does not fit exits 1 with nothing written.
+again with version.csv. Its livecheck block reads the newest version and build
+from the names of the disk images in GitHub's list of releases, betas
+included. Without the block, Homebrew reads only the tags, which carry no
+build number, and leaves out every beta. The hash is the image's: --dmg
+computes it from the image, whose file name must be the one the address names,
+and --sha256 takes it from the release's SHA256SUMS. The cask goes to standard
+output, or to the file --output names. Every input is checked before anything
+is written, and a value that does not fit exits 1 with nothing written.
 """
 import argparse
 import hashlib
@@ -28,15 +31,29 @@ VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(-beta\.[1-9][0-9]*)?")
 BUILD = re.compile(r"[0-9]+")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
-CASK = """\
-cask "rotorfs" do
+CASK = r"""cask "rotorfs" do
   version "%(version)s,%(build)s"
   sha256 "%(sha256)s"
 
   url "https://github.com/dev7a/rotorfs/releases/download/v#{version.csv.first}/RotorFS-#{version.csv.first}-#{version.csv.second}.dmg"
   name "RotorFS"
-  desc "Fast shared folders between computers over Thunderbolt 5"
+  desc "Fast shared folders between Mac computers over Thunderbolt 5"
   homepage "https://dev7a.github.io/rotorfs/"
+
+  livecheck do
+    url :url
+    regex(/^RotorFS-(\d+(?:\.\d+)+(?:-beta\.\d+)?)-(\d+)\.dmg$/)
+    strategy :github_releases do |json, regex|
+      json.flat_map do |release|
+        next [] if release["draft"]
+
+        release["assets"].filter_map do |asset|
+          match = asset["name"].match(regex)
+          "#{match[1]},#{match[2]}" if match
+        end
+      end
+    end
+  end
 
   depends_on macos: :golden_gate
 
