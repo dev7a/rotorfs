@@ -43,8 +43,9 @@ A paired Mac chooses the names of its folders, and a name can hold characters th
 
 - **Someone is logged in.** The background service runs in the session of the user who is logged in at the screen of the Mac. Over SSH, log in as that user. With nobody logged in at the screen, the tool reports that the service is not running. On a Mac without a screen, turn on automatic login for the account that uses RotorFS. macOS allows automatic login only while FileVault is off.
 - **Some steps happen on the screen.** Turning on the Finder integration, allowing the background service, the permission prompts at the first mount and pairing all need someone at the screen. Use Screen Sharing for these once, and again for the Finder integration after every update, because replacing the app turns Finder integration off. Until someone answers [the network volume prompt](#the-network-volume-prompt), the volume cannot be ejected. Turning off **Read ahead in large files** in **Settings → Advanced** before the first connect avoids that prompt.
+- **Open RotorFS at the screen after you install or update it.** The first time a downloaded copy of RotorFS starts, macOS can ask at the screen whether to open it. While that question waits for an answer, macOS holds the tool before its first instruction. So the tool prints nothing, and `--timeout` does not end the wait. macOS can also ask when nobody opened the app: after you uninstall RotorFS and install it again, launchd starts the background service from the new copy by itself. Open RotorFS once at the screen, or through Screen Sharing, and answer macOS before you use the tool over SSH.
 - **Ejecting over SSH needs an administrator account.** macOS asks a standard account for an administrator's password before it ejects a volume that another process mounted, and an SSH session cannot show that prompt.
-- **Eject before an update.** Replacing the app ejects every RotorFS volume that is still mounted, and changes not yet sent to the sharing Mac can be lost. On a Mac you reach over SSH, eject each volume with `rotorfs eject` before you replace the app.
+- **Eject before an update.** Replacing the app ejects every RotorFS volume that is still mounted, and changes not yet sent to the sharing Mac can be lost. On a Mac you reach over SSH, eject each volume with `rotorfs eject` before you replace the app. If you installed RotorFS with Homebrew, `brew upgrade` replaces RotorFS too, so eject every RotorFS volume and quit RotorFS before you run it.
 - **The tool and the app come from the same build.** The background service answers the handshake with its build identifier, and the tool works only with a service that carries its own, so the tool in the app matches the service that the app installed. A tool from another build of RotorFS, such as the one on a newer disk image, stops with status 3 and RFS-321, which says that the background service is from a different version. While an update finishes, the service of the replaced copy keeps running until no volume on this Mac and no other computer uses its folders. When the app is replaced in Finder, that service's code leaves the disk, so the tool cannot verify the service: it stops with status 3, says that the background service isn't running or isn't responding, and suggests trying again once the update finishes.
 - **After the first update to a version with the tool, turn RotorFS off and on.** launchd keeps the job it loaded for the background service at login, or when RotorFS registered the service, with the Mach service names of the copy of RotorFS it loaded the job from. After an update from a version without the tool, the background service runs from the installed copy, but its job offers only the app's service name, not the tool's. The tool tells this case apart and stops with status 3: "RotorFS’s background service started before RotorFS was updated, so it doesn’t accept the rotorfs command yet." Its next lines say to eject RotorFS volumes in Finder, then turn RotorFS off and on in System Settings → General → Login Items & Extensions, which submits the job again from the installed copy, and that logging out and back in, or restarting the Mac, works too. Turning RotorFS off stops the background service, so do it when no volume is mounted on this Mac and no other computer is using its folders. Someone is at the screen after every update anyway, to turn Finder integration back on. [`script/install_release.sh`](DEVELOPMENT.md#install-a-disk-image-with-the-script) registers the background service again as it installs, so an update installed with it needs neither.
 
@@ -104,11 +105,50 @@ The tool uses Disk Arbitration directly, not `diskutil`. `diskutil` reads the vo
 - It is not sandboxed, because macOS lets only an unsandboxed process unmount a volume that another process mounted.
 - It carries its own information property list, embedded in the binary, with its identifier and the build identifier it compares with the service's.
 
+### Homebrew
+
+A Homebrew cask installs the app and links the tool onto the path:
+
+```ruby
+cask "rotorfs" do
+  version "1.2.3,9"
+  sha256 "…"
+
+  url "https://github.com/dev7a/rotorfs/releases/download/v#{version.csv.first}/RotorFS-#{version.csv.first}-#{version.csv.second}.dmg"
+  name "RotorFS"
+  desc "Fast shared folders between Mac computers over Thunderbolt 5"
+  homepage "https://dev7a.github.io/rotorfs/"
+
+  livecheck do
+    url :url
+    regex(/^RotorFS-(\d+(?:\.\d+)+(?:-beta\.\d+)?)-(\d+)\.dmg$/)
+    strategy :github_releases do |json, regex|
+      json.flat_map do |release|
+        next [] if release["draft"]
+
+        release["assets"].filter_map do |asset|
+          match = asset["name"].match(regex)
+          "#{match[1]},#{match[2]}" if match
+        end
+      end
+    end
+  end
+
+  depends_on macos: :golden_gate
+
+  app "RotorFS.app"
+  binary "#{appdir}/RotorFS.app/Contents/Helpers/rotorfs"
+end
+```
+
+`script/release/cask.py` writes this file from a release's version and build number and its disk image, or the image's SHA-256 from the release's `SHA256SUMS`. The image's name carries the build number as well as the version, so the cask's version carries both, separated by a comma as Homebrew's convention is, and the download address takes them apart with `version.csv`. The `livecheck` block lets `brew livecheck` find the newest release, betas included: it reads the version and the build number from the names of the disk images that GitHub lists. Without the block, Homebrew reads only the repository's tags, which carry no build number, and leaves out every beta. The description says that RotorFS works between Mac computers. `brew style` reports that as one offense, "Description shouldn't contain the platform", which does not affect installing. The file goes in the `dev7a/homebrew-tap` repository, from which `brew install --cask dev7a/tap/rotorfs` installs it. A manual step of each release publishes it there, once the release and its `SHA256SUMS` are public: the step generates the cask from that file and commits it to the tap.
+
 ## Testing
 
 - `script/test.sh` builds the tool in its release configuration and runs its unit tests: the command line, folder matching and the second look after the folder lists are refreshed, the service failures, including a job that offers only the app's service name, the eject decision for each mount table case, another user's volumes, the deadline of the open-file check, the exit status for each Disk Arbitration result, the confirmation against the mount table, a volume that waits for the network volume prompt, the terminal text and the JSON output.
 - The service tests pin the tool's listener: its code requirement admits the tool alone, its interface carries only the requests above, and its requests never count as the app's polls.
 - The packaging checks require exactly the background service and the tool in `Contents/Helpers`, the tool's identifier and team, no entitlements, and its embedded build identifier.
+- `script/release/test_cask.py` checks the cask's text, the download address its version expands to, the image's hash, and every input the generator refuses.
 - On hardware: connect and eject over SSH on a Mac where the user is logged in, eject a busy volume (status 4, the volume keeps working), connect the first folder over Thunderbolt RDMA and leave the network volume prompt unanswered (`connect` and `status` say so, `eject` stops with status 4, and the volume ejects once the prompt is answered), and run the tool with nobody logged in (status 3).
 
 ## Known gaps
@@ -117,3 +157,4 @@ The tool uses Disk Arbitration directly, not `diskutil`. `diskutil` reads the vo
 - **A failed unmount of a busy volume.** While macOS tries to unmount a volume, the volume leaves the mount table even when the attempt then fails. The connection reads that as an eject and stops, and the volume stays mounted without a working connection. The tool's open-file check avoids this for its own ejects. The fix belongs in the connection, for every eject, including one in Finder.
 - **Connections started from the app and the tool at the same time.** The tool waits while a connection starts, but the app does not wait for the tool. Moving the one-at-a-time rule into the background service covers both.
 - **The first update to a version with the tool.** After it, the tool stops with status 3 and the message that the background service started before RotorFS was updated, until this user turns RotorFS off and on in Login Items & Extensions, logs out and back in, or restarts the Mac, unless `script/install_release.sh` installed the update. The app does not register the background service again for this: registering it again stops a running service, which may be serving volumes on this Mac or other computers, so the app would have to wait until nothing uses it.
+- **`brew upgrade` is checked only in a virtual machine, with no volume mounted.** The cask replaces the app as a drag does, and neither ejects the volumes nor quits RotorFS first. Eject every RotorFS volume and quit RotorFS before you run it.

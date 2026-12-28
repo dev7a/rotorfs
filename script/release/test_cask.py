@@ -17,15 +17,29 @@ SCRIPT = Path(__file__).resolve().parent / "cask.py"
 IMAGE_BYTES = b"not really a disk image"
 SHA = "0123456789abcdef" * 4
 
-EXPECTED = """\
-cask "rotorfs" do
+EXPECTED = r"""cask "rotorfs" do
   version "1.2.3-beta.4,8"
   sha256 "%s"
 
   url "https://github.com/dev7a/rotorfs/releases/download/v#{version.csv.first}/RotorFS-#{version.csv.first}-#{version.csv.second}.dmg"
   name "RotorFS"
-  desc "Fast shared folders between computers over Thunderbolt 5"
+  desc "Fast shared folders between Mac computers over Thunderbolt 5"
   homepage "https://dev7a.github.io/rotorfs/"
+
+  livecheck do
+    url :url
+    regex(/^RotorFS-(\d+(?:\.\d+)+(?:-beta\.\d+)?)-(\d+)\.dmg$/)
+    strategy :github_releases do |json, regex|
+      json.flat_map do |release|
+        next [] if release["draft"]
+
+        release["assets"].filter_map do |asset|
+          match = asset["name"].match(regex)
+          "#{match[1]},#{match[2]}" if match
+        end
+      end
+    end
+  end
 
   depends_on macos: :golden_gate
 

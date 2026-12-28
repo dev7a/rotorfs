@@ -150,7 +150,7 @@
 
 <h2 id="terminal">Use RotorFS from Terminal</h2>
 <p>The <code>rotorfs</code> command connects a folder and ejects its volume from Terminal or over SSH, for a Mac you reach without its screen, such as a Mac mini in a rack. Pairing, sharing a folder and settings stay in the app.</p>
-<p>The command is inside the app, at <code>/Applications/RotorFS.app/Contents/Helpers/rotorfs</code>. Run it by that path, or link it into a folder on your path.</p>
+<p>The command is inside the app, at <code>/Applications/RotorFS.app/Contents/Helpers/rotorfs</code>. Run it by that path, or link it into a folder on your path. If you installed RotorFS with <a href="../get-started/#install">Homebrew</a>, it’s on your path as <code>rotorfs</code>.</p>
 <pre><code>rotorfs list
 rotorfs connect hub
 rotorfs eject hub
@@ -161,7 +161,8 @@ rotorfs status</code></pre>
   <li><code>rotorfs eject hub</code> ejects the volume. If apps have files open on it, it names them and stops. Quit them, or add <code>--force</code> to eject anyway, which can lose changes not yet sent to the sharing Mac.</li>
   <li><code>rotorfs status</code> shows the background service and each saved connection. <code>list</code> and <code>status</code> take <code>--json</code> for scripts.</li>
 </ul>
-<p>The command needs someone logged in at the screen of the Mac as the same user, because the background service runs only then. Set up RotorFS and pair at the screen once, for example with Screen Sharing, and turn Finder integration back on there after every update, because replacing the app turns it off. The first time a folder uses Thunderbolt RDMA, macOS asks at the screen whether RotorFS may access files on a network volume. The folder works before anyone answers, but its volume can’t be ejected until then. Ejecting over SSH needs an administrator account. After you update from a version of RotorFS without the command, turn RotorFS off and on under <strong>System Settings → General → Login Items &amp; Extensions</strong> before you use the command, when no volume is mounted on this Mac and no other computer is using its folders.</p>
+<p>The command needs someone logged in at the screen of the Mac as the same user, because the background service runs only then. Set up RotorFS and pair at the screen once, for example with Screen Sharing, and turn Finder integration back on there after every update, because replacing the app turns it off. Before you use the command over SSH, open RotorFS once after each install or update, at the screen or through Screen Sharing, and answer macOS if it asks whether to open it. Until someone answers, the command waits and prints nothing. The first time a folder uses Thunderbolt RDMA, macOS asks at the screen whether RotorFS may access files on a network volume. The folder works before anyone answers, but its volume can’t be ejected until then. Ejecting over SSH needs an administrator account. After you update from a version of RotorFS without the command, turn RotorFS off and on under <strong>System Settings → General → Login Items &amp; Extensions</strong> before you use the command, when no volume is mounted on this Mac and no other computer is using its folders.</p>
+<p>If you installed RotorFS with Homebrew, <code>brew upgrade</code> replaces RotorFS too, so eject every RotorFS volume and quit RotorFS before you run it.</p>
 <p class="more">The <a href="https://github.com/dev7a/rotorfs/blob/main/docs/COMMAND_LINE_TOOL.md">command-line tool</a> on GitHub lists every option and exit status.</p>
 
 <h2 id="settings">Settings</h2>
@@ -208,8 +209,8 @@ rotorfs status</code></pre>
 <h2 id="update">Update RotorFS</h2>
 <p>Keep every Mac on the same release. Your shares, saved connections and paired computers carry over, and RotorFS updates them for you if a new release stores them differently.</p>
 <ol>
-  <li>In Finder, eject the RotorFS volumes on this Mac, and quit RotorFS. Replacing the app ejects any volume that’s still mounted, and changes not yet sent to the other Mac can be lost. On a Mac you reach over SSH, eject each volume with <code>rotorfs eject</code> before you replace the app.</li>
-  <li>Drag the new <strong>RotorFS</strong> onto <strong>Applications</strong>, choose <strong>Replace</strong> and eject the disk image.</li>
+  <li>In Finder, eject the RotorFS volumes on this Mac, and quit RotorFS. Replacing the app ejects any volume that’s still mounted, and changes not yet sent to the other Mac can be lost. On a Mac you reach over SSH, eject each volume with <code>rotorfs eject</code> before you replace the app. If you installed RotorFS with Homebrew, <code>brew upgrade</code> replaces the app too, so do this step first.</li>
+  <li>Drag the new <strong>RotorFS</strong> onto <strong>Applications</strong>, choose <strong>Replace</strong> and eject the disk image. If you installed RotorFS with Homebrew, run <code>brew upgrade --cask rotorfs</code> instead.</li>
   <li>Open RotorFS, click <strong>Open System Settings…</strong> next to <strong>Finder integration</strong>, and turn RotorFS on again. macOS turns Finder integration off whenever the app is replaced, so <strong>This Mac</strong> in the sidebar shows the setup checklist in place of your shared folders until you do. Your folders stay shared meanwhile, but <strong>Connect</strong> and <strong>Share Folder…</strong> are dimmed.</li>
 </ol>
 <p>Other computers can keep using folders on this Mac while you update it. RotorFS finishes the update once they eject them. Until then, it says what it’s waiting for, and you can’t open folders, change shares or pair.</p>
@@ -225,6 +226,7 @@ rotorfs status</code></pre>
   <li>Quit RotorFS.</li>
   <li>Drag RotorFS from <strong>Applications</strong> to the Trash.</li>
 </ol>
+<p>If you installed RotorFS with Homebrew, run <code>brew uninstall --cask rotorfs</code> in place of step 3: it deletes the app and the <code>rotorfs</code> link.</p>
 <p>About ten seconds later, RotorFS stops sharing the folders on this Mac, even if you don’t empty the Trash. To undo, choose <strong>Put Back</strong> in the Trash or install RotorFS again.</p>
 <p>RotorFS can stay listed under <strong>Login Items &amp; Extensions</strong> in System Settings. The entry does nothing without the app.</p>
 <p>Removing the app keeps RotorFS’s configuration: your shares, saved connections and paired computers. To remove that too, delete these folders:</p>
