@@ -63,9 +63,14 @@ macOS 27 and Thunderbolt 5.
   the same user is logged in at the screen of that Mac; pairing, sharing a
   folder and settings stay in the app. The tool is in
   `RotorFS.app/Contents/Helpers`: run it by that path, or link it into a
-  folder on your path. If apps have files open on a volume, `rotorfs eject`
+  folder on your path. A Homebrew cask,
+  `brew install --cask dev7a/tap/rotorfs`, installs RotorFS and links the
+  tool onto your path. If apps have files open on a volume, `rotorfs eject`
   names them and stops, unless you add `--force`. Ejecting over SSH needs an
-  administrator account. The first time a folder uses Thunderbolt RDMA, macOS
+  administrator account. Before you use the tool over SSH, open RotorFS once
+  after each install or update, and answer macOS if it asks whether to open
+  it: until someone answers, the tool waits and prints nothing. The first
+  time a folder uses Thunderbolt RDMA, macOS
   asks at the screen for access to Network Volumes, and the volume can't be
   ejected until someone answers: `connect` and `status` say that RotorFS is
   waiting, and `eject` stops. After you update from a version of RotorFS

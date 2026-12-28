@@ -616,6 +616,21 @@ The command is inside the app, at
 `/Applications/RotorFS.app/Contents/Helpers/rotorfs`. Run it by that path, or
 link it into a folder on your path yourself.
 
+To run it as `rotorfs` without a link of your own, install RotorFS with
+[Homebrew](https://brew.sh), which installs the app from the release's disk
+image and links the command onto your path:
+
+```sh
+brew install --cask dev7a/tap/rotorfs
+```
+
+If you installed RotorFS from the disk image, first remove that copy with
+steps 1 to 3 of [Uninstall](#uninstall), because Homebrew doesn't replace a
+copy that it didn't install. Your shares, saved connections and pairings carry
+over. In a one-line SSH command, give the full path, as in
+`ssh mini /opt/homebrew/bin/rotorfs list`, because Homebrew's folder is on your
+path only in a login shell.
+
 | Command | What it does |
 |---|---|
 | `rotorfs list [--refresh] [--json]` | Lists each paired Mac, the folders it shares, which of them are connected and where their volumes are. The folders are the ones the background service listed last; `--refresh` asks each paired Mac for its folders first. |
@@ -651,6 +666,13 @@ The command has these requirements and limits:
   all need someone at the screen. Use Screen Sharing for these once, and
   again for Finder integration after every update, because replacing the app
   turns Finder integration off.
+- **Open RotorFS after you install or update it.** The first time a new copy
+  of RotorFS starts, macOS can ask at the screen whether to open it. Until
+  someone answers, the command waits and prints nothing, and `--timeout`
+  doesn't end the wait. macOS can ask even if you haven't opened RotorFS,
+  because its background service can start by itself. So open RotorFS once, at
+  the screen or through Screen Sharing, and answer macOS before you use the
+  command over SSH.
 - **Answer the network volume prompt first.** The first time a folder uses
   Thunderbolt RDMA, macOS asks at the screen whether RotorFS may access files
   on a network volume. The folder works in the meantime, but macOS can't eject
@@ -663,7 +685,9 @@ The command has these requirements and limits:
   account for an administrator's password before it ejects the volume, and an
   SSH session can't show that prompt, so the command stops with status 5.
 - **Eject before you update.** On a Mac you reach over SSH, eject each
-  volume with `rotorfs eject` before you replace the app.
+  volume with `rotorfs eject` before you replace the app. If you installed
+  RotorFS with Homebrew, `brew upgrade` replaces RotorFS too: eject every
+  RotorFS volume and quit RotorFS before you run it.
 - **The same build as the background service.** The command works only with
   the background service of its own build, so use the one inside the installed
   app. A copy of the command from another build of RotorFS, such as the one on
@@ -746,13 +770,16 @@ in the details for this Mac.
    stays mounted once RotorFS is gone but stops working, and changes it
    hasn't sent yet are lost.
 2. Quit RotorFS. Finder doesn't move an app that's open to the Trash.
-3. Drag RotorFS from **Applications** to the Trash.
+3. Drag RotorFS from **Applications** to the Trash. If you installed RotorFS
+   with Homebrew, run `brew uninstall --cask rotorfs` instead: it deletes the
+   app and the `rotorfs` link Homebrew made.
 
 About 10 seconds later, RotorFS's background service stops sharing the
 folders on this Mac and quits, whether or not you empty the Trash. Other
 computers that had those folders open see them disconnect. To undo, choose **Put
 Back** in the Trash or install RotorFS again; sharing starts again within a few
-seconds, without opening the app.
+seconds, without opening the app. If you installed it again, macOS can first
+ask whether to open RotorFS: answer at the screen or through Screen Sharing.
 
 RotorFS can stay listed in **System Settings → General → Login Items &
 Extensions** after you delete it. The entry does nothing without the app.

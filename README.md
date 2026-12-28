@@ -203,7 +203,13 @@ Install the same release on every Mac.
    `rdma_ctl enable`.
 2. **Download and install.** Download the latest disk image from
    [GitHub Releases](https://github.com/dev7a/rotorfs/releases), open it, drag
-   **RotorFS** onto **Applications**, and eject the disk image.
+   **RotorFS** onto **Applications**, and eject the disk image. Or install it
+   with [Homebrew](https://brew.sh), which installs the same disk image and
+   links the [`rotorfs` command](docs/COMMAND_LINE_TOOL.md) onto your path:
+
+   ```sh
+   brew install --cask dev7a/tap/rotorfs
+   ```
 3. **Open RotorFS from Applications.** RotorFS runs only from
    `/Applications/RotorFS.app`. If you open a copy from anywhere else, it asks
    you to move it to Applications.
@@ -323,7 +329,11 @@ the volume and stops, unless you add `--force`. `rotorfs status` shows the
 background service and each saved connection. Pairing, sharing a folder and
 settings stay in the app. The command is in
 `/Applications/RotorFS.app/Contents/Helpers`: run it by that path, or link it
-into a folder on your path. The user guide's section on
+into a folder on your path. If you installed RotorFS with
+Homebrew, it's on your path as `rotorfs`. Before you use the command over SSH,
+open RotorFS once after each install or update, at the screen or through
+Screen Sharing, and answer macOS if it asks whether to open it. Until someone
+answers, the command waits and prints nothing. The user guide's section on
 [using RotorFS from Terminal](docs/USER_GUIDE.md#use-rotorfs-from-terminal)
 lists every option, and the design of the
 [command-line tool](docs/COMMAND_LINE_TOOL.md) has its exit statuses.
@@ -494,9 +504,11 @@ To update a Mac:
    Finder can't replace the app while it's open, and replacing it while a
    volume is mounted ejects that volume, which can lose changes not yet sent
    to the other Mac. On a Mac you reach over SSH, eject each volume with
-   `rotorfs eject` before you replace the app.
+   `rotorfs eject` before you replace the app. If you installed RotorFS with
+   Homebrew, `brew upgrade` replaces the app too, so do this step first.
 2. Drag the new **RotorFS** onto **Applications**, choose **Replace**, and
-   eject the disk image.
+   eject the disk image. If you installed RotorFS with Homebrew, run
+   `brew upgrade --cask rotorfs` instead.
 3. Open RotorFS. macOS turns Finder integration off whenever the app is
    replaced, so **This Mac** shows the setup checklist again. Click **Open
    System Settings…** next to **Finder integration** and turn RotorFS on
